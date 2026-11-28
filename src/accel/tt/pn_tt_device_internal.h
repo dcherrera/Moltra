@@ -559,6 +559,8 @@ struct pn_tt_device {
     /** K4H: H as a resident matmul weight (pn_tt_kv_rotate.h); `kv_rotate_armed` once
      *  uploaded. Only when `kv_type.rotate`. */
     pn_tt_weight kv_rotate_weight;
+    /** The same H in one panel set, issued on member 0 while the members are lent. */
+    pn_tt_weight kv_rotate_weight_whole;
     bool kv_rotate_armed;
     pn_tt_kv_region *kv_region;      /**< one per layer */
     uint32_t kv_layer_count;

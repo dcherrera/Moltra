@@ -211,11 +211,46 @@ int pn_tt_kv_rotate_arm(pn_tt_device *device)
         device->bytes_written += cols * column_bytes;
     }
     w->shard_count = members;
+    /* WHOLE, for a prefill whose decode members 1.. serve the grid (L1a lend): the group
+     * refuses a split weight then, so the rotation runs on member 0 from one panel set. Same
+     * tiles, same per-tile accumulation, so the same bytes out. */
+    {
+        pn_tt_weight *whole = &device->kv_rotate_weight_whole;
+        ft_tt_buffer buffer;
+
+        *whole = *w;
+        if (pn_tt_dram_alloc_any(device, (size_t)(tiles * column_bytes), &buffer) != 0 ||
+            pn_tt_write_dram(device, buffer.logical_bank, (uint32_t)buffer.address, packed,
+                             (size_t)(tiles * column_bytes)) != 0) {
+            free(packed);
+            fprintf(stderr, "pn_tt: REFUSED — the whole Hadamard weight did not place\n");
+            return -1;
+        }
+        whole->bank = buffer.logical_bank;
+        whole->address = (uint32_t)buffer.address;
+        whole->shard_count = 1u;
+        whole->shard_tile_cols[0] = tiles;
+        whole->shard_column_first[0] = 0u;
+        whole->shard_address[0] = whole->address;
+        whole->shard_x[0] = (uint16_t)device->dram[buffer.logical_bank].x;
+        whole->shard_y[0] = (uint16_t)device->dram[buffer.logical_bank].y;
+        whole->shard_bank[0] = buffer.logical_bank;
+        device->bytes_written += tiles * column_bytes;
+    }
     free(packed);
     device->kv_rotate_armed = true;
     fprintf(stderr, "pn_tt: k4h — Q and K Hadamard-rotated after RoPE (%ux%u, %u-byte tiles, "
                     "%u members)\n", dim, dim, tile_bytes, members);
     return 0;
+}
+
+const pn_tt_weight *pn_tt_kv_rotate_weight_for(const pn_tt_device *device)
+{
+    /* RED `kv_rotate_lent_split`: the split weight while lent — the group refuses it. */
+    if ((device->group.grid_lent || device->group.members_lent) &&
+        !pn_tt_red("kv_rotate_lent_split"))
+        return &device->kv_rotate_weight_whole;
+    return &device->kv_rotate_weight;
 }
 
 int pn_tt_kv_rotate(pn_tt_device *device, const pn_tt_activation *input,
@@ -242,8 +277,8 @@ int pn_tt_kv_rotate(pn_tt_device *device, const pn_tt_activation *input,
         fprintf(stderr, "pn_tt: k4h rotation refused — the matmul residency is not up\n");
         return -1;
     }
-    if (pn_tt_matmul_group_dispatch(device, &device->kv_rotate_weight, &in_view, &out_view) !=
-        FT_TT_OK) {
+    if (pn_tt_matmul_group_dispatch(device, pn_tt_kv_rotate_weight_for(device), &in_view,
+                                    &out_view) != FT_TT_OK) {
         fprintf(stderr, "pn_tt: k4h rotation (Mt=%u Kt=%u Nt=%u) refused by the matmul "
                         "residency\n", heads, head_tiles, head_tiles);
         return -1;

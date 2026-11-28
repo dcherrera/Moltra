@@ -22,8 +22,12 @@
  *   7. Every Qwen3.5-family attention path reads K and Q through pn_qwen35_tt_attn_key() /
  *      _query(): no K append or attention call names the raw `k_rot` / `q_rot` strip, which
  *      under k4h is the unrotated one (a scan of the two sources; it found the deep prefill).
+ *   8. While the decode members serve the prefill grid (L1a lend) the rotation issues the
+ *      whole H (member 0), which the group accepts, not the split one it refuses; home, the
+ *      split one, as before.
  *
- * `PN_TT_RED=kv_rotate_h_sign` (one sign of H flipped) must fail 1 and 3.
+ * `PN_TT_RED=kv_rotate_h_sign` (one sign of H flipped) must fail 1 and 3;
+ * `PN_TT_RED=kv_rotate_lent_split` (the split H while lent) must fail 8.
  *
  * Build: `make USE_TT=1 tests/test_tt_kv_rotate` (Mac or Linux, no card).
  *
@@ -41,6 +45,7 @@
 
 #ifdef USE_TT
 
+#include "../src/accel/tt/pn_tt_device_internal.h"
 #include "../src/accel/tt/pn_tt_kv_format.h"
 #include "../src/accel/tt/pn_tt_kv_rotate.h"
 #include "../src/local/catalog_manifest.h"
@@ -581,6 +586,30 @@ static void check_paths(void)
           "the scan finds a raw k_rot append and a raw q_rot attention");
 }
 
+/* ---- 8. The lent group ---- */
+static void check_lent(void)
+{
+    pn_tt_device *d = calloc(1, sizeof(*d));
+
+    if (!d) {
+        check(false, "a device");
+        return;
+    }
+    d->kv_rotate_weight.shard_count = 8u;
+    d->kv_rotate_weight_whole.shard_count = 1u;
+    check(pn_tt_kv_rotate_weight_for(d) == &d->kv_rotate_weight,
+          "decode members home: the split H (8 members)");
+    d->group.members_lent = true;
+    check(pn_tt_kv_rotate_weight_for(d) == &d->kv_rotate_weight_whole &&
+              pn_tt_kv_rotate_weight_for(d)->shard_count <= 1u,
+          "members lent to the prefill grid: the whole H, on member 0");
+    d->group.members_lent = false;
+    d->group.grid_lent = true;
+    check(pn_tt_kv_rotate_weight_for(d) == &d->kv_rotate_weight_whole,
+          "grid cores lent: the whole H");
+    free(d);
+}
+
 int main(void)
 {
     check_h();
@@ -590,6 +619,7 @@ int main(void)
     check_state_roundtrip();
     check_knob_and_catalog();
     check_paths();
+    check_lent();
     printf("test_tt_kv_rotate: %d checks, %d failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

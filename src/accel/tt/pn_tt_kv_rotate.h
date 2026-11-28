@@ -77,6 +77,11 @@ int pn_tt_kv_rotate_arm(pn_tt_device *device);
 /** Does this device's attention rotate Q and K (KV type k4h, H uploaded)? */
 bool pn_tt_kv_rotating(const pn_tt_device *device);
 
+/** The H weight a rotation issues now: the split one, or the whole one (member 0) while the
+ *  decode members 1.. serve the prefill grid (L1a lend), when the group refuses a split
+ *  weight. */
+const pn_tt_weight *pn_tt_kv_rotate_weight_for(const pn_tt_device *device);
+
 /**
  * output <- input * H per head, on the card: one waiting matmul over the `[heads x head_tiles]`
  * view of each strip's current band. `input` and `output` must be distinct strips of at least
