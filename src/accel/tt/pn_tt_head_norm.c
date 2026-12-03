@@ -410,6 +410,9 @@ static int pn_tt_head_norm_submit_split(pn_tt_device *device, pn_tt_head_norm_re
  * needs, and the page it must agree with is the SLOT's — checked here, because a 2048-byte
  * operand under a 4096-byte program is the failure with no card-side refusal anywhere.
  */
+/** Set only inside pn_tt_head_norm_operands_unflushed(). */
+static bool g_head_norm_unflushed;
+
 static int pn_tt_head_norm_submit(pn_tt_device *device, ft_tt_op_reduce_function function,
                                   const pn_tt_norm_constants *constants, uint32_t heads,
                                   ft_tt_op_operand input, ft_tt_op_operand output,
@@ -434,8 +437,9 @@ static int pn_tt_head_norm_submit(pn_tt_device *device, ft_tt_op_reduce_function
                 constants->tile_cols);
         return -1;
     }
-    /* Chained projections are awaited HERE — pn_tt_device.h, pn_tt_matvec_enqueue. */
-    if (pn_tt_matvec_flush(device) != 0)
+    /* Chained projections are awaited HERE — pn_tt_device.h, pn_tt_matvec_enqueue — unless the
+     * caller vouched that none of them writes this norm's strips (_unflushed). */
+    if (!g_head_norm_unflushed && pn_tt_matvec_flush(device) != 0)
         return -1;
     tiles = heads * constants->tile_cols;
     if (input_tiles < tiles || output_tiles < tiles) {
@@ -538,6 +542,20 @@ int pn_tt_head_norm_operands(pn_tt_device *device, ft_tt_op_reduce_function func
 {
     return pn_tt_head_norm_submit(device, function, constants, heads, input, output,
                                   input_tiles, output_tiles);
+}
+
+int pn_tt_head_norm_operands_unflushed(pn_tt_device *device, ft_tt_op_reduce_function function,
+                                       const pn_tt_norm_constants *constants, uint32_t heads,
+                                       ft_tt_op_operand input, ft_tt_op_operand output,
+                                       uint32_t input_tiles, uint32_t output_tiles)
+{
+    int rc;
+
+    g_head_norm_unflushed = true;
+    rc = pn_tt_head_norm_submit(device, function, constants, heads, input, output, input_tiles,
+                                output_tiles);
+    g_head_norm_unflushed = false;
+    return rc;
 }
 
 void pn_tt_head_norm_defer(pn_tt_device *device, uint32_t tile_cols, bool on)

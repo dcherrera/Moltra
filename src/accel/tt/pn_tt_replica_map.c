@@ -453,7 +453,8 @@ int pn_tt_replica_map_publish_fused(pn_tt_device *device)
     if (!device)
         return -1;
     g_fused_published = false;
-    if (!pn_tt_fuse_swiglu_mode() || g_fused_count == 0u)
+    if (!pn_tt_fuse_swiglu_mode() || !pn_tt_resident_serves_fusion(device) ||
+        g_fused_count == 0u)
         return 0;
     if (replica_map_fused_table(device, &table) != 0) {
         fprintf(stderr, "pn_tt: the fused SwiGLU strips do not fit the members' replica table\n");

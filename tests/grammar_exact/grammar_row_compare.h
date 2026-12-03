@@ -12,8 +12,7 @@
  * TT kernel's top-64 (value desc, id asc); the dense row, the chunks and the device's tail
  * counts come from the dense row, as the card would serve them.
  *
- * Shared by tests/test_grammar_exact_bound.c (synthetic rows) and
- * tools/grammar_exact/grammar_row_census.c (real masked rows dumped on the Mac).
+ * Shared by tests/test_grammar_exact_bound.c (synthetic rows).
  *
  * @status Test support (CPU only).
  * @issues None

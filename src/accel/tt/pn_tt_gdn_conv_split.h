@@ -49,6 +49,31 @@ extern "C" {
  */
 bool pn_tt_gdn_conv_wide_enabled(const char *value);
 
+/** `PN_TT_GDN_CONV_BATCH` (default 1): a verify's multi-row CONV runs its rows in one pass. */
+#define PN_TT_GDN_CONV_BATCH_ENV "PN_TT_GDN_CONV_BATCH"
+
+/**
+ * Is the CONV row batch on, for a `PN_TT_GDN_CONV_BATCH` value? DEFAULT ON (card block cb,
+ * 2026-11-27: k3 +3.1% / +2.9% at 2.9k / 28k, md5-exact); only a value parsing to 0 turns it off.
+ *
+ * @param value  the environment value, or NULL when unset
+ * @return       true when a multi-row CONV may run as one pass
+ *
+ * Thread-safe: yes    Reentrant: yes    Signal-safe: yes
+ */
+bool pn_tt_gdn_conv_batch_enabled(const char *value);
+
+/**
+ * Mark a multi-row CONV request as a row batch (`conv_row_batch`) when `enabled` and foundry's
+ * encoder admits it: PHASE CONV, at least 2 rows, every row before row 16 (faces 0-1), and no
+ * G2a bf16 stream. Anything else keeps the walk.
+ *
+ * @return  true when the request was marked
+ *
+ * Thread-safe: yes    Reentrant: yes    Signal-safe: yes
+ */
+bool pn_tt_gdn_conv_batch_apply(ft_tt_op_gdn_request *request, bool enabled);
+
 /** A deliberate mutation of the CONV slices (the `PN_TT_RED` names); each must DIFFER. */
 typedef enum pn_tt_gdn_slice_red {
     PN_TT_GDN_SLICE_EXACT = 0,

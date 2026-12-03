@@ -140,7 +140,7 @@ int pn_qwen35_tt_mtp_prompt_settle(pn_qwen35_tt *g, pn_qwen35moe_model *m,
     }
     g->mtp.prompt_owed = false;
     /* RED `mtp_prompt_defer_skip`: the layer never runs — the first drafts attend to MTP K/V
-     * this prompt did not write. The drafts must DIFFER (PN_TT_SPEC_TRACE). */
+     * this prompt did not write. The drafts must DIFFER. */
     if (red && strcmp(red, "mtp_prompt_defer_skip") == 0) {
         mtp_prompt_grid_release(g);
         return 0;

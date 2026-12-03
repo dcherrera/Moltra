@@ -24,6 +24,14 @@
 #include "../../include/pantheon.h"
 #include "model_registry.h"
 
+/**
+ * Serve-wide default for streaming requests that do not set
+ * `stream_options.include_usage`: nonzero makes every such stream end with the
+ * usage chunk. An explicit `include_usage` in the request still wins. Call once
+ * at startup (--stream-include-usage); PN_STREAM_INCLUDE_USAGE=1 does the same.
+ */
+void oai_set_stream_include_usage(int on);
+
 /** Handle GET /v1/models: emit every resident model as an OpenAI model list. */
 void oai_handle_models(int client_fd, mr_registry *reg);
 

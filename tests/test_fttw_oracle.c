@@ -29,6 +29,8 @@
  * @todo None
  */
 #include <math.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,6 +45,7 @@
 #include "../src/formats/gguf_tiled.h"
 #include "tt/convert/ft_bfp.h"
 #include "tt/convert/ft_gguf_write.h"
+#include "tt/convert/ft_tt_ingottt_file.h"
 #include "tt/convert/ft_tt_weight_convert.h"
 
 #define K 64
@@ -561,6 +564,90 @@ static void card_artifact_beside(void)
     check(rc == -1 && added == 0, "two artifacts beside it: refused, nothing attached");
 }
 
+static sigjmp_buf ingottt_fault_jump;
+
+static void ingottt_on_fault(int sig)
+{
+    (void)sig;
+    siglongjmp(ingottt_fault_jump, 1);
+}
+
+/** 1 when reading the first byte at `p` faults (SIGSEGV / SIGBUS), 0 when it reads. */
+static int read_faults(const volatile unsigned char *p)
+{
+    struct sigaction on_fault, old_segv, old_bus;
+    volatile int faulted = 0;
+
+    memset(&on_fault, 0, sizeof(on_fault));
+    on_fault.sa_handler = ingottt_on_fault;
+    sigaction(SIGSEGV, &on_fault, &old_segv);
+    sigaction(SIGBUS, &on_fault, &old_bus);
+    if (sigsetjmp(ingottt_fault_jump, 1) == 0)
+        (void)p[0];
+    else
+        faulted = 1;
+    sigaction(SIGSEGV, &old_segv, NULL);
+    sigaction(SIGBUS, &old_bus, NULL);
+    return faulted;
+}
+
+/**
+ * An IngotTT artifact beside a metadata GGUF: the same tensors as the Bfp8_b artifact it was
+ * coded from, the raw ones (embedding, expert stack) byte-identical, the coded matmul weights
+ * CARD-ONLY (their tensors point into a PROT_NONE reservation, so a host read faults).
+ */
+static void ingottt_beside(void)
+{
+    const char *d = "build/fttw_ingottt";
+    static const char *raw[] = {"token_embd.weight", "blk.0.ffn_gate_exps.weight"};
+    static const char *coded[] = {"blk.0.attn_qkv.weight", "blk.0.ssm_alpha.weight", "output.weight"};
+    char path[1024];
+    pn_gguf_file *plain, *g;
+    ft_tt_ingottt_file_stats stats;
+    int added = 0, same = 1, faults = 1;
+
+    printf("\n== IngotTT artifact beside a metadata GGUF ==\n");
+    check(system("rm -rf build/fttw_ingottt && mkdir -p build/fttw_ingottt") == 0 &&
+              ft_tt_ingottt_encode_file("build/fttw_oracle.bfp8.fttw", "build/fttw_oracle.ingottt.fttw",
+                                        &stats) == FT_TT_INGOTTT_OK &&
+              stats.coded_tensors == 3u,
+          "encoded the bfp8 artifact (attn_qkv, ssm_alpha, output coded; embedding + experts raw)");
+    check(link_as(d, "m.gguf", "build/fttw_oracle_meta.gguf") == 0 &&
+              link_as(d, "m.ingottt.fttw", "build/fttw_oracle.ingottt.fttw") == 0 &&
+              link_as(d, "p.gguf", "build/fttw_oracle_meta.gguf") == 0 &&
+              link_as(d, "p.bfp8.fttw", "build/fttw_oracle.bfp8.fttw") == 0,
+          "store dir: m.{gguf,ingottt.fttw}, p.{gguf,bfp8.fttw}");
+    plain = pn_gguf_open("build/fttw_ingottt/p.gguf");
+    g = pn_gguf_open("build/fttw_ingottt/m.gguf");
+    check(plain && g && pn_gguf_attach_card_artifact(plain, "build/fttw_ingottt/p.gguf", path, sizeof(path)) == 1 &&
+              pn_gguf_attach_card_artifact(g, "build/fttw_ingottt/m.gguf", path, sizeof(path)) == 1,
+          "both attach");
+    if (!plain || !g)
+        return;
+    added = (int)g->n_tensors;
+    check(added == (int)plain->n_tensors && g->overlay_card_only && !plain->overlay_card_only,
+          "same tensor count; the IngotTT overlay is marked card-only");
+    for (unsigned i = 0; i < 2; i++) {
+        const pn_gguf_tensor_info *a = pn_gguf_find_tensor(plain, raw[i]), *b = pn_gguf_find_tensor(g, raw[i]);
+
+        same &= a && b && a->type == b->type && stored_tiles(a) == stored_tiles(b) &&
+                memcmp((const unsigned char *)plain->data + a->offset, (const unsigned char *)g->data + b->offset,
+                       stored_tiles(a) * pn_tiled_tile_bytes(a->type)) == 0;
+    }
+    for (unsigned i = 0; i < 3; i++) {
+        const pn_gguf_tensor_info *ca = pn_gguf_find_tensor(plain, coded[i]), *cb = pn_gguf_find_tensor(g, coded[i]);
+
+        same &= ca && cb && ca->type == cb->type && ca->n_dims == cb->n_dims &&
+                memcmp(ca->dims, cb->dims, sizeof(ca->dims)) == 0;
+        faults &= cb && read_faults((const unsigned char *)g->data + cb->offset) &&
+                  ca && !read_faults((const unsigned char *)plain->data + ca->offset);
+    }
+    check(same, "raw tensors byte-identical; coded tensors keep their type and shape");
+    check(faults, "a host read of a coded tensor faults (card-only); the plain artifact's reads");
+    pn_gguf_close(plain);
+    pn_gguf_close(g);
+}
+
 int main(int argc, char **argv)
 {
     float *qkv = malloc((size_t)N * K * sizeof(float));
@@ -611,6 +698,7 @@ int main(int argc, char **argv)
     bfp4_arm(qkv, exps, alpha, x);
     mixw_repack(qkv, exps, alpha, x);
     card_artifact_beside();
+    ingottt_beside();
 
     printf("\n%d checks, %d failed%s\n", checks, failures,
            red ? " (RED run: the exact checks MUST fail)" : "");

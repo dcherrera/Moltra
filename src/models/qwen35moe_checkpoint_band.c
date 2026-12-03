@@ -23,3 +23,15 @@ int pn_qwen35_ckpt_band_at(int base, int batch_end, int ceiling)
     at = base + ((limit - base) / PN_QWEN35_CKPT_BAND_ROWS) * PN_QWEN35_CKPT_BAND_ROWS;
     return at > base ? at : 0;
 }
+
+pn_qwen35_ckpt_band_action_t pn_qwen35_ckpt_band_action(int pending_at, int end, int synced)
+{
+    if (pending_at == 0 || end != pending_at)
+        return PN_QWEN35_CKPT_BAND_SKIP;
+#ifdef PN_QWEN35_CKPT_SYNC_RED
+    (void)synced;   /* RED: an unsynced region is captured anyway */
+    return PN_QWEN35_CKPT_BAND_CAPTURE;
+#else
+    return synced ? PN_QWEN35_CKPT_BAND_CAPTURE : PN_QWEN35_CKPT_BAND_REFUSE_UNSYNCED;
+#endif
+}

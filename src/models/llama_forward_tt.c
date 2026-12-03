@@ -2596,13 +2596,6 @@ tm_tensor *pn_llama_prefill_tt(pn_model *model, const uint32_t *tokens,
      * something else is worse than not having it here. */
     if (g->trace > 0 || g->attn_check || g->rope_check || g->row_census)
         return NULL;
-    /* SAME REASON, one layer down. PN_TT_MATVEC_DUMP appends logical ROW 0 of every
-     * projection's output, which under a 32-row pass is the first token of the pass and
-     * not the op — and the op COUNT changes too, so two dumps taken at different core
-     * counts would no longer be comparable files. The multi-core byte gate is the thing
-     * that instrument exists for; batching under it would quietly break that gate. */
-    if (getenv("PN_TT_MATVEC_DUMP"))
-        return NULL;
     /* A pass must not wrap the ring: every row of it is live at once, so a wrap would have
      * a later row overwrite an earlier row's K/V inside the same pass. */
     if (state->pos + n_tokens > kv->max_seq)

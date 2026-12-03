@@ -7,6 +7,8 @@
 #include "grammar_spec_chooser.h"
 
 #include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
 
 /* Text of a token, or NULL when it has none (an end/special token). */
 static const char *gsc_token_text(const gsc_chooser *c, uint32_t id)
@@ -49,6 +51,53 @@ int gsc_truncate_drafts(gsc_chooser *c, const uint32_t *drafts, int n)
         }
     }
     return n;
+}
+
+static bool gsc_red_draft_unstepped(void)
+{
+    static int red = -1;
+
+    if (red < 0)
+        red = getenv("PN_TT_RED") && strcmp(getenv("PN_TT_RED"), "gspec_draft_unstepped") == 0;
+    return red != 0;
+}
+
+void gsc_draft_begin(gsc_chooser *c)
+{
+    c->ops->copy(c->walk, c->live);
+    c->draft_end = c->ops->complete(c->walk);
+}
+
+bool gsc_draft_masked(const gsc_chooser *c)
+{
+    return !c->draft_end && c->ops->mask_active(c->walk);
+}
+
+bool gsc_draft_allowed(void *ctx, uint32_t id)
+{
+    const gsc_chooser *c = (const gsc_chooser *)ctx;
+
+    return gsc_token_allowed(c, c->walk, id);
+}
+
+void gsc_draft_step(gsc_chooser *c, uint32_t id)
+{
+    const char *text;
+
+    if (c->draft_end)
+        return;
+    if (c->ops->mask_active(c->walk)) {
+        c->drafts_masked++;
+        if (!gsc_token_allowed(c, c->walk, id)) {
+            c->draft_end = true;   /* refused: gsc_truncate_drafts cuts here */
+            return;
+        }
+    }
+    if (gsc_red_draft_unstepped())
+        return;
+    text = gsc_token_text(c, id);
+    if (text) c->ops->advance(c->walk, text);
+    if (c->ops->complete(c->walk)) c->draft_end = true;
 }
 
 void gsc_begin_cycle(gsc_chooser *c)

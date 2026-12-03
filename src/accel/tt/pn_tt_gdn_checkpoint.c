@@ -20,6 +20,8 @@
 #include "pn_tt_device_internal.h"
 #include "pn_tt_dispatch.h"
 #include "pn_tt_gdn.h"
+#include "pn_tt_gdn_checkpoint_gate.h"
+#include "pn_tt_gdn_state_home.h"
 #include "../../core/bench.h"
 
 /** The bytes each end of a verified buffer is compared over. */
@@ -125,10 +127,21 @@ static int ckpt_copy_layer(pn_tt_device *device, uint32_t layer, bool to_checkpo
     return 0;
 }
 
+/** Can a capture copy run? The regions, not a running residency (pn_tt_gdn_checkpoint_gate.h). */
+static bool ckpt_capture_ready(const pn_tt_device *device)
+{
+    return device && pn_tt_gdn_ckpt_capture_allowed(device->gdn_region != NULL,
+                                                    pn_tt_gdn_is_armed(device),
+                                                    pn_tt_red("ckpt_capture_armed_only"));
+}
+
 int pn_tt_gdn_checkpoint_capture_layer(pn_tt_device *device, uint32_t layer)
 {
-    if (!pn_tt_gdn_is_armed(device) || layer >= device->gdn_shape.layer_count ||
+    if (!ckpt_capture_ready(device) || layer >= device->gdn_shape.layer_count ||
         ckpt_reserve(device) != 0)
+        return -1;
+    /* Gb: the checkpoint copies the region, so the live state goes home to it first. */
+    if (pn_tt_gdn_state_to_region(device) != 0)
         return -1;
     if (ckpt_copy_layer(device, layer, true) != 0) {
         fprintf(stderr, "pn_tt: gdn checkpoint — the capture copy of layer %u failed\n", layer);
@@ -156,6 +169,7 @@ int pn_tt_gdn_checkpoint_restore(pn_tt_device *device)
                             "live state is undefined\n", layer);
             return -1;
         }
+    pn_tt_gdn_state_home_mark_region(device); /* Gb: the region holds the restored state */
     fprintf(stderr, "pn_tt: gdn checkpoint — restored %u layers in %.1f ms\n",
             device->gdn_shape.layer_count, pn_time_ms() - started);
     return 0;

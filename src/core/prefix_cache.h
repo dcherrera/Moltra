@@ -458,6 +458,10 @@ void pn_prefix_cache_reset_session(pn_prefix_cache *cache, const char *sid);
  */
 void pn_prefix_cache_release_session(pn_prefix_cache *cache, const char *sid);
 
+/** Live entries in `sid`'s session family (the id, ids it extends, ids extending it).
+ *  Not thread-safe (as release; the single-user path holds gen_lock). */
+int pn_prefix_cache_family_entries(const pn_prefix_cache *cache, const char *sid);
+
 /**
  * Release EVERY live session whose sid begins with `base_prefix` — the
  * prefix-match complement to pn_prefix_cache_release_session. A liveness watch is

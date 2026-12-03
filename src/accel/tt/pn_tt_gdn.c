@@ -75,6 +75,7 @@
 
 #include "pn_tt_gdn.h"
 #include "tt/ft_tt_launch.h"
+#include "pn_tt_gdn_state_home.h"
 #include "pn_tt_dispatch.h"
 
 #include <math.h>
@@ -88,6 +89,7 @@
 #include "pn_tt_gdn_conv_share.h"
 #include "pn_tt_gdn_conv_split.h"
 #include "pn_tt_gdn_core_scaling.h"
+#include "pn_tt_gdn_round.h"
 #include "pn_tt_gdn_verify_slots.h"
 #include "pn_tt_gdn_layout.h"
 #include "pn_tt_group_pull.h"
@@ -608,6 +610,7 @@ int pn_tt_gdn_state_reset(pn_tt_device *device)
                             ft_tt_op_gdn_state_bytes(&request)) != 0)
             return -1;
     }
+    pn_tt_gdn_state_home_mark_region(device); /* Gb: the zeroed region is the home */
     if (pn_tt_env_u32("PN_TT_FILL_VERIFY", 0u) != 0u)
         gdn_state_reset_verify(device, &request);
     /* Announced because "position 0 is the sequence boundary" is an ASSUMPTION about the
@@ -635,6 +638,10 @@ int pn_tt_gdn_snapshot_reserve(pn_tt_device *device, uint32_t slots)
     uint32_t s, l;
 
     if (!device || !pn_tt_gdn_is_armed(device) || slots > 16u)
+        return -1;
+    /* Gb: every verify reserves its slots before its stream opens — the last point a state
+     * copy can run — and its rows trade the region with the slots, so the region is the home. */
+    if (pn_tt_gdn_state_to_region(device) != 0)
         return -1;
     if (slots <= device->gdn_snapshot_slots)
         return 0;
@@ -1261,6 +1268,46 @@ static int gdn_write_row_extension(pn_tt_residency *residency,
     return pn_tt_residency_write_param_extension(residency, 1u, extension);
 }
 
+/** Gb: member `sliced`'s state operand in its slice. */
+static bool gdn_state_home_member(const pn_tt_device *device, const ft_tt_op_gdn_request *request,
+                                  ft_tt_op_gdn_request *sliced)
+{
+    return pn_tt_gdn_state_home_operand(device, &request->state_recurrent, sliced->head_first,
+                                        sliced->head_count, &sliced->state_recurrent);
+}
+
+/**
+ * Gb: does this DELTA run on the slices? A one-row decode DELTA with no `state_out`, every
+ * member's heads inside one slice, the knob on: then the state moves to the slices (once)
+ * and true. Otherwise the region is made the home (a no-op unless it was the slices).
+ */
+static bool gdn_state_home_ready(pn_tt_device *device, const ft_tt_op_gdn_request *request,
+                                 uint32_t members)
+{
+    ft_tt_op_operand probe;
+    uint32_t index;
+
+    if (pn_tt_gdn_state_home_mode() && !device->gdn_home)
+        (void)pn_tt_gdn_state_home_arm(device);
+    if (pn_tt_gdn_state_home_mode() && pn_tt_gdn_state_home_armed(device) &&
+        request->row_count <= 1u && request->state_out.tile_bytes == 0u &&
+        pn_tt_gdn_state_to_slices(device) == 0) {
+        for (index = 0; index < members; index++) {
+            ft_tt_op_gdn_request sliced;
+
+            if (pn_tt_gdn_slice(request, members, index, ft_tt_op_gdn_conv_depth(),
+                                PN_TT_GDN_SLICE_EXACT, &sliced) != 0 ||
+                !pn_tt_gdn_state_home_operand(device, &request->state_recurrent,
+                                              sliced.head_first, sliced.head_count, &probe))
+                break;
+        }
+        if (index == members)
+            return true;
+    }
+    (void)pn_tt_gdn_state_to_region(device);
+    return false;
+}
+
 static int gdn_submit_delta_split(pn_tt_device *device, const ft_tt_op_gdn_request *request)
 {
     const uint32_t members = request->phase == FT_TT_OP_GDN_PHASE_CONV
@@ -1286,6 +1333,10 @@ static int gdn_submit_delta_split(pn_tt_device *device, const ft_tt_op_gdn_reque
     bool pulled;
     int failed = 0;
 
+    /* Gb: a plain decode DELTA reads and writes the layer's state in its bank-spread slices
+     * (pn_tt_gdn_state_home.h); anything the slices cannot serve runs on the region. */
+    const bool home = !conv && gdn_state_home_ready(device, request, members);
+
     memset(bad, 0, sizeof(bad));
     for (index = 0; index < members; index++) {
         /* THIS DESCRIPTOR'S head count, not the shape's — `PN_TT_GDN_HEADS` narrows the
@@ -1295,6 +1346,7 @@ static int gdn_submit_delta_split(pn_tt_device *device, const ft_tt_op_gdn_reque
 
         if (pn_tt_gdn_slice(request, members, index, ft_tt_op_gdn_conv_depth(),
                             conv ? red : PN_TT_GDN_SLICE_EXACT, &sliced) != 0 ||
+            (home && !gdn_state_home_member(device, request, &sliced)) ||
             ft_tt_op_gdn_parameters(&sliced, words[index]) != FT_TT_OK) {
             fprintf(stderr, "pn_tt: the gdn %s slice %u of %u is one the family refuses\n",
                     conv ? "column" : "head", index, members);
@@ -1446,12 +1498,21 @@ static int gdn_submit(pn_tt_device *device, const ft_tt_op_gdn_request *request)
             if (pn_tt_red("gdn_noc_replicate_no_copy"))
                 flagged.flags |= FT_TT_OP_GDN_FLAG_RED_NO_COPY;
         }
+        /* d1 `PN_TT_GDN_ROUND`: DELTA's state packs round-bias (pn_tt_gdn_round.h). Before the
+         * head split, which slices this request. */
+        flagged.flags |= pn_tt_gdn_round_gdn_flags(flagged.phase, pn_tt_gdn_round_level());
     }
 
     /* THE HEAD SPLIT TAKES PHASE DELTA AND NOTHING ELSE, and only when this run armed
      * members for it. `PN_TT_GDN_BATCH` is refused alongside it rather than combined: the
      * batch instrument deliberately re-runs one parameter block K times and would give every
      * member a different number of repeats of a broken recurrence. */
+    /* Gb: a DELTA the slices do not serve (verify rows, state_out, unsplit) runs on the region. */
+    if (request->phase == FT_TT_OP_GDN_PHASE_DELTA && pn_tt_gdn_state_home_is_slices(device) &&
+        (request->row_count > 1u || request->state_out.tile_bytes != 0u ||
+         gdn_delta_members(device) <= 1u) &&
+        pn_tt_gdn_state_to_region(device) != 0)
+        return -1;
     if (gdn_delta_members(device) > 1u && request->phase == FT_TT_OP_GDN_PHASE_DELTA &&
         !repeat && request->v_heads >= gdn_delta_members(device) &&
         (request->v_heads % gdn_delta_members(device)) == 0u)
@@ -2308,6 +2369,7 @@ static int gdn_conv_descriptor(pn_tt_device *device, uint32_t layer,
     request.conv_weight = gdn_operand(device, &region->weight);
     request.state_conv = gdn_operand(device, &region->window);
     request.row = device->gdn_row;
+    request.stream_bf16 = device->gdn_conv_bf16;
     if (gdn_state_out_buffer(device, layer, true))
         request.state_out = gdn_operand(device, gdn_state_out_buffer(device, layer, true));
     /* The CONV half of the work knob. `PN_TT_GDN_CONV_DIM=D` convolves the first D channels
@@ -2324,6 +2386,61 @@ static int gdn_conv_descriptor(pn_tt_device *device, uint32_t layer,
     }
     *out_request = request;
     return gdn_submit(device, &request);
+}
+
+/* G2a's load preference (pn_tt_device_prefer_gdn_widen_fold); `PN_TT_GDN_WIDEN_FOLD` wins. */
+static uint32_t g_widen_fold_preferred;
+
+void pn_tt_device_prefer_gdn_widen_fold(pn_tt_device *device, bool on)
+{
+    (void)device;
+    g_widen_fold_preferred = on ? 1u : 0u;
+}
+
+bool pn_tt_gdn_widen_fold_mode(void)
+{
+    return pn_tt_env_u32("PN_TT_GDN_WIDEN_FOLD", g_widen_fold_preferred) != 0u;
+}
+
+/* G-sched's load preference (pn_tt_device_prefer_gdn_early_conv); `PN_TT_GDN_EARLY_CONV` wins. */
+static uint32_t g_early_conv_preferred;
+
+void pn_tt_device_prefer_gdn_early_conv(pn_tt_device *device, bool on)
+{
+    (void)device;
+    g_early_conv_preferred = on ? 1u : 0u;
+}
+
+bool pn_tt_gdn_early_conv_mode(void)
+{
+    return pn_tt_env_u32("PN_TT_GDN_EARLY_CONV", g_early_conv_preferred) != 0u;
+}
+
+int pn_tt_gdn_conv_source(pn_tt_device *device, const ft_tt_op_operand *bf16)
+{
+    if (!device)
+        return -1;
+    memset(&device->gdn_conv_bf16, 0, sizeof(device->gdn_conv_bf16));
+    if (!bf16)
+        return 0;
+    /* The reader widens row halves, so it needs strip mode (the encoder refuses otherwise). */
+    if (bf16->tile_bytes != FT_TT_OP_GDN_BF16_TILE_BYTES ||
+        pn_tt_env_u32("PN_TT_GDN_CONV_STRIP", 1u) == 0u)
+        return -1;
+    /* THE PROJECTION MUST BE DONE BEFORE CONV READS IT. The gdn submit does not flush the
+     * matvec chain; render_widen (an on-card op) did, and with it gone the CONV would race the
+     * `ssm_qkv` projection. Flushed here, so the CONV's wait is exactly the projections issued
+     * before it. */
+    /* RED `gdn_conv_no_flush`: skip it — the CONV reads `ssm_qkv` while the projection may
+     * still be writing it (a valid strip, the wrong data): must DIFFER. */
+    if (!pn_tt_red("gdn_conv_no_flush") && pn_tt_matvec_flush(device) != 0)
+        return -1;
+    device->gdn_conv_bf16 = *bf16;
+    /* RED `gdn_widen_row1`: +32 B reads each face's row 1 instead of row 0 — still inside every
+     * tile and 32 B aligned (a legal read), the wrong data: must DIFFER. */
+    if (pn_tt_red("gdn_widen_row1"))
+        device->gdn_conv_bf16.address += 32u;
+    return 0;
 }
 
 int pn_tt_gdn_conv_oncard(pn_tt_device *device, uint32_t layer)
@@ -2622,6 +2739,24 @@ int pn_tt_gdn_delta_rows_oncard(pn_tt_device *device, uint32_t layer, uint32_t r
     return 0;
 }
 
+/**
+ * `PN_TT_GDN_CONV_BATCH` (default ON, `=0` off): a multi-row CONV runs its rows as ONE tile pass
+ * (foundry's CONV row batch) instead of one pass a row. Bit-identical to the walk; taken where
+ * the encoder admits it (pn_tt_gdn_conv_batch_apply): no G2a bf16 stream, rows in faces 0-1.
+ */
+static bool gdn_conv_batch_enabled(void)
+{
+    static int cached = -1;
+
+    if (cached < 0) {
+        cached = pn_tt_gdn_conv_batch_enabled(getenv(PN_TT_GDN_CONV_BATCH_ENV));
+        fprintf(stderr, "pn_tt: gdn CONV row batch %s — verify rows in %s (%s)\n",
+                cached ? "on" : "off", cached ? "one CONV pass" : "one CONV pass a row",
+                PN_TT_GDN_CONV_BATCH_ENV);
+    }
+    return cached != 0;
+}
+
 int pn_tt_gdn_conv_rows_oncard(pn_tt_device *device, uint32_t layer, uint32_t rows)
 {
     const pn_tt_gdn_region *region;
@@ -2643,6 +2778,7 @@ int pn_tt_gdn_conv_rows_oncard(pn_tt_device *device, uint32_t layer, uint32_t ro
     request.row = 0u;
     request.row_count = rows;
     request.flags |= FT_TT_OP_GDN_FLAG_CONV_STRIP;
+    request.stream_bf16 = device->gdn_conv_bf16;
     /* RED `gdn_conv_rows_row0`: every row convolves row 0's stream — must DIFFER. */
     if (pn_tt_red("gdn_conv_rows_row0"))
         request.flags |= FT_TT_OP_GDN_FLAG_RED_ROWS_ROW0;
@@ -2653,6 +2789,7 @@ int pn_tt_gdn_conv_rows_oncard(pn_tt_device *device, uint32_t layer, uint32_t ro
             device, gdn_rows_out_buffer(device, layer, rows,
                                         pn_tt_red("gdn_conv_rows_window_once") ? 0u : r, true));
     request.state_out = request.state_rows_out[0];
+    (void)pn_tt_gdn_conv_batch_apply(&request, gdn_conv_batch_enabled());
     /* Refused by the encoder (a shape the family does not run): nothing ran. */
     if (ft_tt_op_gdn_parameters(&request, words) != FT_TT_OK)
         return -2;

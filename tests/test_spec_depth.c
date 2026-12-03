@@ -183,7 +183,9 @@ int main(void)
     pn_spec_depth c;
 
     unsetenv("QWEN35_SPEC_COST");
+    setenv("QWEN35_SPEC_REFIT", "0", 1); /* the older priors the numbers below were fit to */
     pn_spec_depth_init(&c, 4);
+    unsetenv("QWEN35_SPEC_REFIT");
 
     /* Rate = expected tokens / (draft + verify): D = 0 is one token per 1-row verify. */
     double r0 = pn_spec_depth_rate(&c, 0, 1024);
@@ -252,6 +254,24 @@ int main(void)
               1e-12,
           "extra is in the cycle cost");
 
+    /* QWEN35_MTP_PLAIN_PROBE: with drafting always winning, D = 0 every N choices (off: never). */
+    pn_spec_depth_init(&c, 4);
+    pn_spec_depth_d0_is_plain(&c);
+    c.plain_c = 1000.0;
+    int zeros = 0;
+    for (int i = 0; i < 64; i++)
+        zeros += pn_spec_depth_choose(&c, 8192) == 0;
+    CHECK(zeros == 0, "no plain probe by default");
+    setenv("QWEN35_MTP_PLAIN_PROBE", "16", 1);
+    pn_spec_depth_init(&c, 4);
+    unsetenv("QWEN35_MTP_PLAIN_PROBE");
+    pn_spec_depth_d0_is_plain(&c);
+    c.plain_c = 1000.0;
+    zeros = 0;
+    for (int i = 0; i < 64; i++)
+        zeros += pn_spec_depth_choose(&c, 8192) == 0;
+    CHECK(zeros == 4, "plain probe every 16 choices");
+
     /* Dense priors replace the MoE ones and survive the batched D = 0 arming. */
     pn_spec_depth_init(&c, 4);
     pn_spec_depth_dense_priors(&c);
@@ -259,6 +279,24 @@ int main(void)
     CHECK(c.verify_c[1] > 130.0 && c.verify_c[5] < 1.2 * c.verify_c[4] && c.plain_c > 130.0 &&
               c.draft_first == 8.2, "dense priors (TP2)");
     test_q38_k80();
+
+    /* QWEN35_SPEC_REFIT=1: the 11-26 priors. At 19k, Gate 1 acceptance and the serve's extra
+     * (~5 ms bind + draw), the old table keeps D = 1 and the refit picks D = 3. */
+    setenv("QWEN35_SPEC_REFIT", "0", 1);
+    pn_spec_depth_init(&c, 4);
+    unsetenv("QWEN35_SPEC_REFIT");
+    CHECK(!c.refit, "QWEN35_SPEC_REFIT=0 is off");
+    pn_spec_depth_d0_is_plain(&c);
+    c.extra_ms = 5.0;
+    CHECK(pn_spec_depth_choose(&c, 19456) == 1, "old priors: D = 1 at 19k");
+    pn_spec_depth_init(&c, 4);
+    CHECK(c.refit, "QWEN35_SPEC_REFIT unset is on");
+    pn_spec_depth_init(&c, 4);
+    CHECK(c.refit && c.verify_c[3] == 40.84 && c.plain_c == 27.13, "refit priors");
+    pn_spec_depth_d0_is_plain(&c);
+    CHECK(c.plain_c == 25.19 && c.plain_s == 0.000377, "refit plain is the slots step");
+    c.extra_ms = 5.0;
+    CHECK(pn_spec_depth_choose(&c, 19456) == 3, "refit priors: D = 3 at 19k");
 
     /* QWEN35_SPEC_COST overrides every prior. */
     setenv("QWEN35_SPEC_COST", "1,0;2,0;3,0;4,0;5,0;10,0;0.5,0.5", 1);

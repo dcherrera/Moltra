@@ -118,6 +118,10 @@ typedef struct {
     size_t mmap_size;               /* mmap size */
     void *overlay_base;             /* an attached FTTW artifact's mapping, or NULL */
     size_t overlay_size;
+    /* The attached artifact is IngotTT: its coded weights are CARD-ONLY (expanded on the way
+     * to the card); their overlay tensors point into a PROT_NONE reservation, so a host read
+     * faults instead of returning coded bytes. The CPU oracle refuses such an artifact. */
+    int overlay_card_only;
     int fd;                         /* File descriptor */
 } pn_gguf_file;
 

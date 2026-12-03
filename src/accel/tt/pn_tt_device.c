@@ -19,6 +19,7 @@
 #include "pn_tt_device_internal.h"
 #include "pn_tt_attention_splitk.h"
 #include "pn_tt_gdngate.h"
+#include "pn_tt_idle_window.h"
 #include "pn_tt_reader.h"
 #include "pn_tt_core_boot_guard.h"
 #include "pn_tt_dispatch.h"
@@ -74,9 +75,6 @@
  * read once, and it fires once.
  */
 #define PN_TT_RED_BAD_DESCRIPTOR_ENV "PN_TT_RED_BAD_DESCRIPTOR"
-
-/** Where to append every projection's result row. See the struct field for why bytes. */
-#define PN_TT_MATVEC_DUMP_ENV "PN_TT_MATVEC_DUMP"
 
 /** Which enabled Tensix to drive. 71 is in the set the bring-up log records as verified
  *  healthy after the recovery round; it is a default, not a constant — a serve with a
@@ -169,7 +167,7 @@ static const ft_tt_kernel_program *pn_tt_program_for(const pn_tt_device *device,
 
 const char *pn_tt_program_override_root(void)
 {
-    const char *root = getenv(PN_TT_PROGRAM_ROOT_ENV);
+    const char *root = getenv(PN_TT_PROGRAM_DIR_ENV);
 
     return (root && *root) ? root : NULL;
 }
@@ -213,6 +211,59 @@ static int pn_tt_firmware_matches(const char *name_a, const char *name_b, const 
     ft_tt_runtime_images_release(&a);
     ft_tt_runtime_images_release(&b);
     return same;
+}
+
+int pn_tt_device_open_mixw_program(pn_tt_device *device)
+{
+    const char *root = pn_tt_program_override_root();
+
+    if (device->have_mixw)
+        return 0;
+    /* Same firmware as `rtriad_bfp8` or it is not loaded at all: a kernel's text is linked at
+     * ITS firmware's export end, and member 0 boots `matmul_bfp8`'s. */
+    if (!pn_tt_firmware_matches(PN_TT_MATMUL_BFP8_PROGRAM, PN_TT_RESIDENT_MIXW_PROGRAM, root) ||
+        ft_tt_program_open_kernels(PN_TT_RESIDENT_MIXW_PROGRAM, root, PN_TT_TRIAD_MASK,
+                                   &device->program_mixw) != FT_TT_OK) {
+        fprintf(stderr, "pn_tt: REFUSED — the artifact holds Bfp4_b dense matmul weights and "
+                        "there is no usable %s program in %s (missing, or built against "
+                        "different firmware than %s). Build it (foundry "
+                        "tt/tests/Makefile.phase6) and regenerate the blob, or ask for the "
+                        "slow path with %s=oneshot.\n",
+                PN_TT_RESIDENT_MIXW_PROGRAM, pn_tt_program_where(root),
+                PN_TT_MATMUL_BFP8_PROGRAM, PN_TT_DISPATCH_ENV);
+        return -1;
+    }
+    /* The DST section was sized from `rtriad_bfp8`'s build record at configure; the armed
+     * image must record the same mode or eight tiles could write past its section. */
+    if (!pn_tt_matmul_group_program_serves_dst_section(device, PN_TT_RESIDENT_MIXW_PROGRAM)) {
+        ft_tt_runtime_images_release(&device->program_mixw);
+    ft_tt_runtime_images_release(&device->program_grid_amc);
+        return -1;
+    }
+    device->have_mixw = true;
+    return 0;
+}
+
+int pn_tt_device_open_grid_amc_program(pn_tt_device *device)
+{
+    const char *root = pn_tt_program_override_root();
+
+    if (device->have_grid_amc)
+        return 0;
+    if (!pn_tt_firmware_matches(PN_TT_MATMUL_BFP8_PROGRAM, PN_TT_GRID_AMC_PROGRAM, root) ||
+        ft_tt_program_open_kernels(PN_TT_GRID_AMC_PROGRAM, root, PN_TT_TRIAD_MASK,
+                                   &device->program_grid_amc) != FT_TT_OK) {
+        fprintf(stderr, "pn_tt: no usable %s program in %s (missing, or built against "
+                        "different firmware than %s) — the grid reads A itself\n",
+                PN_TT_GRID_AMC_PROGRAM, pn_tt_program_where(root), PN_TT_MATMUL_BFP8_PROGRAM);
+        return -1;
+    }
+    if (!pn_tt_matmul_group_program_serves_dst_section(device, PN_TT_GRID_AMC_PROGRAM)) {
+        ft_tt_runtime_images_release(&device->program_grid_amc);
+        return -1;
+    }
+    device->have_grid_amc = true;
+    return 0;
 }
 
 /* ================================================================
@@ -310,6 +361,7 @@ static int pn_tt_bring_up_core(pn_tt_device *device, const char *root)
             return -1;
         }
         device->have_resident = true;
+        device->resident_image_fused = pn_tt_fused_program_armed();
     }
 
     /* THE FIRST BOOT A SERVE TAKES, AND THEREFORE THE ONE A RESTART LANDS ON. This core is
@@ -533,15 +585,6 @@ void pn_tt_device_close(pn_tt_device *device)
      * it leaves the core in its firmware's GO wait, which is where a healthy idle core sits.
      * Neither is PARKED, deliberately — parking costs the core its next boot even after a
      * textbook-clean shutdown (foundry/tt/DEV_NOTES.md §1). */
-    /* Say what the dump CONTAINS before anything can read it. A comparison of two empty
-     * files is green, and "the two arms agreed" would then be a statement about nothing. */
-    if (device->matvec_dump) {
-        fprintf(stderr, "pn_tt: matvec dump — %llu result rows, %llu bytes\n",
-                (unsigned long long)device->matvec_dump_rows,
-                (unsigned long long)device->matvec_dump_bytes);
-        fclose(device->matvec_dump);
-        device->matvec_dump = NULL;
-    }
     /* Clear the death-stop BEFORE retiring, so the driver's write cannot fire on a clean
      * exit. It would be harmless (a store to L1 nobody reads), but an action the driver
      * performs on every close is an action nobody can attribute to a cause — and the whole
@@ -672,6 +715,8 @@ void pn_tt_device_close(pn_tt_device *device)
     ft_tt_runtime_images_release(&device->program_bfp8);
     ft_tt_runtime_images_release(&device->program_bfp4);
     ft_tt_runtime_images_release(&device->program_resident);
+    ft_tt_runtime_images_release(&device->program_mixw);
+    ft_tt_runtime_images_release(&device->program_grid_amc);
     ft_tt_runtime_images_release(&device->firmware);
     ft_tt_runtime_close(&device->runtime);
     free(device->resident);
@@ -701,22 +746,21 @@ static uint32_t pn_tt_gcd(uint32_t a, uint32_t b)
 }
 
 /**
- * Widest shape any matmul in the artifact will ask for, plus the two facts a RESIDENCY
- * needs decided before it is launched rather than per op.
+ * Widest shape any matmul in the artifact will ask for, plus the prefetch depth's divisor —
+ * a fact a RESIDENCY needs decided before it is launched rather than per op.
  *
- * A resident binary is bound to one weight tile size and its circular buffers are placed
- * once, so both of those are properties OF THE ARTIFACT: `nmajor_tile_bytes` is the single
- * matmul tile size, or 0 if the artifact mixes two (which needs two residencies and one
- * core cannot hold two — ft_tt_op_l1_layout.h's divergence 2). `kt_gcd` is what the one
- * prefetch depth has to divide, because a depth that does not divide a later descriptor's
- * Kt collapses to 1 on the card and walks the CB write pointer off the block grid.
+ * `kt_gcd` is what the one prefetch depth has to divide, because a depth that does not
+ * divide a later descriptor's Kt collapses to 1 on the card and walks the CB write pointer
+ * off the block grid. The weight TILE SIZES are no longer decided here: they choose the
+ * resident PROGRAM (`rtriad_bfp8` or `rtriad_mixw`, pn_tt_mixw_arm.h), and that decision
+ * also needs the extra (MTP) artifact, so it is taken at the first arm.
  */
 /**
  * The MoE block's own weights, which no dense family reads: a routed-expert stack (Bfp6_b,
  * per-expert placement) and an fp32 router (`ffn_gate_inp`, spec §11 D4: 4096 B tiles, its
  * own program in qwen36 plan Phase 5.3). Neither decides the dense triad's tile size.
  */
-static bool pn_tt_entry_is_moe_block(const ft_tt_artifact_entry *entry)
+bool pn_tt_entry_is_moe_block(const ft_tt_artifact_entry *entry)
 {
     if (ft_tt_fttw_expert_count(entry) > 1u)
         return true;
@@ -728,12 +772,9 @@ static void pn_tt_scan_extents(pn_tt_device *device)
 {
     uint32_t index;
     uint32_t kt_gcd = 0u;
-    uint32_t tile_bytes = 0u;
-    bool mixed = false;
 
     for (index = 0; index < device->artifact.header.tensor_count; index++) {
         const ft_tt_artifact_entry *entry = &device->artifact.directory[index];
-        uint32_t entry_tile_bytes;
 
         /* Routed-expert stacks and the fp32 router are the MoE block's, never the dense
          * triad's: their tile sizes (832 B, 4096 B) do not decide the dense program. */
@@ -744,16 +785,10 @@ static void pn_tt_scan_extents(pn_tt_device *device)
         if (entry->tile_cols > device->max_tile_cols)
             device->max_tile_cols = entry->tile_cols;
         kt_gcd = pn_tt_gcd(kt_gcd, entry->tile_rows);
-        entry_tile_bytes = ft_tt_fttw_tile_bytes(entry->format);
-        if (tile_bytes == 0u)
-            tile_bytes = entry_tile_bytes;
-        else if (tile_bytes != entry_tile_bytes)
-            mixed = true;
     }
     device->max_in_features = device->max_tile_rows * PN_TT_TILE_DIM;
     device->max_out_features = device->max_tile_cols * PN_TT_TILE_DIM;
     device->artifact_kt_gcd = kt_gcd;
-    device->artifact_tile_bytes = mixed ? 0u : tile_bytes;
 }
 
 /**
@@ -775,13 +810,21 @@ static void pn_tt_arm_residency(pn_tt_device *device)
         fprintf(stderr, "pn_tt: dispatch = one-shot (%s)\n", PN_TT_DISPATCH_ENV);
         return;
     }
-    if (device->artifact_tile_bytes != FT_TT_OP_TILE_BYTES_BFP8_B) {
-        /* One binary, one slab, one weight tile size. An artifact that mixes Bfp8_b and
-         * Bfp4_b matmul weights needs two resident programs on one core, which needs XIP or
-         * a second slab set and is not built. */
-        fprintf(stderr, "pn_tt: artifact matmul tile size is %u B, the resident program "
-                        "serves %u B — one-shot dispatch\n",
-                device->artifact_tile_bytes, FT_TT_OP_TILE_BYTES_BFP8_B);
+    if (device->resident_program == PN_TT_RESIDENT_NONE) {
+        char described[48];
+
+        /* `rtriad_bfp8` serves {1088}, `rtriad_mixw` {1088, 576} and {576}; any other dense
+         * tile size (or none) has no resident program. */
+        pn_tt_tile_mask_describe(device->artifact_tile_mask, described, sizeof(described));
+        fprintf(stderr, "pn_tt: artifact matmul tile sizes %s B — no resident program serves "
+                        "them (%s: 1088 B, %s: 1088 + 576 B) — one-shot dispatch\n",
+                described, PN_TT_RESIDENT_PROGRAM, PN_TT_RESIDENT_MIXW_PROGRAM);
+        return;
+    }
+    if (device->resident_program == PN_TT_RESIDENT_MIXW && !device->have_mixw) {
+        /* pn_tt_device_open_mixw_program() printed why. Never a silent one-shot. */
+        fprintf(stderr, "pn_tt: the artifact needs %s and it is not usable — one-shot "
+                        "dispatch\n", PN_TT_RESIDENT_MIXW_PROGRAM);
         return;
     }
     depth = ft_tt_op_block_depth(device->artifact_kt_gcd,
@@ -789,16 +832,62 @@ static void pn_tt_arm_residency(pn_tt_device *device)
                                                device->prefetch_tiles_preferred
                                                    ? device->prefetch_tiles_preferred
                                                    : PN_TT_PREFETCH_TILES_DEFAULT));
-    if (pn_tt_matmul_group_arm(device, device->artifact_tile_bytes, depth) != FT_TT_OK) {
+    /* Both programs place cb1 at 1,088 B pages; `rtriad_mixw` lands a 576 B weight's chunk in
+     * the front of the same pages, so the CB table and the residency's tile size agree. */
+    if (pn_tt_matmul_group_arm(device, FT_TT_OP_TILE_BYTES_BFP8_B, depth) != FT_TT_OK) {
         fprintf(stderr, "pn_tt: residency failed to launch — one-shot dispatch\n");
         device->resident_running = false;
         return;
     }
-    fprintf(stderr, "pn_tt: resident triad up on %u core(s), weight tile %u B, depth %u "
-                    "(Kt gcd %u)\n",
-            device->group.member_count, device->resident_tile_bytes, device->resident_depth,
-            device->artifact_kt_gcd);
+    if (device->resident_program == PN_TT_RESIDENT_MIXW) {
+        char described[48];
+
+        pn_tt_tile_mask_describe(device->artifact_tile_mask, described, sizeof(described));
+        fprintf(stderr, "pn_tt: resident triad up on %u core(s), %s, weight tiles %s B in "
+                        "%u B pages, depth %u (Kt gcd %u)\n",
+                device->group.member_count, PN_TT_RESIDENT_MIXW_PROGRAM, described,
+                device->resident_tile_bytes, device->resident_depth, device->artifact_kt_gcd);
+    } else {
+        fprintf(stderr, "pn_tt: resident triad up on %u core(s), weight tile %u B, depth %u "
+                        "(Kt gcd %u)\n",
+                device->group.member_count, device->resident_tile_bytes,
+                device->resident_depth, device->artifact_kt_gcd);
+    }
     pn_tt_arm_death_stop(device);
+}
+
+/**
+ * Decide the residency's program ONCE, before the first arm: the trunk's dense tile mask, the
+ * extra artifact's when it is open (the Qwen path opens the MTP artifact before the trunk
+ * places so a Bfp4 head arms `rtriad_mixw`), and `PN_TT_MIXW_FORCE`. A Bfp8-only artifact
+ * decides `rtriad_bfp8` and touches nothing else.
+ */
+static void pn_tt_resident_decide(pn_tt_device *device)
+{
+    const bool forced = getenv(PN_TT_MIXW_FORCE_ENV) && atoi(getenv(PN_TT_MIXW_FORCE_ENV)) == 1;
+
+    device->resident_program = pn_tt_mixw_choose(device, &device->artifact_tile_mask);
+    device->resident_decided = true;
+    /* Fusion asked for, and the armed image cannot run it: said once, then the FFN and the
+     * residual adds take the unfused path (pn_tt_mixw_arm.h, FUSION IS THE FUSED BFP8 IMAGE'S
+     * ONLY). */
+    if (device->resident_requested && device->resident_program != PN_TT_RESIDENT_NONE &&
+        pn_tt_fused_program_armed() && !pn_tt_resident_serves_fusion(device))
+        fprintf(stderr, "pn_tt: fused SwiGLU / residual add OFF on this residency — %s has no "
+                        "fused code (only %s does); gate/up/silu_mul and the residual adds "
+                        "run unfused\n",
+                device->resident_program == PN_TT_RESIDENT_MIXW
+                    ? PN_TT_RESIDENT_MIXW_PROGRAM
+                    : PN_TT_RESIDENT_PROGRAM_PLAIN,
+                PN_TT_RESIDENT_PROGRAM_SWIGLU);
+    if (device->resident_program != PN_TT_RESIDENT_MIXW)
+        return;
+    if (forced && device->artifact_tile_mask == PN_TT_TILE_MASK_BFP8)
+        fprintf(stderr, "pn_tt: %s=1 — arming %s on a Bfp8-only artifact (the card proof: "
+                        "its hash and logits must equal %s's)\n",
+                PN_TT_MIXW_FORCE_ENV, PN_TT_RESIDENT_MIXW_PROGRAM, PN_TT_RESIDENT_PROGRAM);
+    if (device->resident_requested)
+        (void)pn_tt_device_open_mixw_program(device);
 }
 
 /**
@@ -1024,6 +1113,8 @@ int pn_tt_device_open_artifact(pn_tt_device *device, const char *path)
     }
     device->artifact_open = true;
 
+    if (pn_tt_refuse_source_bfp4(&device->artifact, "artifact") != 0)
+        return -1;
     pn_tt_scan_extents(device);
     if (pn_tt_alloc_scratch(device) != 0) {
         fprintf(stderr, "pn_tt: scratch allocation failed\n");
@@ -1032,15 +1123,6 @@ int pn_tt_device_open_artifact(pn_tt_device *device, const char *path)
     if (pn_tt_stage_activation_zeros(device) != 0) {
         fprintf(stderr, "pn_tt: could not stage the activation strip\n");
         return -1;
-    }
-    /* After the scratch rows, because the dump writes through row_out. */
-    if (getenv(PN_TT_MATVEC_DUMP_ENV)) {
-        device->matvec_dump = fopen(getenv(PN_TT_MATVEC_DUMP_ENV), "wb");
-        if (!device->matvec_dump) {
-            fprintf(stderr, "pn_tt: cannot open %s for the matvec dump\n",
-                    getenv(PN_TT_MATVEC_DUMP_ENV));
-            return -1;
-        }
     }
     return 0;
 }
@@ -1142,6 +1224,7 @@ int pn_tt_device_place_artifact(pn_tt_device *device)
     pn_tt_matmul_group_report(device);
     if (device->resident_count == 0)
         return -1;
+    pn_tt_resident_decide(device);
     pn_tt_arm_residency(device);
     /* IF YOU DID NOT ASK FOR ONE-SHOT, YOU DO NOT GET ONE-SHOT. Every reason the residency
      * did not arm — a missing program, a mismatched artifact tile size, a launch that failed
@@ -1273,7 +1356,20 @@ int pn_tt_device_extra_open(pn_tt_device *device, const char *path)
         return -1;
     }
     device->extra_open = true;
+    /* Its dense tile sizes are part of the resident program decision (pn_tt_mixw_arm.h).
+     * Opened before the decision it is folded in; after it, it must fit the armed program. */
+    if (pn_tt_refuse_source_bfp4(&device->extra_artifact, "extra artifact") != 0 ||
+        pn_tt_mixw_admit_extra(device) != 0) {
+        ft_tt_fttw_close(&device->extra_artifact);
+        device->extra_open = false;
+        return -1;
+    }
     return 0;
+}
+
+bool pn_tt_device_extra_is_open(const pn_tt_device *device)
+{
+    return device && device->extra_open;
 }
 
 /* The placement paths read `device->artifact`; for the extra one they run with the two
@@ -1582,37 +1678,6 @@ int pn_tt_device_rope_pairs_reversed(const pn_tt_device *device)
  * ================================================================ */
 
 /**
- * Append logical row 0 of one projection's output to the dump file.
- *
- * Row 0 is the whole answer at Mt = 1: the other 31 rows of every output tile are the tile
- * quantum multiplied against the activation's staged zeros, so they carry no information
- * about the split and dumping them would make the file 32x larger without making it
- * stricter. The bytes are read back off the card, not from any host mirror — a comparison
- * against something the host computed would be measuring the host.
- */
-static void pn_tt_dump_result_row(pn_tt_device *device, const pn_tt_weight *weight,
-                                  const pn_tt_activation *output)
-{
-    const ft_tt_noc_access *bulk = &device->runtime.bulk_dram;
-    size_t bytes = (size_t)weight->out_features * sizeof(*device->row_out);
-
-    if (weight->out_features > device->max_row_features)
-        return;
-    if (ft_tt_tile_row0_read(bulk, (uint16_t)device->dram[output->bank].x,
-                             (uint16_t)device->dram[output->bank].y, output->address,
-                             weight->tile_cols, device->row_out) != FT_TT_OK) {
-        fprintf(stderr, "pn_tt: matvec dump could not read the result row\n");
-        return;
-    }
-    if (fwrite(device->row_out, 1, bytes, device->matvec_dump) != bytes) {
-        fprintf(stderr, "pn_tt: matvec dump write failed\n");
-        return;
-    }
-    device->matvec_dump_bytes += bytes;
-    device->matvec_dump_rows++;
-}
-
-/**
  * THE DISPATCH, with both operands already on the card.
  *
  * Both arms compute the same thing with the same three kernels on the same weights; what
@@ -1739,10 +1804,6 @@ int pn_tt_matvec_dispatch(pn_tt_device *device, const pn_tt_weight *weight,
     }
     device->dispatch_seconds += pn_tt_now_seconds() - phase;
     device->matvec_count++;
-    /* OUTSIDE the timed phase: this is an instrument, and a phase split that included it
-     * could not be compared with a run that did not have it armed. */
-    if (device->matvec_dump)
-        pn_tt_dump_result_row(device, weight, output);
     return 0;
 }
 
@@ -1862,7 +1923,8 @@ int pn_tt_matvec_enqueue_swiglu(pn_tt_device *device, const pn_tt_weight *gate,
 
     if (!device || !gate || !up || !input || !output)
         return -1;
-    if (!pn_tt_fuse_swiglu_mode() || !pn_tt_matvec_strips_fit(gate, input, output) ||
+    if (!pn_tt_fuse_swiglu_mode() || !pn_tt_resident_serves_fusion(device) ||
+        !pn_tt_matvec_strips_fit(gate, input, output) ||
         !pn_tt_matvec_strips_fit(up, input, output))
         return 1;
     if (device->pending_count == 0u)
@@ -1920,7 +1982,8 @@ int pn_tt_matvec_resadd(pn_tt_device *device, const pn_tt_weight *weight,
 
     if (!device || !weight || !input || !residual || !output)
         return -1;
-    if (!pn_tt_fuse_resadd_mode() || !pn_tt_matvec_strips_fit(weight, input, output))
+    if (!pn_tt_fuse_resadd_mode() || !pn_tt_resident_serves_fusion(device) ||
+        !pn_tt_matvec_strips_fit(weight, input, output))
         return 1;
     /* THE WAITING FORM FLUSHES FIRST, as pn_tt_matvec_resident(): chained work may write the
      * input or the residual this projection reads. */
@@ -2042,15 +2105,6 @@ int pn_tt_matvec_flush(pn_tt_device *device)
         return 0;
     }
 
-    /* OUTSIDE the timed phase, and only now: the dump reads each projection's OUTPUT strip
-     * off the card, which is not written until the member that owns those columns is done. */
-    if (device->matvec_dump) {
-        /* A fused entry's output is silu(gate) * up, not the gate's projection: not dumped. */
-        for (index = 0; index < pending; index++)
-            if (!device->pending[index].swiglu_up && !device->pending[index].resadd)
-                pn_tt_dump_result_row(device, device->pending[index].weight,
-                                      &device->pending[index].output);
-    }
     return 0;
 }
 
@@ -2585,6 +2639,33 @@ void pn_tt_device_telemetry_log(pn_tt_device *device, const char *label)
  * main residencies) is the card-idle time the host's issue/await chain puts in a token —
  * the time an on-card dispatcher can remove. `stage` 0 = start snapshot, 1 = report.
  */
+/** Seconds per control-word-60 unit: 16 wall-clock ticks at the assumed 1.35 GHz. */
+#define PN_TT_IDLE_UNIT_S (16.0 / 1.35e9)
+
+/** One core's IDLE CLOCK snapshot: word 60, and whether its writer (NCRISC) is inside the
+ *  wait for work right now (status state IDLE), which is what tells a spanning wait. */
+static pn_tt_idle_sample idle_clock_sample(pn_tt_device *device, const ft_tt_queue *queue,
+                                           bool running)
+{
+    pn_tt_idle_sample sample = { 0 };
+    uint32_t state = 0u;
+
+    sample.running = running;
+    sample.read_ok = device->runtime.noc.read(device->runtime.noc.user, queue->x, queue->y,
+                                              queue->control_address + 60u * 4u, &sample.word,
+                                              sizeof(sample.word)) == FT_TT_OK;
+    if (sample.read_ok &&
+        device->runtime.noc.read(device->runtime.noc.user, queue->x, queue->y,
+                                 FT_TT_QUEUE_STATUS_ADDRESS(queue->control_address,
+                                                            FT_TT_PROC_DM1),
+                                 &state, sizeof(state)) == FT_TT_OK) {
+        sample.waiting_known = state >= (uint32_t)FT_TT_QUEUE_STATE_BOOT &&
+                               state <= (uint32_t)FT_TT_QUEUE_STATE_CB_RESERVE_BACK;
+        sample.waiting = state == (uint32_t)FT_TT_QUEUE_STATE_IDLE;
+    }
+    return sample;
+}
+
 /**
  * TTFT lane (`PN_TT_IDLE_CLOCK=2`, measure only): the cores the idle clock's table leaves out —
  * every split member (gdn, eltwise, attention, head-norm, render) and the two families with no
@@ -2600,14 +2681,14 @@ static double idle_clock_members(pn_tt_device *device, int stage, double window,
            kFamGdngate, kFamCount, kMaxExtra = 128 };
     static const char *fam_name[kFamCount] = { "gdn", "eltwise", "attention", "head-norm",
                                                "render", "gdnc", "gdngate" };
-    static uint32_t start_idle[kMaxExtra];
+    static pn_tt_idle_sample start_sample[kMaxExtra];
     const pn_tt_residency *extra[kMaxExtra];
     int fam_of[kMaxExtra];
     double fam_max[kFamCount] = { 0 }, unseen = 0.0;
     unsigned n = 0, i, f;
     uint32_t slot, m;
 
-#define IDLE_EXTRA(r, fam) do { if (n < kMaxExtra && (r)->running) { extra[n] = (r); fam_of[n++] = (fam); } } while (0)
+#define IDLE_EXTRA(r, fam) do { if (n < kMaxExtra && ((r)->running || stage == 0)) { extra[n] = (r); fam_of[n++] = (fam); } } while (0)
     for (m = 1u; m < device->gdn_members; m++) IDLE_EXTRA(&device->gdn_member[m - 1u], kFamGdn);
     for (m = 1u; m < device->eltwise_members; m++)
         IDLE_EXTRA(&device->eltwise_member[m - 1u], kFamEltwise);
@@ -2626,24 +2707,22 @@ static double idle_clock_members(pn_tt_device *device, int stage, double window,
     for (m = 0u; m < device->gdngate_members; m++) IDLE_EXTRA(&device->gdngate[m], kFamGdngate);
 #undef IDLE_EXTRA
     for (i = 0; i < n; i++) {
-        const ft_tt_queue *queue = &extra[i]->queue;
-        uint32_t idle = 0u;
+        const pn_tt_idle_sample now = idle_clock_sample(device, &extra[i]->queue,
+                                                        extra[i]->running);
+        pn_tt_idle_window_result r;
 
-        if (device->runtime.noc.read(device->runtime.noc.user, queue->x, queue->y,
-                                     queue->control_address + 60u * 4u, &idle,
-                                     sizeof(idle)) != FT_TT_OK)
-            continue;
-        /* A core whose clock word never moved keeps no clock (2026-10-22: attention members
-         * and gdnc read as busy for the whole window) — skipped, not booked. */
         if (stage == 0) {
-            start_idle[i] = idle;
-        } else if (idle != 0u && idle != start_idle[i]) {
-            const double idle_s = (double)(uint32_t)(idle - start_idle[i]) * 16.0 / 1.35e9;
-            const double busy = (window - idle_s) / tokens;
-
-            if (busy > fam_max[fam_of[i]])
-                fam_max[fam_of[i]] = busy;
+            start_sample[i] = now;
+            continue;
         }
+        if (!extra[i]->running || fam_of[i] == kFamGdn)
+            continue; /* gdn: word 60 also holds the reader's DELTA clock (not booked) */
+        /* A core whose clock word never moved keeps no clock (2026-10-22: attention members
+         * and gdnc read as busy for the whole window), and one not running at the start has
+         * no start word: both are skipped, not booked. */
+        r = pn_tt_idle_window_judge(&start_sample[i], &now, window, tokens, PN_TT_IDLE_UNIT_S);
+        if (r.verdict == PN_TT_IDLE_OK && r.busy_per_token > fam_max[fam_of[i]])
+            fam_max[fam_of[i]] = r.busy_per_token;
     }
     if (stage == 0)
         return 0.0;
@@ -2663,10 +2742,36 @@ static double idle_clock_members(pn_tt_device *device, int stage, double window,
     return unseen;
 }
 
+/** Print one main core's judged window; returns its busy (0 when it is not booked). */
+static double idle_clock_print(const char *name, const pn_tt_idle_sample *start,
+                               const pn_tt_idle_sample *end, const pn_tt_idle_window_result *r,
+                               double window, bool raw)
+{
+    if (raw)
+        fprintf(stderr, " [%s raw 0x%08x->0x%08x run %d/%d wait %d/%d idle %.3fs of %.3fs]",
+                name, start->word, end->word, start->running, end->running,
+                start->waiting_known ? (int)start->waiting : -1,
+                end->waiting_known ? (int)end->waiting : -1, r->idle_seconds, window);
+    switch (r->verdict) {
+    case PN_TT_IDLE_NO_CLOCK:
+        fprintf(stderr, " [%s: no clock]", name);
+        return 0.0;
+    case PN_TT_IDLE_NOT_RUNNING_AT_START:
+        fprintf(stderr, " [%s: not running at start]", name);
+        return 0.0;
+    case PN_TT_IDLE_UNREAD:
+        return 0.0;
+    default:
+        fprintf(stderr, " %s %.2fms%s", name, r->busy_per_token * 1e3,
+                pn_tt_idle_window_flags(r));
+        return r->busy_per_token;
+    }
+}
+
 void pn_tt_device_idle_clock(pn_tt_device *device, int stage, double tokens)
 {
     enum { kMax = PN_TT_RESIDENCY_TABLE_MAX + PN_TT_MATMUL_MAX_CORES };
-    static uint32_t start_idle[kMax];
+    static pn_tt_idle_sample start_sample[kMax];
     static double start_wall;
     const pn_tt_residency *table[PN_TT_RESIDENCY_TABLE_MAX];
     unsigned count, index;
@@ -2674,8 +2779,10 @@ void pn_tt_device_idle_clock(pn_tt_device *device, int stage, double tokens)
     /* PN_TT_IDLE_CLOCK=2: the main busy of the families idle_clock_members() extends, in its
      * order (gdn, eltwise, attention, head-norm, render, gdnc, gdngate). */
     double main_busy_by_family[7] = { 0 };
+    const uint32_t level = pn_tt_env_u32("PN_TT_IDLE_CLOCK", 0u);
+    bool flagged = false;
 
-    if (!device || pn_tt_env_u32("PN_TT_IDLE_CLOCK", 0u) == 0u)
+    if (!device || level == 0u)
         return;
     if (pn_tt_matvec_flush(device) != 0)
         return;
@@ -2689,72 +2796,91 @@ void pn_tt_device_idle_clock(pn_tt_device *device, int stage, double tokens)
     for (index = 0; index < count + device->group.member_count && index < kMax; index++) {
         const ft_tt_queue *queue;
         const char *name;
-        uint32_t idle = 0u;
+        bool running;
+        pn_tt_idle_sample now;
+        pn_tt_idle_window_result r;
+        double busy;
 
         if (index < count) {
-            if (!table[index]->running)
-                continue;
             queue = &table[index]->queue;
             name = table[index]->name;
+            running = table[index]->running;
         } else {
             queue = device->group.member[index - count].queue;
             name = "matmul";
+            running = queue != NULL;
             if (!queue)
                 continue;
         }
-        if (device->runtime.noc.read(device->runtime.noc.user, queue->x, queue->y,
-                                     queue->control_address + 60u * 4u, &idle,
-                                     sizeof(idle)) != FT_TT_OK)
-            continue;
+        /* Snapshot EVERY core at the start, running or not: a family that starts inside the
+         * window then reads "not running at start" instead of booking all idle since launch
+         * against a zero start word. */
         if (stage == 0) {
-            start_idle[index] = idle;
-        } else {
-            const double idle_s = (double)(uint32_t)(idle - start_idle[index]) * 16.0 / 1.35e9;
-            const double busy = ((wall - start_wall) - idle_s) / tokens;
-
-            if (idle == 0u) {
+            start_sample[index] = running ? idle_clock_sample(device, queue, true)
+                                          : (pn_tt_idle_sample){ .read_ok = true };
+            continue;
+        }
+        if (!running)
+            continue;
+        if (index < count && pn_tt_idle_window_word_shared(name)) {
+            fprintf(stderr, " [%s: word 60 also holds the reader's DELTA clock, not booked]",
+                    name);
+            continue;
+        }
+        now = idle_clock_sample(device, queue, true);
+        r = pn_tt_idle_window_judge(&start_sample[index], &now, wall - start_wall, tokens,
+                                    PN_TT_IDLE_UNIT_S);
+        flagged = flagged || pn_tt_idle_window_flags(&r)[0] != '\0';
+        if (index >= count) {
+            if (r.verdict == PN_TT_IDLE_NO_CLOCK)
                 fprintf(stderr, " [%s: no clock]", name);
-                continue;
+            if (r.verdict == PN_TT_IDLE_OK && r.busy_per_token > matmul_max)
+                matmul_max = r.busy_per_token;
+            continue;
+        }
+        busy = idle_clock_print(name, &start_sample[index], &now, &r, wall - start_wall,
+                                level >= 3u);
+        if (r.verdict != PN_TT_IDLE_OK)
+            continue;
+        /* A SPLIT MEMBER runs CONCURRENTLY with its main (the table lists it right after):
+         * the family costs the slower of the two, not their sum. */
+        if (strstr(name, "-member") != NULL) {
+            if (busy > last_main) {
+                others += busy - last_main;
+                last_main = busy;
             }
-            if (index < count) {
-                /* A SPLIT MEMBER runs CONCURRENTLY with its main (the table lists it right
-                 * after): the family costs the slower of the two, not their sum. */
-                if (strstr(name, "-member") != NULL) {
-                    if (busy > last_main) {
-                        others += busy - last_main;
-                        last_main = busy;
-                    }
-                } else {
-                    others += busy;
-                    last_main = busy;
-                }
-                {
-                    static const char *fam[5] = { "gdn", "eltwise", "attention", "head-norm",
-                                                  "render" };
-                    unsigned f;
+        } else {
+            others += busy;
+            last_main = busy;
+        }
+        {
+            static const char *fam[5] = { "gdn", "eltwise", "attention", "head-norm",
+                                          "render" };
+            unsigned f;
 
-                    for (f = 0; f < 5u; f++)
-                        if ((f == 0u ? strcmp(name, fam[f]) == 0
-                                     : strncmp(name, fam[f], strlen(fam[f])) == 0) &&
-                            busy > main_busy_by_family[f])
-                            main_busy_by_family[f] = busy;
-                }
-                fprintf(stderr, " %s %.2fms", name, busy * 1e3);
-            } else if (busy > matmul_max) {
-                matmul_max = busy;
-            }
+            for (f = 0; f < 5u; f++)
+                if ((f == 0u ? strcmp(name, fam[f]) == 0
+                             : strncmp(name, fam[f], strlen(fam[f])) == 0) &&
+                    busy > main_busy_by_family[f])
+                    main_busy_by_family[f] = busy;
         }
     }
     if (stage != 0) {
         const double per = (wall - start_wall) / tokens;
 
         fprintf(stderr, " | matmul busiest member %.2fms\n", matmul_max * 1e3);
+        if (flagged)
+            fprintf(stderr, "pn_tt: IDLE CLOCK flags: < busy is a LOWER bound (a wait for work "
+                            "was in flight at the start: its pre-window part is booked), > an "
+                            "UPPER bound (in flight at the end), ! idle passed the window and "
+                            "busy was clipped to [0, window]. PN_TT_IDLE_CLOCK=3 prints the "
+                            "raw words.\n");
         fprintf(stderr, "pn_tt: IDLE CLOCK — card-busy sum %.2f ms (matmul %.2f + others %.2f) "
                         "of %.2f ms wall: HOST-ATTRIBUTABLE card idle %.2f ms/token\n",
                 (matmul_max + others) * 1e3, matmul_max * 1e3, others * 1e3, per * 1e3,
                 (per - matmul_max - others) * 1e3);
     }
-    if (pn_tt_env_u32("PN_TT_IDLE_CLOCK", 0u) >= 2u) {
+    if (level >= 2u) {
         const double unseen =
             idle_clock_members(device, stage, wall - start_wall, tokens, main_busy_by_family);
 

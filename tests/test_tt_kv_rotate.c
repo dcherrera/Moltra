@@ -19,6 +19,9 @@
  *      cache's bytes, so a k4h session round-trips through the canonical frame.
  *   6. The knob (`k4h`, `PN_TT_KV_LONG`) and the catalog field
  *      options.kv_long.
+ *   7. Every Qwen3.5-family attention path reads K and Q through pn_qwen35_tt_attn_key() /
+ *      _query(): no K append or attention call names the raw `k_rot` / `q_rot` strip, which
+ *      under k4h is the unrotated one (a scan of the two sources; it found the deep prefill).
  *
  * `PN_TT_RED=kv_rotate_h_sign` (one sign of H flipped) must fail 1 and 3.
  *
@@ -525,6 +528,59 @@ static void check_knob_and_catalog(void)
           "an unknown options.kv_long is refused");
 }
 
+/* ---- 7. Every path reads the rotated strips ---- */
+
+/** Statements starting with a K append or an attention call that name a raw `k_rot` / `q_rot`
+ *  strip. (RoPE writes them and the rotation reads them; neither call is scanned.) */
+static int raw_strip_reads(const char *text)
+{
+    static const char *const calls[] = { "pn_tt_kv_append(", "pn_tt_kv_append_row(",
+                                         "pn_tt_kv_append_chunk_pair(", "pn_tt_attention(",
+                                         "pn_tt_attention_rows(", "pn_tt_attention_chunk(",
+                                         "pn_tt_attention_chunk_queue(" };
+    int bad = 0;
+
+    for (size_t c = 0; c < sizeof(calls) / sizeof(calls[0]); c++) {
+        for (const char *at = strstr(text, calls[c]); at; at = strstr(at + 1, calls[c])) {
+            const char *end = strchr(at, ';');
+            const size_t len = end ? (size_t)(end - at) : strlen(at);
+            char statement[600];
+
+            snprintf(statement, sizeof(statement), "%.*s", (int)(len < 599 ? len : 599), at);
+            /* `da->q_rot` is the decode strip a verify row is copied into: not the band's. */
+            if (strstr(statement, "attn_card.k_rot") || strstr(statement, "a->k_rot") ||
+                strstr(statement, "attn_card.q_rot") || strstr(statement, "&a->q_rot"))
+                bad++;
+        }
+    }
+    return bad;
+}
+
+static void check_paths(void)
+{
+    static const char *const files[] = { "src/models/qwen35moe_attn_tt.c",
+                                         "src/models/qwen35moe_prefill_tt.c" };
+    int bad = 0;
+    bool read = true;
+
+    for (size_t f = 0; f < sizeof(files) / sizeof(files[0]); f++) {
+        char *text = NULL;
+
+        if (pn_local_read_file(files[f], 8u << 20, &text, NULL) != 0) {
+            read = false;
+            continue;
+        }
+        bad += raw_strip_reads(text);
+        free(text);
+    }
+    check(read, "the Qwen3.5-family attention sources read");
+    check(bad == 0, "every K append and attention call reads pn_qwen35_tt_attn_key() / "
+                    "_query() (decode, verify rows, prefill chunk / pipe / deep)");
+    check(raw_strip_reads("x; pn_tt_kv_append_chunk_pair(d, 0, &g->attn_card.k_rot, v, 0, 1);"
+                          " pn_tt_attention_chunk(d, 0, &a->q_rot, o, 0, 1);") == 2,
+          "the scan finds a raw k_rot append and a raw q_rot attention");
+}
+
 int main(void)
 {
     check_h();
@@ -533,6 +589,7 @@ int main(void)
     check_attention();
     check_state_roundtrip();
     check_knob_and_catalog();
+    check_paths();
     printf("test_tt_kv_rotate: %d checks, %d failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

@@ -44,7 +44,6 @@
  */
 
 #include "batch_sched.h"
-#include "../core/host_row_dump.h"
 #include "batch_sched_admission.h"
 #include "batch_sched_prefill_share.h"
 #include "batch_sched_slots.h"
@@ -831,11 +830,6 @@ static void driver_deposit_locked(pn_batch_sched *sched, const uint32_t *tokens,
             next = driver_reason_step(sched, sl, 0, tgh, &injected);
             ht = pn_ht_lap(PN_HT_REASON, ht);
         } else {
-            const int dumped = pn_hrd_enabled() && pn_hrd_begin(lo[g], sched->n_vocab, &sl->sp, sl->recent,
-                                            sl->n_recent,
-                                            tgh && tgh->refresh && tgh->st
-                                                ? tgh->refresh(tgh->st) : 0);
-            ht = dumped ? pn_ht_now() : ht;   /* the copy is not sampler time */
             float sr_bound;
             if (pn_qwen35moe_owns_state(sched->model) &&
                 pn_qwen35moe_short_row(sl->state, &sr_bound))   /* QWEN35_SHORT_ROW */
@@ -845,8 +839,6 @@ static void driver_deposit_locked(pn_batch_sched *sched, const uint32_t *tokens,
                                         &sl->sp, sl->recent,
                                         sl->n_recent);
             ht = pn_ht_lap(PN_HT_SAMPLE, ht);
-            if (dumped)
-                pn_hrd_end(next);
             next = driver_reason_step(sched, sl, next, tgh, &injected);
             ht = pn_ht_lap(PN_HT_REASON, ht);
         }
@@ -3364,8 +3356,10 @@ static int bs_slot_bind_common(pn_batch_sched *sched, int idx,
 #endif
 #ifdef USE_CUDA
         /* A grammar slot that speculates draws its cycle's rows outside the driver's
-         * short-row handoff: keep its row full (QWEN35_SHORT_ROW). */
-        if (sl->mtp_on && sp && sp->tool_grammar && bs_spec_grammar_draws(sp->tool_grammar))
+         * short-row handoff: keep its row full (QWEN35_SHORT_ROW), unless the cycle's rows
+         * go short too (QWEN35_SHORT_ROW_VERIFY): its plain steps then keep the short row. */
+        if (sl->mtp_on && sp && sp->tool_grammar && bs_spec_grammar_draws(sp->tool_grammar) &&
+            !pn_qwen35moe_spec_short_rows_on())
             pn_qwen35moe_state_set_short_row_ok(sl->state, 0);
 #endif
         sl->spec_live_pos = -1;
@@ -3677,6 +3671,17 @@ void bs_slot_release_stats(pn_batch_sched *sched, int idx, bs_request_stats *out
     pthread_cond_signal(&sched->cv_work);    /* gate may open (or reshape) */
     pthread_cond_broadcast(&sched->cv_idle); /* a slot is free — wake D1 waiters */
     pthread_mutex_unlock(&sched->mu);
+}
+
+void bs_slot_retire(pn_batch_sched *sched, int idx, bs_request_stats *out)
+{
+    if (!sched || idx < 0 || idx >= sched->cap)
+        return;
+    /* A step is a turn owner and completes in bounded time; holding the turn
+     * across the release also keeps the driver from starting the next one. */
+    bs_gpu_acquire(sched);
+    bs_slot_release_stats(sched, idx, out);
+    bs_gpu_release(sched);
 }
 
 /* ============================================================

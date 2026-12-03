@@ -3,9 +3,9 @@
 /**
  * @file tt_prefix_cache_link_stubs.c
  * @brief Link stubs for host-only tests that compile src/core/prefix_cache.c without the
- *        qwen35moe TT sources. Under USE_TT, prefix_cache.c's card tier calls three model
- *        functions; these tests never put KV on a card, so the tier is never entered and
- *        the stubs only satisfy the linker. Empty in any other build.
+ *        qwen35moe TT sources. Under USE_TT, prefix_cache.c calls a few model functions;
+ *        these tests never put KV on a card, so the card paths do nothing and the stubs
+ *        only satisfy the linker. Empty in any other build.
  *
  * @status Used by test_prefix_cache_sys and test_session_watch.
  * @issues None
@@ -38,6 +38,11 @@ int pn_qwen35moe_tt_checkpoint_available(const pn_model *model)
 {
     (void)model;
     return 0;
+}
+
+void pn_qwen35moe_tt_state_released(pn_model *model, const pn_state *state)
+{
+    (void)model; (void)state;
 }
 #else
 typedef int pn_tt_prefix_cache_link_stubs_unused;

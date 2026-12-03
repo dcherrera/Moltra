@@ -62,6 +62,7 @@ unsigned pn_qwen35moe_kv_next_content_gen(void)
 #include "../src/models/qwen35moe_internal.h"
 #include "../src/models/qwen35moe_kv_q4.h"
 #include "../src/serve/batch_sched.h"
+#include "../src/serve/batch_sched_admission.h"
 
 static int failures = 0;
 #define CHECK(cond, msg) do { \
@@ -2260,6 +2261,32 @@ static bs_acquire_result acquire_now(pn_batch_sched *bs, const char *sid,
     return bs_slot_acquire_or_wait(bs, 0, slot, NULL, sid);
 }
 
+/* A takeover frees a family's slot only while none of its slots runs a turn. */
+static void test_batched_release_family_if_idle(void)
+{
+    printf("test: batched release of a family, never mid-turn\n");
+    pn_model model = {0};
+    model.config.arch = PN_ARCH_QWEN35MOE;
+    pn_batch_sched *bs = mk_sched(&model, 2);
+    bs_set_session_admission(bs, 2, 0);
+
+    seat_warm(bs, 0, "tab-a-chat", 3.0f);
+    seat_warm(bs, 1, "tab-b", 4.0f);
+    bs->slots[0].status = BS_SLOT_DECODE;
+    snprintf(bs->slots[0].claim_sid, sizeof(bs->slots[0].claim_sid), "tab-a-chat");
+    CHECK(bs_session_release_family_if_idle(bs, "tab-a") == -1,
+          "tab-a mid-turn: refused (-1), nothing released");
+    CHECK(strcmp(bs->slots[0].sid, "tab-a-chat") == 0, "...tab-a keeps its warm sid");
+    bs->slots[0].status = BS_SLOT_IDLE;
+    bs->slots[0].claim_sid[0] = '\0';
+    CHECK(bs_session_release_family_if_idle(bs, "tab-a") == 1,
+          "tab-a idle: its family's slot is freed (1)");
+    CHECK(bs->slots[0].sid[0] == '\0', "...slot 0 holds no session");
+    CHECK(still_warm(bs, 1, "tab-b", 4.0f), "...tab-b untouched");
+    CHECK(bs_session_release_family_if_idle(bs, "tab-a") == 0, "nothing left of tab-a: 0");
+    bs_destroy(bs);
+}
+
 static void test_batched_admission_one_seat(void)
 {
     printf("test: batched admission, max_sessions 1\n");
@@ -3011,6 +3038,7 @@ int main(void)
     test_cached_tokens_tracks_resume_rungs();
     test_session_admission();
     test_batched_admission_one_seat();
+    test_batched_release_family_if_idle();
     test_batched_admission_four_seats();
     test_batched_admission_no_session_id();
     test_batched_admission_idle_reaper();

@@ -61,7 +61,8 @@ pn_local_route_class pn_local_route_class_of(const char *method, const char *pat
 {
     const int get = strcmp(method, "GET") == 0, post = strcmp(method, "POST") == 0;
 
-    if (strcmp(method, "OPTIONS") == 0 || (post && strcmp(path, "/local/pair") == 0))
+    if (strcmp(method, "OPTIONS") == 0 || (post && strcmp(path, "/local/pair") == 0) ||
+        (get && path_is(path, "/local/identity")))
         return PN_ROUTE_NONE;
     if (path_under(path, "/v1") || path_under(path, "/session") || strcmp(path, "/") == 0 ||
         (post && path_is(path, "/admin/session/export")))
@@ -180,6 +181,10 @@ int pn_local_auth_check(int client_fd, const hs_request *req, void *user)
         if (strcmp(req->method, "POST") == 0 && ctx->pair_limiter &&
             !pn_rate_limiter_take(ctx->pair_limiter, "pair", pn_rate_now()))
             return refuse(client_fd, 429, "rate_limited", "too many pairing attempts");
+        if (strcmp(req->method, "GET") == 0 && path_is(req->path, "/local/identity") &&
+            ctx->pair_limiter &&
+            !pn_rate_limiter_take(ctx->pair_limiter, "identity", pn_rate_now()))
+            return refuse(client_fd, 429, "rate_limited", "too many identity challenges");
         return 0;
     }
     if (resolve_caller(ctx, req, &caller) != 0) {
@@ -197,5 +202,6 @@ int pn_local_auth_check(int client_fd, const hs_request *req, void *user)
                 req->method, req->path);
     pn_local_caller_set(&caller);
     hs_set_thread_principal(caller.person, caller.admin);   /* serve sessions bind to it */
+    hs_set_thread_key(caller.key_id);   /* a capacity refusal may take over its own closed session */
     return 0;
 }

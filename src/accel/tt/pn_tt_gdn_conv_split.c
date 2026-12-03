@@ -82,7 +82,8 @@ int pn_tt_gdn_slice(const ft_tt_op_gdn_request *request, uint32_t members, uint3
     return 0;
 }
 
-bool pn_tt_gdn_conv_wide_enabled(const char *value)
+/** A default-on knob: unset, empty or anything but a number parsing to 0 is on. */
+static bool knob_default_on(const char *value)
 {
     char *end = NULL;
     unsigned long parsed;
@@ -91,4 +92,25 @@ bool pn_tt_gdn_conv_wide_enabled(const char *value)
         return true;
     parsed = strtoul(value, &end, 0);
     return end == value || *end != '\0' || parsed != 0ul;
+}
+
+bool pn_tt_gdn_conv_wide_enabled(const char *value)
+{
+    return knob_default_on(value);
+}
+
+bool pn_tt_gdn_conv_batch_enabled(const char *value)
+{
+    return knob_default_on(value);
+}
+
+bool pn_tt_gdn_conv_batch_apply(ft_tt_op_gdn_request *request, bool enabled)
+{
+    if (!request || !enabled || request->phase != FT_TT_OP_GDN_PHASE_CONV ||
+        request->row_count < 2u ||
+        request->row + request->row_count > FT_TT_OP_GDN_CONV_BATCH_ROW_LIMIT ||
+        request->stream_bf16.tile_bytes != 0u)
+        return false;
+    request->conv_row_batch = 1u;
+    return true;
 }

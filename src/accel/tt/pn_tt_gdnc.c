@@ -47,6 +47,7 @@
 #ifdef USE_TT
 
 #include "pn_tt_gdnc.h"
+#include "pn_tt_gdn_state_home.h"
 #include "pn_tt_dispatch.h"
 #include "pn_tt_stage_pipeline.h"
 
@@ -57,6 +58,7 @@
 #include "pn_tt_device_internal.h"
 #include "pn_tt_gdn.h"
 #include "pn_tt_gdn_layout.h"
+#include "pn_tt_gdn_round.h"
 
 #include "tt/ft_tt_op_gdnc.h"
 #include "tt/ft_tt_tilize.h"
@@ -882,6 +884,10 @@ void pn_tt_gdnc_release(pn_tt_device *device)
     gdnc_report_phase(device, "CONV", FT_TT_OP_GDNC_PHASE_CONV);
     gdnc_report_phase(device, "DELTA", FT_TT_OP_GDNC_PHASE_DELTA);
     gdnc_report_stage(device);
+    if (device->gdnc_span_ops != 0u)
+        fprintf(stderr, "pn_tt: gdnc span chain — %llu span descriptors (CONV + DELTA), %u bands "
+                        "a span\n",
+                (unsigned long long)device->gdnc_span_ops, device->gdnc_span_bands);
     /* THE SPLIT'S OWN NUMBERS, one line per member, printed only when a split ran. `ops`
      * prints beside `seconds` so a member whose clock never started is `ops != 0 &&
      * seconds == 0` and reads as the recorded twenty-eighth vacuous-gate class rather than as
@@ -929,6 +935,7 @@ void pn_tt_gdnc_release(pn_tt_device *device)
     if (device->gdnc.running)
         pn_tt_residency_stop(&device->gdnc);
     pn_tt_residency_release(&device->gdnc);
+    pn_tt_gdn_state_home_release(device); /* its slices are these buffers */
     free(device->gdnc_state_split);
     free(device->gdnc_state_split_live);
     device->gdnc_state_split = NULL;
@@ -1312,6 +1319,10 @@ static int gdnc_state_split_copy(pn_tt_device *device, uint32_t layer, bool in)
 
 int pn_tt_gdnc_state_split_enter(pn_tt_device *device, uint32_t layer, uint32_t bands)
 {
+    /* Gb: the decode state home shares these slices — the live state goes back to the region
+     * before a band loop reads it (and before it is copied over the slices). */
+    if (device && pn_tt_gdn_state_to_region(device) != 0)
+        return -1;
     if (!device || !gdnc_state_split_usable(device, layer) ||
         bands < pn_tt_env_u32("PN_TT_GDNC_STATE_BANKS_MIN_BANDS", 4u))
         return 0;
@@ -1410,12 +1421,110 @@ static void gdnc_state_split_need(const pn_tt_device *device, pn_tt_bank_need *n
     free(banks);
 }
 
+/* ================================================================
+ * S.1 / S.2: the span chain's buffers (`PN_TT_GDN_SPAN=B`)
+ * ================================================================ */
+
+/** The knob, read once: B bands a span, default PN_TT_GDNC_SPAN_DEFAULT (unset); 0 (`0`, or
+ *  not 1..16) off. */
+static uint32_t gdnc_span_wanted(void)
+{
+    static uint32_t bands = UINT32_MAX;
+
+    if (bands == UINT32_MAX) {
+        const char *env = getenv("PN_TT_GDN_SPAN");
+        const long value = env && *env ? strtol(env, NULL, 10) : (long)PN_TT_GDNC_SPAN_DEFAULT;
+
+        bands = (value >= 1 && value <= (long)PN_TT_GDNC_SPAN_MAX) ? (uint32_t)value : 0u;
+        if (env && *env && bands == 0u && strcmp(env, "0") != 0)
+            fprintf(stderr, "pn_tt: PN_TT_GDN_SPAN=%s is not 1..%u — span chain OFF\n", env,
+                    PN_TT_GDNC_SPAN_MAX);
+    }
+    return bands;
+}
+
+/** One band of each third (stream_in, stream_out, y) of a span buffer. */
+static size_t gdnc_span_stream_bytes(const pn_tt_device *device)
+{
+    return (size_t)(device->gdn_shape.conv_dim / PN_TT_GDNC_TILE_DIM) * PN_TT_GDNC_TILE_BYTES;
+}
+
+static size_t gdnc_span_y_bytes(const pn_tt_device *device)
+{
+    return (size_t)device->gdn_shape.v_heads *
+           (device->gdn_shape.state_size / PN_TT_GDNC_TILE_DIM) * PN_TT_GDNC_TILE_BYTES;
+}
+
+/** A parity's buffer: B bands of stream_in, of stream_out, of y — ONE bank, because CONV's
+ *  (in, out) and DELTA's (stream_out, y) each share a packed coordinate word. */
+static size_t gdnc_span_parity_bytes(const pn_tt_device *device, uint32_t bands)
+{
+    return (size_t)bands * (2u * gdnc_span_stream_bytes(device) + gdnc_span_y_bytes(device));
+}
+
+/** Can this model run spans at all? The DELTA input strip must be the CONV output strip band
+ *  for band (q|k|v tiles == conv tile columns), the band-major stride the kernels derive. */
+static bool gdnc_span_usable(const pn_tt_device *device)
+{
+    const ftgc_shape shape = gdnc_delta_shape(device);
+
+    return gdnc_span_wanted() != 0u &&
+           ftgc_delta_input_tiles(&shape) * PN_TT_GDNC_TILE_DIM == device->gdn_shape.conv_dim;
+}
+
+static int gdnc_span_streams(pn_tt_device *device, pn_tt_bank_need *need)
+{
+    const uint32_t bands = gdnc_span_wanted();
+    const size_t bytes = gdnc_span_parity_bytes(device, bands);
+
+    if (device->gdnc_span_ready || !gdnc_span_usable(device))
+        return 0;
+    if (need) {
+        pn_tt_bank_need_any(need, bytes);
+        pn_tt_bank_need_any(need, bytes);
+        return 0;
+    }
+    if (gdnc_alloc_in(device, PN_TT_GDNC_ANY_BANK, bytes, true, &device->gdnc_span[0]) != 0 ||
+        gdnc_alloc_in(device, PN_TT_GDNC_ANY_BANK, bytes, true, &device->gdnc_span[1]) != 0)
+        return -1;
+    device->gdnc_span_bands = bands;
+    device->gdnc_span_ready = true;
+    fprintf(stderr, "pn_tt: gdnc span chain ON — %u bands a span, 2 x %.2f MiB (banks %u, %u)\n",
+            bands, (double)bytes / (1024.0 * 1024.0), device->gdnc_span[0].bank,
+            device->gdnc_span[1].bank);
+    return 0;
+}
+
+uint32_t pn_tt_gdnc_span_bands(const pn_tt_device *device)
+{
+    return device && device->gdnc_span_ready && pn_tt_gdnc_is_armed(device)
+               ? device->gdnc_span_bands
+               : 0u;
+}
+
+ft_tt_op_operand pn_tt_gdnc_span_operand(const pn_tt_device *device, pn_tt_gdnc_span_part part,
+                                         uint32_t parity, uint32_t slot)
+{
+    const size_t stream = gdnc_span_stream_bytes(device);
+    const uint32_t bands = device->gdnc_span_bands;
+    ft_tt_op_operand operand = gdnc_operand(device, &device->gdnc_span[parity & 1u]);
+    size_t offset = (size_t)slot * stream;
+
+    if (part == PN_TT_GDNC_SPAN_OUT)
+        offset += (size_t)bands * stream;
+    else if (part == PN_TT_GDNC_SPAN_Y)
+        offset = (size_t)bands * 2u * stream + (size_t)slot * gdnc_span_y_bytes(device);
+    operand.address += (uint32_t)offset;
+    return operand;
+}
+
 void pn_tt_gdnc_prefill_need(const pn_tt_device *device, pn_tt_bank_need *need)
 {
     if (!device || !need || !pn_tt_gdnc_is_armed(device))
         return;
     gdnc_state_split_need(device, need);
     (void)gdnc_alt_streams((pn_tt_device *)device, need);
+    (void)gdnc_span_streams((pn_tt_device *)device, need);
 }
 
 int pn_tt_gdnc_reserve_prefill(pn_tt_device *device)
@@ -1424,7 +1533,9 @@ int pn_tt_gdnc_reserve_prefill(pn_tt_device *device)
         return 0;
     if (gdnc_state_split_usable(device, 0u) && gdnc_state_split_alloc(device) != 0)
         return -1;
-    return gdnc_alt_streams(device, NULL);
+    if (gdnc_alt_streams(device, NULL) != 0)
+        return -1;
+    return gdnc_span_streams(device, NULL);
 }
 
 int pn_tt_gdnc_set_parity(pn_tt_device *device, uint32_t parity)
@@ -1640,6 +1751,12 @@ static int gdnc_submit(pn_tt_device *device, const ft_tt_op_gdnc_request *reques
     uint64_t rearms = 0;
     double started;
     double elapsed;
+    ft_tt_op_gdnc_request flagged = *request;
+
+    /* d1 `PN_TT_GDN_ROUND`: DELTA's state pack round-biases (pn_tt_gdn_round.h). Before the
+     * core split, which slices this request. */
+    flagged.delta_flags |= pn_tt_gdn_round_gdnc_flags(flagged.phase, pn_tt_gdn_round_level());
+    request = &flagged;
 
     /* THE CORE SPLIT TAKES EVERY DESCRIPTOR THIS FAMILY ISSUES, and only when this run armed
      * members for it, the count divides this DESCRIPTOR's own quantity, and the caller has not
@@ -2656,6 +2773,62 @@ int pn_tt_gdnc_delta_oncard_table(pn_tt_device *device, uint32_t layer, uint32_t
 uint32_t pn_tt_gdnc_compact_scale_bits(const pn_tt_device *device)
 {
     return device ? gdnc_compact_scale_bits(device) : 0u;
+}
+
+int pn_tt_gdnc_conv_span(pn_tt_device *device, uint32_t layer, uint32_t parity, uint32_t bands,
+                         uint32_t last_rows)
+{
+    ft_tt_op_gdnc_request request;
+
+    if (!pn_tt_gdnc_is_armed(device) || layer >= device->gdn_shape.layer_count ||
+        bands == 0u || bands > pn_tt_gdnc_span_bands(device)) {
+        fprintf(stderr, "pn_tt: gdnc CONV span of %u bands (layer %u) refused: family unarmed, "
+                        "no span buffers, or more bands than they hold\n", bands, layer);
+        return -1;
+    }
+    request = gdnc_request(device, FT_TT_OP_GDNC_PHASE_CONV, PN_TT_GDNC_TILE_DIM);
+    request.activation_in = pn_tt_gdnc_span_operand(device, PN_TT_GDNC_SPAN_IN, parity, 0u);
+    request.activation_out = pn_tt_gdnc_span_operand(device, PN_TT_GDNC_SPAN_OUT, parity, 0u);
+    request.constant = gdnc_operand(device, &device->gdnc_constant[layer]);
+    request.state_conv = gdnc_operand(device, &device->gdn_region[layer].window);
+    request.span_bands = bands;
+    request.span_last_rows = last_rows;
+    device->gdnc_conv_layer = layer;
+    device->gdnc_span_ops++;
+    return gdnc_submit(device, &request);
+}
+
+int pn_tt_gdnc_delta_span(pn_tt_device *device, uint32_t layer, uint32_t parity, uint32_t bands,
+                          uint32_t last_rows, uint32_t sub_rows, uint32_t band0)
+{
+    struct pn_tt_gdnc_table_state *t = device ? device->gdnc_table : NULL;
+    ft_tt_op_gdnc_request request;
+
+    if (!t || !pn_tt_gdnc_is_armed(device) || layer >= t->layers || !t->shadow_valid[layer] ||
+        bands == 0u || bands > pn_tt_gdnc_span_bands(device)) {
+        fprintf(stderr, "pn_tt: gdnc DELTA span of %u bands (layer %u) refused: no table gates "
+                        "bound, family unarmed, or more bands than the span buffers hold\n",
+                bands, layer);
+        return -1;
+    }
+    device->gdnc_delta_layer = layer;
+    request = gdnc_request(device, FT_TT_OP_GDNC_PHASE_DELTA, sub_rows);
+    request.activation_in = pn_tt_gdnc_span_operand(device, PN_TT_GDNC_SPAN_OUT, parity, 0u);
+    request.activation_out = pn_tt_gdnc_span_operand(device, PN_TT_GDNC_SPAN_Y, parity, 0u);
+    request.constant = gdnc_operand(device, &device->gdnc_delta_constant[0]);
+    request.gate_address = t->blocks.address + layer * kFtgtBlockStride;
+    request.gate_band = band0;
+    request.delta_flags = FT_TT_OP_GDNC_DELTA_FLAG_TABLE | FT_TT_OP_GDNC_DELTA_FLAG_COMPACT;
+    request.state_conv = gdnc_operand(device, &device->gdn_region[layer].state);
+    request.span_bands = bands;
+    request.span_last_rows = last_rows;
+    /* RED `gdnc_span_gate_band`: every sub-chunk looks its gates up one band late — must
+     * DIFFER (the span's gate band is what the sub-chunks read). */
+    if (pn_tt_red("gdnc_span_gate_band"))
+        request.gate_band = band0 + 1u;
+    t->ops++;
+    device->gdnc_span_ops++;
+    return gdnc_submit(device, &request);
 }
 
 int pn_tt_gdnc_delta_oncard_card_gate(pn_tt_device *device, uint32_t layer, uint32_t first_row,

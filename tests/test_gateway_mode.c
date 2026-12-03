@@ -25,6 +25,7 @@
 static void test_routes_allow_only_the_openai_surface(void)
 {
     ASSERT_TRUE(pn_gateway_route_allowed("POST", "/v1/chat/completions"));
+    ASSERT_TRUE(pn_gateway_route_allowed("POST", "/v1/embeddings"));
     ASSERT_TRUE(pn_gateway_route_allowed("GET", "/v1/models"));
     ASSERT_TRUE(pn_gateway_route_allowed("GET", "/health/live"));
     ASSERT_TRUE(pn_gateway_route_allowed("GET", "/health/ready?x=1"));
@@ -37,6 +38,7 @@ static void test_routes_allow_only_the_openai_surface(void)
         { "GET", "/" }, { "GET", "/v1/chat/completions" },
         { "POST", "/v1/models" }, { "OPTIONS", "/v1/chat/completions" },
         { "POST", "/v1/chat/completions/x" }, { "GET", "/local/hosts" },
+        { "GET", "/v1/embeddings" }, { "POST", "/v1/embeddings/x" },
     };
     for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++)
         ASSERT_FALSE(pn_gateway_route_allowed(refused[i][0], refused[i][1]));

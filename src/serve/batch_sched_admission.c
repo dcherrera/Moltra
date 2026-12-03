@@ -42,6 +42,35 @@ bool bs_family_holds_slot_locked(const pn_batch_sched *sched, const char *sid)
     return false;
 }
 
+int bs_session_release_family_if_idle(pn_batch_sched *sched, const char *base)
+{
+    char prefix[sizeof(sched->slots[0].sid) + 1];
+    bool held, still;
+
+    if (!sched || !base || !base[0])
+        return 0;
+    pthread_mutex_lock(&sched->mu);
+    for (int i = 0; i < sched->cap; i++) {
+        const char *owner = bs_slot_session_owner(&sched->slots[i]);
+        if (owner && sched->slots[i].status != BS_SLOT_IDLE &&
+            pn_session_same_family(owner, base)) {
+            pthread_mutex_unlock(&sched->mu);
+            return -1;
+        }
+    }
+    held = bs_family_holds_slot_locked(sched, base);
+    pthread_mutex_unlock(&sched->mu);
+    if (!held)
+        return 0;
+    snprintf(prefix, sizeof(prefix), "%s-", base);
+    bs_session_release_by_prefix(sched, prefix);
+    bs_session_release(sched, base);
+    pthread_mutex_lock(&sched->mu);
+    still = bs_family_holds_slot_locked(sched, base);
+    pthread_mutex_unlock(&sched->mu);
+    return still ? 0 : 1;
+}
+
 int bs_family_count_locked(const pn_batch_sched *sched)
 {
     int n = 0;

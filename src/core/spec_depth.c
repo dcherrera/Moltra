@@ -26,6 +26,17 @@ static const double k_verify_s[PN_SPEC_DEPTH_MAX + 2] = { 0.0, 0.000233, 0.00026
 /* The batched decode-slots step at K = 1 (the batched serve's D = 0), same runs:
  * 29.8 / 33.0 / 35.7 ms at 8k / 19k / 32k. */
 static const double k_slots_c = 28.02, k_slots_s = 0.000239;
+/* QWEN35_SPEC_REFIT=1: the same bench on main 70e1b0e4 + public foundry 74e392a6 (2026-11-26, dies
+ * 4-7, pinned 2505/875; QWEN35_GATE_SLOTS_SHARED), the line through 8k / 14k / 32k. Verify+commit:
+ * 26.0 / 28.4 / 32.3, 36.3 / 42.2 / 45.5, 46.4 / 50.8 / 63.4, 52.3 / 56.5 / 69.7, 64.6 / 71.1 /
+ * 90.2 ms; decode-slots K = 1: 27.8 / 31.3 / 37.4; the single-session step 29.2 / 30.3 / 34.9.
+ * Rows 3-5 now cost 6-10 ms less at 8k than the table above, which held the serve at D = 1. */
+static const double k_refit_verify_c[PN_SPEC_DEPTH_MAX + 2] = { 0.0, 24.40, 35.26, 40.84, 46.39,
+                                                                55.98 };
+static const double k_refit_verify_s[PN_SPEC_DEPTH_MAX + 2] = { 0.0, 0.000246, 0.000328,
+                                                                0.000686, 0.000708, 0.001042 };
+static const double k_refit_slots_c = 25.19, k_refit_slots_s = 0.000377;
+static const double k_refit_plain_c = 27.13, k_refit_plain_s = 0.000236;
 /* Gate 1, temp 0.7, the 9 prompts measured at every depth: per-position acceptance
  * 0.80 / 0.63 / 0.50 / 0.42 -> conditional 0.80, 0.79, 0.79, 0.84. */
 static const double k_accept[PN_SPEC_DEPTH_MAX + 1] = { 1.0, 0.80, 0.79, 0.79, 0.84 };
@@ -93,6 +104,16 @@ void pn_spec_depth_init(pn_spec_depth *c, int dmax)
     c->ratio = 1.0;
     c->plain_ratio = 1.0;
     c->alpha = 0.1;
+    const char *probe = getenv("QWEN35_MTP_PLAIN_PROBE");
+    c->plain_probe = probe ? atol(probe) : 0;
+    const char *refit = getenv("QWEN35_SPEC_REFIT");
+    if (!refit || refit[0] == 0 || (refit[0] == '1' && !refit[1])) {  /* default on; "0" = off */
+        c->refit = 1;
+        memcpy(c->verify_c, k_refit_verify_c, sizeof(k_refit_verify_c));
+        memcpy(c->verify_s, k_refit_verify_s, sizeof(k_refit_verify_s));
+        c->plain_c = k_refit_plain_c;
+        c->plain_s = k_refit_plain_s;
+    }
     spec_depth_env_costs(c);
 }
 
@@ -136,8 +157,8 @@ void pn_spec_depth_d0_is_plain(pn_spec_depth *c)
 {
     c->d0_plain = 1;
     if (!c->env_costs && !c->dense) {
-        c->plain_c = k_slots_c;
-        c->plain_s = k_slots_s;
+        c->plain_c = c->refit ? k_refit_slots_c : k_slots_c;
+        c->plain_s = c->refit ? k_refit_slots_s : k_slots_s;
     }
 }
 
@@ -169,6 +190,13 @@ int pn_spec_depth_choose(pn_spec_depth *c, int pos)
             best_rate = r;
         }
     }
+    /* The plain step is priced from its prior (scaled by the verify's heat) until one is seen,
+     * and re-observed only when chosen: a plain probe keeps that price measured, so a prior
+     * that is too slow cannot hold the slot on cycles that lose to the plain step. */
+    if (c->d0_plain && c->plain_probe > 0 && best > 0 && ++c->since_plain >= c->plain_probe)
+        best = 0;
+    if (best == 0)
+        c->since_plain = 0;
     c->d0_run = best == 0 ? c->d0_run + 1 : 0;
     /* A D = 0 verify observes no acceptance, so a dip would latch D = 0 for good: while it
      * lasts, let the estimate relax toward the prior so drafting gets re-tried. */

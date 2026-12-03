@@ -42,6 +42,7 @@ pantheon --version | --backend | --help
 pantheon serve --model <path> [--name <id>] [--dies <a[,b,...]>]
                [--ctx-cap <n>] [--reasoning-budget <n>]
                [--max-sessions <n>] [--max-concurrent <n>]
+               [--stream-include-usage]
                [--model <path> ...]
                [--host <addr>] [--port <n>]
                [--config <path>] [--vocab <path>]
@@ -84,6 +85,7 @@ used before any `--model` the server exits with an error.
 | `--reasoning-reserve` | `<n>` | `0` = 3072 | Tokens of `max_tokens` kept for the answer / tool call after a forced close: the cap run is `min(budget, max_tokens - n)`, with `n` at most `max_tokens/2`. |
 | `--max-sessions` | `<n>` | `0` = default 8 (`BS_MAX_USERS`) | Cap on live prefix-cache sessions; a new session over the cap is refused 429/503. |
 | `--max-concurrent` | `<n>` | `0` = the resolved `--max-sessions` | Cap on simultaneous decode slots; surplus requests queue, then get 429/503. |
+| `--stream-include-usage` | *(flag)* | off | Serve-wide (not per model): every streamed response ends with the usage chunk, even when the request did not set `stream_options.include_usage`. An explicit `include_usage:false` still wins. Also `PN_STREAM_INCLUDE_USAGE=1`. |
 
 ### Multi-model semantics
 

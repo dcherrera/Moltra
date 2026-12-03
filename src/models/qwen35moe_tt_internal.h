@@ -28,6 +28,10 @@
 #include "qwen35moe.h"
 #include "qwen35moe_internal.h"
 
+/** The most bands one S.1 / S.2 span gathers (= PN_TT_GDNC_SPAN_MAX, asserted in
+ *  qwen35moe_gdn_strip_tt.c). */
+#define PN_QWEN35_TT_SPAN_MAX 16u
+
 #include "../accel/tt/pn_tt_device.h"
 #include "../accel/tt/pn_tt_fp32_strip.h"
 #include "../accel/tt/pn_tt_norm_role_plan.h"
@@ -248,6 +252,7 @@ typedef struct {
     bool *gdn_rms_ready;
     pn_tt_fp32_strip gdn_y_norm;   /**< RMSNorm(y), fp32, before the narrow render */
     uint32_t gdn_strip_checks;     /**< PN_TT_GDN_STRIP_CHECK layers scored so far */
+    bool gdn_conv_early;           /**< G-sched: this layer's CONV is issued, deferred */
     float *gdn_probe;              /**< the in-place proof's own scratch; NULL unless asked */
     pn_tt_activation gdn_y_bridge; /**< the same values as a bf16 strip, for the gate */
     /** THE CHUNK's gate scratch: `32 * ssm_dt_rank` each, ROW-MAJOR BY POSITION, because
@@ -288,6 +293,28 @@ typedef struct {
     int gdn_pipe2_layer;
     int gdn_pipe2_vheads;
     pn_tt_activation gdn_pipe2_z, gdn_pipe2_gated;
+    /** S.1 / S.2 span chain (`PN_TT_GDN_SPAN`, pn_tt_gdnc.h; on PIPE 2 + table gates): bands
+     *  are widened into the span buffer of parity `gdn_span_parity` until `gdn_span_end` (set
+     *  by the band loop: the layer's last band, or a checkpoint position) or B bands; then ONE
+     *  CONV, the bands' L2, ONE DELTA left in flight, and the previous span's RMS / narrow /
+     *  gate. `gdn_span_if_*` = the span whose DELTA is in flight. */
+    bool gdn_span;
+    bool gdn_span_end;
+    uint32_t gdn_span_parity;
+    uint32_t gdn_span_count;
+    uint32_t gdn_span_band0;
+    uint32_t gdn_span_rows; /**< the last gathered band's rows */
+    int gdn_span_layer;
+    int gdn_span_vheads;    /**< the gathering layer's v-heads (RMS) */
+    int gdn_span_l2_heads;  /**< and its q + k heads (L2) */
+    pn_tt_activation gdn_span_z[PN_QWEN35_TT_SPAN_MAX], gdn_span_gated[PN_QWEN35_TT_SPAN_MAX];
+    bool gdn_span_inflight;
+    uint32_t gdn_span_if_parity;
+    uint32_t gdn_span_if_count;
+    int gdn_span_if_layer;
+    int gdn_span_if_vheads;
+    pn_tt_activation gdn_span_if_z[PN_QWEN35_TT_SPAN_MAX];
+    pn_tt_activation gdn_span_if_gated[PN_QWEN35_TT_SPAN_MAX];
     float *gdn_chunk_beta;
     /** THE PHASE-ISOLATION ARM's row shuttle: `32 * conv_dim` and `32 * v_heads * state`
      *  floats. NULL unless `PN_TT_PREFILL_GDNC_PHASE` names something other than `both`, so
@@ -553,8 +580,10 @@ bool pn_qwen35_tt_ckpt_restored_at(const pn_qwen35_tt *g, const pn_state *state,
 void pn_qwen35_tt_ckpt_plan(pn_qwen35_tt *g, const pn_state *state, int base, int batch_end);
 
 /** The chunk band loop finished a band of SSM layer `ssm_index` ending at absolute position
- *  `end`: at the capture position, copy that layer's state. */
-void pn_qwen35_tt_ckpt_band_done(pn_qwen35_tt *g, int ssm_index, int end);
+ *  `end`: at the capture position, copy that layer's state, but only when its split state was
+ *  synced into the region for this band (`synced`, pn_qwen35_ckpt_band_action); else the
+ *  checkpoint is abandoned, said. */
+void pn_qwen35_tt_ckpt_band_done(pn_qwen35_tt *g, int ssm_index, int end, int synced);
 
 /** After the passes: valid when every layer was captured; `tokens` are this prefill's, from
  *  `base`. */
@@ -956,11 +985,6 @@ int pn_qwen35_tt_mtp_arm(pn_qwen35_tt *g, pn_qwen35moe_model *m, const pn_qwen35
 int pn_qwen35_tt_mtp_step(pn_qwen35_tt *g, pn_qwen35moe_model *m, const pn_qwen35moe_config *cfg,
                           pn_qwen35moe_state *st, uint32_t token, const pn_tt_activation *h_src,
                           uint32_t h_row, int pos, bool want_head, uint32_t *argmax_out);
-/** `PN_TT_DUMP_HIDDEN` + `_LAST=1` under speculative decode: the COMMITTED verify rows' last-trunk-layer
- *  hidden (row copy + one row read each), records as the per-token dump's. 0 when off. */
-int pn_qwen35_tt_dump_verify_rows(pn_qwen35_tt *g, const pn_qwen35moe_config *cfg,
-                                  const pn_tt_activation *src, const uint32_t *tokens, int rows,
-                                  int pos);
 /** `PN_TT_SPEC_TREE_PROBE=1`: the tree probe is on (read once). */
 bool pn_qwen35_tt_tree_probe_on(void);
 int pn_qwen35_tt_mtp_head_row(pn_qwen35_tt *g, pn_qwen35moe_state *st,
@@ -1081,6 +1105,17 @@ int pn_qwen35_tt_gdn_strip_arm(pn_qwen35_tt *g, const pn_qwen35moe_config *cfg);
 
 /** Free what `pn_qwen35_tt_gdn_strip_arm` allocated. */
 void pn_qwen35_tt_gdn_strip_release(pn_qwen35_tt *g);
+
+/**
+ * G-sched: issue layer `ssm_index`'s CONV straight after the
+ * `ssm_qkv` projection, deferred, so it runs beside the z / alpha / beta projections; the next
+ * pn_qwen35_tt_gdn_strip_layer() settles it instead of issuing it. Needs G2a's widen fold (the
+ * CONV reads the bf16 strip, after a flush of the qkv projection alone).
+ *
+ * @return 0 issued, 1 not applicable (the caller runs the ordinary block), -1 an error
+ */
+int pn_qwen35_tt_gdn_strip_conv_early(pn_qwen35_tt *g, int ssm_index,
+                                      const pn_tt_activation *qkv);
 
 /**
  * ONE SSM LAYER, END TO END ON THE CARD.

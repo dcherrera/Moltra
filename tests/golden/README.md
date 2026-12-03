@@ -240,3 +240,13 @@ Golden:
 
 **Tolerance:** per-head RMS reduction (128 elems) + silu in fp32 on Kepler —
 **~1e-4 .. 1e-3 relative**.
+
+## qwen3_embedding_0.6b_ref.bin
+
+Reference for `tests/test_embed_model.c`: token ids and unit vectors for each line of
+`tests/data/embedding_ref_texts.txt`, from the Hugging Face `Qwen/Qwen3-Embedding-0.6B`
+checkpoint in float32 through sentence-transformers (one text per call, no padding).
+
+- Regenerate: `tools/embedding_reference.py <hf-model-dir> tests/golden/qwen3_embedding_0.6b_ref.bin`
+- Format (little-endian): `PNEMBREF`, u32 n_texts, u32 dim, then per text u32 n_tokens +
+  u32 ids[n_tokens], then f32 vectors[n_texts * dim]. It does not use the `PNGOLDEN1` header.

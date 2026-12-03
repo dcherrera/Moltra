@@ -93,13 +93,18 @@
 #include "qwen35moe.h"
 #include "qwen35moe_internal.h"
 #include "qwen35moe_tt_internal.h"
+#include "qwen35moe_tt_decode_defaults.h"
 #include "../accel/tt/pn_tt_moe.h"
 
 #include "../accel/tt/pn_tt_dispatch.h"
+#include "../accel/tt/pn_tt_gdn.h"
+#include "../accel/tt/pn_tt_gdn_state_home.h"
 #include "../accel/tt/pn_tt_host_gap.h"
+#include "../accel/tt/pn_tt_timeline.h"
 #include "../accel/tt/pn_tt_device.h"
 #include "../accel/tt/pn_tt_matmul_group.h"
 #include "../accel/tt/pn_tt_render.h"
+#include "../accel/tt/pn_tt_resadd_fuse.h"
 #include "../accel/tt/pn_tt_topk_tail.h"
 #include "../core/sampler_topn_tail.h"
 #include "../core/sampler_topn_surgery.h"
@@ -362,6 +367,36 @@ static int qwen35_tt_bind_layer(pn_qwen35_tt *g, pn_qwen35moe_model *m,
     return 0;
 }
 
+/** The load's decode-knob defaults (qwen35moe_tt_decode_defaults.h): set on EVERY load, so a
+ *  later model never inherits an earlier one's. Before the artifact, as the RESADD CB is
+ *  placed when the residency arms. */
+static void qwen35_tt_prefer_decode_defaults(pn_tt_device *device, const pn_qwen35moe_config *cfg)
+{
+    const pn_qwen35_tt_model_shape shape = { cfg->dense_ffn, cfg->n_expert, cfg->n_layer,
+                                             cfg->n_embd };
+    const int drafts = pn_qwen35_tt_spec_drafts_from(getenv("PN_TT_SPEC"));
+    const pn_qwen35_tt_decode_defaults d = pn_qwen35_tt_decode_defaults_for(&shape, drafts);
+
+    pn_tt_device_prefer_fuse_resadd(device, d.fuse_resadd);
+    pn_tt_device_prefer_dispatch_from(device, d.dispatch_from);
+    pn_tt_device_prefer_gdn_widen_fold(device, d.gdn_widen_fold);
+    pn_tt_device_prefer_attn_overlap(device, d.attn_overlap);
+    pn_tt_device_prefer_gdn_early_conv(device, d.gdn_early_conv);
+    pn_tt_device_prefer_gdn_state_home(device, d.gdn_state_home);
+    if (pn_qwen35_tt_is_qwen38_27b(&shape))
+        fprintf(stderr, "qwen35_tt: Qwen3.8-27B decode defaults (%d drafts) — RESADD %s, dispatch "
+                        "learns from forward %ld, GDN widen fold %s, attention window %s, "
+                        "early CONV %s, "
+                        "state home %s (env overrides)\n",
+                drafts, pn_tt_fuse_resadd_mode() ? "on" : "off",
+                getenv("PN_TT_DISPATCH_FROM") && atol(getenv("PN_TT_DISPATCH_FROM")) > 0
+                    ? atol(getenv("PN_TT_DISPATCH_FROM")) : d.dispatch_from,
+                pn_tt_gdn_widen_fold_mode() ? "on" : "off",
+                pn_tt_attn_overlap_mode() ? "on" : "off",
+                pn_tt_gdn_early_conv_mode() ? "on" : "off",
+                pn_tt_gdn_state_home_mode() ? "on" : "off");
+}
+
 /** A forced rung by name, or -1 for "the fit decides", or ENV_BAD. */
 static int qwen35_tt_forced_rung(void)
 {
@@ -579,6 +614,7 @@ int pn_qwen35moe_tt_upload(pn_model *model)
     /* P2a: A-reuse at the hidden Kt (Qwen3.8 5120 / 32 = 160: in-proj, gate/up, attention
      * projections and the LM head). Exact; plain +3.7% measured (decode-stack P0). */
     pn_tt_device_prefer_a_reuse_tiles(g->device, (uint32_t)(cfg->n_embd / 32));
+    qwen35_tt_prefer_decode_defaults(g->device, cfg);
     if (qwen35_tt_resolve_artifact(model, m, cfg, n_ssm, artifact, sizeof(artifact)) != 0)
         goto fail;
     pn_tt_moe_defer_weights(g->device, moe_block != 0);
@@ -586,8 +622,13 @@ int pn_qwen35moe_tt_upload(pn_model *model)
      * the directory open and nothing placed, because option A moves the weights. */
     if (pn_tt_device_open_artifact(g->device, artifact) != 0)
         goto fail;
-    /* The MTP head resolves first: a dense head enters main's floor. */
+    /* The MTP head resolves first: a dense head enters main's floor. Its artifact is OPENED
+     * (mapped, nothing placed) before the trunk places, so its dense tile sizes are in the
+     * resident program decision: a Bfp4_b head on a Bfp8_b trunk arms rtriad_mixw
+     * (pn_tt_mixw_arm.h). A failure here is the arm's to report (pn_qwen35_tt_mtp_arm). */
     pn_qwen35_tt_mtp_resolve(g, artifact);
+    if (g->mtp.path[0])
+        (void)pn_tt_device_extra_open(g->device, g->mtp.path);
     pn_qwen35_tt_fit_decide(g, cfg, n_ssm, n_attn);
     if (pn_tt_device_place_artifact(g->device) != 0)
         goto fail;
@@ -1350,6 +1391,8 @@ tm_tensor *pn_qwen35moe_forward_tt(pn_model *model, uint32_t token, pn_state *st
     forward_started_ms = pn_time_ms();
     pn_tt_host_gap_mark("plain", "setup");
     pn_tt_host_gap_phase("plain");
+    pn_tt_timeline_phase("plain");
+    pn_tt_timeline_boundary(g->device, "plain");
 
     if (g->resident) {
         const float *logits;
@@ -1668,6 +1711,10 @@ int pn_qwen35moe_tt_spec_step_ex(pn_model *model, pn_state *state, uint32_t seed
     s = (pn_qwen35moe_state *)state->kv_cache;
     if (!g || !g->resident || !s || !cfg)
         return -1;
+    /* Gb: a speculative session verifies inside streams, where no state copy can run — the
+     * GDN state goes home to the region now, and stays there for this load. */
+    if (pn_tt_gdn_state_home_hold_region(g->device) != 0)
+        return -1;
     /* Verify rows on the MoE block (qwen36 plan S6) ride the batched prefill's strips and
      * CONCAT routing: without them, refused BEFORE any card work, so the caller's plain decode
      * continues from an untouched state. */
@@ -1681,6 +1728,8 @@ int pn_qwen35moe_tt_spec_step_ex(pn_model *model, pn_state *state, uint32_t seed
         n_drafts = (int)g->spec_rows_cap - 1;
     pn_tt_host_gap_mark("verify", "setup");
     pn_tt_host_gap_phase("verify");
+    pn_tt_timeline_phase("verify");
+    pn_tt_timeline_boundary(g->device, "cycle");
     pn_qwen35_tt_ckpt_note(g, state, state->pos);
     /* The verify's heads need the top-N rows: refuse BEFORE any card work — a verify that
      * ran and then failed would leave the carried state advanced past the committed token
@@ -1761,20 +1810,8 @@ int pn_qwen35moe_tt_spec_step_ex(pn_model *model, pn_state *state, uint32_t seed
             emit[i] = drafts[i];
     }
     qwen35_tt_tree_probe(g, drafts, n_drafts, n_accept, next, g->spec_deferred != deferred_before);
-    if (getenv("PN_TT_SPEC_TRACE")) {
-        fprintf(stderr, "SPEC pos %d seed %u |", state->pos, seed);
-        for (i = 0; i < n_drafts; i++)
-            fprintf(stderr, " d%u", drafts[i]);
-        fprintf(stderr, " |");
-        for (i = 0; i < rows; i++)
-            fprintf(stderr, " a%u", argmax[i]);
-        fprintf(stderr, " | accept %d\n", n_accept);
-    }
     emit[n_accept] = next;
     committed = n_accept + 1;  /* the seed + the accepted drafts */
-    if (pn_qwen35_tt_dump_verify_rows(g, cfg, &g->card_tall.hidden[g->card_tall.slot], tokens,
-                                      committed, state->pos) != 0)
-        return -1;
     {
         const double t = pn_time_ms();
 
@@ -1981,6 +2018,7 @@ static int qwen35_tt_mtp_draft_run(pn_model *model, pn_state *state, uint32_t se
     g->mtp.pend_n = 0;
     pn_tt_host_gap_mark("mtp", "setup");
     pn_tt_host_gap_phase("mtp");
+    pn_tt_timeline_phase("mtp");
     {
         /* The drafts are decode time: booked into the forward wall the reports divide. */
         const double before = g->mtp.ms;

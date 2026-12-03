@@ -272,7 +272,7 @@ line accepts can be set per manifest line.
 
 | | |
 |---|---|
-| **Endpoints** | `/v1/chat/completions` (SSE), `/v1/models`, `/admin/models/*`, `/admin/dies` |
+| **Endpoints** | `/v1/chat/completions` (SSE), `/v1/embeddings`, `/v1/models`, `/admin/models/*`, `/admin/dies` |
 | **Per-model caps** | `--ctx-cap`, `--max-sessions`, `--max-concurrent`, `--reasoning-budget` |
 | **Scheduling** | batch scheduler with a bounded queue, then an honest `429` + `Retry-After` |
 | **Caching** | prefix cache with longest-common-prefix reuse across turns |
@@ -290,6 +290,7 @@ A `pantheon router` subcommand fans across separate serve processes.
 | **Qwen3.5 / 3.6 MoE** | hybrid gated-delta SSM + attention, grouped experts, 2-die split |
 | **RWKV-X** | hybrid recurrent + sparse attention, WKV-7 kernel |
 | **Pixtral** | vision-language, continuous-batch decoder for bulk OCR |
+| **Qwen3-Embedding** | text embeddings over `/v1/embeddings` (last-token pooling, unit vectors) |
 
 **Formats:** GGUF (v2/v3, K-quants and legacy) and safetensors, mmap'd zero-copy.
 Per-model quants, measured throughput and a runnable command:
@@ -365,6 +366,28 @@ Being clear about this saves everyone time:
 - **It is not a distributed serving framework.** One process is self-routing and bounded;
   you scale by adding servers, not by packing more into one.
 - **It is one person's project.** Model coverage is narrower than that of larger projects.
+
+## Traffic recording
+
+Pantheon ships no way to record users' traffic: no prompt or response logging, no
+hidden-state or logit dumps, no request-body capture.
+
+Other engines offer such options, each documented by its project:
+
+- vLLM: `--enable-log-requests` logs requests (off by default),
+  `--enable-log-outputs` logs generations, and its hidden-state extraction writes a target
+  model's layer activations to disk. See the
+  [server arguments](https://docs.vllm.ai/en/stable/cli/serve/) and
+  [extract hidden states](https://docs.vllm.ai/en/stable/features/speculative_decoding/extract_hidden_states/).
+- SGLang: `--log-requests` logs request contents, with `--log-requests-level` setting how
+  much. See [observability](https://docs.sglang.io/advanced_features/observability.html).
+- llama.cpp server: a `/slots` endpoint with per-slot state, on by default (`--no-slots`
+  turns it off), and `--verbose`, which logs all messages. See the
+  [server README](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md).
+
+This is not a privacy guarantee. Whoever runs a server can still record traffic without any
+engine feature: a proxy in front of it, or the calling application, sees everything. We
+just see no reason to make it easy.
 
 ## Documentation
 

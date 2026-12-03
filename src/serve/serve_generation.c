@@ -74,13 +74,13 @@
 #include "batch_sched_watchdog.h"
 #include "reasoning_budget.h"
 #include "repetition_loop_detector.h"
-#include "serve_dump_reqlog.h"
 #include "serve_emitter.h"
 #include "serve_prompt_tokens.h"
 #include "serve_spec_lookup.h"
 #include "serve_spec_census.h"
 #include "serve_spec_mtp_cuda.h"
 #include "grammar_spec_chooser.h"
+#include "../core/spec_draft_aim.h"
 #include "../core/spec_sampling_chooser.h"
 #include "tool_grammar.h"
 #include "tool_grammar_json.h"
@@ -2440,6 +2440,8 @@ typedef struct sg_spec {
     int n, at;             /* emit[at..n-2] committed, emit[n-1] the next seed */
     bool sampling;         /* SPECULATIVE SAMPLING: rows drawn by pn_spec_sample_choose */
     pn_spec_sample_ctx choose;
+    bool aim_on;           /* argmax drafts aimed under the repeat penalty (spec_draft_aim.h) */
+    pn_spec_draft_aim aim;
     /* UNDER THE TOOL GRAMMAR (tool_choice "required", grammar_spec_chooser.h):
      * drafts are cut where the grammar refuses them and every verify row is
      * chosen through gsc_choose, so the output is plain constrained decoding's. */
@@ -2448,6 +2450,8 @@ typedef struct sg_spec {
     pn_sampling_params *loop;  /* the decode loop's params: `plain` borrows its seeded
                                 * RNG state for a cycle and hands it back after */
     gsc_chooser gsc;
+    bool gdraft;               /* drafts stepped through the grammar walk (sg_gs_draft) */
+    unsigned long masked_rule; /* masked rows decided by min(1, p/q) + residual */
     void *gsc_walk;            /* the chooser's scratch walk (a clone of the live one) */
     sg_grammar_kind gsc_kind;  /* which grammar gsc_walk is */
     const sg_tg_ctx *tg;
@@ -2535,7 +2539,9 @@ static void sg_gs_push_recent(pn_spec_sample_ctx *choose, uint32_t token)
  *   row > 0: only the shortlist decision (the card's logits buffer holds row 0,
  *            not this row); decided → the same draw on the same rewritten row
  *            (pn_sample_decided_row: final, as row 0's own mask leaves it), else
- *            defer — the next cycle meets this position as its row 0. */
+ *            defer — the next cycle meets this position as its row 0.
+ *   rule   : a draft row under true speculative sampling (choose->q) that the shortlist
+ *            decides, row 0 included: min(1, p/q) + residual on the masked p. */
 static uint32_t sg_gs_masked_pick(void *ctx, void *walk, int row, const uint32_t *index,
                                   const float *value, uint32_t count)
 {
@@ -2560,29 +2566,99 @@ static uint32_t sg_gs_masked_pick(void *ctx, void *walk, int row, const uint32_t
     for (i = 0; i < (uint32_t)n_vocab; i++) sp->dense[i] = neg_inf;
     for (i = 0; i < count; i++)
         if (index[i] < (uint32_t)n_vocab) sp->dense[index[i]] = value[i];
-    if (row > 0) {
+    /* A draft row under the rule (choose->q) is decided from its top-N at row 0 too; an
+     * undecidable row 0 keeps the plain draw below (exact for any draft). */
+    const bool rule_row = choose->q && row < choose->n_q;
+    bool decided = false;
+
+    if (row > 0 || rule_row) {
         params.dense_row = sg_gs_row_already_dense;   /* never row 0's logits here */
         params.tail_counts = NULL;
         params.dense_chunks = NULL;
         params.dense_ctx = NULL;
-        if (!pn_sampler_grammar_shortlist(sp->dense, n_vocab, &params, choose->recent,
-                                          choose->n_recent))
+        decided = pn_sampler_grammar_shortlist(sp->dense, n_vocab, &params, choose->recent,
+                                               choose->n_recent) != 0;
+        if (!decided && row > 0)
             return GSC_DEFER;
+    }
+    if (decided) {
         params.tool_grammar = NULL;
+        /* TRUE SPECULATIVE SAMPLING under the mask: p is the masked row's own distribution,
+         * q[row] was drawn masked by the same walk (pn_spec_sample_draft_masked). */
+        if (rule_row && pn_spec_rule_choose_final_row(choose, row, sp->dense, &params, &token)) {
+            sp->masked_rule++;
+            goto drawn;
+        }
     } else {
         params.dense_row = pn_qwen35moe_tt_dense_row;
         params.tail_counts = pn_qwen35moe_tt_tail_counts;
         params.dense_chunks = pn_qwen35moe_tt_dense_chunks;
         params.dense_ctx = sp->model;
     }
-    token = row > 0 ? pn_sample_decided_row(sp->dense, n_vocab, &params, choose->recent,
+    token = decided ? pn_sample_decided_row(sp->dense, n_vocab, &params, choose->recent,
                                             choose->n_recent)
                     : pn_sample_next_token(sp->dense, n_vocab, &params, choose->recent,
                                            choose->n_recent);
+drawn:
     sp->plain.rng_state = params.rng_state;
     sp->plain.carried_uniform_set = params.carried_uniform_set;
     sg_gs_push_recent(choose, token);
     return token;
+}
+
+/* The best pair (largest value, lowest id on a tie) the walk allows; `any` = ignore the walk. */
+static uint32_t sg_gs_best_pair(gsc_chooser *g, const uint32_t *index, const float *value,
+                                uint32_t count, bool any)
+{
+    uint32_t i, best = 0u;
+    bool found = false;
+
+    for (i = 0; i < count; i++) {
+        if (!any && !gsc_draft_allowed(g, index[i]))
+            continue;
+        if (!found || value[i] > value[best] ||
+            (value[i] == value[best] && index[i] < index[best])) {
+            best = i;
+            found = true;
+        }
+    }
+    return found ? index[best] : (any ? 0u : sg_gs_best_pair(g, index, value, count, true));
+}
+
+/* A pn_spec_draft_fn under the grammar: each draft sees the mask plain decode applies at its
+ * position (the walk stepped through the drafts before it).
+ *   masked   : rule → q over the allowed pairs (pn_spec_sample_draft_masked); otherwise the
+ *              best allowed pair (a masked row takes no repeat penalty).
+ *   unmasked : rule → pn_spec_sample_draft; aim → the penalised argmax; else the raw argmax. */
+static uint32_t sg_gs_draft(void *ctx, int i, const uint32_t *index, const float *value,
+                            uint32_t count)
+{
+    sg_spec *sp = (sg_spec *)ctx;
+    const bool masked = gsc_draft_masked(&sp->gsc);
+    uint32_t token;
+
+    if (sp->choose.q)
+        token = masked ? pn_spec_sample_draft_masked(&sp->choose, i, index, value, count,
+                                                     gsc_draft_allowed, &sp->gsc)
+                       : pn_spec_sample_draft(&sp->choose, i, index, value, count);
+    else if (masked)
+        token = sg_gs_best_pair(&sp->gsc, index, value, count, false);
+    else if (sp->aim_on)
+        token = pn_spec_aimed_draft(&sp->aim, i, index, value, count);
+    else
+        token = sg_gs_best_pair(&sp->gsc, index, value, count, true);
+    if (masked && sp->aim_on && i >= 0 && i < PN_SPEC_AIM_MAX_DRAFTS)
+        sp->aim.drafts[i] = token;   /* the later drafts' repeat window */
+    gsc_draft_step(&sp->gsc, token);
+    return token;
+}
+
+/* `PN_TT_SPEC_GRAMMAR_DRAFT=0`: drafts under the grammar are the head's raw argmax and the
+ * rows keep the shared-randomness rule (before 2026-12-03). */
+static bool sg_gs_draft_on(void)
+{
+    const char *env = getenv("PN_TT_SPEC_GRAMMAR_DRAFT");
+    return !(env && *env && atoi(env) == 0);
 }
 
 /* Arm speculation under the tool grammar: the chooser, its scratch walk and the
@@ -2687,8 +2763,9 @@ static void sg_spec_report_grammar(const sg_spec *sp)
 {
     if (!sp->grammar) return;
     fprintf(stderr, "[tool_grammar] speculation under the grammar: rows_masked=%lu "
-            "deferred=%lu drafts_cut=%lu\n", sp->gsc.rows_masked, sp->gsc.rows_deferred,
-            sp->gsc.drafts_cut);
+            "deferred=%lu drafts_cut=%lu drafts_masked=%lu masked_rule=%lu\n",
+            sp->gsc.rows_masked, sp->gsc.rows_deferred, sp->gsc.drafts_cut, sp->gsc.drafts_masked,
+            sp->masked_rule);
 }
 #endif /* SG_SPEC */
 
@@ -2767,13 +2844,19 @@ static void sg_spec_init_tt(sg_spec *sp, pn_model *model, pn_sampling_params *sa
         sp->sampling = true;
         sp->census.mode = greedy_surgery ? (grammar ? "grammar-greedy-surgery" : "greedy-surgery")
                         : (grammar ? "grammar-sampled" : "sampled");
-        /* TRUE SPECULATIVE SAMPLING outside the tool grammar (spec_sampling_chooser.h):
-         * drafts drawn from the MTP head's q, rows decided by min(1, p/q) + residual.
-         * Opt-in (`PN_TT_SPEC_SAMPLE_RULE=1`/`2`); off (or a grammar): argmax drafts, the
-         * shared-randomness rule. */
-        if (!grammar && pn_spec_rule_applies(sp->choose.params) &&
-            pn_spec_sample_rule_arm(&sp->choose) != 0)
-            fprintf(stderr, "serve: true speculative sampling off (no memory)\n");
+        /* TRUE SPECULATIVE SAMPLING (spec_sampling_chooser.h): drafts drawn from the MTP
+         * head's q, rows decided by min(1, p/q) + residual; under the grammar q and p are
+         * both masked at a masked position (sg_gs_draft, sg_gs_masked_pick). Default;
+         * `PN_TT_SPEC_SAMPLE_RULE=0`: argmax drafts, the shared-randomness rule. */
+        sp->gdraft = grammar && sg_gs_draft_on();
+        if ((!grammar || sp->gdraft) && pn_spec_rule_applies(sp->choose.params)) {
+            if (pn_spec_sample_rule_arm(&sp->choose) != 0)
+                fprintf(stderr, "serve: true speculative sampling off (no memory)\n");
+            else
+                sp->census.mode = grammar ? "grammar-sampled-rule" : "sampled-rule";
+        }
+        sp->aim_on = (!grammar || sp->gdraft) && !sp->choose.q &&
+                     pn_spec_aim_applies(sp->choose.params);
     }
     if (grammar && !sg_spec_init_grammar(sp, model, tg, max_recent)) {
         fprintf(stderr, "serve: speculation under the tool grammar unavailable; plain decode\n");
@@ -2810,7 +2893,30 @@ static bool sg_spec_cycle_tt(sg_spec *sp, pn_model *model, pn_state *state, uint
      * drafts first (one streamed segment, as without lookup): a cycle the lookup does not
      * take costs exactly what it costs without it. */
     nl = sg_spec_lookup_draft(&sp->lookup, cap, looked);
-    if (sp->choose.q) {
+    if (sp->grammar && sp->gdraft) {
+        /* The walk stepped through the drafts (sg_gs_draft). Draws continue the loop's RNG
+         * stream (OpenAI `seed`), handed back before anything can end the cycle. */
+        if (sp->choose.q) {
+            memcpy(sp->choose.recent, recent, (size_t)n_recent * sizeof(uint32_t));
+            sp->choose.n_recent = n_recent;
+            sp->choose.n_no_draft = 0;
+            if (eos_id >= 0) sp->choose.no_draft[sp->choose.n_no_draft++] = (uint32_t)eos_id;
+            if (im_end >= 0) sp->choose.no_draft[sp->choose.n_no_draft++] = (uint32_t)im_end;
+            pn_spec_sample_begin_drafts(&sp->choose);
+        } else if (sp->aim_on) {
+            pn_spec_aim_begin(&sp->aim, sp->choose.params, recent, n_recent,
+                              sp->choose.max_recent, sp->choose.n_vocab);
+        }
+        sp->plain.rng_state = sp->loop->rng_state;
+        sp->plain.carried_uniform_set = sp->loop->carried_uniform_set;
+        sp->plain.carried_uniform = sp->loop->carried_uniform;
+        gsc_draft_begin(&sp->gsc);
+        nd = pn_qwen35moe_tt_mtp_draft_ex(model, state, seed, sp->k < cap ? sp->k : cap, drafts,
+                                          sg_gs_draft, sp);
+        sp->loop->rng_state = sp->plain.rng_state;
+        sp->loop->carried_uniform_set = sp->plain.carried_uniform_set;
+        sp->loop->carried_uniform = sp->plain.carried_uniform;
+    } else if (sp->choose.q) {
         /* SAMPLED drafts: the window they are drawn under starts at the seed; stop tokens are
          * never drafted (a drawn draft cut by its value would bias the output). */
         memcpy(sp->choose.recent, recent, (size_t)n_recent * sizeof(uint32_t));
@@ -2821,6 +2927,12 @@ static bool sg_spec_cycle_tt(sg_spec *sp, pn_model *model, pn_state *state, uint
         pn_spec_sample_begin_drafts(&sp->choose);
         nd = pn_qwen35moe_tt_mtp_draft_ex(model, state, seed, sp->k < cap ? sp->k : cap, drafts,
                                           pn_spec_sample_draft, &sp->choose);
+    } else if (sp->aim_on) {
+        /* Sampled rows take the repeat penalty: aim the drafts at the penalised argmax. */
+        pn_spec_aim_begin(&sp->aim, sp->choose.params, recent, n_recent, sp->choose.max_recent,
+                          sp->choose.n_vocab);
+        nd = pn_qwen35moe_tt_mtp_draft_ex(model, state, seed, sp->k < cap ? sp->k : cap, drafts,
+                                          pn_spec_aimed_draft, &sp->aim);
     } else {
         nd = pn_qwen35moe_tt_mtp_draft(model, state, seed, sp->k < cap ? sp->k : cap, drafts);
     }
@@ -3311,9 +3423,10 @@ int sg_run_completion(pn_model *model, pn_state *state,
         logits = sg_prefill_range(model, state, prompt, delta_start, n_prompt,
                                   params->should_abort, params->abort_ud);
     }
+    const double decode_t0 = sg_prefill_now_ms();
+    result->prefill_ms = decode_t0 - prefill_t0;
     if (logits)
-        sg_prefill_rate_record(prefill_tokens,
-                               sg_prefill_now_ms() - prefill_t0);
+        sg_prefill_rate_record(prefill_tokens, result->prefill_ms);
     pn_reqprof_phase_end(PN_REQ_PREFILL);
     sg_prefill_logits_hash(logits, prefill_tokens, state->pos);
     pn_reqprof_phase_start(PN_REQ_DECODE);
@@ -3765,6 +3878,9 @@ int sg_run_completion(pn_model *model, pn_state *state,
 #endif
 #ifdef USE_TT
     pn_spec_rule_report(&spec.choose, "serve");
+    if (spec.aim_on)
+        fprintf(stderr, "[spec] aimed drafts: %lu drafted, %lu moved off the head's argmax\n",
+                spec.aim.drafted, spec.aim.moved);
     {
         /* One line a speculating request: its own cycles and acceptance (both rules). */
         uint64_t c1, d1, a1;
@@ -3778,25 +3894,6 @@ int sg_run_completion(pn_model *model, pn_state *state,
     }
     sg_report_sampled_rows(tail0, refills0);
 #endif
-    if (pn_dump_reqlog_enabled()) {
-        /* `PN_TT_DUMP_REQLOG`: this request's line, after its last dump record was flushed. */
-        pn_dump_reqlog_request rl = {
-            .prompt_tokens = n_prompt, .completion_tokens = generated, .max_tokens = max_tokens,
-            .top_k = sp.top_k, .temperature = sp.temperature, .top_p = sp.top_p,
-            .seed_set = params->seed_set, .seed = params->seed, .finish = finish,
-        };
-#ifdef USE_TT
-        uint64_t rc1, rd1, ra1;
-
-        if (pn_qwen35moe_tt_spec_counts(model, &rc1, &rd1, &ra1) == 0) {
-            rl.has_spec = true;
-            rl.spec_cycles = rc1 - spec_c0;
-            rl.spec_drafts = rd1 - spec_d0;
-            rl.spec_accepted = ra1 - spec_a0;
-        }
-#endif
-        (void)sg_dump_reqlog_request(&rl, prompt, n_prompt);
-    }
 #ifdef SG_SPEC
     sg_spec_free(&spec);
 #endif
@@ -3817,6 +3914,7 @@ int sg_run_completion(pn_model *model, pn_state *state,
     pn_reqprof_phase_end(PN_REQ_DECODE);
     pn_reqprof_note_generated(generated);
     result->completion_tokens = generated;
+    result->decode_ms = sg_prefill_now_ms() - decode_t0;
     result->finish_reason = finish;
     result->content = em.content.data ? em.content.data : strdup("");
     result->reasoning = em.reasoning.data;  /* may be NULL */
@@ -4083,6 +4181,7 @@ int sg_run_completion_batched(pn_model *model, pn_batch_sched *sched,
                              ? 1 : 0;
 
     pn_reqprof_phase_start(PN_REQ_PREFILL);
+    const double batched_prefill_t0 = sg_prefill_now_ms();
     int sys_cut = (capture_sys && delta_start == 0 && sys_len < n_prompt)
                       ? sys_len : -1;
     int ckpt_cut = (use_cache && bs_turn_ckpt_enabled()) ? bounds.turn_start
@@ -4091,6 +4190,8 @@ int sg_run_completion_batched(pn_model *model, pn_batch_sched *sched,
     tm_tensor *logits = sg_prefill_turn_sched(model, sched, slot, state, prompt,
                                               delta_start, n_prompt, sys_cut,
                                               ckpt_cut, div_cut, sid, params);
+    const double batched_decode_t0 = sg_prefill_now_ms();
+    result->prefill_ms = batched_decode_t0 - batched_prefill_t0;
     pn_reqprof_phase_end(PN_REQ_PREFILL);
     sg_prefill_logits_hash(logits, n_prompt - delta_start, state->pos);
     if (!logits) {
@@ -4404,7 +4505,12 @@ int sg_run_completion_batched(pn_model *model, pn_batch_sched *sched,
             bs_slot_finalize(sched, slot);
             rt.finalize_ms = sg_request_timing_now_ms() - t_fin;
         }
-        bs_slot_release_stats(sched, slot, &rstats);   /* driver drops the slot from the
+        /* Retire, not release: after finalize the turn is free, so the driver may
+         * already be inside the next step on this slot (an MTP cycle draws from
+         * the grammar and writes the ring on the host after its forward).  Waiting
+         * for that step keeps it from running on the ring / grammar freed below
+         * (the Local SIGSEGV after a client-gone turn). */
+        bs_slot_retire(sched, slot, &rstats);   /* driver drops the slot from the
                                          * next step's compaction */
         goto out;
     }
@@ -4578,6 +4684,7 @@ out:
     pn_reqprof_phase_end(PN_REQ_DECODE);
     pn_reqprof_note_generated(generated);
     result->completion_tokens = generated;
+    result->decode_ms         = sg_prefill_now_ms() - batched_decode_t0;
     result->finish_reason     = finish;
     if (t_dec_end <= 0.0)
         t_dec_end = sg_request_timing_now_ms();   /* EOS first, legacy path */

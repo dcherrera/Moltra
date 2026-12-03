@@ -281,6 +281,21 @@ tm_tensor* pn_llama_prefill(pn_model *model, const uint32_t *tokens,
                             pn_state *state);
 
 /**
+ * Embedding pass: run the batched prefill over `tokens` from state->pos and
+ * write the LAST position's final-RMSNorm hidden state (n_embd floats) to
+ * out_hidden. The LM head is skipped. Commits state->pos like pn_llama_prefill.
+ * The caller keeps state->pos + n_tokens within the KV ring.
+ *
+ * @return 0, or -1 (state untouched) when the model is outside the batched
+ *         path's envelope (MoE, F32 legacy weights, ternary, a GPU forward)
+ *
+ * Thread-safe: no (mutates state; one caller per state)  Reentrant: no
+ * Signal-safe: no
+ */
+int pn_llama_last_hidden(pn_model *model, const uint32_t *tokens, int n_tokens,
+                         pn_state *state, float *out_hidden);
+
+/**
  * Finish one position's q/k/v projections for layer `l`, before RoPE: add the
  * optional attention biases (Qwen2) and apply the per-head Q/K RMSNorm (Qwen3).
  * A no-op for plain Llama. Every forward (CPU, CUDA, Tenstorrent) calls THIS, so

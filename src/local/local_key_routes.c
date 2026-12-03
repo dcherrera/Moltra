@@ -11,6 +11,7 @@
 
 #include "local_key_routes.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +19,7 @@
 
 #include "../serve/json_reader.h"
 #include "../serve/json_writer.h"
+#include "box_identity.h"
 #include "invites.h"
 #include "key_store.h"
 #include "local_caller.h"
@@ -76,9 +78,10 @@ static int read_pair_request(int cfd, const jr_value *body, pair_request *pr)
 
 /* The pairing answer — the one time the device key leaves the box. */
 static void send_paired(int cfd, const char *secret, const pn_key_info *key,
-                        const pn_person *person, int first_owner)
+                        const pn_person *person, int first_owner, const pn_box_identity *identity)
 {
     json_writer jw;
+    char pub[65];
 
     if (!jw_init(&jw)) {
         hs_send_error(cfd, 500, "server_error", "oom");
@@ -89,7 +92,12 @@ static void send_paired(int cfd, const char *secret, const pn_key_info *key,
     jw_string(&jw, key->label);
     jw_raw(&jw, ",\"person\":");
     pn_local_write_person_full(&jw, person);
-    jw_printf(&jw, ",\"first_owner\":%s}", first_owner ? "true" : "false");
+    jw_printf(&jw, ",\"first_owner\":%s", first_owner ? "true" : "false");
+    if (identity) {   /* the key Argus pins; public, never secret */
+        pn_box_identity_pub_hex(identity, pub);
+        jw_printf(&jw, ",\"box_pub\":\"%s\"", pub);
+    }
+    jw_raw(&jw, "}");
     hs_send_json(cfd, 200, jw.data);
     memset(jw.data, 0, jw.len);
     jw_free(&jw);
@@ -147,7 +155,7 @@ static void handle_pair(int cfd, pn_local_ctx *ctx, const jr_value *body)
     }
     fprintf(stderr, "local: paired device key %s (%s) for %s (%s)%s\n", key.id, key.label,
             person.handle, person.id, first ? ", the first owner" : "");
-    send_paired(cfd, secret, &key, &person, first);
+    send_paired(cfd, secret, &key, &person, first, ctx->identity);
     memset(secret, 0, sizeof(secret));
 }
 
@@ -291,6 +299,63 @@ static void handle_revoke(int cfd, pn_local_ctx *ctx, const pn_local_caller *c,
     hs_send_json(cfd, 200, out);
 }
 
+/* The value of `name` in the request target's query, copied into out[cap]
+ * (letters, digits, ':', '.', '-', '_', '[', ']' only). 0 found, -1 not. */
+static int query_value(const char *path, const char *name, char *out, size_t cap)
+{
+    const char *q = strchr(path, '?');
+    size_t n = strlen(name);
+
+    while (q) {
+        q++;
+        if (strncmp(q, name, n) == 0 && q[n] == '=') {
+            size_t len = strcspn(q + n + 1, "&");
+            if (len == 0 || len >= cap)
+                return -1;
+            for (size_t i = 0; i < len; i++) {
+                unsigned char ch = (unsigned char)q[n + 1 + i];
+                if (!(isalnum(ch) || strchr(":.-_[]", ch)))
+                    return -1;
+            }
+            memcpy(out, q + n + 1, len);
+            out[len] = '\0';
+            return 0;
+        }
+        q = strchr(q, '&');
+    }
+    return -1;
+}
+
+/* GET /local/identity?nonce=&addr=: sign (nonce, addr) with the box identity key.
+ * No key needed: the answer proves the box, it grants nothing. */
+static void handle_identity(int cfd, pn_local_ctx *ctx, const char *path)
+{
+    char nonce[PN_BOX_NONCE_HEX + 8], addr[PN_BOX_ADDR_MAX + 8], pub[65], sig[129], out[320];
+    int rc = 0;
+
+    if (!ctx->identity) {
+        hs_send_error(cfd, 503, "unavailable", "this box has no identity key");
+        return;
+    }
+    if (query_value(path, "nonce", nonce, sizeof(nonce)) != 0 ||
+        query_value(path, "addr", addr, sizeof(addr)) != 0) {
+        hs_send_error(cfd, 400, "invalid_request_error", "nonce (32 hex) and addr are required");
+        return;
+    }
+    rc = pn_box_identity_sign(ctx->identity, nonce, addr, sig);
+    if (rc == PN_BOX_SIGN_REPLAY) {
+        hs_send_error(cfd, 409, "nonce_used", "that nonce was already answered; send a fresh one");
+        return;
+    }
+    if (rc != 0) {
+        hs_send_error(cfd, 400, "invalid_request_error", "nonce must be 32 hex, addr 1-128 chars");
+        return;
+    }
+    pn_box_identity_pub_hex(ctx->identity, pub);
+    snprintf(out, sizeof(out), "{\"pub\":\"%s\",\"sig\":\"%s\"}", pub, sig);
+    hs_send_json(cfd, 200, out);
+}
+
 static int is_key_route(const char *method, const char *p)
 {
     const int post = strcmp(method, "POST") == 0, get = strcmp(method, "GET") == 0;
@@ -298,6 +363,8 @@ static int is_key_route(const char *method, const char *p)
 
     if (post && (strcmp(p, "/local/pair") == 0 || strcmp(p, "/local/keys") == 0 ||
                  strcmp(p, "/local/keys/revoke") == 0))
+        return 1;
+    if (get && strncmp(p, "/local/identity", 15) == 0 && (p[15] == '\0' || p[15] == '?'))
         return 1;
     return get && strncmp(p, "/local/keys", keys_len) == 0 &&
            (p[keys_len] == '\0' || p[keys_len] == '?');
@@ -311,6 +378,10 @@ int pn_local_key_routes(int cfd, pn_local_ctx *ctx, const hs_request *req)
 
     if (!is_key_route(req->method, p))
         return 0;
+    if (strcmp(req->method, "GET") == 0 && strncmp(p, "/local/identity", 15) == 0) {
+        handle_identity(cfd, ctx, p);
+        return 1;
+    }
     if (!ctx->keys || !ctx->people) {
         hs_send_error(cfd, 503, "unavailable", "key store is not open");
         return 1;

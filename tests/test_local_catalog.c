@@ -339,7 +339,7 @@ static void test_unit_types(void)
 }
 
 /* A p150 profile's KV type and MTP draft count (options.kv_type = a PN_TT_KV_TYPE value,
- * load.mtp_drafts): Qwen3.8 p150-one is K8V4 + MTP k1 + its MTP head file; the fields are
+ * load.mtp_drafts): Qwen3.8 p150-one is K8V4 + MTP k3 + its MTP head file; the fields are
  * refused off a p150 and out of range. A box built before them refuses the whole catalog on
  * the kv_type and keeps the version it accepted (catalog.c). */
 static void test_tt_profile_fields(void)
@@ -348,7 +348,7 @@ static void test_tt_profile_fields(void)
     pn_cat_model *need = calloc(1, sizeof(*need));
     char err[256];
     char *fx = slurp("catalog/catalog.json", NULL);
-    const char *k1 = "\"mtp\": true,\n            \"mtp_drafts\": 1";
+    const char *k3 = "\"mtp\": true,\n            \"mtp_drafts\": 3";
 
     printf("tt_profile_fields:\n");
     CHECK(fx && pn_cat_manifest_parse(fx, m, err, sizeof(err)) == 0, "catalog/catalog.json parses");
@@ -358,9 +358,9 @@ static void test_tt_profile_fields(void)
     CHECK(k8v4 && bf16, "Qwen3.8 p150-one + p150-one-bf16");
     if (k8v4 && bf16) {
         CHECK(k8v4->rank < bf16->rank && k8v4->ctx_cap == 30720 && k8v4->mtp &&
-              k8v4->mtp_drafts == 1 && strcmp(k8v4->options.kv_type, "k8v4") == 0 &&
+              k8v4->mtp_drafts == 3 && strcmp(k8v4->options.kv_type, "k8v4") == 0 &&
               k8v4->options.mem_kv_per_token == 17u * 1664u,
-              "Qwen3.8 p150-one (rank 1): 30,720 tokens, MTP k1, K8V4 KV (17 x 1,664 B a token: "
+              "Qwen3.8 p150-one (rank 1): 30,720 tokens, MTP k3, K8V4 KV (17 x 1,664 B a token: "
               "16 layers + the MTP head's)");
         CHECK(bf16->ctx_cap == 30720 && !bf16->mtp && bf16->mtp_drafts == 0 &&
               strcmp(bf16->options.kv_type, "bf16") == 0,
@@ -370,6 +370,12 @@ static void test_tt_profile_fields(void)
         CHECK(pn_load_option_need(&k8v4->options, 30720, 1) ==
                   (uint64_t)(31.5925 * 1073741824.0),
               "K8V4 + MTP k1 + checkpoint at 30,720: the measured card use (31.592 GiB)");
+        /* MTP k3 (4 verify rows), measured 2026-11-26 on main's fit policy: "DRAM after prefill
+         * checkpoint — 30.642 GiB used of 31.875 GiB", fullest bank 68 MiB free. The profile's
+         * request covers it. */
+        CHECK(pn_load_option_need(&k8v4->options, 30720, 1) >=
+                  (uint64_t)(30.6425 * 1073741824.0),
+              "K8V4 + MTP k3 + checkpoint at 30,720 (30.642 GiB measured) is within the request");
         CHECK(files_for(o, PN_CAT_UNIT_P150, need) == 3 &&
               strcmp(pn_cat_weights_file(need)->filename, "Qwen3.8-27B-Q8_0.meta.gguf") == 0 &&
               strcmp(need->files[2].filename, "Qwen3.8-27B-Q8_0.meta.bfp8.mtp.fttw") == 0,
@@ -387,18 +393,18 @@ static void test_tt_profile_fields(void)
           strstr(err, "kv_type"), "an unknown p150 kv_type refuses the catalog");
     CHECK(parse_swapped(fx, "\"kv_type\": \"q4\"", "\"kv_type\": \"k8v4\"", m, err) == -1 &&
           strstr(err, "k80-pair") && strstr(err, "kv_type"), "k8v4 on a K80 profile refused");
-    CHECK(parse_swapped(fx, k1, "\"mtp\": true,\n            \"mtp_drafts\": 16", m, err) == -1 &&
+    CHECK(parse_swapped(fx, k3, "\"mtp\": true,\n            \"mtp_drafts\": 16", m, err) == -1 &&
           strstr(err, "mtp_drafts"), "mtp_drafts 16 refused");
-    CHECK(parse_swapped(fx, k1, "\"mtp\": true,\n            \"mtp_drafts\": -1", m, err) == -1 &&
+    CHECK(parse_swapped(fx, k3, "\"mtp\": true,\n            \"mtp_drafts\": -1", m, err) == -1 &&
           strstr(err, "mtp_drafts"), "mtp_drafts -1 refused");
-    CHECK(parse_swapped(fx, k1, "\"mtp\": false,\n            \"mtp_drafts\": 1", m, err) == -1 &&
+    CHECK(parse_swapped(fx, k3, "\"mtp\": false,\n            \"mtp_drafts\": 1", m, err) == -1 &&
           strstr(err, "mtp_drafts"), "mtp_drafts with mtp false refused");
     CHECK(parse_swapped(fx, "\"reasoning_budget\": 2000,\n            \"mtp\": true",
                         "\"reasoning_budget\": 2000,\n            \"mtp\": true, \"mtp_drafts\": 1",
                         m, err) == -1 && strstr(err, "k80-pair") && strstr(err, "mtp_drafts"),
           "mtp_drafts on a K80 profile refused");
-    CHECK(parse_swapped(fx, k1, "\"mtp\": true,\n            \"mtp_drafts\": 3", m, err) == 0,
-          "mtp_drafts 3 parses");
+    CHECK(parse_swapped(fx, k3, "\"mtp\": true,\n            \"mtp_drafts\": 1", m, err) == 0,
+          "mtp_drafts 1 parses");
     free(fx);
     free(need);
     free(m);

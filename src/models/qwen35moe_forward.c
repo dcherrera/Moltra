@@ -33,7 +33,6 @@
 
 /* 4. Project headers */
 #include "../accel/simd.h"
-#include "../core/act_stats.h"
 #include "../core/qweight.h"
 #include "../memory/arena.h"
 #include "qwen35moe_internal.h"
@@ -633,13 +632,8 @@ static float *qwen35moe_forward_with_pool(pn_qwen35moe_model *m, uint32_t token,
                      cfg->rms_norm_eps);
     qwen35moe_dbg("result_norm", -1, s->x_norm, c);
     /* A split half that stops short of the last layer feeds the LM head a mid-stack
-     * residual: its logits are discarded and PN_ACT_STATS must not record that input. */
-    int head_is_partial = qwen35moe_split.last < n_layer;
-    if (head_is_partial)
-        pn_act_stats_set_paused(1);
+     * residual: its logits are discarded. */
     qwen35moe_mv(cfg, pn_qwen35moe_model_output(m), s->x_norm, s->logits);
-    if (head_is_partial)
-        pn_act_stats_set_paused(0);
     qwen35moe_dbg("result_output", -1, s->logits, cfg->n_vocab);
 
     free(hidden);

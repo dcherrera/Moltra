@@ -143,6 +143,7 @@ static bool stub_cancel_requested = false;
 bool mr_turn_cancel_requested(const mr_entry *a) { (void)a; return stub_cancel_requested; }
 int mr_snapshot(mr_registry *a, mr_info *b, int c) { (void)a; (void)b; (void)c; return 0; }
 bool mr_model_is_minicpm(const pn_model *a) { (void)a; return false; }
+int pn_embed_dim(const pn_model *a) { (void)a; return 0; }
 void pn_memwatch_read(pn_mem_state *a) { (void)a; }
 bool pn_memwatch_running(void) { return false; }
 /* Set by a test to say whether the stubbed generation ENFORCED response_format,
@@ -2058,6 +2059,196 @@ static void test_gateway_refuses_json_schema_and_media(void) {
     jr_free(root);
 }
 
+/* ============================================================
+ * USAGE ON THE WIRE — the serve-wide include_usage default, and `timings`.
+ *
+ * A metering proxy that never adds stream_options.include_usage reads nothing off
+ * a stream unless the serve is told to send the usage chunk anyway. Default off
+ * (OpenAI behaviour); on, an absent field means "send it"; an explicit false from
+ * the client still wins. `timings` is numbers only and its rates must equal
+ * tokens / seconds.
+ * ============================================================ */
+
+/* Parse `body` and return req.include_usage (-1 on a parse failure). */
+static int parsed_include_usage(const char *body) {
+    jr_value *root = jr_parse(body);
+    if (!root) return -1;
+    chat_request req;
+    const char *err = NULL;
+    int rc = parse_chat_request(root, &req, &err);
+    int out = (rc == 0) ? (req.include_usage ? 1 : 0) : -1;
+    jr_free(root);
+    return out;
+}
+
+#define BODY_STREAM_BARE \
+    "{\"model\":\"m\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+#define BODY_STREAM_USAGE_TRUE \
+    "{\"model\":\"m\",\"stream\":true,\"stream_options\":{\"include_usage\":true}," \
+    "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+#define BODY_STREAM_USAGE_FALSE \
+    "{\"model\":\"m\",\"stream\":true,\"stream_options\":{\"include_usage\":false}," \
+    "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+
+static void test_include_usage_default_off(void) {
+    unsetenv("PN_STREAM_INCLUDE_USAGE");
+    oai_set_stream_include_usage(0);
+    ASSERT_INT_EQ(parsed_include_usage(BODY_STREAM_BARE), 0);
+    ASSERT_INT_EQ(parsed_include_usage(BODY_STREAM_USAGE_TRUE), 1);
+    ASSERT_INT_EQ(parsed_include_usage(BODY_STREAM_USAGE_FALSE), 0);
+}
+
+static void test_include_usage_flag_makes_bare_request_send_usage(void) {
+    unsetenv("PN_STREAM_INCLUDE_USAGE");
+    oai_set_stream_include_usage(1);
+    ASSERT_INT_EQ(parsed_include_usage(BODY_STREAM_BARE), 1);
+    ASSERT_INT_EQ(parsed_include_usage(BODY_STREAM_USAGE_TRUE), 1);
+    /* the client's explicit false is honoured */
+    ASSERT_INT_EQ(parsed_include_usage(BODY_STREAM_USAGE_FALSE), 0);
+    oai_set_stream_include_usage(0);
+    ASSERT_INT_EQ(parsed_include_usage(BODY_STREAM_BARE), 0);
+}
+
+static void test_include_usage_env_makes_bare_request_send_usage(void) {
+    oai_set_stream_include_usage(0);
+    setenv("PN_STREAM_INCLUDE_USAGE", "1", 1);
+    ASSERT_INT_EQ(parsed_include_usage(BODY_STREAM_BARE), 1);
+    ASSERT_INT_EQ(parsed_include_usage(BODY_STREAM_USAGE_FALSE), 0);
+    setenv("PN_STREAM_INCLUDE_USAGE", "0", 1);
+    ASSERT_INT_EQ(parsed_include_usage(BODY_STREAM_BARE), 0);
+    unsetenv("PN_STREAM_INCLUDE_USAGE");
+}
+
+/* Read usage.timings.<key> as a double, or -1 when absent. */
+static double wire_timing(const jr_value *root, const char *key) {
+    const jr_value *u = jr_object_get(root, "usage");
+    const jr_value *t = u ? jr_object_get(u, "timings") : NULL;
+    const jr_value *v = t ? jr_object_get(t, key) : NULL;
+    return v ? jr_as_number(v, -1.0) : -1.0;
+}
+
+static double timing_abs_diff(double a, double b) { return a > b ? a - b : b - a; }
+
+/* Warm turn: 166 prompt, 150 reused → 16 computed in 40 ms (400 tok/s); 4
+ * generated in 100 ms (40 tok/s). */
+static void check_timings_consistent(const jr_value *root) {
+    ASSERT_INT_EQ((int)wire_timing(root, "prompt_n"), 16);
+    ASSERT_INT_EQ((int)wire_timing(root, "predicted_n"), 4);
+    ASSERT_TRUE(timing_abs_diff(wire_timing(root, "prompt_ms"), 40.0) < 0.01);
+    ASSERT_TRUE(timing_abs_diff(wire_timing(root, "predicted_ms"), 100.0) < 0.01);
+    ASSERT_TRUE(timing_abs_diff(wire_timing(root, "prompt_per_second"), 400.0) < 0.01);
+    ASSERT_TRUE(timing_abs_diff(wire_timing(root, "predicted_per_second"), 40.0) < 0.01);
+    ASSERT_TRUE(timing_abs_diff(wire_timing(root, "prompt_per_token_ms"), 2.5) < 0.01);
+    ASSERT_TRUE(timing_abs_diff(wire_timing(root, "predicted_per_token_ms"), 25.0) < 0.01);
+}
+
+static void test_nonstream_usage_carries_consistent_timings(void) {
+    sg_result res = wire_test_result(0);
+    res.prompt_tokens = 166;
+    res.cached_prompt_tokens = 150;
+    res.prefill_tokens = 16;
+    res.prefill_ms = 40.0;
+    res.decode_ms = 100.0;
+    wire_json[0] = '\0';
+    chat_choice ch = { .res = res };
+    send_completion_json(-1, "cmpl-t1", 0, "test-model", &ch, 1, NULL, NULL);
+
+    jr_value *root = jr_parse(wire_json);
+    ASSERT_NOT_NULL(root);
+    check_timings_consistent(root);
+    /* the pre-existing fields are untouched and the object still closes */
+    ASSERT_INT_EQ(wire_cached_tokens(root), 150);
+    ASSERT_INT_EQ((int)jr_as_number(jr_object_get(jr_object_get(root, "usage"),
+                                                  "kv_cap"), -1), 32000);
+    jr_free(root);
+}
+
+static void test_stream_usage_chunk_carries_consistent_timings(void) {
+    stream_ctx sc = { .client_fd = -1, .id = "cmpl-t2", .created = 0,
+                      .model_id = "test-model", .role_sent = true };
+    wire_sse[0] = '\0';
+    sg_result res = usage_result(166, 4, 150, 170, 32000, 0);
+    res.prefill_ms = 40.0;
+    res.decode_ms = 100.0;
+    sc.timing_prompt_n = res.prefill_tokens;
+    send_usage_chunk(&sc, &res);
+
+    jr_value *root = jr_parse(wire_sse);
+    ASSERT_NOT_NULL(root);
+    /* OpenAI's exact shape: empty choices, a usage object, the chunk object type */
+    const jr_value *choices = jr_object_get(root, "choices");
+    ASSERT_NOT_NULL(choices);
+    ASSERT_INT_EQ(jr_array_len(choices), 0);
+    ASSERT_TRUE(strcmp(jr_as_string(jr_object_get(root, "object")),
+                       "chat.completion.chunk") == 0);
+    ASSERT_INT_EQ((int)jr_as_number(jr_object_get(jr_object_get(root, "usage"),
+                                                  "total_tokens"), -1), 170);
+    check_timings_consistent(root);
+    jr_free(root);
+}
+
+/* Unmeasured (0 ms) or zero tokens: rates are 0, never inf/NaN, and the body
+ * still parses. */
+static void test_timings_rates_are_zero_when_undefined(void) {
+    stream_ctx sc = { .client_fd = -1, .id = "cmpl-t3", .created = 0,
+                      .model_id = "test-model", .role_sent = true };
+    wire_sse[0] = '\0';
+    sg_result res = usage_result(10, 0, 10, 10, 32000, 0);
+    send_usage_chunk(&sc, &res);
+    jr_value *root = jr_parse(wire_sse);
+    ASSERT_NOT_NULL(root);
+    ASSERT_TRUE(wire_timing(root, "prompt_per_second") == 0.0);
+    ASSERT_TRUE(wire_timing(root, "predicted_per_second") == 0.0);
+    ASSERT_TRUE(wire_timing(root, "prompt_ms") == 0.0);
+    jr_free(root);
+}
+
+/* n choices: the completions and their times add up. */
+static void test_nonstream_timings_sum_across_choices(void) {
+    chat_choice chs[2];
+    for (int i = 0; i < 2; i++) {
+        sg_result res = wire_test_result(0);
+        res.prompt_tokens = 20;
+        res.cached_prompt_tokens = 10;
+        res.prefill_tokens = 10;
+        res.completion_tokens = 5;
+        res.prefill_ms = 10.0;
+        res.decode_ms = 50.0;
+        chs[i] = (chat_choice){ .res = res };
+    }
+    wire_json[0] = '\0';
+    send_completion_json(-1, "cmpl-t4", 0, "test-model", chs, 2, NULL, NULL);
+    jr_value *root = jr_parse(wire_json);
+    ASSERT_NOT_NULL(root);
+    ASSERT_INT_EQ((int)wire_timing(root, "predicted_n"), 10);
+    ASSERT_TRUE(timing_abs_diff(wire_timing(root, "predicted_ms"), 100.0) < 0.01);
+    ASSERT_TRUE(timing_abs_diff(wire_timing(root, "predicted_per_second"), 100.0) < 0.01);
+    jr_free(root);
+}
+
+
+/* n completions on a stream: stream_usage_add sums tokens and times together, so
+ * the chunk's rates stay tokens / seconds. */
+static void test_stream_timings_sum_across_choices(void) {
+    stream_ctx sc = { .client_fd = -1, .id = "cmpl-t5", .created = 0,
+                      .model_id = "test-model", .role_sent = true };
+    for (int i = 0; i < 2; i++) {
+        sg_result res = usage_result(20, 5, 10, 20, 32000, 0);
+        res.prefill_ms = 10.0;
+        res.decode_ms = 50.0;
+        stream_usage_add(&sc, &res);
+    }
+    wire_sse[0] = '\0';
+    send_usage_chunk(&sc, &sc.usage);
+    jr_value *root = jr_parse(wire_sse);
+    ASSERT_NOT_NULL(root);
+    ASSERT_INT_EQ((int)wire_timing(root, "prompt_n"), 20);
+    ASSERT_INT_EQ((int)wire_timing(root, "predicted_n"), 10);
+    ASSERT_TRUE(timing_abs_diff(wire_timing(root, "prompt_ms"), 20.0) < 0.01);
+    ASSERT_TRUE(timing_abs_diff(wire_timing(root, "predicted_per_second"), 100.0) < 0.01);
+    jr_free(root);
+}
+
 int main(void) {
     printf("\n=== chat_request (tool_choice parse + forced_name lifetime) ===\n\n");
     RUN_TEST(forced_name_survives_dom_free);
@@ -2131,6 +2322,15 @@ int main(void) {
     RUN_TEST(field_patterns_are_parsed);
     RUN_TEST(field_patterns_refused);
     RUN_TEST(think_history_props);
+    printf("\n=== usage: serve-wide include_usage default + timings ===\n\n");
+    RUN_TEST(include_usage_default_off);
+    RUN_TEST(include_usage_flag_makes_bare_request_send_usage);
+    RUN_TEST(include_usage_env_makes_bare_request_send_usage);
+    RUN_TEST(nonstream_usage_carries_consistent_timings);
+    RUN_TEST(stream_usage_chunk_carries_consistent_timings);
+    RUN_TEST(timings_rates_are_zero_when_undefined);
+    RUN_TEST(nonstream_timings_sum_across_choices);
+    RUN_TEST(stream_timings_sum_across_choices);
     RUN_TEST(unload_cancel_streams_model_unloaded);
     RUN_TEST(stream_tool_call_reaches_wire_before_turn_ends);
     RUN_TEST(stream_keepalive_while_call_is_held);

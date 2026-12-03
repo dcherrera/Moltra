@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "version": 8,
-  "published": "2026-11-19",
+  "version": 11,
+  "published": "2026-11-30",
   "models": [
     {
       "id": "qwen3.6-35b-a3b-q3km",
@@ -252,8 +252,8 @@
           "options": {
             "kv_type": "q4",
             "ctx_min": 8192,
-            "ctx_max": 131072,
-            "sessions_max": 4,
+            "ctx_max": 262144,
+            "sessions_max": 6,
             "mem": {
               "fixed": 11367743488,
               "ctx_per_token": 2230,
@@ -544,7 +544,7 @@
             "max_concurrent": 0,
             "reasoning_budget": 0,
             "mtp": true,
-            "mtp_drafts": 1
+            "mtp_drafts": 3
           },
           "options": {
             "kv_type": "k8v4",

@@ -124,6 +124,29 @@ int pn_session_watch_base_is_watched(pn_session_watch_mgr *mgr, const char *name
 void pn_session_watch_install_backstop_hooks(pn_session_watch_mgr *mgr);
 
 /**
+ * Is the closed-watch takeover on? Default on; PN_SESSION_TAKEOVER=0 turns it off
+ * (a refused new session then waits out the grace, as before).
+ */
+int pn_session_watch_takeover_enabled(void);
+
+/**
+ * A new session `sid` was refused for session capacity on `entry`: free a seat of
+ * the caller's key (this thread's principal and key, "" on a plain serve) on that
+ * model now, so the caller can retry admission: a session whose watch closed
+ * (oldest close first, still in its grace). A session with a turn in flight is
+ * never touched (its row stays for the grace sweep); nor is a live watch, another
+ * key's or person's session, or one that never had a watch. Installed as the registry's takeover hook
+ * (mr_take_over_session); `now_ms` is for the log line.
+ *
+ * Thread-safe: yes. Caller must hold no model lock (the release takes one; the
+ * single-user arm only tries it).
+ *
+ * @return 1 when a seat was freed, 0 when none could be
+ */
+int pn_session_watch_take_over(pn_session_watch_mgr *mgr, mr_entry *entry, const char *sid,
+                               uint64_t now_ms);
+
+/**
  * Test-only: run one grace-sweep pass at wall-clock `now_ms` WITHOUT the
  * background thread (the unit test drives time deterministically). Releases any
  * session whose watch closed more than the grace ago with no reconnect. Not for

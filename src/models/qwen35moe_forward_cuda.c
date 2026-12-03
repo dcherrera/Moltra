@@ -112,6 +112,7 @@
 /* 4. Project headers */
 #include "../accel/die_layer_split.h"
 #include "../accel/simd.h"
+#include "../accel/tp_head_split_flags.h"
 #include "../core/load_guard.h"
 #include "../core/load_progress.h"
 #include "../core/mem/pn_admission.h"
@@ -122,6 +123,7 @@
 #include "../formats/gguf_layer_bytes.h"
 #include "gpu_attn_path_tracker.h"
 #include "gpu_graph_capture_tracker.h"
+#include "pn_qwen35_decode_split.h"
 #include "qwen35moe_die_projection.h"
 #include "qwen35moe_internal.h"
 #include "qwen35moe_kv_q4.h"
@@ -158,9 +160,8 @@
 /* Decode-mode flash attention (QWEN35_FLASH_DECODE): the single decode query
  * splits the cached context across blocks so the die is not near-idle (npos=1
  * prefill launches only n_head_kv=2 blocks). Aim for ~KEYS_PER_SPLIT keys per
- * block, capped at SPLIT_MAX splits (partial scratch scales with the cap). */
-#define PN_QWEN35MOE_DEC_KEYS_PER_SPLIT 256
-#define PN_QWEN35MOE_DEC_SPLIT_MAX 32
+ * block, capped at SPLIT_MAX splits (partial scratch scales with the cap). The
+ * defaults and the env overrides live in pn_qwen35_decode_split.h. */
 
 /* Multi-user decode: max concurrent slots (per-user SSM state images are
  * ~2.1 MB per SSM layer per slot; 16 slots is ~1 GB across the model —
@@ -415,7 +416,7 @@ typedef struct {
     int kv_synced_pos;
     /* Decode split-attention partials (QWEN35_FLASH_DECODE): per (head, split)
      * running max / sum and the unnormalized accumulator, on this die. Sized to
-     * PN_QWEN35MOE_DEC_SPLIT_MAX splits and merged by the combine kernel. */
+     * dec_split_max() splits and merged by the combine kernel. */
     fc_buffer *dec_m_g, *dec_l_g, *dec_acc_g;
     int dec_splits_cap;
     /* Segment-graph (C1) capture gates, mirroring gpu_ssm_layer.body_ran:
@@ -513,7 +514,7 @@ typedef struct {
      * split plan on-device. The one host-computed launch argument is
      * `launch_splits` (the flash grid width = max over users of their split
      * plan), which steps up once every `kps` tokens of context — so it is part
-     * of the key and costs at most PN_QWEN35MOE_DEC_SPLIT_MAX recaptures over
+     * of the key and costs at most dec_split_max() recaptures over
      * a session's whole life. */
     fc_graph *slots_graph;
     pn_graph_capture_tracker slots_graph_capture;
@@ -781,6 +782,11 @@ typedef struct pn_qwen35moe_gpu {
     int spec_logits_b_cap;
     int vocab_half;               /* rows in the die-A (top) half */
     int vocab_split_ready;        /* 1 = split head uploaded + peer enabled */
+    /* QWEN35_TP_HEAD_SPLIT: the same halves on stage 1's rank pair under TP. Die 2
+     * holds output_a + output_norm_a, the head die output_b; see tp_head_split_logits.
+     * tp_head_ev: die 2's half written (recorded on ctx[2], waited on by the head die). */
+    int tp_head_split;
+    fc_event *tp_head_ev;
 
     /* QWEN35_TP (dense FFN or grouped Q8_0 MoE, exactly 4 dies): dies (0,1) and (2,3) are rank
      * pairs of one board; die 2s+p is rank p of stage s and holds half of
@@ -874,6 +880,7 @@ typedef struct pn_qwen35moe_gpu {
     int spec_topk_k;
     int *spec_topk_ids;
     float *spec_topk_vals;
+    int *spec_topk_nan;   /* non-NULL: each row's NaN flag too (the short row's top-k) */
     gpu_mtp mtp;
     int spec_n;
     /* Phase 9.2 — the state and base position of that pending verify, so
@@ -916,7 +923,7 @@ typedef struct pn_qwen35moe_gpu {
     fc_buffer *rows_view[PN_DIE_LAYER_SPLIT_MAX_DIES];
     /* QWEN35_BATCH_VERIFY: per-die split partials of the R-row verify
      * attention (fc_attn_flash_decode_rows_q4_ctx), FC_ATTN_ROWS_MAX rows x
-     * n_head x DEC_SPLIT_MAX. A die's attention layers run in stream order,
+     * n_head x dec_split_max(). A die's attention layers run in stream order,
      * so one set per die serves all of them. */
     fc_buffer *bv_m_g[PN_DIE_LAYER_SPLIT_MAX_DIES];
     fc_buffer *bv_l_g[PN_DIE_LAYER_SPLIT_MAX_DIES];
@@ -2826,6 +2833,41 @@ static int vocab_split_eligible(const pn_qwen35moe_gpu *g, int small_bar)
     return vocab_split_on() && small_bar && g->n_die == 2;
 }
 
+/* QWEN35_TP_HEAD_SPLIT (default on; =0 off): under TP the LM head's vocab rows split across
+ * stage 1's two dies, which otherwise leaves die 2 idle for the whole head (spec
+ * k80_host_overhead §11.5). Exact: every logit is the same dot product on the same
+ * bytes. Read once. */
+static int tp_head_split_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *env = getenv("QWEN35_TP_HEAD_SPLIT");
+        v = pn_tp_head_split_parse_on(env);
+    }
+    return v;
+}
+
+/* QWEN35_TP_HEAD_SPLIT_MAX_N (default 3): the widest head the split takes; wider runs
+ * the full head on the head die. Measured on a K80 at 4 rows: die 2 drops to half clock
+ * (HW slowdown) in ~265 ms bursts while both dies run the head, and the next stage-1
+ * graphs pay ~+14 ms a step on average. 2 and 3 rows stay clean. Read once. */
+static int tp_head_split_max_n(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *env = getenv("QWEN35_TP_HEAD_SPLIT_MAX_N");
+        v = pn_tp_head_split_parse_max_n(env);
+    }
+    return v;
+}
+
+/* The TP head split pairs the head die (ctx[3]) with its stage-1 partner (ctx[2]):
+ * same board, peer link proven by gpu_tp_enable_pairs. Needs g->tp (gpu_tp_plan). */
+static int tp_head_split_eligible(const pn_qwen35moe_gpu *g, int small_bar)
+{
+    return tp_head_split_on() && small_bar && g->tp && g->n_die == 4;
+}
+
 /* Admission for ONE die of the split (§6.1). `ordinal` is what the die is
  * called in the memwatch/report space (its CUDA ordinal in small-BAR mode, its
  * index under barswap). `head_share_bytes` is any non-layer weight this die
@@ -2856,12 +2898,14 @@ static int gpu_admit_one_die(pn_qwen35moe_model *model, pn_qwen35moe_gpu *g,
 static int gpu_bind_and_gate_dies(pn_qwen35moe_model *model,
                                   pn_qwen35moe_gpu *g, int small_bar)
 {
-    /* With the vocab split ON, die 0 also holds the head's top half. Charge it
+    /* With a vocab split ON, die 0 (die 2 under TP) also holds the head's top half. Charge it
      * for that AND still charge the head die the whole head: the split is
      * best-effort and falls back to the head die holding all of it, so both
      * dies stay upper-bounded either way. */
-    uint64_t head_a = vocab_split_eligible(g, small_bar)
+    uint64_t head_a = vocab_split_eligible(g, small_bar) || tp_head_split_eligible(g, small_bar)
                     ? gpu_head_weight_bytes(model) / 2 : 0;
+    /* The die that takes the top half: die 0 for T3, stage 1's rank 0 under TP. */
+    const int head_a_die = g->tp ? 2 : 0;
 
     int last = small_bar ? g->n_die : 1;
     for (int i = 0; i < last; i++) {
@@ -2873,13 +2917,14 @@ static int gpu_bind_and_gate_dies(pn_qwen35moe_model *model,
             pn_accel_refusal_note("no CUDA context on GPU die %d", ordinal);
             return -1;
         }
-        if (gpu_admit_one_die(model, g, i, ordinal, i == 0 ? head_a : 0) < 0)
+        if (gpu_admit_one_die(model, g, i, ordinal, i == head_a_die ? head_a : 0) < 0)
             return -1;
         /* The progress bar's first total for this die (refined while it uploads). */
         pn_load_progress_set_total(g->die[i], fc_ctx_alloc_bytes(g->ctx[i]) +
                                    pn_gguf_layer_range_bytes(pn_qwen35moe_gguf(model),
                                                              g->layer_lo[i], g->layer_hi[i]) +
-                                   gpu_progress_die_extra(model, g, i) + (i == 0 ? head_a : 0));
+                                   gpu_progress_die_extra(model, g, i) +
+                                   (i == head_a_die ? head_a : 0));
     }
     return 0;
 }
@@ -2933,6 +2978,60 @@ static int gpu_peer_link_moves_bytes(fc_cuda_ctx *from, fc_cuda_ctx *to)
     return ok;
 }
 
+/* QWEN35_TP_HEAD_SPLIT — the T3 halves on stage 1's rank pair: die 2 gets output_a (rows
+ * [0,half)) + a copy of the final norm, the head die keeps the full head and output_b, an
+ * offset view of its rows [half,nv) (no new memory there). Best-effort like T3: any
+ * failure leaves tp_head_split = 0 and the full head on the head die. Returns 0 always.
+ *
+ * Red build (-DPN_TP_HEAD_RED): die 2 gets rows [1,half+1), a wrong shard, so the top
+ * half of every row is off by one row and the hash gates must fail. */
+static int gpu_setup_tp_head_split(pn_qwen35moe_model *model, pn_qwen35moe_gpu *g,
+                                   int small_bar, int n_embd)
+{
+    const pn_qweight *ow = pn_qwen35moe_model_output(model);
+    const int nv = ow ? ow->rows : 0;
+    const int half = nv / 2;
+    fc_cuda_ctx *ctx_a = g->ctx[2];
+#ifdef PN_TP_HEAD_RED
+    const int first_a = 1;
+#else
+    const int first_a = 0;
+#endif
+
+    g->tp_head_split = 0;
+    if (!tp_head_split_eligible(g, small_bar) || nv < 4 || !g->output.bytes ||
+        g->head_ctx != g->ctx[3])
+        return 0;
+    g->output_b = g->output;        /* type/cols/stride/ctx of the full head */
+    g->output_b.bytes = fc_buffer_offset_view(g->output.bytes,
+                                              (size_t)half * g->output.row_stride);
+    g->output_b.rows = nv - half;
+    g->tp_head_ev = fc_event_create_ctx(ctx_a);
+    if (!g->output_b.bytes || !g->tp_head_ev ||
+        gpu_weight_upload_rows(ctx_a, &g->output_a, ow, first_a, half) != 0 ||
+        gpu_vec_upload(ctx_a, &g->output_norm_a, pn_qwen35moe_model_output_norm(model),
+                       n_embd) != 0) {
+        fc_buffer_free_view(g->output_b.bytes);
+        g->output_b.bytes = NULL;
+        gpu_weight_free(&g->output_a);
+        g->output_a.bytes = NULL;
+        gpu_vec_free(&g->output_norm_a);
+        g->output_norm_a.buf = NULL;
+        fc_event_free(g->tp_head_ev);
+        g->tp_head_ev = NULL;
+        fprintf(stderr, "qwen35moe: TP head split setup failed, the head stays on die %d\n",
+                g->head_die);
+        return 0;
+    }
+    fc_sync_ctx(ctx_a);
+    g->vocab_half = half;
+    g->tp_head_split = 1;
+    fprintf(stderr, "qwen35moe: LM head split ON [die %d rows [%d,%d), die %d rows [%d,%d)], "
+            "up to %d rows (QWEN35_TP_HEAD_SPLIT)\n", g->die[2], first_a, first_a + half,
+            g->head_die, half, nv, tp_head_split_max_n());
+    return 0;
+}
+
 /* T3 — vocab-split the LM head across the two dies (QWEN35_VOCAB_SPLIT).
  * `g->output` (the FULL head, already resident on the head die) is left
  * untouched so the single-token, prefill and pipeline head paths keep working;
@@ -2947,6 +3046,8 @@ static int gpu_setup_vocab_split(pn_qwen35moe_model *model,
                                  int n_embd)
 {
     g->vocab_split_ready = 0;
+    if (g->tp)
+        return gpu_setup_tp_head_split(model, g, small_bar, n_embd);
     if (!vocab_split_eligible(g, small_bar))
         return 0;
 
@@ -3742,6 +3843,7 @@ void pn_qwen35moe_gpu_free(pn_qwen35moe_model *model)
     fc_buffer_free(g->xnorm_a);
     fc_buffer_free(g->spec_logits_a);
     fc_buffer_free(g->spec_logits_b);
+    fc_event_free(g->tp_head_ev);
     for (int i = 0; i < PN_DIE_LAYER_SPLIT_MAX_DIES; i++) {
         gpu_die_scratch_free(&g->scratch[i]);
         gpu_batch_scratch_free(&g->bscratch[i]);
@@ -5252,6 +5354,18 @@ static int short_row_red(void)
 }
 static int short_row_red_fill(void) { return short_row_red() != 0; }
 static int short_row_presented(void) { return short_row_red() == 2 ? 40 : PN_QWEN35MOE_SHORT_ROW_K; }
+int pn_qwen35moe_short_row_red_fill(void) { return short_row_red_fill(); }
+int pn_qwen35moe_short_row_presented(void) { return short_row_presented(); }
+
+/* QWEN35_SHORT_ROW_VERIFY (default on; "0" = off): a grammar cycle's verify rows go short too
+ * (spec_mtp_step.h), and so does a speculating grammar slot's plain step (the serve). */
+int pn_qwen35moe_spec_short_rows_on(void)
+{
+    static int v = -1;
+    if (v < 0)
+        v = qw_env_flag_default_on(getenv("QWEN35_SHORT_ROW_VERIFY"));
+    return v && short_row_on();
+}
 
 /* Keep row u of `logits_all` (on ctx) on the die for s's draw. 0 on success; -1 = no
  * keep slot or no memory (the caller copies the full row as before). */
@@ -5675,6 +5789,19 @@ static void gpu_batch_scratch_free(gpu_batch_scratch *b)
     b->n_cap = 0;
 }
 
+/* The live lane's batch scratch slot of die die_idx (not allocated here). */
+static gpu_batch_scratch *gpu_lane_batch_scratch(pn_qwen35moe_gpu *g, int die_idx)
+{
+#ifndef PN_PDO_RED_SHARED_SCRATCH
+    return g->lane == QW_LANE_DECODE ? &g->bscratch_dec[die_idx] : &g->bscratch[die_idx];
+#else
+    /* Red build: the decode lane shares the prefill's batch scratch, so an
+     * overlap cycle's decode stage overwrites a chunk sitting half-way through
+     * a stage. The exactness gates must see it. */
+    return &g->bscratch[die_idx];
+#endif
+}
+
 /* Get (lazily creating / growing) the batch scratch for ctx's die, sized for
  * at least n positions. Returns NULL for a context that is not one of the
  * split's dies, or on allocation failure. Keyed by die index — see
@@ -5688,15 +5815,7 @@ static gpu_batch_scratch *gpu_get_batch_scratch(pn_qwen35moe_gpu *g,
     int die_idx = gpu_die_index_of_ctx(g, ctx);
     if (die_idx < 0)
         return NULL;
-#ifndef PN_PDO_RED_SHARED_SCRATCH
-    gpu_batch_scratch *b = g->lane == QW_LANE_DECODE ? &g->bscratch_dec[die_idx]
-                                                     : &g->bscratch[die_idx];
-#else
-    /* Red build: the decode lane shares the prefill's batch scratch, so an
-     * overlap cycle's decode stage overwrites a chunk sitting half-way through
-     * a stage. The exactness gates must see it. */
-    gpu_batch_scratch *b = &g->bscratch[die_idx];
-#endif
+    gpu_batch_scratch *b = gpu_lane_batch_scratch(g, die_idx);
     if (b->ctx == ctx && b->n_cap >= n)
         return b;
     if (b->ctx)
@@ -5864,6 +5983,86 @@ static int gpu_matvec_nx(const gpu_weight *w, fc_buffer *x, fc_buffer *y,
     default:
         return -1;
     }
+}
+
+/* A [n][cols] float buffer on ctx with room for n rows (grown, never shrunk). */
+static int tp_head_buf_ready(fc_buffer **buf, int *cap, fc_cuda_ctx *ctx, int n, int cols)
+{
+    if (*cap >= n)
+        return 0;
+    fc_buffer_free(*buf);
+    *buf = fc_buffer_alloc_ctx(ctx, (size_t)n * cols * sizeof(float));
+    *cap = *buf ? n : 0;
+    return *buf ? 0 : -1;
+}
+
+/* QWEN35_TP_HEAD_SPLIT: the LM head over n rows into logits [n][n_vocab] on the head die,
+ * the vocab split across stage 1's rank pair.
+ *
+ * Die 2 runs the final norm over its OWN replica of the residual rows (the TP combine
+ * leaves both ranks the same bytes, as their next layer reads them) and its rows
+ * [0,half); the head die runs rows [half,nv) from x_norm. The head die then pulls die
+ * 2's half into place behind an event, so the caller gets the same full rows the
+ * single-die head writes and nothing downstream changes (top-k, short row, verify
+ * rows, full rows). Exact: each logit is one row's dot product, the kernel is picked
+ * by the batch width the halves share, and the split is at a row boundary.
+ *
+ * die 2's half is next written by the next head, which the host issues only after it
+ * has read this one's results off the head die, so after the pull. Returns 0, or -1 on
+ * a launch error; 1 when a buffer could not be had (nothing issued; run the full head). */
+static int tp_head_split_logits(pn_qwen35moe_gpu *g, const pn_qwen35moe_config *cfg,
+                                fc_buffer *x_norm, fc_buffer *logits, int n)
+{
+    const int nv = cfg->n_vocab, half = g->vocab_half, nb = nv - half;
+    const size_t row_b = (size_t)nv * sizeof(float);
+    const size_t half_b = (size_t)half * sizeof(float), nb_b = (size_t)nb * sizeof(float);
+    fc_cuda_ctx *ctx_a = g->ctx[2], *ctx_h = g->head_ctx;
+    /* The rows the walk just left on die 2 (looked up, never reallocated). */
+    gpu_batch_scratch *ba = gpu_lane_batch_scratch(g, 2);
+    fc_buffer *own = NULL;
+    int rc = -1;
+
+    if (ba->ctx != ctx_a || ba->n_cap < n ||
+        tp_head_buf_ready(&g->spec_logits_a, &g->spec_logits_a_cap, ctx_a, n, half) ||
+        (n > 1 && tp_head_buf_ready(&g->spec_logits_b, &g->spec_logits_b_cap, ctx_h, n, nb)))
+        return 1;
+    /* At n = 1 the head die's half is row 0's tail: write it in place. */
+    own = n == 1 ? fc_buffer_offset_view(logits, half_b) : g->spec_logits_b;
+    if (!own)
+        return 1;
+    fc_rms_norm_nx_ctx(ctx_a, ba->hidden, g->output_norm_a.buf, ba->x_norm, cfg->n_embd,
+                       cfg->rms_norm_eps, n);
+    if (gpu_matvec_nx(&g->output_a, ba->x_norm, g->spec_logits_a, n) < 0 ||
+        fc_event_record_ctx(ctx_a, g->tp_head_ev) != 0 ||
+        gpu_matvec_nx(&g->output_b, x_norm, own, n) < 0)
+        goto out;
+    if (n > 1 && fc_buffer_copy_2d_async(logits, half_b, row_b, own, 0, nb_b, nb_b, (size_t)n,
+                                         ctx_h) != 0)
+        goto out;
+    if (fc_event_wait_ctx(ctx_h, g->tp_head_ev) != 0 ||
+        fc_buffer_copy_2d_async(logits, 0, row_b, g->spec_logits_a, 0, half_b, half_b,
+                                (size_t)n, ctx_h) != 0)
+        goto out;
+    rc = 0;
+out:
+    if (n == 1)
+        fc_buffer_free_view(own);
+    return rc;
+}
+
+/* The LM head over n rows of x_norm on ctx into logits [n][n_vocab] on ctx: split across
+ * stage 1's dies when the TP head split is up, ctx is the head die and n is within
+ * tp_head_split_max_n, else the full head. Returns 0, or -1. */
+static int gpu_head_logits(pn_qwen35moe_gpu *g, const pn_qwen35moe_config *cfg,
+                           fc_cuda_ctx *ctx, fc_buffer *x_norm, fc_buffer *logits, int n)
+{
+    if (g->tp_head_split && ctx == g->head_ctx && n <= tp_head_split_max_n()) {
+        const int rc = tp_head_split_logits(g, cfg, x_norm, logits, n);
+        if (rc <= 0)
+            return rc;
+        fprintf(stderr, "[qwen35moe] TP head split: no buffers for %d rows, full head\n", n);
+    }
+    return gpu_matvec_nx(&g->output, x_norm, logits, n);
 }
 
 /* Should this batched MoE call take the expert-union dedup gate+up?
@@ -6862,18 +7061,26 @@ static int flash_decode_on(void)
     return v;
 }
 
-/* Target keys per decode split. QWEN35_FLASH_DECODE_KPS overrides the default
- * for tuning / forcing the multi-split combine path in tests; clamped to the
- * tile width so split_len rounding stays sane. */
+/* Decode split cap (QWEN35_FLASH_DECODE_SPLIT_MAX, default 64 — the old 32 is
+ * the override), latched once. A higher cap runs more, shorter splits at depth;
+ * the partials then merge in a different order, so output is NOT byte-identical
+ * to cap 32. Every plan (host, device kernels via splits_cap, verify rows) and
+ * every partial scratch reads this one latched value, so they stay consistent. */
+static int dec_split_max(void)
+{
+    static int v = -1;
+    if (v < 0)
+        v = pn_qwen35_decode_split_max(getenv("QWEN35_FLASH_DECODE_SPLIT_MAX"));
+    return v;
+}
+
+/* Target keys per decode split (QWEN35_FLASH_DECODE_KPS, else the default for
+ * the split cap — pn_qwen35_decode_split.h), latched once. */
 static int dec_keys_per_split(void)
 {
     static int v = -1;
-    if (v < 0) {
-        const char *env = getenv("QWEN35_FLASH_DECODE_KPS");
-        v = env ? atoi(env) : PN_QWEN35MOE_DEC_KEYS_PER_SPLIT;
-        if (v < 16)   /* FC_ATTN_TILE_KEYS: split_len is rounded to this */
-            v = 16;
-    }
+    if (v < 0)
+        v = pn_qwen35_decode_keys_per_split(getenv("QWEN35_FLASH_DECODE_KPS"), dec_split_max());
     return v;
 }
 
@@ -6913,8 +7120,8 @@ static int gpu_attn_block_decode_flash(gpu_attn_layer *d,
     int n_splits = (seq_len + kps - 1) / kps;
     if (n_splits < 1)
         n_splits = 1;
-    if (n_splits > PN_QWEN35MOE_DEC_SPLIT_MAX)
-        n_splits = PN_QWEN35MOE_DEC_SPLIT_MAX;
+    if (n_splits > dec_split_max())
+        n_splits = dec_split_max();
     int split_len = (seq_len + n_splits - 1) / n_splits;
     split_len = (split_len + 15) & ~15;
     /* split_len rounding can leave the tail splits empty; drop them so no
@@ -6922,17 +7129,17 @@ static int gpu_attn_block_decode_flash(gpu_attn_layer *d,
     n_splits = (seq_len + split_len - 1) / split_len;
 
     /* Partial scratch (m, l, acc) on this die, allocated once to the cap. */
-    if (!d->dec_acc_g || d->dec_splits_cap < PN_QWEN35MOE_DEC_SPLIT_MAX) {
+    if (!d->dec_acc_g || d->dec_splits_cap < dec_split_max()) {
         fc_buffer_free(d->dec_m_g);
         fc_buffer_free(d->dec_l_g);
         fc_buffer_free(d->dec_acc_g);
-        size_t np = (size_t)n_head * PN_QWEN35MOE_DEC_SPLIT_MAX;
+        size_t np = (size_t)n_head * dec_split_max();
         d->dec_m_g = fc_buffer_alloc_ctx(ctx, np * sizeof(float));
         d->dec_l_g = fc_buffer_alloc_ctx(ctx, np * sizeof(float));
         d->dec_acc_g = fc_buffer_alloc_ctx(ctx,
                                            np * (size_t)head_dim * sizeof(float));
         d->dec_splits_cap = (d->dec_m_g && d->dec_l_g && d->dec_acc_g)
-                                ? PN_QWEN35MOE_DEC_SPLIT_MAX : 0;
+                                ? dec_split_max() : 0;
         if (!d->dec_splits_cap)
             return -1;
     }
@@ -7086,7 +7293,7 @@ static int gpu_attn_layer_body_graph(gpu_attn_layer *d,
                                              sc->a_out, n_head, n_head_kv,
                                              head_dim, max_seq, sc->dec_pos,
                                              dec_keys_per_split(),
-                                             PN_QWEN35MOE_DEC_SPLIT_MAX,
+                                             dec_split_max(),
                                              pn_kvq4_sink(), pn_kvq4_win(),
                                              attn_sink(), attn_window(),
                                              scale);
@@ -7100,7 +7307,7 @@ static int gpu_attn_layer_body_graph(gpu_attn_layer *d,
                                           n_head, n_head_kv, head_dim,
                                           max_seq, sc->dec_pos,
                                           dec_keys_per_split(),
-                                          PN_QWEN35MOE_DEC_SPLIT_MAX,
+                                          dec_split_max(),
                                           attn_sink(), attn_window(), scale);
     }
     if (rc < 0)
@@ -7470,7 +7677,7 @@ static int gpu_attn_verify_rows(pn_qwen35moe_gpu *g, gpu_attn_layer *d,
         return 1;
     if (!g->bv_acc_g[di]) {
         size_t np = (size_t)FC_ATTN_ROWS_MAX * cfg->n_head *
-                    PN_QWEN35MOE_DEC_SPLIT_MAX;
+                    dec_split_max();
         g->bv_m_g[di] = fc_buffer_alloc_ctx(ctx, np * sizeof(float));
         g->bv_l_g[di] = fc_buffer_alloc_ctx(ctx, np * sizeof(float));
         g->bv_acc_g[di] = fc_buffer_alloc_ctx(ctx, np * (size_t)cfg->head_dim *
@@ -7484,7 +7691,7 @@ static int gpu_attn_verify_rows(pn_qwen35moe_gpu *g, gpu_attn_layer *d,
             d->k_win_g, d->v_win_g, g->bv_m_g[di], g->bv_l_g[di],
             g->bv_acc_g[di], fold ? b->a_z : NULL, b->a_out, cfg->n_head,
             cfg->n_head_kv, cfg->head_dim, kv->max_seq, pos0, n,
-            dec_keys_per_split(), PN_QWEN35MOE_DEC_SPLIT_MAX, pn_kvq4_sink(),
+            dec_keys_per_split(), dec_split_max(), pn_kvq4_sink(),
             pn_kvq4_win(), attn_sink(), attn_window(),
             qw_scale_inv_sqrt(cfg->head_dim)) != 0)
         return 1;
@@ -8678,7 +8885,7 @@ static int verify_attn_body(pn_qwen35moe_gpu *g, gpu_attn_layer *d,
                         ctx, b->a_q, d->k_cache_g, d->v_cache_g, d->k_sink_g, d->v_sink_g,
                         d->k_win_g, d->v_win_g, g->bv_m_g[di], g->bv_l_g[di], g->bv_acc_g[di],
                         b->a_out, cfg->n_head, cfg->n_head_kv, cfg->head_dim, max_seq, pos_g,
-                        rows_g, n, launch_splits, kps, PN_QWEN35MOE_DEC_SPLIT_MAX,
+                        rows_g, n, launch_splits, kps, dec_split_max(),
                         pn_kvq4_sink(), pn_kvq4_win(), attn_sink(), attn_window(), scale,
                         b->a_z) != 0)
             fold = 0;   /* as the decode step: ungated call, then the gate below */
@@ -8687,7 +8894,7 @@ static int verify_attn_body(pn_qwen35moe_gpu *g, gpu_attn_layer *d,
                          d->k_win_g, d->v_win_g, g->bv_m_g[di], g->bv_l_g[di],
                          g->bv_acc_g[di], b->a_out, cfg->n_head, cfg->n_head_kv,
                          cfg->head_dim, max_seq, pos_g, rows_g, n, launch_splits, kps,
-                         PN_QWEN35MOE_DEC_SPLIT_MAX, pn_kvq4_sink(), pn_kvq4_win(),
+                         dec_split_max(), pn_kvq4_sink(), pn_kvq4_win(),
                          attn_sink(), attn_window(), scale) < 0)
             return -1;
     } else if (fc_attn_flash_decode_rows_q4_dev_ctx(ctx, b->a_q, d->k_cache_g, d->v_cache_g,
@@ -8696,7 +8903,7 @@ static int verify_attn_body(pn_qwen35moe_gpu *g, gpu_attn_layer *d,
                                              fold ? b->a_z : NULL, b->a_out, cfg->n_head,
                                              cfg->n_head_kv, cfg->head_dim, max_seq, pos_g, n,
                                              launch_splits, dec_keys_per_split(),
-                                             PN_QWEN35MOE_DEC_SPLIT_MAX, pn_kvq4_sink(),
+                                             dec_split_max(), pn_kvq4_sink(),
                                              pn_kvq4_win(),
                                              qw_scale_inv_sqrt(cfg->head_dim)) != 0)
         return -1;
@@ -8807,7 +9014,7 @@ static int verify_segment(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g, int di,
             return -1;
     }
     if (!g->bv_acc_g[di]) {
-        size_t np = (size_t)FC_ATTN_ROWS_MAX * cfg->n_head * PN_QWEN35MOE_DEC_SPLIT_MAX;
+        size_t np = (size_t)FC_ATTN_ROWS_MAX * cfg->n_head * dec_split_max();
         g->bv_m_g[di] = fc_buffer_alloc_ctx(ctx, np * sizeof(float));
         g->bv_l_g[di] = fc_buffer_alloc_ctx(ctx, np * sizeof(float));
         g->bv_acc_g[di] = fc_buffer_alloc_ctx(ctx, np * (size_t)cfg->head_dim * sizeof(float));
@@ -8820,7 +9027,7 @@ static int verify_segment(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g, int di,
         int seq = pos0 + r + 1, sl;
         if (r < n) {
             int ns = (seq + dec_keys_per_split() - 1) / dec_keys_per_split();
-            ns = ns < 1 ? 1 : ns > PN_QWEN35MOE_DEC_SPLIT_MAX ? PN_QWEN35MOE_DEC_SPLIT_MAX : ns;
+            ns = ns < 1 ? 1 : ns > dec_split_max() ? dec_split_max() : ns;
             sl = (((seq + ns - 1) / ns) + 15) & ~15;
             if ((seq + sl - 1) / sl > launch_splits)
                 launch_splits = (seq + sl - 1) / sl;
@@ -8971,7 +9178,7 @@ static int tp_verify_stage(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g, int s,
         int seq = pos0 + r + 1, sl;
         if (r < n) {
             int ns = (seq + dec_keys_per_split() - 1) / dec_keys_per_split();
-            ns = ns < 1 ? 1 : ns > PN_QWEN35MOE_DEC_SPLIT_MAX ? PN_QWEN35MOE_DEC_SPLIT_MAX : ns;
+            ns = ns < 1 ? 1 : ns > dec_split_max() ? dec_split_max() : ns;
             sl = (((seq + ns - 1) / ns) + 15) & ~15;
             if ((seq + sl - 1) / sl > launch_splits)
                 launch_splits = (seq + sl - 1) / sl;
@@ -8998,7 +9205,7 @@ static int tp_verify_stage(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g, int s,
                 return -1;
         }
         if (!g->bv_acc_g[di]) {
-            size_t np = (size_t)FC_ATTN_ROWS_MAX * cfg->n_head * PN_QWEN35MOE_DEC_SPLIT_MAX;
+            size_t np = (size_t)FC_ATTN_ROWS_MAX * cfg->n_head * dec_split_max();
             g->bv_m_g[di] = fc_buffer_alloc_ctx(ctx, np * sizeof(float));
             g->bv_l_g[di] = fc_buffer_alloc_ctx(ctx, np * sizeof(float));
             g->bv_acc_g[di] = fc_buffer_alloc_ctx(ctx, np * (size_t)cfg->head_dim * sizeof(float));
@@ -9301,14 +9508,19 @@ static float *gpu_batch_tokens_core(pn_qwen35moe_model *m,
             if (!g->spec_logits_cap)
                 return NULL;
         }
-        if (gpu_matvec_nx(&g->output, b->x_norm, g->spec_logits, n) < 0)
+        if (gpu_head_logits(g, cfg, ctx, b->x_norm, g->spec_logits, n) < 0)
             return NULL;
         if (g->spec_topk_k > 0) {
             /* Every row's top-k in ONE batched reduction, per row bit-exact to the plain
              * decode fetch (fc_topk_logits_slots_ctx): the caller decides the rows. */
-            if (fc_topk_logits_slots_ctx(ctx, g->spec_logits, n, cfg->n_vocab,
-                                         g->spec_topk_k, g->spec_topk_ids,
-                                         g->spec_topk_vals) != 0)
+            if (g->spec_topk_nan
+                    ? fc_topk_logits_slots_opt_ctx(ctx, g->spec_logits, n, cfg->n_vocab,
+                                                   g->spec_topk_k, g->spec_topk_ids,
+                                                   g->spec_topk_vals, g->spec_topk_nan,
+                                                   short_row_topk_opts()) != 0
+                    : fc_topk_logits_slots_ctx(ctx, g->spec_logits, n, cfg->n_vocab,
+                                               g->spec_topk_k, g->spec_topk_ids,
+                                               g->spec_topk_vals) != 0)
                 return NULL;
             return s->logits; /* success sentinel — contents NOT updated */
         }
@@ -10296,10 +10508,53 @@ int pn_qwen35moe_gpu_ladder_max_slots(void)
     return lp.max_slots > 0 ? lp.max_slots : 1;
 }
 
+/* QWEN35_BIND_ASYNC=1 (default off): a bind queues every die's SSM snapshot copies and syncs
+ * the dies once at the end, instead of draining each die before it moves to the next. The
+ * copies are the same bytes on each die's own stream; only the host waits move. */
+static int bind_async_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *env = getenv("QWEN35_BIND_ASYNC");
+        v = env && strcmp(env, "1") == 0;
+    }
+    return v;
+}
+
+/* QWEN35_BIND_PROFILE=1 (measurement only): every 32 binds, print the mean wall ms of the SSM
+ * snapshot part and the KV top-up part. */
+static int bind_profile_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *env = getenv("QWEN35_BIND_PROFILE");
+        v = env && strcmp(env, "1") == 0;
+    }
+    return v;
+}
+
+static double bind_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
+}
+
+static void bind_profile_note(double t0, double t1, double t2)
+{
+    static long n;
+    static double ssm, kv;
+    ssm += t1 - t0;
+    kv += t2 - t1;
+    if (++n % 32 == 0)
+        fprintf(stderr, "[bind] n=%ld ssm_ms %.2f kv_ms %.2f (means)\n", n, ssm / n, kv / n);
+}
+
 int pn_qwen35moe_decode_slot_bind_cuda(pn_qwen35moe_model *m,
                                        pn_qwen35moe_state *s, int pos,
                                        int slot, int n_slots)
 {
+    const double t_bind0 = bind_profile_on() ? bind_now_ms() : 0.0;
     if (!m || !s || slot < 0 || n_slots <= slot ||
         n_slots > PN_QWEN35MOE_GPU_MAX_SLOTS)
         return -1;
@@ -10348,6 +10603,7 @@ int pn_qwen35moe_decode_slot_bind_cuda(pn_qwen35moe_model *m,
      * (Mirrors the async forward: "No gpu_select_die needed — async requires
      * small-BAR mode, where every die is live behind its own context.") */
     fc_cuda_ctx *cur = NULL;
+    const int async = bind_async_on();
     for (int lr = 0; lr < cfg->n_layer * (g->tp ? 2 : 1); lr++) {
         /* QWEN35_TP: every layer twice, rank 0's half then rank 1's. */
         int layer = lr % cfg->n_layer, rank = lr / cfg->n_layer;
@@ -10357,7 +10613,7 @@ int pn_qwen35moe_decode_slot_bind_cuda(pn_qwen35moe_model *m,
         gpu_ssm_layer *d = &g->ssm[sidx + rank * g->tp_n_ssm];
         pn_qwen35moe_ssm_state *st = &s->ssm[sidx];
         if (d->ctx != cur) {
-            if (cur)
+            if (cur && !async)
                 fc_sync_ctx(cur);   /* flush previous die before switching */
             cur = d->ctx;
         }
@@ -10412,8 +10668,13 @@ int pn_qwen35moe_decode_slot_bind_cuda(pn_qwen35moe_model *m,
                                    d->ssm_state_g, 0, ssm_bytes);
         }
     }
-    if (cur)
+    if (async) {
+        for (int i = 0; i < g->n_die; i++)
+            fc_sync_ctx(g->ctx[i]);
+    } else if (cur) {
         fc_sync_ctx(cur);
+    }
+    const double t_bind1 = bind_profile_on() ? bind_now_ms() : 0.0;
 
     /* L7 — EAGER mode: invalidate this slot's KV-ring watermark on every
      * attention layer; a bind can put a RESET+re-prefilled state (same
@@ -10521,6 +10782,8 @@ int pn_qwen35moe_decode_slot_bind_cuda(pn_qwen35moe_model *m,
     g->slot_state[slot] = (const void *)s;
     g->slot_gen[slot] = s->n_attn > 0 ? s->kv[0].content_gen : 0;
     g->slot_pos[slot] = pos;
+    if (bind_profile_on())
+        bind_profile_note(t_bind0, t_bind1, bind_now_ms());
     return 0;
 }
 
@@ -10654,8 +10917,8 @@ static int gpu_attn_slot_plan_splits(int seq_len, int kps)
     int n_splits = (seq_len + kps - 1) / kps;
     if (n_splits < 1)
         n_splits = 1;
-    if (n_splits > PN_QWEN35MOE_DEC_SPLIT_MAX)
-        n_splits = PN_QWEN35MOE_DEC_SPLIT_MAX;
+    if (n_splits > dec_split_max())
+        n_splits = dec_split_max();
     int split_len = (seq_len + n_splits - 1) / n_splits;
     split_len = (split_len + 15) & ~15;
     return (seq_len + split_len - 1) / split_len;
@@ -10864,7 +11127,7 @@ static int gpu_attn_slot_ring_ensure(gpu_attn_layer *d,
         fc_buffer_free(d->dec_slots_m_g);
         fc_buffer_free(d->dec_slots_l_g);
         fc_buffer_free(d->dec_slots_acc_g);
-        size_t np = (size_t)nslots * cfg->n_head * PN_QWEN35MOE_DEC_SPLIT_MAX;
+        size_t np = (size_t)nslots * cfg->n_head * dec_split_max();
         d->dec_slots_m_g = fc_buffer_alloc_ctx(ctx, np * sizeof(float));
         d->dec_slots_l_g = fc_buffer_alloc_ctx(ctx, np * sizeof(float));
         d->dec_slots_acc_g = fc_buffer_alloc_ctx(ctx,
@@ -11445,7 +11708,7 @@ static int attn_slots_flash_core(gpu_attn_layer *d,
                     ctx, b->a_q, k_ring, v_ring, k_sink, v_sink, k_win, v_win,
                     d->dec_slots_m_g, d->dec_slots_l_g, d->dec_slots_acc_g,
                     b->a_out, n_head, n_head_kv, head_dim, max_seq, pos_g,
-                    pl->rows_g, nslots, launch_splits, kps, PN_QWEN35MOE_DEC_SPLIT_MAX,
+                    pl->rows_g, nslots, launch_splits, kps, dec_split_max(),
                     kv_sink, kv_win, attn_sink(), attn_window(), scale,
                     b->a_z) == 0;
         if (!gated &&
@@ -11460,7 +11723,7 @@ static int attn_slots_flash_core(gpu_attn_layer *d,
                                               n_head, n_head_kv, head_dim,
                                               max_seq, pos_g, pl->rows_g,
                                               nslots, launch_splits, kps,
-                                              PN_QWEN35MOE_DEC_SPLIT_MAX,
+                                              dec_split_max(),
                                               kv_sink, kv_win, attn_sink(),
                                               attn_window(), scale) < 0)
             return -1;
@@ -11477,7 +11740,7 @@ static int attn_slots_flash_core(gpu_attn_layer *d,
                                            n_head, n_head_kv, head_dim,
                                            max_seq, pos_g, pl->rows_g, nslots,
                                            launch_splits, kps,
-                                           PN_QWEN35MOE_DEC_SPLIT_MAX,
+                                           dec_split_max(),
                                            attn_sink(), attn_window(),
                                            scale) < 0)
             return -1;
@@ -11952,7 +12215,7 @@ static int gpu_attn_slots_layer_graph(pn_qwen35moe_gpu *g, gpu_attn_layer *d,
      * grids), the batch-scratch addresses, the KV geometry, the ring
      * allocation, and the flash grid width. A change in any invalidates it —
      * drop + recapture. launch_splits is the only one that moves during a
-     * session, and it steps up at most PN_QWEN35MOE_DEC_SPLIT_MAX times as the
+     * session, and it steps up at most dec_split_max() times as the
      * context grows (once per `kps` tokens), so this is not a per-step
      * recapture. */
     if (d->slots_graph &&
@@ -12909,9 +13172,9 @@ static int gpu_head_from_slots(pn_qwen35moe_gpu *g,
             return -1;
         }
     }
-    if (gpu_matvec_nx(&g->output, b->x_norm, g->spec_logits, nslots) < 0) {
-        fprintf(stderr, "[qwen35moe] decode_slots: LM head has no batched "
-                "kernel (quant type %d)\n", (int)g->output.type);
+    if (gpu_head_logits(g, cfg, ctx, b->x_norm, g->spec_logits, nslots) < 0) {
+        fprintf(stderr, "[qwen35moe] decode_slots: LM head failed (quant type %d)\n",
+                (int)g->output.type);
         return -1;
     }
     if (t3p) { fc_sync_ctx(ctx); t3p_lap(T3P_FULL_MV, &t3t); }
@@ -15637,7 +15900,7 @@ static int mtp_alloc(pn_qwen35moe_gpu *g, const pn_qwen35moe_config *cfg,
     fc_cuda_ctx *ctx = t->ctx;
     size_t c = (size_t)cfg->n_embd, cap = QW_MTP_ROWS_CAP;
     size_t attn = (size_t)cfg->n_head * cfg->head_dim, kvd = (size_t)cfg->n_head_kv * cfg->head_dim;
-    size_t np = (size_t)FC_ATTN_ROWS_MAX * cfg->n_head * PN_QWEN35MOE_DEC_SPLIT_MAX;
+    size_t np = (size_t)FC_ATTN_ROWS_MAX * cfg->n_head * dec_split_max();
 
     /* The head's ring below is its OWN, always q4 (the rows kernel is q4-only), filled
      * only by mtp_rows_kv from the head's projections: it never reads the trunk's KV,
@@ -15833,7 +16096,7 @@ static int mtp_row_full(pn_qwen35moe_gpu *g, const pn_qwen35moe_config *cfg, int
                                          d->v_sink_g, d->k_win_g, d->v_win_g, t->m_g, t->l_g,
                                          t->acc_g, NULL, t->aout, cfg->n_head,
                                          cfg->n_head_kv, cfg->head_dim, d->cache_cap, pos, 1,
-                                         dec_keys_per_split(), PN_QWEN35MOE_DEC_SPLIT_MAX,
+                                         dec_keys_per_split(), dec_split_max(),
                                          pn_kvq4_sink(), pn_kvq4_win(), attn_sink(), 0,
                                          qw_scale_inv_sqrt(cfg->head_dim)) != 0)
         goto done;
@@ -16064,6 +16327,13 @@ int pn_qwen35moe_verify_graph_stats(pn_model *model, long *captures, long *repla
 int pn_qwen35moe_spec_verify_topk(pn_model *model, const uint32_t *tokens, int n,
                                   pn_state *state, int k, int *ids, float *vals)
 {
+    return pn_qwen35moe_spec_verify_topk_nan(model, tokens, n, state, k, ids, vals, NULL);
+}
+
+int pn_qwen35moe_spec_verify_topk_nan(pn_model *model, const uint32_t *tokens, int n,
+                                      pn_state *state, int k, int *ids, float *vals,
+                                      int *nan_rows)
+{
     if (!model || !state || !ids || !vals || k < 1 || k > FC_TOPK_MAX ||
         !qw_model_uses_qwen35moe_state(model))
         return -1;
@@ -16077,10 +16347,12 @@ int pn_qwen35moe_spec_verify_topk(pn_model *model, const uint32_t *tokens, int n
     g->spec_topk_k = k;
     g->spec_topk_ids = ids;
     g->spec_topk_vals = vals;
+    g->spec_topk_nan = nan_rows;
     int rc = pn_qwen35moe_spec_verify_tokens_cuda(m, tokens, n, s, state->pos, argmax_unused);
     g->spec_topk_k = 0;
     g->spec_topk_ids = NULL;
     g->spec_topk_vals = NULL;
+    g->spec_topk_nan = NULL;
     return rc;
 }
 

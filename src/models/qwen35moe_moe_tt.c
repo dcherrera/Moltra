@@ -40,7 +40,6 @@
 #include "tt/kernels/resident_matmul_moe_protocol.h"
 #include "../core/qweight.h"
 #include "../memory/arena.h"
-#include "qwen35moe_routing_dump.h"
 
 /** One layer's routed experts and router on the card. */
 struct pn_qwen35_tt_moe_layer {
@@ -445,42 +444,6 @@ static void moe_check_report(const pn_qwen35_tt_moe_check *c)
             c->worst_weight, (unsigned long long)c->digest);
 }
 
-/**
- * `QWEN35_ROUTING_DUMP=<file>` on the card: the CARD's selection in the CPU oracle's record
- * (qwen35moe_routing_dump.h) — indices from the routing slot, probabilities from the card's own
- * fp32 logits — so qwen36_oracle_compare scores card routing against the oracle's. Reads back
- * two small buffers a layer: a gate instrument, not a run.
- */
-static int moe_routing_dump(pn_qwen35_tt *g, const pn_qwen35moe_config *cfg)
-{
-    static int armed = -1;
-    float logits[1024 + 32], probs[1024], weights[PN_TT_MOE_MAX_K];
-    uint32_t idx[PN_TT_MOE_MAX_K];
-    int top[PN_TT_MOE_MAX_K];
-    const int n = cfg->n_expert;
-    double max, sum = 0.0;
-
-    if (armed < 0)
-        armed = getenv("QWEN35_ROUTING_DUMP") && *getenv("QWEN35_ROUTING_DUMP") ? 1 : 0;
-    if (!armed)
-        return 0;
-    if (n > 1024 || pn_tt_moe_read_slot(g->device, idx, weights) != 0 ||
-        pn_tt_moe_read_logits(g->device, logits, (uint32_t)(n / 32 + 1) * 32u) != 0)
-        return -1;
-    max = logits[0];
-    for (int e = 1; e < n; e++)
-        if (logits[e] > max)
-            max = logits[e];
-    for (int e = 0; e < n; e++)
-        sum += exp((double)logits[e] - max);
-    for (int e = 0; e < n; e++)
-        probs[e] = (float)(exp((double)logits[e] - max) / sum);
-    for (int r = 0; r < cfg->n_expert_used; r++)
-        top[r] = (int)idx[r];
-    pn_qwen35moe_routing_dump(probs, n, top, cfg->n_expert_used);
-    return 0;
-}
-
 int pn_qwen35_tt_moe_ffn(pn_qwen35_tt *g, const pn_qwen35_tt_layer *d, int layer)
 {
     const struct pn_qwen35_tt_moe_layer *e = &g->moe_layers[layer];
@@ -492,8 +455,7 @@ int pn_qwen35_tt_moe_ffn(pn_qwen35_tt *g, const pn_qwen35_tt_layer *d, int layer
     pn_tt_activation shexp_scaled = moe_view(&s->scaled, r, sh);
     pn_tt_activation routed_scaled = moe_view(&s->scaled, 0u, r);
 
-    if (pn_tt_moe_route(g->device, &e->router, &g->card.normed) != 0 ||
-        moe_routing_dump(g, pn_qwen35moe_model_config(g->moe_model)) != 0)
+    if (pn_tt_moe_route(g->device, &e->router, &g->card.normed) != 0)
         return -1;
     if (pn_qwen35_tt_project(g, &d->ffn_gate, &g->card.normed, &shexp_gate, false) != 0 ||
         pn_qwen35_tt_project(g, &d->ffn_up, &g->card.normed, &shexp_up, false) != 0 ||

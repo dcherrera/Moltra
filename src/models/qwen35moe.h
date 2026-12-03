@@ -309,6 +309,18 @@ int pn_qwen35moe_spec_row_logits(pn_model *model, int row, float *out);
  *  would. n <= 5 (the rows kernel). Commit with pn_qwen35moe_spec_accept. */
 int pn_qwen35moe_spec_verify_topk(pn_model *model, const uint32_t *tokens, int n,
                                   pn_state *state, int k, int *ids, float *vals);
+/** pn_qwen35moe_spec_verify_topk plus each row's NaN flag (nan_rows[r]: 1 = the row holds a
+ *  NaN, 0 = none, -1 = unknown), the short row's device top-k (QWEN35_TOPK_FAST options). */
+int pn_qwen35moe_spec_verify_topk_nan(pn_model *model, const uint32_t *tokens, int n,
+                                      pn_state *state, int k, int *ids, float *vals,
+                                      int *nan_rows);
+/** 1 when a grammar cycle's verify rows go short (QWEN35_SHORT_ROW on and
+ *  QWEN35_SHORT_ROW_VERIFY not 0; spec_mtp_step.h), else 0. */
+int pn_qwen35moe_spec_short_rows_on(void);
+/** 1 when the short row's red arm PN_SHORT_ROW_RED=fill or =k40 is set (gates only). */
+int pn_qwen35moe_short_row_red_fill(void);
+/** Entries a short row presents: PN_QWEN35MOE_SHORT_ROW_K, or 40 under PN_SHORT_ROW_RED=k40. */
+int pn_qwen35moe_short_row_presented(void);
 
 /* ---- MTP draft head on the CUDA path (QWEN35_MTP=1; Phase 2F) ----
  * The head keeps its own KV over every committed position. After each trunk batch that
@@ -1014,6 +1026,11 @@ int pn_qwen35moe_tt_checkpoint_available(const pn_model *model);
 /** 1 when the card's K/V and carried state hold `state`'s sequence (the last forward on the
  *  card was for it), else 0. An append that continues a sequence needs it. */
 int pn_qwen35moe_tt_card_holds(const pn_model *model, const pn_state *state);
+
+/** `state` is about to be freed (its session was released or evicted): the card's checkpoint
+ *  and sequence stop being anyone's, so a later pn_state at the same address never resumes
+ *  from them. No-op for a model not on the card. */
+void pn_qwen35moe_tt_state_released(pn_model *model, const pn_state *state);
 
 /* Release the residency and detach. Never parks the core. */
 void pn_qwen35moe_tt_free(pn_model *model);

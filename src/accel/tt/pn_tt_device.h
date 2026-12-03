@@ -55,7 +55,7 @@
  * one-shot path it replaces — `ft_tt_op_matmul_run()` — re-uploaded five kernel images per
  * op at 36.2 µs/kB, and that upload was the whole of its fixed cost.
  *
- * **ONE resident program build serves this model, not two, and that is a consequence of a
+ * **ONE resident program build serves a Bfp8_b artifact, and that is a consequence of a
  * PRECISION decision rather than a dispatch one.** The production ledger used to put
  * `ffn_gate`/`ffn_up` at Bfp4_b, so an artifact carried two matmul tile sizes and a core
  * that can hold ONE resident binary could not serve it. Those two tensors measured +9.50%
@@ -64,15 +64,20 @@
  * single tile size. `rtriad_bfp8` is the whole requirement:
  *   RELOCATE_KERNEL_TEXT=1 READER_CTARGS=0,1,2048,1088,1 COMPUTE_CTARGS=0,1,16,1
  *   WRITER_CTARGS=16,2048,1 CB_TABLE=kernels/cb_tables/matmul_bfp8_b.cbtable
+ * An artifact that holds Bfp4_b dense weights (the mixed-weight tier) arms `rtriad_mixw`
+ * instead: the same build with -DFT_RTRIAD_MIXW=1, a weight format per descriptor in the same
+ * 1,088 B cb1 pages. The choice is the artifact's dense tile-size mask (pn_tt_mixw_arm.h); a
+ * Bfp8-only artifact never loads it.
  *
  * The one-shot arm is kept and is reachable with `PN_TT_DISPATCH=oneshot`: it is the same
  * binary running the same kernels on the same weights, which is what makes an A/B across
  * that knob a measurement of DISPATCH rather than of two programs.
  *
- * **IT IS NO LONGER A FALLBACK.** If `rtriad_bfp8` is absent, or was built against other
- * firmware, or the artifact's matmul tile size is not the one it serves, the device REFUSES
- * to open. Falling back cost a round: the program was missing from the host's program root
- * and every timing taken in that window was silently one-shot. MEASURED, with only this
+ * **IT IS NO LONGER A FALLBACK.** If `rtriad_bfp8` (or the `rtriad_mixw` a mixed artifact
+ * needs) is absent, or was built against other firmware, or the artifact's matmul tile sizes
+ * are not ones a resident program serves, the device REFUSES to open. Falling back cost a
+ * round: the program was missing from the host's program root and every timing taken in
+ * that window was silently one-shot. MEASURED, with only this
  * knob moved: **0.343 -> 0.372 s a token, 1.085x**, all of it in the dispatch phase
  * (0.156 -> 0.185). Small enough to publish by accident, large enough to be wrong. A slower
  * path that is chosen FOR you is a wrong measurement waiting to be published; one that is
@@ -350,6 +355,9 @@ int pn_tt_device_reserve_extra_expert_stacks(pn_tt_device *device);
  * the name or the size is wrong). The mapping lives until the device closes.
  */
 int pn_tt_device_extra_open(pn_tt_device *device, const char *path);
+/** Is the extra artifact open? The Qwen load opens it before the trunk places, so its dense
+ *  tile sizes are in the resident program decision (pn_tt_mixw_arm.h). */
+bool pn_tt_device_extra_is_open(const pn_tt_device *device);
 int pn_tt_device_place_extra_weight(pn_tt_device *device, const char *name,
                                     pn_tt_weight *out_weight);
 int pn_tt_device_stage_extra_columns(pn_tt_device *device, const char *source_name,
@@ -1173,6 +1181,12 @@ int pn_tt_attention_rows(pn_tt_device *device, uint32_t layer, const pn_tt_activ
                          const pn_tt_activation *output, uint32_t first_position, uint32_t rows);
 int pn_tt_kv_append_row(pn_tt_device *device, uint32_t layer, bool values,
                         const pn_tt_activation *source, uint32_t source_row, uint32_t position);
+/** The verify KV append row batch (pn_tt_kv_rows.h): source rows [source_row0, +rows) at
+ *  positions [first_position, +rows), one descriptor a position tile; the cache bytes are the
+ *  row-by-row walk's. */
+int pn_tt_kv_append_rows(pn_tt_device *device, uint32_t layer, bool values,
+                         const pn_tt_activation *source, uint32_t source_row0,
+                         uint32_t first_position, uint32_t rows);
 int pn_tt_kv_append(pn_tt_device *device, uint32_t layer, bool values,
                     const pn_tt_activation *source, uint32_t position);
 
@@ -1241,6 +1255,16 @@ int pn_tt_attention_chunk_queue(pn_tt_device *device, uint32_t layer,
                                 const pn_tt_activation *query, const pn_tt_activation *output,
                                 uint32_t first_position, uint32_t rows);
 int pn_tt_attention_chunk_drain(pn_tt_device *device);
+
+/** A: the KV-append family's awaits only record while on;
+ *  pn_tt_kv_append_settle() awaits them. The caller owns every hazard. */
+void pn_tt_kv_append_defer(pn_tt_device *device, bool on);
+int pn_tt_kv_append_settle(pn_tt_device *device);
+/** A's default for this load when `PN_TT_ATTN_OVERLAP` is unset (every qwen35 load sets it: on
+ *  for Qwen3.8-27B, qwen35moe_tt_decode_defaults.h). Thread-safe: no (set at load). */
+void pn_tt_device_prefer_attn_overlap(pn_tt_device *device, bool on);
+/** True when the decode attention block issues its independent ops in one deferred window. */
+bool pn_tt_attn_overlap_mode(void);
 
 /**
  * Read one layer's K or V back as fp32 in Pantheon's own [head][position][dim] order — the

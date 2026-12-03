@@ -30,6 +30,8 @@
  *        ./tests/bench_spec_verify_gate <model.gguf> [depth] [reps] [chunk]
  * Env: QWEN35_GATE_ROWS  ("1,2,4,8")  verify widths D to sweep
  *      QWEN35_GATE_SLOTS ("1,2,4,8")  slot counts K to sweep (0 skips C)
+ *      QWEN35_GATE_SLOTS_SHARED=1     C seeds max(K) sessions once and times
+ *                                     each K on the first K bound slots
  */
 #include "../include/pantheon.h"
 #include "../src/core/engine.h"
@@ -209,6 +211,61 @@ done:
     return step_ms;
 }
 
+/* QWEN35_GATE_SLOTS_SHARED=1: seed max(K) users ONCE, bind them all, then time
+ * each K on the first K bound slots (the serve steps any subset of its bound
+ * slots the same way). Prefills max(K) sessions instead of sum(K). Prints the
+ * [C] rows itself; returns 0, or -1. */
+static int measure_slots_shared(pn_model *model, const int *ks, int nk,
+                                int depth, int reps, int chunk, int n_vocab,
+                                double seq_ms)
+{
+    pn_state *states[GATE_MAX_SLOTS] = { 0 };
+    uint32_t  tokens[GATE_MAX_SLOTS];
+    float    *logits[GATE_MAX_SLOTS];
+    int kmax = 0, rc = -1;
+    for (int i = 0; i < nk; i++)
+        if (ks[i] <= GATE_MAX_SLOTS && ks[i] > kmax) kmax = ks[i];
+    uint32_t *seed = malloc((size_t)depth * sizeof(uint32_t));
+    if (!seed || kmax < 1) goto done;
+
+    for (int u = 0; u < kmax; u++) {
+        fill_seed_context(seed, depth, n_vocab, u);
+        states[u] = pn_state_new(model);
+        if (!states[u]) goto done;
+        int first = prefill_to_depth(model, states[u], seed, depth, chunk,
+                                     n_vocab);
+        if (first < 0) goto done;
+        if (pn_qwen35moe_decode_slot_bind(model, states[u], u, kmax) != 0)
+            goto done;
+        tokens[u] = (uint32_t)first;
+    }
+    for (int i = 0; i < nk; i++) {
+        int k = ks[i];
+        if (k > kmax) continue;
+        if (pn_qwen35moe_decode_slots(model, tokens, states, k, logits) != 0)
+            goto done;                                 /* warm-up, untimed */
+        for (int u = 0; u < k; u++)
+            tokens[u] = (uint32_t)argmax_f32(logits[u], n_vocab);
+        double t0 = now_s();
+        for (int r = 0; r < reps; r++) {
+            if (pn_qwen35moe_decode_slots(model, tokens, states, k, logits) != 0)
+                goto done;
+            for (int u = 0; u < k; u++)
+                tokens[u] = (uint32_t)argmax_f32(logits[u], n_vocab);
+        }
+        double step_ms = 1e3 * (now_s() - t0) / reps;
+        printf("      %2d  %8.2f  %7.2f   %10.3f   %9.2f\n",
+               k, step_ms, step_ms / k, step_ms / (k * seq_ms),
+               1e3 * k / step_ms);
+    }
+    rc = 0;
+done:
+    for (int u = 0; u < kmax; u++)
+        if (states[u]) pn_state_free(states[u]);
+    free(seed);
+    return rc;
+}
+
 /* --- driver -------------------------------------------------------------- */
 
 /* Section A+B: sequential baseline then the verify sweep, on one session. */
@@ -297,6 +354,13 @@ int main(int argc, char **argv)
     if (n_slots > 0) {
         printf("\n[C] batched slots step: K rows of K sessions in one forward\n");
         printf("       K   step_ms   ms/row   step/(K*seq)   agg_tok/s\n");
+        const char *shared = getenv("QWEN35_GATE_SLOTS_SHARED");
+        if (shared && shared[0] == '1') {
+            if (measure_slots_shared(model, slots, n_slots, depth, reps, chunk,
+                                     n_vocab, seq_ms) != 0)
+                printf("      shared slots FAILED\n");
+            n_slots = 0;
+        }
         for (int i = 0; i < n_slots; i++) {
             int k = slots[i];
             if (k > GATE_MAX_SLOTS) continue;

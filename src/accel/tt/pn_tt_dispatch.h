@@ -24,6 +24,12 @@
 
 #include "pn_tt_device.h"
 
+/** The live puller learns its model from forwards `from`, `from`+1 of a sequence when
+ *  `PN_TT_DISPATCH_FROM` is unset (the env wins). Every qwen35 load sets it (4 = the old
+ *  default; 2 on Qwen3.8-27B, qwen35moe_tt_decode_defaults.h); 0 or less means 4.
+ *  Thread-safe: no (set at load, before any forward). */
+void pn_tt_device_prefer_dispatch_from(pn_tt_device *device, long from);
+
 /** Call at the start of a decode forward (before the embedding upload); `forward` counts
  *  forwards from 1. Arms the recorder when `forward` is the one asked for. */
 void pn_tt_dispatch_token_begin(pn_tt_device *device, uint64_t forward);

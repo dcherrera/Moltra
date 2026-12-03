@@ -67,6 +67,10 @@ static int read_config(pn_gguf_file *gguf, pn_config *config, const char *prefix
     snprintf(key, sizeof(key), "%s.expert_used_count", prefix);
     config->n_experts_used = (int)pn_gguf_get_u32(gguf, key, 0);
 
+    /* An embedding GGUF (e.g. Qwen3-Embedding) declares how its vector is pooled. */
+    snprintf(key, sizeof(key), "%s.pooling_type", prefix);
+    config->pooling_type = (int)pn_gguf_get_u32(gguf, key, PN_POOLING_NONE);
+
     if (config->n_vocab == 0) {
         pn_gguf_tensor_info *embd = pn_gguf_find_tensor(gguf, "token_embd.weight");
         if (embd && embd->n_dims >= 2) {
@@ -2065,7 +2069,8 @@ static void prefill_attn_pre_range(int start, int end, void *arg) {
 static int llama_batch_forward_seq(pn_model *model, const uint32_t *tokens,
                                    const float *const *embd_rows, int n_tokens,
                                    pn_state *state, tm_tensor **out_last,
-                                   float *all_logits, int commit_pos) {
+                                   float *all_logits, float *out_last_hidden,
+                                   int commit_pos) {
     if (out_last) *out_last = NULL;
     if (!model || !state || !model->weights || n_tokens <= 0) return -1;
 
@@ -2199,6 +2204,10 @@ static int llama_batch_forward_seq(pn_model *model, const uint32_t *tokens,
 
 #ifdef USE_THREADS
     fw_pool *pool = model->pool;
+    /* pn_qmm_prefill parallelises over the pool pn_qmv_set_pool registered, which
+     * only the per-token forward did: a batch pass with no decode before it (an
+     * embedding request, a first prefill) ran every projection on one core. */
+    pn_qmv_set_pool(pool);
 #endif
 
     /* 1. Build the [P, n_embd] input embedding matrix. */
@@ -2342,6 +2351,9 @@ static int llama_batch_forward_seq(pn_model *model, const uint32_t *tokens,
             pn_qmm(&qw->output, normed, P, all_logits);
         }
     }
+    if (out_last_hidden)
+        pn_vrms_norm_f32(hidden + (size_t)(P - 1) * n_embd, qw->output_norm,
+                         out_last_hidden, n_embd, cfg->rms_norm_eps);
     if (out_last) {
         float *last_hidden = hidden + (size_t)(P - 1) * n_embd;
         float *final_normed = arena ? pn_arena_alloc_f32(arena, n_embd) : NULL;
@@ -2383,7 +2395,7 @@ tm_tensor* pn_llama_prefill(pn_model *model, const uint32_t *tokens,
                             pn_state *state) {
     tm_tensor *last = NULL;
     if (llama_batch_forward_seq(model, tokens, embd_rows, n_tokens, state,
-                                &last, NULL, /*commit_pos=*/1) != 0)
+                                &last, NULL, NULL, /*commit_pos=*/1) != 0)
         return NULL;
     return last;
 }
@@ -2396,7 +2408,16 @@ int pn_llama_verify(pn_model *model, const uint32_t *tokens,
                     pn_state *state, float *out_logits) {
     if (!out_logits) return -1;
     return llama_batch_forward_seq(model, tokens, embd_rows, n_tokens, state,
-                                   NULL, out_logits, /*commit_pos=*/0);
+                                   NULL, out_logits, NULL, /*commit_pos=*/0);
+}
+
+/* Embedding pass: the same batched forward, but the output is the last row's
+ * final-RMSNorm hidden state and the LM head never runs (see header contract). */
+int pn_llama_last_hidden(pn_model *model, const uint32_t *tokens, int n_tokens,
+                         pn_state *state, float *out_hidden) {
+    if (!out_hidden) return -1;
+    return llama_batch_forward_seq(model, tokens, NULL, n_tokens, state,
+                                   NULL, NULL, out_hidden, /*commit_pos=*/1);
 }
 
 int pn_llama_forward_batch(pn_model *model, const uint32_t *tokens,

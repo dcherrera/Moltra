@@ -5,7 +5,9 @@
  * @brief  Pairing and key routes (people registry spec §4.2-4.3):
  *           POST /local/pair         {code, label, device_id?, device_name?, handle?,
  *                                    name?} → a device key of the code's person
- *                                    (returned once) + the person
+ *                                    (returned once) + the person + box_pub
+ *           GET  /local/identity?nonce=<32 hex>&addr=<host:port> (no key) → {pub, sig}:
+ *                                    the box identity key's signature (box_identity.h)
  *           GET  /local/keys[?all=1] the caller's keys (all of them for an admin)
  *           POST /local/keys         {label, person?} → an inference key (returned once)
  *           POST /local/keys/revoke  {id}: own keys; an admin any key

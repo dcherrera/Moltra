@@ -84,6 +84,7 @@
 #include "pn_tt_eltwise_group.h"
 #include "pn_tt_kv_banks.h"
 #include "pn_tt_kv_append_split.h"
+#include "pn_tt_kv_rows.h"
 #include "pn_tt_prefill_reserve.h"
 
 #include <math.h>
@@ -1437,6 +1438,40 @@ int pn_tt_kv_append_row(pn_tt_device *device, uint32_t layer, bool values,
     return pn_tt_kv_append_submit(device, &request, layer, values);
 }
 
+int pn_tt_kv_append_rows(pn_tt_device *device, uint32_t layer, bool values,
+                         const pn_tt_activation *source, uint32_t source_row0,
+                         uint32_t first_position, uint32_t rows)
+{
+    pn_tt_kv_rows_piece pieces[PN_TT_KV_ROWS_MAX_PIECES];
+    uint32_t count = 0u;
+    uint32_t index;
+
+    if (!device || !source || !device->memory.running || layer >= device->kv_layer_count ||
+        source_row0 + rows > PN_TT_TILE_DIM)
+        return -1;
+    if (pn_tt_kv_rows_plan(first_position, source_row0, rows, pieces, PN_TT_KV_ROWS_MAX_PIECES,
+                           &count) != 0)
+        return -1;
+    if (pn_tt_matvec_flush(device) != 0)
+        return -1;
+    for (index = 0; index < count; index++) {
+        ft_tt_op_kv_append_request request;
+
+        memset(&request, 0, sizeof(request));
+        request.cache = pn_tt_kv_layout_of(device, values);
+        request.position = pieces[index].position;
+        request.token_count = pieces[index].rows;
+        request.source = pn_tt_operand(device, source);
+        request.source_row0 = pieces[index].source_row0;
+        request.source_tiles = device->attn_kv_heads * device->attn_dim_tiles;
+        request.region.tile_bytes = request.cache->tile_bytes; /* set per bank group */
+        if (source->tile_count < request.source_tiles ||
+            pn_tt_kv_append_submit(device, &request, layer, values) != 0)
+            return -1;
+    }
+    return 0;
+}
+
 int pn_tt_kv_append_chunk_request(pn_tt_device *device, uint32_t layer, bool values,
                                   const pn_tt_activation *source, uint32_t first_position,
                                   uint32_t rows, ft_tt_op_kv_append_request *out)
@@ -1790,6 +1825,31 @@ int pn_tt_attention_chunk_drain(pn_tt_device *device)
     pn_tt_attention_defer(device, false);
     device->oncard_seconds += pn_tt_now_seconds() - at;
     return rc;
+}
+
+void pn_tt_kv_append_defer(pn_tt_device *device, bool on)
+{
+    if (device)
+        device->memory.defer_await = on;
+}
+
+int pn_tt_kv_append_settle(pn_tt_device *device)
+{
+    return device ? pn_tt_residency_settle(&device->memory, PN_TT_OP_TIMEOUT_MS) : -1;
+}
+
+/* A's load preference (pn_tt_device_prefer_attn_overlap); `PN_TT_ATTN_OVERLAP` wins. */
+static uint32_t g_attn_overlap_preferred;
+
+void pn_tt_device_prefer_attn_overlap(pn_tt_device *device, bool on)
+{
+    (void)device;
+    g_attn_overlap_preferred = on ? 1u : 0u;
+}
+
+bool pn_tt_attn_overlap_mode(void)
+{
+    return pn_tt_env_u32("PN_TT_ATTN_OVERLAP", g_attn_overlap_preferred) != 0u;
 }
 
 void pn_tt_attention_defer(pn_tt_device *device, bool on)

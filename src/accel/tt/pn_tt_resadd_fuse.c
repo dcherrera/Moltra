@@ -16,13 +16,18 @@
 
 #include "tt/kernels/resident_matmul_resadd_protocol.h"
 
+/* The load's preferred default (pn_tt_device_prefer_fuse_resadd); the env wins when set. */
+static uint32_t g_resadd_preferred;
+
+void pn_tt_device_prefer_fuse_resadd(pn_tt_device *device, bool on)
+{
+    (void)device;
+    g_resadd_preferred = on ? 1u : 0u;
+}
+
 int pn_tt_fuse_resadd_mode(void)
 {
-    static int mode = -1;
-
-    if (mode < 0)
-        mode = pn_tt_env_u32(PN_TT_FUSE_RESADD_ENV, 0u) != 0u ? 1 : 0;
-    return mode;
+    return pn_tt_env_u32(PN_TT_FUSE_RESADD_ENV, g_resadd_preferred) != 0u ? 1 : 0;
 }
 
 uint32_t pn_tt_resadd_block_bits(bool red_skip)

@@ -2,7 +2,6 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 #include "engine.h"
 #include "grammar_mask_shortlist.h"
-#include "grammar_row_dump.h"
 #include "sampler_topn_tail.h"
 #include "sampler_topn_surgery.h"
 #include "sampler_margin_draw.h"
@@ -17,8 +16,8 @@
 #include "../models/phi3.h"
 #include "../models/rwkvx.h"
 #include "../models/qwen35moe.h"
-#include "act_stats.h"
 #include "ngram_draft.h"
+#include "spec_draft_aim.h"
 #include "spec_sampling_chooser.h"
 #include "../models/bonsai.h"
 #include "../models/pixtral_vision.h"
@@ -1207,6 +1206,11 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         pn_gguf_close(gguf);
         return NULL;
     }
+    /* An IngotTT artifact's coded weights are card-only: the TT backend expands them at upload,
+     * but a CPU forward over them faults (their overlay pages are PROT_NONE). */
+    if (oracle_fttw && *oracle_fttw && gguf->overlay_card_only)
+        fprintf(stderr, "pn_load: PN_FTTW_ORACLE=%s is an IngotTT artifact: card-only weights; a CPU "
+                        "forward needs it expanded first (foundry ft_tt_ingottt expand)\n", oracle_fttw);
     if (engine_apply_mixw_bfp4(gguf, oracle_fttw) != 0) {
         pn_gguf_close(gguf);
         return NULL;
@@ -1486,14 +1490,6 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
     }
 #endif
 
-    /* PN_ACT_STATS (mixw imatrix): mapped from this GGUF after every loader has taken its
-     * weight pointers; refused loudly, never skipped. The weights own the GGUF here, so
-     * pn_model_free closes it. */
-    if (pn_act_stats_begin_from_env(gguf, model) < 0) {
-        pn_model_free(model);
-        return NULL;
-    }
-
     const char *name = pn_gguf_get_str(gguf, "general.name");
     fprintf(stderr, "engine: loaded %s (%d layers, %d params roughly)\n",
            name ? name : path,
@@ -1525,9 +1521,6 @@ int pn_model_warm(pn_model *model)
 
 void pn_model_free(pn_model *model) {
     if (!model) return;
-
-    /* The end of a PN_ACT_STATS run: its files are written once, here. */
-    pn_act_stats_finish(model);
 
     if (model->vision) pn_vision_free((pn_vision_model *)model->vision);
 
@@ -3800,8 +3793,6 @@ static uint32_t sample_token_draw(float *logits, int n_vocab, pn_sampling_params
             if (verdict) verdict[i] = (unsigned char)ok;
             survivors += ok;
         }
-        if (survivors > 0 && verdict && !params->dense_row && pn_grammar_row_dump_enabled())
-            pn_grammar_row_dump(logits, nv, verdict, params, recent_tokens, n_recent);
         if (survivors > 0) {
             for (int i = 0; i < nv; i++) {
                 if (logits[i] <= TG_MASK) continue;
@@ -4057,14 +4048,6 @@ char* pn_generate(pn_model *model, pn_state *state,
     }
 
     fprintf(stderr, "generate: prompt tokenized to %d tokens\n", n_prompt_tokens);
-
-    /* The exact ids, for a harness that takes token ids rather than text. */
-    if (getenv("PN_PROMPT_TOKEN_DUMP")) {
-        fprintf(stderr, "PROMPT_TOKENS %d:", n_prompt_tokens);
-        for (int t = 0; t < n_prompt_tokens; t++)
-            fprintf(stderr, " %d", prompt_tokens[t]);
-        fprintf(stderr, "\n");
-    }
 
     int max_recent = params->repeat_last_n;
     uint32_t *recent = calloc(max_recent, sizeof(uint32_t));
@@ -5124,14 +5107,6 @@ float* pn_detect(pn_model *model, pn_state *state,
     return NULL;
 }
 
-float* pn_embed(pn_model *model, pn_state *state,
-                const char *text, int *n_dims_out) {
-    (void)model; (void)state; (void)text;
-    if (n_dims_out) *n_dims_out = 0;
-    fprintf(stderr, "pn_embed: not yet supported (requires CLIP/DINOv2 model, Phase 3.17)\n");
-    return NULL;
-}
-
 /* SPECULATIVE SAMPLING's chooser (pn_spec_choose_fn): one verify row's sparse logits become the
  * row a plain sparse decode step hands the sampler (-INFINITY everywhere the card did not
  * name), and sample_token draws from it under the repeat window plain decode would have at
@@ -5330,12 +5305,15 @@ int pn_stream_tokens(pn_model *model, pn_state *state,
         spec_ctx.recent = malloc((size_t)(max_recent > 0 ? max_recent : 1) * sizeof(uint32_t));
         if (!spec_ctx.row || !spec_ctx.recent)
             spec_k = 0;
-        /* TRUE SPECULATIVE SAMPLING (opt-in, `PN_TT_SPEC_SAMPLE_RULE=1`/`2`; off = the
-         * shared-randomness rule): drafts drawn from the MTP head's q, rows decided by min(1, p/q). */
+        /* TRUE SPECULATIVE SAMPLING (default; `PN_TT_SPEC_SAMPLE_RULE=0` = the shared-randomness
+         * rule): drafts drawn from the MTP head's q, rows decided by min(1, p/q). */
         if (spec_k > 0 && pn_spec_rule_applies(params) && pn_spec_sample_rule_arm(&spec_ctx) == 0 &&
             eos_id >= 0)
             spec_ctx.no_draft[spec_ctx.n_no_draft++] = (uint32_t)eos_id;
     }
+    pn_spec_draft_aim aim = { 0 };
+    const bool spec_aim = spec_sampling && spec_k > 0 && spec_ctx.row && !spec_ctx.q &&
+                          pn_spec_aim_applies(params);
 #else
     int spec_k = 0;
 #endif
@@ -5355,56 +5333,6 @@ int pn_stream_tokens(pn_model *model, pn_state *state,
         if (!logits) break;
 
         float *logit_data = (float *)logits->data;
-        /* S0 (bit-exactness): `PN_LOGIT_HEX_DUMP=1` prints the top-8 (id, float bits) of every
-         * step, so two arms compare to the BIT, not to a printed digit. */
-        if (getenv("PN_LOGIT_HEX_DUMP")) {
-            int nv = model->config.n_vocab, top[8], n = 0, v, t;
-
-            for (v = 0; v < nv; v++) {
-                if (n < 8 || logit_data[v] > logit_data[top[n - 1]]) {
-                    int at = n < 8 ? n++ : 7;
-
-                    top[at] = v;
-                    for (t = at; t > 0 && logit_data[top[t]] > logit_data[top[t - 1]]; t--) {
-                        int swap = top[t];
-
-                        top[t] = top[t - 1];
-                        top[t - 1] = swap;
-                    }
-                }
-            }
-            fprintf(stderr, "LOGITHEX step=%d", i);
-            for (t = 0; t < n; t++) {
-                uint32_t bits;
-
-                memcpy(&bits, &logit_data[top[t]], sizeof(bits));
-                fprintf(stderr, " %d:%08x", top[t], bits);
-            }
-            fprintf(stderr, "\n");
-        }
-        /* Bonsai debug: BONSAI_LOGIT_DUMP prints top-3 (id,logit,margin) per
-         * decode step so the divergence-token margin vs the oracle is visible. */
-        if (getenv("BONSAI_LOGIT_DUMP") && model->tokenizer) {
-            int nv = model->config.n_vocab;
-            int a = 0, b = 0, c = 0;
-            for (int v = 1; v < nv; v++) {
-                float x = logit_data[v];
-                if (x > logit_data[a]) { c = b; b = a; a = v; }
-                else if (x > logit_data[b]) { c = b; b = v; }
-                else if (x > logit_data[c]) { c = v; }
-            }
-            int ta = a, tb = b, tc = c;
-            char *pa = ft_decode(model->tokenizer, &ta, 1);
-            char *pb = ft_decode(model->tokenizer, &tb, 1);
-            char *pc = ft_decode(model->tokenizer, &tc, 1);
-            fprintf(stderr, "LOGIT step=%d | [%d %.4f '%s'] [%d %.4f '%s'] "
-                    "[%d %.4f '%s'] margin=%.4f\n",
-                    i, a, logit_data[a], pa ? pa : "?",
-                    b, logit_data[b], pb ? pb : "?",
-                    c, logit_data[c], pc ? pc : "?",
-                    logit_data[a] - logit_data[b]);
-            free(pa); free(pb); free(pc);
-        }
         pn_sampler_row_hint(logits); /* a backend's survivor list, this draw only */
         next_token = sample_token(logit_data, model->config.n_vocab,
                                   params, recent, n_recent);
@@ -5458,10 +5386,19 @@ spec_emit:
                 spec_ctx.row_index = 0;
                 pn_spec_sample_begin_drafts(&spec_ctx);
             }
-            nd = spec_ctx.q ? pn_qwen35moe_tt_mtp_draft_ex(model, state, next_token, spec_k,
-                                                           drafts, pn_spec_sample_draft,
-                                                           &spec_ctx)
-                            : pn_qwen35moe_tt_mtp_draft(model, state, next_token, spec_k, drafts);
+            if (spec_ctx.q) {
+                nd = pn_qwen35moe_tt_mtp_draft_ex(model, state, next_token, spec_k, drafts,
+                                                  pn_spec_sample_draft, &spec_ctx);
+            } else if (spec_aim) {
+                /* Sampled rows take the repeat penalty: aim the drafts at the penalised argmax
+                 * (spec_draft_aim.h; the output is the sampler's draws either way). */
+                pn_spec_aim_begin(&aim, params, spec_ctx.recent, spec_ctx.n_recent, max_recent,
+                                  model->config.n_vocab);
+                nd = pn_qwen35moe_tt_mtp_draft_ex(model, state, next_token, spec_k, drafts,
+                                                  pn_spec_aimed_draft, &aim);
+            } else {
+                nd = pn_qwen35moe_tt_mtp_draft(model, state, next_token, spec_k, drafts);
+            }
             if (nd < 1)
                 nd = spec_ngram ? pn_ngram_draft(hist, n_hist, 4, 1, spec_k, drafts) : 0;
             pn_spec_sample_cut_drafts(&spec_ctx, nd);
@@ -5497,6 +5434,9 @@ spec_emit:
     free(hist);
 #ifdef USE_TT
     pn_spec_rule_report(&spec_ctx, "cli");
+    if (spec_aim)
+        fprintf(stderr, "engine: aimed drafts — %lu drafted, %lu moved off the head's argmax\n",
+                aim.drafted, aim.moved);
     pn_spec_sample_rule_free(&spec_ctx);
     free(spec_ctx.row);
     free(spec_ctx.recent);

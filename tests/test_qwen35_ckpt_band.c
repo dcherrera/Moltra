@@ -60,6 +60,22 @@ static void test_no_ceiling_is_the_old_rule(void)
     }
 }
 
+/* A capture copies the layer's region: it must follow that band's split-state sync. A capture
+ * before the sync is refused (abandoned, said); -DPN_QWEN35_CKPT_SYNC_RED accepts it (fails). */
+static void test_capture_needs_the_split_sync(void)
+{
+    ASSERT_INT_EQ(pn_qwen35_ckpt_band_action(28224, 28224, 1), PN_QWEN35_CKPT_BAND_CAPTURE);
+    ASSERT_INT_EQ(pn_qwen35_ckpt_band_action(28224, 28224, 0), PN_QWEN35_CKPT_BAND_REFUSE_UNSYNCED);
+}
+
+/* Not the capture position, or nothing pending: nothing happens, synced or not. */
+static void test_other_bands_skip(void)
+{
+    ASSERT_INT_EQ(pn_qwen35_ckpt_band_action(28224, 28192, 0), PN_QWEN35_CKPT_BAND_SKIP);
+    ASSERT_INT_EQ(pn_qwen35_ckpt_band_action(28224, 28192, 1), PN_QWEN35_CKPT_BAND_SKIP);
+    ASSERT_INT_EQ(pn_qwen35_ckpt_band_action(0, 32, 1), PN_QWEN35_CKPT_BAND_SKIP);
+}
+
 int main(void)
 {
     printf("\n  qwen35 checkpoint band\n\n");
@@ -67,6 +83,8 @@ int main(void)
     RUN_TEST(live_turn_with_ceiling_is_resumable);
     RUN_TEST(band_at_is_last_boundary_at_or_below_both_limits);
     RUN_TEST(no_ceiling_is_the_old_rule);
+    RUN_TEST(capture_needs_the_split_sync);
+    RUN_TEST(other_bands_skip);
     TEST_REPORT();
     return __ft_failed == 0 ? 0 : 1;
 }

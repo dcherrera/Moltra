@@ -282,6 +282,18 @@ int pn_tt_head_norm_operands(pn_tt_device *device, ft_tt_op_reduce_function func
 
 /** PM 7 ITEM 7: defer the awaits of the `tile_cols`-wide head-norm slot (`on`), and settle
  *  them. See pn_tt_residency_settle(). */
+/**
+ * pn_tt_head_norm_operands() WITHOUT awaiting the chained projections first. Only for a
+ * caller that knows no pending projection writes `input` or `output` (G-sched's q/k L2 over
+ * the CONV output while z / alpha / beta still run); the caller flushes before anything that
+ * does read them.
+ *
+ * Thread-safe: no    Reentrant: no    Signal-safe: no
+ */
+int pn_tt_head_norm_operands_unflushed(pn_tt_device *device, ft_tt_op_reduce_function function,
+                                       const pn_tt_norm_constants *constants, uint32_t heads,
+                                       ft_tt_op_operand input, ft_tt_op_operand output,
+                                       uint32_t input_tiles, uint32_t output_tiles);
 void pn_tt_head_norm_defer(pn_tt_device *device, uint32_t tile_cols, bool on);
 int pn_tt_head_norm_settle(pn_tt_device *device, uint32_t tile_cols);
 

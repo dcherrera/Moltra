@@ -39,6 +39,8 @@ static const route_case k_routes[] = {
     { "OPTIONS", "/v1/models", PN_ROUTE_NONE },
     { "OPTIONS", "/local/people", PN_ROUTE_NONE },
     { "POST", "/local/pair", PN_ROUTE_NONE },
+    { "GET", "/local/identity?nonce=00000000000000000000000000000000&addr=h:1", PN_ROUTE_NONE },
+    { "POST", "/local/identity", PN_ROUTE_ADMIN },
     { "GET", "/", PN_ROUTE_INFERENCE },
     { "GET", "/v1/models", PN_ROUTE_INFERENCE },
     { "POST", "/v1/chat/completions", PN_ROUTE_INFERENCE },

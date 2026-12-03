@@ -161,6 +161,12 @@ typedef struct {
  * See mr_set_unload_hook. */
 typedef void (*mr_unload_hook_fn)(void *ctx, mr_entry *entry);
 
+/* Called on a session-capacity refusal of `sid` on `entry`, WITHOUT the registry
+ * lock held: the watch manager frees one seat of the caller's key whose watch
+ * closed (never mid-turn). Returns 1 when it freed one. See
+ * mr_take_over_session. */
+typedef int (*mr_takeover_hook_fn)(void *ctx, mr_entry *entry, const char *sid);
+
 typedef struct {
     mr_entry        entries[MR_MAX_MODELS];
     int             n;              /* live (used && !unloading) entries */
@@ -171,6 +177,9 @@ typedef struct {
     void           *unload_hook_ctx;
     int             unload_hook_busy; /* hook calls in progress (guards a
                                        * concurrent mr_set_unload_hook) */
+    mr_takeover_hook_fn takeover_hook; /* watch manager's closed-session takeover */
+    void           *takeover_hook_ctx;
+    int             takeover_hook_busy; /* as unload_hook_busy */
     uint64_t        next_serial;    /* last mr_entry.serial handed out */
 } mr_registry;
 
@@ -405,6 +414,23 @@ void mr_watch_unpin(mr_registry *reg, mr_entry *entry);
  * hook's ctx may be freed right after mr_set_unload_hook(reg, NULL, NULL).
  */
 void mr_set_unload_hook(mr_registry *reg, mr_unload_hook_fn fn, void *ctx);
+
+/**
+ * Install the takeover hook (NULL clears it; clearing waits for a call in
+ * progress, as mr_set_unload_hook). One per registry: the serve's watch manager.
+ */
+void mr_set_takeover_hook(mr_registry *reg, mr_takeover_hook_fn fn, void *ctx);
+
+/**
+ * A new session `sid` was refused for session capacity on `entry`: ask the
+ * takeover hook to free one seat of the same key (pn_session_watch_take_over), so
+ * the caller can admit `sid` at once. The caller holds an mr_acquire reference
+ * on `entry` and no model lock.
+ *
+ * @return 1 when a seat was freed (retry admission), 0 otherwise (no hook,
+ *         nothing eligible: answer the 429 as before)
+ */
+int mr_take_over_session(mr_registry *reg, mr_entry *entry, const char *sid);
 
 /**
  * True once an unload has asked this entry's live turns to stop (its

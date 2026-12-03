@@ -6,7 +6,7 @@
  *   model token by token over a token list (teacher-forced), then greedy for G more tokens,
  *   and write a compact record a position — argmax, logsumexp, the next token's logit, the
  *   top 16 — plus optionally every logit. With `PN_FTTW_ORACLE=<trunk.fttw>` the weights are
- *   the artifact's tiles; with `QWEN35_ROUTING_DUMP=<file>` every MoE call's top-8 lands too.
+ *   the artifact's tiles.
  *
  *   usage: qwen36_oracle_dump <model.gguf> <tokens.npy|tokens.txt> <out_prefix>
  *              [--offset O] [--count N] [--greedy G] [--full-logits] [--prefill L]
@@ -15,7 +15,6 @@
  *   Split bands (PN_SPLIT_LAYERS, qwen35moe_forward.c): a `%s` in PN_SPLIT_RESID_IN /
  *   PN_SPLIT_RESID_OUT becomes each sequence's out_prefix basename, so every sequence of a
  *   `--jobs` run reads and writes its own residual file (a single run expands it the same way).
- *   PN_ACT_STATS accumulates every sequence of the load into its one file.
  *   `--prefill L` (qwen36 plan S1): the first L tokens go through the BATCHED prefill (on the
  *   card, pn_infer_prefill), whose logits are the record of position L-1; positions L.. then
  *   run token by token. The records start at position L-1 (compare against the same slice).

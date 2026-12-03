@@ -168,15 +168,30 @@ void pn_qwen35_tt_ckpt_plan(pn_qwen35_tt *g, const pn_state *state, int base, in
     g->ckpt.pending_at = at;
 }
 
-void pn_qwen35_tt_ckpt_band_done(pn_qwen35_tt *g, int ssm_index, int end)
+void pn_qwen35_tt_ckpt_band_done(pn_qwen35_tt *g, int ssm_index, int end, int synced)
 {
     const double started = pn_time_ms();
     long long differ;
+    pn_qwen35_ckpt_band_action_t act;
 
-    if (!g || g->ckpt.pending_at == 0 || end != g->ckpt.pending_at)
+    if (!g)
         return;
+    act = pn_qwen35_ckpt_band_action(g->ckpt.pending_at, end, synced);
+    if (act == PN_QWEN35_CKPT_BAND_SKIP)
+        return;
+    if (act == PN_QWEN35_CKPT_BAND_REFUSE_UNSYNCED) {
+        fprintf(stderr, "qwen35_tt: prefill checkpoint at %d abandoned — SSM layer %d's split "
+                        "state was not synced to its region before the capture\n",
+                g->ckpt.pending_at, ssm_index);
+        g->ckpt.pending_at = 0;
+        return;
+    }
     if (pn_tt_gdn_checkpoint_capture_layer(g->device, (uint32_t)ssm_index) != 0) {
-        g->ckpt.pending_at = 0; /* abandoned: the commit finds nothing to commit */
+        /* Abandoned: the commit finds nothing to commit. Said, so a missing checkpoint (every
+         * later turn re-prefills) is never silent. */
+        fprintf(stderr, "qwen35_tt: prefill checkpoint at %d abandoned — SSM layer %d's capture "
+                        "failed\n", g->ckpt.pending_at, ssm_index);
+        g->ckpt.pending_at = 0;
         return;
     }
     g->ckpt.capture_ms += pn_time_ms() - started;
@@ -200,6 +215,14 @@ void pn_qwen35_tt_ckpt_commit(pn_qwen35_tt *g, const pn_state *state, const uint
     if (g->ckpt.pending_layers != n_ssm) {
         fprintf(stderr, "qwen35_tt: prefill checkpoint at %d NOT taken — %d of %d layers "
                         "captured\n", at, g->ckpt.pending_layers, n_ssm);
+        return;
+    }
+    /* PN_TT_CKPT_VERIFY: a copy whose sampled bytes differ from the live state is a corrupt
+     * checkpoint; it is never kept (RED ckpt_copy_short must land here). */
+    if (pn_tt_gdn_checkpoint_verify_wanted() && g->ckpt.verify_differ != 0) {
+        fprintf(stderr, "qwen35_tt: prefill checkpoint at %d abandoned — VERIFY: %lld of %llu "
+                        "sampled words DIFFER (a corrupt copy)\n", at, g->ckpt.verify_differ,
+                g->ckpt.verify_words);
         return;
     }
     memcpy(g->ckpt.tokens + base, tokens, (size_t)(at - base) * sizeof(*tokens));
@@ -263,10 +286,21 @@ int pn_qwen35moe_tt_checkpoint_resume(pn_model *model, pn_state *state, const ui
         !pn_qwen35_tt_ckpt_enabled() || !g->ckpt.valid)
         return 0;
     /* The card must hold this sequence (its K/V below `pos`), and a prompt token must be left
-     * over: the last one is the ordinary forward that produces the logits. */
-    if (g->ckpt.owner != state || g->card_owner != state || pos >= n ||
-        memcmp(tokens, g->ckpt.tokens, (size_t)pos * sizeof(*tokens)) != 0)
+     * over: the last one is the ordinary forward that produces the logits. The prompt must
+     * also START with every token below the checkpoint: a history edited there (a stale
+     * checkpoint) falls through to a cold prefill. RED `ckpt_prefix_check_skip` resumes it
+     * anyway: the reply must then DIFFER from a cold prefill of the same prompt. */
+    if (g->ckpt.owner != state || g->card_owner != state || pos >= n)
         return 0;
+    if (memcmp(tokens, g->ckpt.tokens, (size_t)pos * sizeof(*tokens)) != 0) {
+        if (!ckpt_red("ckpt_prefix_check_skip")) {
+            fprintf(stderr, "qwen35_tt: prefill checkpoint at %d not resumed — the prompt differs "
+                            "below it (a stale checkpoint)\n", pos);
+            return 0;
+        }
+        fprintf(stderr, "qwen35_tt: RED ckpt_prefix_check_skip — resuming a stale checkpoint "
+                        "at %d\n", pos);
+    }
     if (pn_tt_gdn_checkpoint_restore(g->device) != 0) {
         ckpt_drop(g, "the restore copy failed");
         return -1;
@@ -283,6 +317,10 @@ int pn_qwen35moe_tt_checkpoint_resume(pn_model *model, pn_state *state, const ui
         }
         fprintf(stderr, "pn_tt: gdn checkpoint — VERIFY after restore: %lld of %llu sampled "
                         "words DIFFER\n", differ, words);
+        if (differ != 0) {   /* a corrupt restore: the live state is undefined, start over */
+            ckpt_drop(g, "VERIFY after restore found a corrupt copy");
+            return -1;
+        }
     }
     state->pos = pos;
     g->ckpt.restored = true;
@@ -313,6 +351,20 @@ int pn_qwen35moe_tt_card_holds(const pn_model *model, const pn_state *state)
     if (g && ckpt_red("card_holds_skip"))
         return 1;
     return g && state && g->card_owner == state ? 1 : 0;
+}
+
+void pn_qwen35moe_tt_state_released(pn_model *model, const pn_state *state)
+{
+    pn_qwen35_tt *g = ckpt_model(model);
+
+    if (!g || !state)
+        return;
+    if (g->ckpt.owner == state) {
+        ckpt_drop(g, "its session was released");
+        g->ckpt.owner = NULL;
+    }
+    if (g->card_owner == state)
+        g->card_owner = NULL;
 }
 
 #endif /* USE_TT */

@@ -43,12 +43,18 @@ typedef struct {
     long plain_seen;                        /* plain steps observed (0 with d0_plain: the
                                                plain step follows ratio — heat slows both) */
     double extra_ms;                        /* running per-cycle cost outside draft + verify */
+    long plain_probe;                       /* d0_plain: take a plain step after this many
+                                               cycles without one (0 = never;
+                                               QWEN35_MTP_PLAIN_PROBE) */
+    long since_plain;                       /* cycles chosen since the last plain step */
     int env_costs;                          /* QWEN35_SPEC_COST set every prior */
     int dense;                              /* dense-FFN priors (pn_spec_depth_dense_priors) */
+    int refit;                              /* QWEN35_SPEC_REFIT (default on): the 2026-11-26 MoE priors */
 } pn_spec_depth;
 
 /**
- * Priors: the K80 costs measured for the batched verify (or QWEN35_SPEC_COST =
+ * Priors: the K80 costs measured for the batched verify (the 2026-11-26 re-measure,
+ * default; QWEN35_SPEC_REFIT=0 = the older table; or QWEN35_SPEC_COST =
  * "c1,s1;c2,s2;...;c5,s5;plain_c,plain_s;draft_first,draft_next") and Gate 1's
  * acceptance (temp 0.7). dmax is clamped to [0, PN_SPEC_DEPTH_MAX].
  */
@@ -78,7 +84,9 @@ double pn_spec_depth_rate(const pn_spec_depth *c, int d, int pos);
 /** The plain step's tokens per ms at pos. */
 double pn_spec_depth_plain_rate(const pn_spec_depth *c, int pos);
 
-/** The D in [0, dmax] with the best expected rate at pos (ties: the smaller D). */
+/** The D in [0, dmax] with the best expected rate at pos (ties: the smaller D). With d0_plain
+ *  and QWEN35_MTP_PLAIN_PROBE=N (default 0 = off), D = 0 after N cycles without a plain step,
+ *  so the plain step's price stays observed (the emitted stream never depends on D). */
 int pn_spec_depth_choose(pn_spec_depth *c, int pos);
 
 /**

@@ -24,6 +24,7 @@
 #include "hw_mem_poller.h"
 #include "key_migration.h"
 #include "key_store.h"
+#include "box_identity.h"
 #include "install_worker.h"
 #include "invites.h"
 #include "loaded_set.h"
@@ -49,7 +50,9 @@ static int local_txt(void *user, char txt[][PN_MDNS_TXT_ITEM], int max)
     for (int i = 0; i < n_keys; i++)
         paired |= keys[i].kind == PN_KEY_KIND_DEVICE;
     free(keys);
-    if (max < 6)
+    char fp[17];
+
+    if (max < 7)
         return 0;
     snprintf(txt[n++], PN_MDNS_TXT_ITEM, "txtvers=1");
     snprintf(txt[n++], PN_MDNS_TXT_ITEM, "v=%s", ctx->build);
@@ -57,6 +60,10 @@ static int local_txt(void *user, char txt[][PN_MDNS_TXT_ITEM], int max)
     snprintf(txt[n++], PN_MDNS_TXT_ITEM, "cards=%s", ctx->card_summary);
     snprintf(txt[n++], PN_MDNS_TXT_ITEM, "backend=%s", ctx->backend);
     snprintf(txt[n++], PN_MDNS_TXT_ITEM, "pair=%s", paired ? "no" : "yes");
+    if (ctx->identity) {
+        pn_box_identity_fingerprint(ctx->identity, fp);
+        snprintf(txt[n++], PN_MDNS_TXT_ITEM, "id=%s", fp);
+    }
     return n;
 }
 
@@ -132,6 +139,10 @@ static int open_access_control(pn_local_ctx *ctx)
     ctx->pair_limiter = pn_rate_limiter_new(PN_LOCAL_PAIR_PER_S, PN_LOCAL_PAIR_BURST);
     if (!ctx->limiter || !ctx->pair_limiter)
         return -1;
+    /* A box that cannot make or read its identity key still serves; Argus then
+     * falls back to asking once about a moved box. */
+    if (pn_local_path_join(path, sizeof(path), ctx->state_dir, "box_identity.key") == 0)
+        ctx->identity = pn_box_identity_open(path);
     if (pn_local_path_join(path, sizeof(path), ctx->state_dir, "pair_code") != 0 ||
         !(ctx->pairing = pn_pairing_start(path, PN_PAIR_DEFAULT_TTL_S, 1)))
         return -1;
@@ -249,6 +260,8 @@ void pn_local_service_release(pn_local_ctx *ctx)
     pn_rate_limiter_free(ctx->limiter);
     pn_rate_limiter_free(ctx->pair_limiter);
     ctx->limiter = ctx->pair_limiter = NULL;
+    pn_box_identity_close(ctx->identity);
+    ctx->identity = NULL;
     pn_key_store_close(ctx->keys);
     ctx->keys = NULL;
     pn_people_close(ctx->people);

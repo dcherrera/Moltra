@@ -41,4 +41,23 @@
  */
 int pn_qwen35_ckpt_band_at(int base, int batch_end, int ceiling);
 
+/** What a band end does about a pending checkpoint (pn_qwen35_ckpt_band_action). */
+typedef enum {
+    PN_QWEN35_CKPT_BAND_SKIP = 0,         /**< not the capture position */
+    PN_QWEN35_CKPT_BAND_CAPTURE = 1,      /**< copy this layer's state */
+    PN_QWEN35_CKPT_BAND_REFUSE_UNSYNCED = 2 /**< capture position, but the layer's split state was
+                                             *  not synced to its region: abandon (said) */
+} pn_qwen35_ckpt_band_action_t;
+
+/**
+ * At the end of a band of one SSM layer (absolute position `end`) with a checkpoint pending at
+ * `pending_at` (0 = none): capture only at the capture position AND only after that layer's
+ * split GDNC state was synced into its region for this band (`synced`); the region is what the
+ * copy reads, so a capture before the sync would store a stale state. Build with
+ * -DPN_QWEN35_CKPT_SYNC_RED to see an unsynced capture accepted (the test fails).
+ *
+ * Thread-safe: yes (pure)
+ */
+pn_qwen35_ckpt_band_action_t pn_qwen35_ckpt_band_action(int pending_at, int end, int synced);
+
 #endif /* PN_QWEN35MOE_CHECKPOINT_BAND_H */

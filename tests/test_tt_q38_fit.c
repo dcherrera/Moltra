@@ -761,10 +761,10 @@ static void check_kv_type_knob(void)
 /**
  * The shipped catalog's Qwen3.8 p150 profiles run the shapes checked here: Pantheon Local sets
  * the profile's PN_TT_KV_TYPE / PN_TT_SPEC for its load (load_options.h, model_admin.c), and
- * the TT load reads them back as the KV type and the verify rows the fit prices. p150-one must
- * be K8V4 at 30,720 + ckpt + k1 (2 verify rows): the one mixed type check_kv_type_fit() fits
- * there. p150-one-bf16 loads with no MTP head (PN_TT_SPEC=0). The catalog's p150 KV names are
- * exactly the knob's.
+ * the TT load reads them back as the KV type and the verify rows the fit prices. p150-one is
+ * K8V4 at 30,720 + ckpt + MTP k3 (4 verify rows; on the card the fullest bank keeps 68 MiB,
+ * measured 2026-11-26). p150-one-bf16 loads with no MTP head (PN_TT_SPEC=0). The catalog's
+ * p150 KV names are exactly the knob's.
  */
 static void check_catalog_profiles(void)
 {
@@ -802,9 +802,9 @@ static void check_catalog_profiles(void)
         pn_load_env_restore(env, 2);
         printf("  catalog Qwen3.8 p150-one: KV %s, %u verify rows, ctx %d\n",
                pn_tt_kv_type_name(type), rows, k8v4->ctx_cap);
-        check(strcmp(pn_tt_kv_type_name(type), "k8v4") == 0 && rows == 2u &&
+        check(strcmp(pn_tt_kv_type_name(type), "k8v4") == 0 && rows == 4u &&
                   k8v4->ctx_cap == 30720 && k8v4->options.ctx_max == 30720,
-              "catalog Qwen3.8 p150-one loads as K8V4 + MTP k1 at 30,720 (the fitting shape)");
+              "catalog Qwen3.8 p150-one loads as K8V4 + MTP k3 (4 verify rows) at 30,720");
         pn_load_env_var off[] = {
             { PN_TT_KV_TYPE_ENV, pn_local_tt_kv_type_of("p150", bf16->options.kv_type), NULL },
             { "PN_TT_SPEC", pn_local_tt_spec_of("p150", bf16->mtp, bf16->mtp_drafts, spec,

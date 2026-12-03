@@ -745,6 +745,39 @@ void mr_set_unload_hook(mr_registry *reg, mr_unload_hook_fn fn, void *ctx)
     pthread_mutex_unlock(&reg->lock);
 }
 
+void mr_set_takeover_hook(mr_registry *reg, mr_takeover_hook_fn fn, void *ctx)
+{
+    if (!reg)
+        return;
+    pthread_mutex_lock(&reg->lock);
+    while (reg->takeover_hook_busy > 0)
+        pthread_cond_wait(&reg->drained, &reg->lock);
+    reg->takeover_hook = fn;
+    reg->takeover_hook_ctx = ctx;
+    pthread_mutex_unlock(&reg->lock);
+}
+
+int mr_take_over_session(mr_registry *reg, mr_entry *entry, const char *sid)
+{
+    if (!reg || !entry || !sid || !sid[0])
+        return 0;
+    pthread_mutex_lock(&reg->lock);
+    mr_takeover_hook_fn hook = reg->takeover_hook;
+    void *ctx = reg->takeover_hook_ctx;
+    if (!hook) {
+        pthread_mutex_unlock(&reg->lock);
+        return 0;
+    }
+    reg->takeover_hook_busy++;
+    pthread_mutex_unlock(&reg->lock);
+    int released = hook(ctx, entry, sid);
+    pthread_mutex_lock(&reg->lock);
+    reg->takeover_hook_busy--;
+    pthread_cond_broadcast(&reg->drained);
+    pthread_mutex_unlock(&reg->lock);
+    return released;
+}
+
 bool mr_turn_cancel_requested(const mr_entry *entry)
 {
     return entry && __atomic_load_n(&entry->cancel_turns, __ATOMIC_ACQUIRE) != 0;

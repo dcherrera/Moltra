@@ -37,8 +37,8 @@ bool bs_spec_eligible(const pn_batch_sched *sched, const bs_slot *sl);
 
 /** Whether a slot with this tool-grammar hook speculates with the grammar draw
  *  (spec_mtp_step.h): the hook can clone its walk, has no steer, the arming window is off (so
- *  plain decode draws the slot's rows dense, as the cycle does) and PN_MTP_GRAMMAR=1 (default
- *  off).
+ *  plain decode draws the slot's rows dense, as the cycle does) and PN_MTP_GRAMMAR is not 0
+ *  (default on).
  *  The cycle's rows are drawn over a scratch clone of the walk; the deposit advances the live
  *  walk over the emitted tokens, so the stream is plain grammar decoding's. */
 bool bs_spec_grammar_draws(const pn_tool_grammar_hook *tgh);

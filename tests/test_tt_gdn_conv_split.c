@@ -23,6 +23,8 @@
  *      and addresses), strip one-row, strip two-row (the k1 verify) and whole-tile modes.
  *   4. REDS DIFFER: a duplicated, a dropped and a wrapped (high byte lost) slice set. The
  *      wrap is a no-op at 4 ways — the narrow split never needs the high byte.
+ *   5. CONV ROW BATCH: 2-4 verify rows in one pass (whole and 16-way) leave the multi-row
+ *      walk's tiles, on a model of the batched reader / writer; G2a's bf16 stream is refused.
  *
  * Build: `make tests/test_tt_gdn_conv_split` (in `make test`; no USE_TT, no card).
  * Mutation reds: tests/run_tt_gdn_conv_split_mutants.sh.
@@ -53,7 +55,7 @@
 #define TILE_ADDRESS_BYTES 4096u /* the fp32 tile the addresses step by */
 #define LAYERS 48u
 #define TAPS 4u
-#define MAX_ROWS 2u
+#define MAX_ROWS 4u
 #define MAX_MEMBERS 16u
 
 static int g_checks, g_failures;
@@ -115,6 +117,10 @@ static void count_write(dram_pool *pool, uint32_t tile)
         pool->writes[tile]++;
 }
 
+static void model_conv_batch(const ftg_shape *shape, uint32_t words[FT_TT_OP_GDN_WORDS],
+                             const uint32_t extension[FT_TT_OP_GDN_WORDS], uint32_t rows,
+                             dram_pool *pool);
+
 /**
  * One descriptor, as the reader / compute / writer triad runs it: decoded by `ftg_decode()`,
  * columns [col_first, +col_count), planes at `ftg_conv_plane_tile()`. Every column's operands
@@ -139,6 +145,13 @@ static void model_conv(uint32_t words[FT_TT_OP_GDN_WORDS],
 
     if (!ftg_shape_is_supported(&shape) || taps != TAPS || shape.row_count > MAX_ROWS)
         return;
+    if (ftg_conv_batch_rows(words[kGdnFlags]) != 0u) {
+        if (strip && ftg_conv_batch_is_supported(&shape, words[kGdnFlags]) &&
+            ftg_conv_batch_rows(words[kGdnFlags]) <= MAX_ROWS)
+            model_conv_batch(&shape, words, extension, ftg_conv_batch_rows(words[kGdnFlags]),
+                             pool);
+        return;
+    }
     for (column = shape.col_first; column < shape.col_first + shape.col_count; column++) {
         /* The tap sequence: the live window planes, then the stream rows. */
         for (tap = 0; tap + 1u < taps; tap++)
@@ -167,6 +180,66 @@ static void model_conv(uint32_t words[FT_TT_OP_GDN_WORDS],
                 count_write(pool, base + ftg_conv_plane_tile(&shape, tap, column));
             }
         }
+    }
+}
+
+/** Descriptors the batch model ran (the arm must actually take the batch). */
+static uint32_t g_batch_descriptors;
+
+/**
+ * One CONV ROW BATCH descriptor, as the batched reader / compute / writer run it: every page
+ * holds rows 0..R-1 — CB_IN row r = sequence element taps-1+r, window plane t row r = element
+ * t+r, weight row r = the weight's row 0 — one elementwise pass over the page rows, output row
+ * r to DRAM row `row_first + r` (one write a tile), pass B's plane t row r (element t+1+r) to
+ * row 0 of row r's slot (EXTENSION word r).
+ */
+static void model_conv_batch(const ftg_shape *shape, uint32_t words[FT_TT_OP_GDN_WORDS],
+                             const uint32_t extension[FT_TT_OP_GDN_WORDS], uint32_t rows,
+                             dram_pool *pool)
+{
+    const uint32_t in = tile_of(words[kGdnActivationIn]);
+    const uint32_t out = tile_of(words[kGdnActivationOut]);
+    const uint32_t weight = tile_of(words[kGdnConstantWeight]);
+    const uint32_t window = tile_of(words[kGdnStateConv]);
+    const uint32_t taps = shape->conv_taps;
+    float page[TAPS][MODEL_ROWS][LANES];   /* taps-1 window planes, then CB_IN */
+    float rolled[TAPS - 1u][MODEL_ROWS][LANES];
+    uint32_t column, row, tap, lane;
+
+    g_batch_descriptors++;
+    for (column = shape->col_first; column < shape->col_first + shape->col_count; column++) {
+        for (row = 0; row < rows; row++)
+            for (tap = 0; tap < taps; tap++) {
+                const uint32_t element = tap + row;
+                const float *source =
+                    element + 1u < taps
+                        ? tile_row(pool, window + ftg_conv_plane_tile(shape, element, column), 0u)
+                        : tile_row(pool, in + column, shape->row_first + element - (taps - 1u));
+
+                memcpy(page[tap][row], source, LANES * sizeof(float));
+                if (tap > 0u)
+                    memcpy(rolled[tap - 1u][row], source, LANES * sizeof(float));
+            }
+        for (row = 0; row < rows; row++) {
+            float *dst = tile_row(pool, out + column, shape->row_first + row);
+
+            for (lane = 0; lane < LANES; lane++) {
+                float sum = 0.0f;
+
+                for (tap = 0; tap < taps; tap++)
+                    sum += tile_row(pool, weight + ftg_conv_plane_tile(shape, tap, column),
+                                    0u)[lane] * page[tap][row][lane];
+                dst[lane] = sum / (1.0f + expf(-sum));
+            }
+        }
+        count_write(pool, out + column);
+        for (tap = 0; tap + 1u < taps; tap++)
+            for (row = 0; row < rows; row++) {
+                const uint32_t tile = tile_of(extension[row]) + ftg_conv_plane_tile(shape, tap, column);
+
+                memcpy(tile_row(pool, tile, 0u), rolled[tap][row], LANES * sizeof(float));
+                count_write(pool, tile);
+            }
     }
 }
 
@@ -202,6 +275,8 @@ static layer_layout layout_for(uint32_t cols, uint32_t layer, uint32_t *out_tile
     layout.window = cursor, cursor += (TAPS - 1u) * cols + 11u;
     layout.rows_out[0] = cursor, cursor += (TAPS - 1u) * cols + 13u;
     layout.rows_out[1] = cursor, cursor += (TAPS - 1u) * cols + 17u;
+    layout.rows_out[2] = cursor, cursor += (TAPS - 1u) * cols + 19u;
+    layout.rows_out[3] = cursor, cursor += (TAPS - 1u) * cols + 23u;
     *out_tiles = cursor;
     return layout;
 }
@@ -486,12 +561,131 @@ static void test_reds(void)
     pool_free(&split);
 }
 
+/** Tiles equal (write counts aside: the walk writes an output tile once a row). */
+static bool pool_tiles_equal(const dram_pool *a, const dram_pool *b)
+{
+    return a->out_of_range == 0u && b->out_of_range == 0u &&
+           memcmp(a->tiles, b->tiles, (size_t)a->count * TILE_FLOATS * sizeof(*a->tiles)) == 0;
+}
+
+/** A 2-4 row strip CONV with each row's window slot, batched or walked. */
+static ft_tt_op_gdn_request rows_request(const layer_layout *layout, uint32_t rows, bool batch)
+{
+    ft_tt_op_gdn_request request = conv_request(10240u, layout, MODE_STRIP_ONE_ROW);
+    uint32_t r;
+
+    request.row_count = rows;
+    for (r = 0; r < rows; r++)
+        request.state_rows_out[r] = pool_operand(layout->rows_out[r]);
+    /* The production marking (pn_tt_gdn_conv_batch_apply), not a hand-set field. */
+    (void)pn_tt_gdn_conv_batch_apply(&request, batch);
+    return request;
+}
+
+/** The knob is DEFAULT ON (`=0` off), and the marking keeps the walk wherever the encoder
+ *  would refuse a batch. */
+static void test_batch_knob(void)
+{
+    layer_layout layout;
+    uint32_t tiles;
+    ft_tt_op_gdn_request request;
+
+    printf("batch knob: default on, and only shapes the encoder admits\n");
+    layout = layout_for(320u, 0u, &tiles);
+    check(pn_tt_gdn_conv_batch_enabled(NULL) && pn_tt_gdn_conv_batch_enabled("") &&
+              pn_tt_gdn_conv_batch_enabled("1"),
+          "PN_TT_GDN_CONV_BATCH unset, empty or 1 is on (default on)");
+    check(!pn_tt_gdn_conv_batch_enabled("0"), "PN_TT_GDN_CONV_BATCH=0 is off");
+    request = rows_request(&layout, 4u, false);
+    check(pn_tt_gdn_conv_batch_apply(&request, true) && request.conv_row_batch == 1u,
+          "a 4-row strip CONV is marked");
+    request = rows_request(&layout, 4u, false);
+    check(!pn_tt_gdn_conv_batch_apply(&request, false) && request.conv_row_batch == 0u,
+          "knob off: not marked");
+    request = rows_request(&layout, 4u, false);
+    request.stream_bf16 = pool_operand(layout.in);
+    request.stream_bf16.tile_bytes = FT_TT_OP_GDN_BF16_TILE_BYTES;
+    check(!pn_tt_gdn_conv_batch_apply(&request, true), "G2a's bf16 stream keeps the walk");
+    request = rows_request(&layout, 4u, false);
+    request.row = 13u;
+    check(!pn_tt_gdn_conv_batch_apply(&request, true), "rows past face 1 keep the walk");
+    request = conv_request(10240u, &layout, MODE_STRIP_ONE_ROW);
+    check(!pn_tt_gdn_conv_batch_apply(&request, true), "a one-row CONV keeps the walk");
+    request = rows_request(&layout, 4u, false);
+    request.phase = FT_TT_OP_GDN_PHASE_DELTA;
+    check(!pn_tt_gdn_conv_batch_apply(&request, true), "a DELTA is never marked");
+}
+
+/** CONV ROW BATCH: 2, 3 and 4 rows, whole and 16-way, leave the walk's tiles; the arm takes
+ *  the batch (one pass a member) and a batch over the G2a stream is refused. */
+static void test_batch(void)
+{
+    dram_pool initial, walk, batch;
+    uint32_t tiles, layer, rows;
+    layer_layout layout = layout_for(320u, LAYERS - 1u, &tiles);
+    bool ok_whole[MAX_ROWS + 1u], ok_split[MAX_ROWS + 1u];
+    char what[160];
+
+    printf("batch: batched CONV == the multi-row walk, 48 layers\n");
+    memset(ok_whole, 1, sizeof(ok_whole));
+    memset(ok_split, 1, sizeof(ok_split));
+    if (!pool_alloc(&initial, tiles) || !pool_alloc(&walk, tiles) || !pool_alloc(&batch, tiles)) {
+        check(false, "pool allocation");
+        return;
+    }
+    g_batch_descriptors = 0u;
+    for (layer = 0; layer < LAYERS; layer++) {
+        layout = layout_for(320u, layer, &tiles);
+        for (rows = 2u; rows <= MAX_ROWS; rows++) {
+            const ft_tt_op_gdn_request walked = rows_request(&layout, rows, false);
+            const ft_tt_op_gdn_request batched = rows_request(&layout, rows, true);
+
+            pool_fill(&initial, 1000u + layer * 8u + rows);
+            pool_copy(&walk, &initial);
+            if (!run_descriptor(&walked, &walk)) {
+                ok_whole[rows] = ok_split[rows] = false;
+                continue;
+            }
+            pool_copy(&batch, &initial);
+            if (!run_descriptor(&batched, &batch) || !pool_tiles_equal(&batch, &walk))
+                ok_whole[rows] = false;
+            pool_copy(&batch, &initial);
+            if (!run_split(&batched, 16u, PN_TT_GDN_SLICE_EXACT, true, &batch) ||
+                !pool_tiles_equal(&batch, &walk))
+                ok_split[rows] = false;
+        }
+    }
+    for (rows = 2u; rows <= MAX_ROWS; rows++) {
+        snprintf(what, sizeof(what), "%u rows batched == walked (whole)", rows);
+        check(ok_whole[rows], what);
+        snprintf(what, sizeof(what), "%u rows batched == walked (16-way, reversed)", rows);
+        check(ok_split[rows], what);
+    }
+    snprintf(what, sizeof(what), "every batched descriptor ran as a batch (%u of %u)",
+             g_batch_descriptors, LAYERS * (MAX_ROWS - 1u) * 17u);
+    check(g_batch_descriptors == LAYERS * (MAX_ROWS - 1u) * 17u, what);
+    {
+        ft_tt_op_gdn_request bf16 = rows_request(&layout, 4u, true);
+        uint32_t words[FT_TT_OP_GDN_WORDS];
+
+        bf16.stream_bf16 = pool_operand(layout.in);
+        bf16.stream_bf16.tile_bytes = FT_TT_OP_GDN_BF16_TILE_BYTES;
+        check(ft_tt_op_gdn_parameters(&bf16, words) != FT_TT_OK,
+              "a batch over the G2a bf16 stream is refused (the walk runs instead)");
+    }
+    pool_free(&initial);
+    pool_free(&walk);
+    pool_free(&batch);
+}
+
 int main(void)
 {
     test_member_counts();
     test_narrow_bytes();
     test_exact();
     test_reds();
+    test_batch();
+    test_batch_knob();
     printf("%d checks, %d failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

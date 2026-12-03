@@ -274,6 +274,32 @@ the MoE. A `qwen35` GGUF with routed experts loads as qwen35moe instead.
 
 ---
 
+## Qwen3-Embedding (text embeddings)
+
+A `qwen3` GGUF that declares `qwen3.pooling_type = 3` (last token) is an embedding model: it
+serves `POST /v1/embeddings` ([HTTP API](http-api.md#post-v1embeddings)) and refuses chat. Same
+forward as Qwen3 (`src/models/llama.c`), stopped at the final RMSNorm; `src/core/embed.c`
+appends EOS, pools the last token and L2-normalises.
+
+| Model | Quant | Params | Dim | Tested | Notes |
+|-------|-------|--------|-----|--------|-------|
+| Qwen3-Embedding-0.6B | Q8_0 | 0.6B | 1024 | Apple M4 CPU | Cosine >= 0.9995 to the Hugging Face float32 reference on every test text; F16 GGUF within 5e-6 per component. ~4-5 short posts/s (20-tok posts), ~440 tok/s on a 202-token text, 0.67 GB serve RSS at `--ctx-cap 8192`. |
+
+**Source:** `Qwen/Qwen3-Embedding-0.6B` (GGUF: `Qwen/Qwen3-Embedding-0.6B-GGUF`).
+
+- Queries take an instruction (`Instruct: <task>\nQuery:<query>`), documents go in as-is.
+- `--ctx-cap` bounds the longest input and the KV reservation; posts and short documents need
+  far less than the 32k default.
+- Short inputs are bound by a fixed per-pass cost (every weight is dequantized once per text),
+  not by length.
+- **Check:** `tests/test_embed_model` (reference vectors in `tests/golden/`, regenerated using
+  `tools/embedding_reference.py`; model path in `PN_EMBED_TEST_MODEL`), and
+  `tools/embeddings_check.py <url> <model>` against a running serve.
+
+**Backends:** CPU only. A model placed on accelerator dies answers `/v1/embeddings` with 400.
+
+---
+
 ## Pixtral Vision Encoder (library only)
 
 `src/models/pixtral_vision.c` runs a Pixtral / Mistral-Small-3.1 vision tower with the

@@ -15,6 +15,10 @@
  *        every matching mode slot, and while alive it holds them off the 12 h
  *        backstop (via a watch-hook installed on each model's prefix cache).
  *
+ *        A session-capacity refusal takes over a seat of the same key at once: a
+ *        session whose watch already closed (in its grace) is released now and the
+ *        new one admitted. Never mid-turn (pn_session_watch_take_over).
+ *
  *        A watch PINS its model (mr_watch_pin), it does not hold an in-flight
  *        reference: an unload never waits on it. The manager is the registry's
  *        unload hook — when a model is unloaded every watch on it (live or in
@@ -56,6 +60,7 @@ typedef struct {
     char      name[PN_WATCH_NAME_MAX];  /* model id (routing + logging) */
     char      sid[PN_WATCH_SID_MAX];    /* prefix-cache session key */
     char      principal[MS_PRINCIPAL_MAX]; /* who opened it ("" = plain serve) */
+    char      key[HS_KEY_ID_MAX];       /* the key it came with ("" = plain serve) */
     mr_entry *entry;                    /* the manager holds an mr_watch_pin */
     uint64_t  closed_at_ms;             /* wall-clock ms the watch closed; 0 =
                                          * still held (alive). Nonzero starts
@@ -137,6 +142,13 @@ uint64_t pn_session_watch_backstop_ms(void)
         loaded = 1;
     }
     return cached;
+}
+
+int pn_session_watch_takeover_enabled(void)
+{
+    const char *env = getenv("PN_SESSION_TAKEOVER");
+
+    return !(env && *env && atoi(env) == 0);
 }
 
 /* Release a dead base's live sessions through the session facade, which covers
@@ -297,6 +309,7 @@ static void watch_drop(pn_session_watch_mgr *m, pn_watch *w, int release)
     w->sid[0] = '\0';
     w->name[0] = '\0';
     w->principal[0] = '\0';
+    w->key[0] = '\0';
 }
 
 /* Mark a watch's connection closed (peer hung up): close the fd, start the
@@ -364,16 +377,48 @@ static void watch_close_for_unload(void *ctx, mr_entry *entry)
         watch_wake(m);
 }
 
+/* A closed watch whose session is to be released, detached from the table. */
+typedef struct {
+    mr_entry *entry;                    /* the row's watch pin moves here */
+    char      sid[PN_WATCH_SID_MAX];
+    char      principal[MS_PRINCIPAL_MAX];
+} pn_watch_due;
+
+/* Detach row `w` into `out` and clear it: a concurrent add for the same key then
+ * creates a fresh row. The caller releases the session and drops the pin
+ * (watch_release_due) after dropping mu. Caller holds mu. */
+static void watch_detach_locked(pn_watch *w, pn_watch_due *out)
+{
+    out->entry = w->entry;
+    snprintf(out->sid, sizeof(out->sid), "%s", w->sid);
+    snprintf(out->principal, sizeof(out->principal), "%s", w->principal);
+    w->used = 0;
+    w->closed_at_ms = 0;
+    w->entry = NULL;
+    w->sid[0] = '\0';
+    w->name[0] = '\0';
+    w->principal[0] = '\0';
+    w->key[0] = '\0';
+}
+
+/* Release a detached row's session and drop its pin. Caller must NOT hold mu
+ * (release_session takes a model lock). */
+static void watch_release_due(pn_session_watch_mgr *m, pn_watch_due *due)
+{
+    release_session(m->reg, due->entry, due->sid, due->principal);
+    if (due->entry)
+        mr_watch_unpin(m->reg, due->entry);
+}
+
 /* Grace sweep: release any watch closed longer than the grace ago (no
  * reconnect cancelled it). Runs under mu for the table scan; the actual
  * pn_prefix_cache_release_session happens on a snapshot AFTER dropping mu so
  * the model lock is never taken under mgr->mu. Returns nothing. */
 static void watch_sweep(pn_session_watch_mgr *m, uint64_t now_ms)
 {
-    /* Collect the (entry,sid) to release + rows to clear under mu, then act
-     * without mu held (release_session takes a model lock). */
-    struct { mr_entry *entry; char sid[PN_WATCH_SID_MAX];
-             char principal[MS_PRINCIPAL_MAX]; int idx; } due[PN_WATCH_MAX];
+    /* Collect the rows to release under mu, then act without mu held
+     * (release_session takes a model lock). */
+    pn_watch_due due[PN_WATCH_MAX];
     int n_due = 0;
 
     pthread_mutex_lock(&m->mu);
@@ -383,40 +428,140 @@ static void watch_sweep(pn_session_watch_mgr *m, uint64_t now_ms)
             continue;
         if (now_ms >= w->closed_at_ms &&
             now_ms - w->closed_at_ms >= m->grace_ms) {
-            due[n_due].entry = w->entry;
-            snprintf(due[n_due].sid, sizeof(due[n_due].sid), "%s", w->sid);
-            snprintf(due[n_due].principal, sizeof(due[n_due].principal), "%s",
-                     w->principal);
-            due[n_due].idx = i;
-            n_due++;
-            /* Detach the row from the manager's reference bookkeeping here but
-             * defer the mr_release + session release to outside mu. Mark the
-             * row as "releasing" by clearing fd only; the row stays used until
-             * we finish so a concurrent add for the same key still finds it and
-             * is handled deterministically (it will fail to match a live fd and
-             * we clear below). Simplest correct approach: clear the row now
-             * (used=0) and stash entry for release — a concurrent add creates a
-             * fresh row. */
             fprintf(stderr, "[session_watch] releasing sid=%s model=%s "
                     "(watch closed %llums ago >= grace %llums)\n",
                     w->sid, w->name,
                     (unsigned long long)(now_ms - w->closed_at_ms),
                     (unsigned long long)m->grace_ms);
-            w->used = 0;
-            w->closed_at_ms = 0;
-            w->entry = NULL;   /* ownership of the ref moves to `due` */
-            w->sid[0] = '\0';
-            w->name[0] = '\0';
-            w->principal[0] = '\0';
+            watch_detach_locked(w, &due[n_due++]);
         }
     }
     pthread_mutex_unlock(&m->mu);
 
-    for (int i = 0; i < n_due; i++) {
-        release_session(m->reg, due[i].entry, due[i].sid, due[i].principal);
-        if (due[i].entry)
-            mr_watch_unpin(m->reg, due[i].entry);
+    for (int i = 0; i < n_due; i++)
+        watch_release_due(m, &due[i]);
+}
+
+/* May the caller (this thread's principal and key) take over closed watch `w` on
+ * model `name` for new session `sid`? Same model, same person, same key ("" == ""
+ * on a plain serve), the watch closed, and `sid` not of the watched family (that
+ * one resumes without a takeover). Caller holds mu. */
+static int watch_takeover_eligible(const pn_watch *w, const char *name, const char *sid,
+                                   const char *principal, const char *key)
+{
+    size_t blen = strnlen(w->sid, PN_WATCH_SID_MAX);
+
+    if (!w->used || blen == 0 || w->closed_at_ms == 0 ||
+        strncmp(w->name, name, PN_WATCH_NAME_MAX) != 0 ||
+        strcmp(w->principal, principal) != 0 || strcmp(w->key, key) != 0)
+        return 0;
+    return !(strncmp(sid, w->sid, blen) == 0 && (sid[blen] == '\0' || sid[blen] == '-'));
+}
+
+/* The next untried candidate: the watch closed longest ago. Returns its row index
+ * or -1. Caller holds mu. */
+static int watch_pick_takeover_locked(const pn_session_watch_mgr *m, const char *name,
+                                      const char *sid, const char *principal,
+                                      const char *key, const char *tried)
+{
+    int best = -1;
+
+    for (int i = 0; i < PN_WATCH_MAX; i++) {
+        const pn_watch *w = &m->watches[i];
+        if (tried[i] || !watch_takeover_eligible(w, name, sid, principal, key))
+            continue;
+        if (best < 0 || w->closed_at_ms < m->watches[best].closed_at_ms)
+            best = i;
     }
+    return best;
+}
+
+/* Release `base`'s family on every copy of `entry`'s model, but never mid-turn.
+ * @return 1 when a seat was freed, -1 when a turn was in flight and none was
+ *         freed, else 0 */
+static int release_family_if_idle(mr_registry *reg, mr_entry *entry, const char *base,
+                                  const char *principal)
+{
+    mr_entry *copies[MR_MAX_MODELS];
+    int n, freed = 0, busy = 0;
+
+    if (ms_session_principal_check(entry, base, principal, false, MS_PRINCIPAL_CHECK) != MS_OK)
+        return -1;
+    n = mr_acquire_replicas(reg, entry->name, copies, MR_MAX_MODELS);
+    if (n == 0)
+        copies[0] = entry;   /* the caller's reference keeps it valid */
+    for (int i = 0; i < (n ? n : 1); i++) {
+        int r = ms_session_release_family_if_idle(copies[i], base);
+        busy |= r < 0;
+        freed |= r > 0;
+    }
+    for (int i = 0; i < n; i++)
+        mr_release(reg, copies[i]);
+    if (!busy)
+        pn_replica_affinity_forget(base);
+    return freed ? 1 : busy ? -1 : 0;
+}
+
+/* A closed candidate whose family is gone: drop its row (the sweep must not
+ * release it again) unless a reconnect revived it meanwhile. */
+static void watch_forget_closed(pn_session_watch_mgr *m, int idx, const char *sid,
+                                uint64_t closed_at_ms)
+{
+    pn_watch_due due = { 0 };
+    pn_watch *w = &m->watches[idx];
+
+    pthread_mutex_lock(&m->mu);
+    if (w->used && w->closed_at_ms == closed_at_ms && strcmp(w->sid, sid) == 0)
+        watch_detach_locked(w, &due);
+    pthread_mutex_unlock(&m->mu);
+    if (due.entry)
+        mr_watch_unpin(m->reg, due.entry);
+}
+
+int pn_session_watch_take_over(pn_session_watch_mgr *m, mr_entry *entry, const char *sid,
+                               uint64_t now_ms)
+{
+    const char *principal = hs_thread_principal(), *key = hs_thread_key();
+    char tried[PN_WATCH_MAX] = { 0 };
+
+    if (!m || !entry || !sid || !sid[0] || !pn_session_watch_takeover_enabled())
+        return 0;
+    principal = principal ? principal : "";
+    key = key ? key : "";
+    for (;;) {
+        char wsid[PN_WATCH_SID_MAX], wprincipal[MS_PRINCIPAL_MAX];
+        uint64_t closed_at = 0;
+        pthread_mutex_lock(&m->mu);
+        int idx = watch_pick_takeover_locked(m, entry->name, sid, principal, key, tried);
+        if (idx >= 0) {
+            tried[idx] = 1;
+            snprintf(wsid, sizeof(wsid), "%s", m->watches[idx].sid);
+            snprintf(wprincipal, sizeof(wprincipal), "%s", m->watches[idx].principal);
+            closed_at = m->watches[idx].closed_at_ms;
+        }
+        pthread_mutex_unlock(&m->mu);
+        if (idx < 0)
+            return 0;
+        int r = release_family_if_idle(m->reg, entry, wsid, wprincipal);
+        if (r < 0) {
+            fprintf(stderr, "[session_watch] takeover: sid=%s model=%s kept (a turn is in "
+                    "flight)\n", wsid, entry->name);
+            continue;
+        }
+        watch_forget_closed(m, idx, wsid, closed_at);
+        if (r == 0)
+            continue;
+        fprintf(stderr, "[session_watch] takeover: released sid=%s model=%s (watch closed "
+                "%llums ago, in grace) for new sid=%s of the same key\n", wsid, entry->name,
+                (unsigned long long)(now_ms >= closed_at ? now_ms - closed_at : 0), sid);
+        return 1;
+    }
+}
+
+/* The registry's takeover hook (mr_set_takeover_hook). */
+static int watch_takeover_hook(void *ctx, mr_entry *entry, const char *sid)
+{
+    return pn_session_watch_take_over(ctx, entry, sid, watch_now_ms());
 }
 
 void pn_session_watch_sweep_for_test(pn_session_watch_mgr *m, uint64_t now_ms)
@@ -569,6 +714,7 @@ static pn_session_watch_mgr *watch_new(mr_registry *reg, int start_thread)
         m->thread_started = 1;
     }
     mr_set_unload_hook(reg, watch_close_for_unload, m);
+    mr_set_takeover_hook(reg, watch_takeover_hook, m);
     return m;
 }
 
@@ -590,6 +736,7 @@ void pn_session_watch_stop(pn_session_watch_mgr *m)
     /* First, so no unload calls into a manager that is going away (waits out a
      * hook call already in progress). */
     mr_set_unload_hook(m->reg, NULL, NULL);
+    mr_set_takeover_hook(m->reg, NULL, NULL);
     pthread_mutex_lock(&m->mu);
     m->stop = 1;
     pthread_mutex_unlock(&m->mu);
@@ -656,6 +803,7 @@ int pn_session_watch_add(pn_session_watch_mgr *m, int fd, mr_entry *entry,
     /* Pantheon Local (§4.8): no watch on another person's session. A check, not
      * a bind (a watch never claims an id); the release checks again. */
     const char *principal = hs_thread_principal();
+    const char *key = hs_thread_key();
     if (ms_session_principal_check(entry, sid, principal, hs_thread_principal_admin(),
                                    MS_PRINCIPAL_CHECK) != MS_OK)
         return MS_NOT_YOURS;
@@ -684,6 +832,7 @@ int pn_session_watch_add(pn_session_watch_mgr *m, int fd, mr_entry *entry,
         snprintf(w->name, sizeof(w->name), "%s", name);
         snprintf(w->sid, sizeof(w->sid), "%s", sid);
         snprintf(w->principal, sizeof(w->principal), "%s", principal ? principal : "");
+        snprintf(w->key, sizeof(w->key), "%s", key ? key : "");
         w->used = 1;
         pthread_mutex_unlock(&m->mu);
         watch_send_established(fd);
@@ -711,6 +860,7 @@ int pn_session_watch_add(pn_session_watch_mgr *m, int fd, mr_entry *entry,
     snprintf(w->name, sizeof(w->name), "%s", name);
     snprintf(w->sid, sizeof(w->sid), "%s", sid);
     snprintf(w->principal, sizeof(w->principal), "%s", principal ? principal : "");
+    snprintf(w->key, sizeof(w->key), "%s", key ? key : "");
     w->used = 1;
     pthread_mutex_unlock(&m->mu);
 

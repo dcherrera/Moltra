@@ -86,6 +86,7 @@
 
 #include "pn_tt_device.h"
 #include "pn_tt_prefill_reserve.h"
+#include "tt/ft_tt_op_dispatch.h"
 
 /**
  * Arm the chunkwise residency and allocate the three buffers above.
@@ -298,6 +299,44 @@ int pn_tt_gdnc_set_parity(pn_tt_device *device, uint32_t parity);
 void pn_tt_gdnc_defer(pn_tt_device *device, bool on);
 int pn_tt_gdnc_settle(pn_tt_device *device);
 void pn_tt_gdnc_serialize_next(pn_tt_device *device, bool on);
+
+/**
+ * S.1 / S.2 — THE SPAN CHAIN (`PN_TT_GDN_SPAN=B`, 1..PN_TT_GDNC_SPAN_MAX, default 4, 0 off).
+ * A span of up to B bands runs ONE CONV and ONE DELTA descriptor (per member) instead of one
+ * CONV and one DELTA per sub-chunk per band: DELTA keeps each head's state in L1 across the span's
+ * sub-chunks, CONV takes band b's window from band b-1's input. Same per-chunk arithmetic on
+ * the same bytes (foundry kGdncFlagSpan): bit-exact.
+ * The operands are a SPAN BUFFER per parity, band-major stream_in | stream_out | y of B bands
+ * in one bank, reserved with the prefill's buffers (counted in pn_tt_gdnc_prefill_need).
+ * `bands` (1..B) and `last_rows` (the last band's rows; the others are full) name the span.
+ */
+#define PN_TT_GDNC_SPAN_MAX 16u
+/** The shipped B (card block u3s: exact; 28k prefill -0.5 s plain, -3.0 s k3). */
+#define PN_TT_GDNC_SPAN_DEFAULT 4u
+
+typedef enum pn_tt_gdnc_span_part {
+    PN_TT_GDNC_SPAN_IN = 0,  /**< the widened stream, CONV's input */
+    PN_TT_GDNC_SPAN_OUT = 1, /**< CONV's output, L2'd in place, DELTA's q|k|v input */
+    PN_TT_GDNC_SPAN_Y = 2    /**< DELTA's y */
+} pn_tt_gdnc_span_part;
+
+/** B when the span buffers are reserved and the family is armed, else 0.
+ *  Thread-safe: no    Reentrant: yes    Signal-safe: yes */
+uint32_t pn_tt_gdnc_span_bands(const pn_tt_device *device);
+/** Band `slot` of one part of parity `parity`'s span buffer (needs pn_tt_gdnc_span_bands > 0).
+ *  Thread-safe: no    Reentrant: yes    Signal-safe: yes */
+ft_tt_op_operand pn_tt_gdnc_span_operand(const pn_tt_device *device, pn_tt_gdnc_span_part part,
+                                         uint32_t parity, uint32_t slot);
+/** PHASE CONV over `bands` bands of parity `parity`'s span buffer (IN -> OUT), rolling the
+ *  window to the last band's last taps-1 rows. @return 0, or -1 with the reason on stderr.
+ *  Thread-safe: no    Reentrant: no    Signal-safe: no */
+int pn_tt_gdnc_conv_span(pn_tt_device *device, uint32_t layer, uint32_t parity, uint32_t bands,
+                         uint32_t last_rows);
+/** PHASE DELTA over the same bands (OUT -> Y), sub-chunks of `sub_rows`, gates by TABLE from
+ *  the bound strips' band `band0 + b`. @return 0, or -1 with the reason on stderr.
+ *  Thread-safe: no    Reentrant: no    Signal-safe: no */
+int pn_tt_gdnc_delta_span(pn_tt_device *device, uint32_t layer, uint32_t parity, uint32_t bands,
+                          uint32_t last_rows, uint32_t sub_rows, uint32_t band0);
 
 /** Retire the residency and free what arming allocated. Safe on a device that never armed. */
 void pn_tt_gdnc_release(pn_tt_device *device);

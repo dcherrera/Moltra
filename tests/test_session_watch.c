@@ -21,6 +21,14 @@
  *        mode-suffixed slots (`-orch`/`-act`/`-chat`) survive the backstop while
  *        the base is watched and are all released when the base watch dies.
  *
+ *        And the closed-watch takeover: a new session refused for capacity takes
+ *        the seat at once from a session of the SAME key whose watch closed (in
+ *        grace), freeing its state; a live watch, another key, another person or a
+ *        never-watched session keeps the refusal; a session mid-turn is never
+ *        taken; the old watch's late grace release leaves the new session alone.
+ *        Red:
+ *        PN_SESSION_TAKEOVER=0 in the environment fails the closed-watch checks.
+ *
  * @status Complete
  * @issues None
  * @todo None
@@ -44,6 +52,7 @@ unsigned pn_qwen35moe_kv_next_content_gen(void)
 #include "../src/models/qwen35moe.h"
 #include "../src/models/qwen35moe_internal.h"
 #include "../src/serve/model_registry.h"
+#include "../src/serve/http_server.h"
 #include "../src/serve/session_watch.h"
 
 /* The manual (no-thread) manager constructor lives in session_watch.c; declared
@@ -197,6 +206,18 @@ void mr_set_unload_hook(mr_registry *reg, mr_unload_hook_fn fn, void *ctx)
     if (!reg) return;
     reg->unload_hook = fn;
     reg->unload_hook_ctx = ctx;
+}
+void mr_set_takeover_hook(mr_registry *reg, mr_takeover_hook_fn fn, void *ctx)
+{
+    if (!reg) return;
+    reg->takeover_hook = fn;
+    reg->takeover_hook_ctx = ctx;
+}
+/* As model_registry.c's, minus the busy guard (no concurrent set here). */
+int mr_take_over_session(mr_registry *reg, mr_entry *entry, const char *sid)
+{
+    if (!reg || !reg->takeover_hook || !entry || !sid || !sid[0]) return 0;
+    return reg->takeover_hook(reg->takeover_hook_ctx, entry, sid);
 }
 
 /* ---- Fixtures ---- */
@@ -485,6 +506,163 @@ static void test_constants(void)
           "backstop default/env = 12 h");
 }
 
+
+/* ============================================================
+ * Test 5 — closed-watch takeover: a refused new session of the same key takes
+ * the seat at once; nothing else is ever taken.
+ * ============================================================ */
+
+/* Admit `sid` the way the serve's single-user path does: refused at capacity →
+ * ask the takeover hook → admit again. Returns the final verdict. */
+static pn_session_admit admit_with_takeover(mr_registry *reg, mr_entry *R, const char *sid)
+{
+    pn_session_admit v = pn_prefix_cache_admit(R->prefix_cache, sid, 1000, 0, NULL);
+    while (v == PN_SESSION_ADMIT_AT_CAPACITY && mr_take_over_session(reg, R, sid))
+        v = pn_prefix_cache_admit(R->prefix_cache, sid, 1000, 0, NULL);
+    return v;
+}
+
+/* One cap-1 model holding `old_sid` (seeded under person/key `p`/`k`), watched under
+ * the same person/key. `close_it` marks the watch closed (grace running). */
+typedef struct {
+    mr_registry reg;
+    mr_entry    e;
+    mr_entry   *R;
+    pn_session_watch_mgr *m;
+    int         pipe_fd[2];
+} takeover_fixture;
+
+static void takeover_setup(takeover_fixture *f, const char *p, const char *k, int close_it)
+{
+    build_registry(&f->reg, &f->e, "m", 1);
+    f->R = &f->reg.entries[0];
+    f->m = pn_session_watch_new_manual(&f->reg);
+    hs_set_thread_principal(p, 0);
+    hs_set_thread_key(k);
+    seed_session(f->R, "old");
+    CHECK(pipe(f->pipe_fd) == 0, "watch fd pipe");
+    CHECK(pn_session_watch_add(f->m, f->pipe_fd[1], f->R, "m", "old") == 0, "old's watch added");
+    if (close_it)
+        CHECK(pn_session_watch_mark_closed_for_test(f->m, "m", "old", 1000) == 0,
+              "old's watch closed (grace running)");
+}
+
+static void takeover_teardown(takeover_fixture *f)
+{
+    hs_set_thread_principal(NULL, 0);
+    pn_session_watch_stop(f->m);
+    pn_prefix_cache_free(f->R->prefix_cache);
+    close(f->pipe_fd[0]);
+    pthread_mutex_destroy(&f->e.gen_lock);
+    pthread_mutex_destroy(&f->e.pc_lock);
+}
+
+static void test_takeover_same_key_closed_watch(void)
+{
+    printf("test: takeover — same key, watch closed → new session admitted at once\n");
+    takeover_fixture f;
+    takeover_setup(&f, "p1", "k1", 1);
+    CHECK(pn_prefix_cache_admit(f.R->prefix_cache, "new", 1000, 0, NULL) ==
+          PN_SESSION_ADMIT_AT_CAPACITY, "without a takeover the new session is refused");
+    CHECK(admit_with_takeover(&f.reg, f.R, "new") == PN_SESSION_ADMIT_OK,
+          "same key: the new session is admitted at once (no grace wait)");
+    CHECK(pn_prefix_cache_session_count(f.R->prefix_cache) == 0,
+          "old's state is freed (no session holds the cache)");
+    CHECK(pn_session_watch_mark_closed_for_test(f.m, "m", "old", 2000) == -1,
+          "old's watch row is gone (the sweep will not release it twice)");
+    takeover_teardown(&f);
+
+    printf("test: takeover — plain serve (no person, no key)\n");
+    takeover_setup(&f, NULL, NULL, 1);
+    CHECK(admit_with_takeover(&f.reg, f.R, "new") == PN_SESSION_ADMIT_OK,
+          "plain serve: the new session takes the closed watch's seat");
+    takeover_teardown(&f);
+}
+
+static void test_takeover_refusals(void)
+{
+    takeover_fixture f;
+
+    printf("test: takeover — a live watch keeps its seat\n");
+    takeover_setup(&f, "p1", "k1", 0);
+    CHECK(admit_with_takeover(&f.reg, f.R, "new") == PN_SESSION_ADMIT_AT_CAPACITY,
+          "live watch: the new session is still refused (429)");
+    CHECK(pn_prefix_cache_session_count(f.R->prefix_cache) == 1, "old keeps its state");
+    takeover_teardown(&f);
+
+    printf("test: takeover — another key keeps the refusal\n");
+    takeover_setup(&f, "p1", "k1", 1);
+    hs_set_thread_principal("p1", 0);
+    hs_set_thread_key("k2");
+    CHECK(admit_with_takeover(&f.reg, f.R, "new") == PN_SESSION_ADMIT_AT_CAPACITY,
+          "same person, other key: refused (429)");
+    hs_set_thread_principal("p2", 0);
+    hs_set_thread_key("k1");
+    CHECK(admit_with_takeover(&f.reg, f.R, "new") == PN_SESSION_ADMIT_AT_CAPACITY,
+          "other person, same key id: refused (429)");
+    CHECK(pn_prefix_cache_session_count(f.R->prefix_cache) == 1, "old keeps its state");
+    takeover_teardown(&f);
+
+    printf("test: takeover — a never-watched session keeps its seat\n");
+    mr_registry reg; mr_entry e;
+    build_registry(&reg, &e, "m", 1);
+    mr_entry *R = &reg.entries[0];
+    pn_session_watch_mgr *m = pn_session_watch_new_manual(&reg);
+    seed_session(R, "old");
+    CHECK(admit_with_takeover(&reg, R, "new") == PN_SESSION_ADMIT_AT_CAPACITY,
+          "no watch ever: refused (429), the 12 h backstop owns it");
+    pn_session_watch_stop(m);
+    pn_prefix_cache_free(R->prefix_cache);
+    pthread_mutex_destroy(&e.gen_lock);
+    pthread_mutex_destroy(&e.pc_lock);
+}
+
+static void test_takeover_never_mid_turn(void)
+{
+    takeover_fixture f;
+
+    printf("test: takeover — a closed watch whose turn is still running keeps its seat\n");
+    takeover_setup(&f, "p1", "k1", 1);
+    pthread_mutex_lock(&f.R->gen_lock);   /* a turn holds the model */
+    CHECK(mr_take_over_session(&f.reg, f.R, "new") == 0, "mid-turn: nothing taken");
+    pthread_mutex_unlock(&f.R->gen_lock);
+    CHECK(pn_prefix_cache_session_count(f.R->prefix_cache) == 1, "old keeps its state");
+    CHECK(pn_session_watch_mark_closed_for_test(f.m, "m", "old", 1000) == 0,
+          "old's row is kept for the sweep");
+    CHECK(admit_with_takeover(&f.reg, f.R, "new") == PN_SESSION_ADMIT_OK,
+          "once the turn ends the takeover goes through");
+    takeover_teardown(&f);
+}
+
+/* (q38-tt-served's case) The taken-over session's grace expiring later must not
+ * touch the new session: the takeover dropped the closed watch's row. Ids "tab" and
+ * "tab2", so a release that matched too wide ("tab" without its '-') would hit it. */
+static void test_takeover_late_release_spares_new(void)
+{
+    printf("test: takeover — the old watch's late grace release leaves the new session alone\n");
+    mr_registry reg; mr_entry e;
+    build_registry(&reg, &e, "m", 1);
+    mr_entry *R = &reg.entries[0];
+    pn_session_watch_mgr *m = pn_session_watch_new_manual(&reg);
+    int p[2]; CHECK(pipe(p) == 0, "watch fd pipe");
+    hs_set_thread_principal("p1", 0);
+    hs_set_thread_key("k1");
+    seed_session(R, "tab");
+    CHECK(pn_session_watch_add(m, p[1], R, "m", "tab") == 0, "tab's watch added");
+    CHECK(pn_session_watch_mark_closed_for_test(m, "m", "tab", 1000) == 0, "tab's watch closed");
+    CHECK(admit_with_takeover(&reg, R, "tab2") == PN_SESSION_ADMIT_OK, "tab2 admitted at once");
+    seed_session(R, "tab2");              /* the new chat runs */
+    pn_session_watch_sweep_for_test(m, 1000 + 45000);
+    CHECK(pn_prefix_cache_session_count(R->prefix_cache) == 1,
+          "past tab's grace: tab2 is still resident");
+    hs_set_thread_principal(NULL, 0);
+    pn_session_watch_stop(m);
+    pn_prefix_cache_free(R->prefix_cache);
+    close(p[0]);
+    pthread_mutex_destroy(&e.gen_lock);
+    pthread_mutex_destroy(&e.pc_lock);
+}
+
 int main(void)
 {
     printf("=== test_session_watch (§C.4 liveness release) ===\n");
@@ -493,6 +671,10 @@ int main(void)
     test_reconnect_cancels_grace();
     test_backstop_only_unwatched();
     test_base_watch_covers_mode_prefix();
+    test_takeover_same_key_closed_watch();
+    test_takeover_refusals();
+    test_takeover_never_mid_turn();
+    test_takeover_late_release_spares_new();
     if (failures) {
         printf("=== %d FAILURE(S) ===\n", failures);
         return 1;

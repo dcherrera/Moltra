@@ -34,6 +34,7 @@
 
 #include "../core/spec_depth.h"
 #include "../core/spec_mtp_couple.h"
+#include "../core/spec_mtp_step.h"
 #include "serve_spec_lookup.h"
 
 /** One probe draft set (PN_MTP_SHADOW=1, batch_sched_spec.h): drafted beside a plain step
@@ -56,6 +57,7 @@ typedef struct {
     long cycles, drafted, accepted, draft_failures, grammar_cuts;
     long depth_hist[PN_SPEC_DEPTH_MAX + 1];
     double ms_draft, ms_verify;   /* wall time in drafts / verify+draw+commit */
+    pn_cuda_spec_step_stats step; /* the verify's parts: forward, fetch + draw, commit */
     double ms_bind, ms_cycle;     /* batched path: slot re-bind / whole cycle incl. deposit */
     long plain_steps;             /* batched path: solo plain steps (D = 0) and their ms */
     double ms_plain;

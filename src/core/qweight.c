@@ -82,8 +82,6 @@ static fw_pool *g_pool = NULL;
 static int g_gpu_decode = 0;
 static pn_qweight_dispatch_observer_fn g_observer_fn = NULL;
 static void *g_observer_user = NULL;
-static pn_qweight_activation_observer_fn g_activation_fn = NULL;
-static void *g_activation_user = NULL;
 
 #ifdef USE_METAL
 static fm_buffer *g_gpu_in = NULL;
@@ -412,18 +410,6 @@ void pn_qweight_note_dispatch(const pn_qweight *w, pn_qweight_op op) {
         g_observer_fn(w, op, g_observer_user);
 }
 
-void pn_qweight_set_activation_observer(pn_qweight_activation_observer_fn fn, void *user) {
-    g_activation_fn = fn;
-    g_activation_user = user;
-}
-
-/* Called once per entry-point dispatch (never from the internal per-row fallbacks), so each
- * activation row reaches the observer exactly once. One predictable branch when unset. */
-static inline void note_activations(const pn_qweight *w, const float *acts, int B) {
-    if (g_activation_fn)
-        g_activation_fn(w, acts, B, g_activation_user);
-}
-
 void pn_qmv_set_pool(struct fw_pool *pool) {
 #ifdef USE_THREADS
     g_pool = pool;
@@ -609,7 +595,6 @@ static void qmv_dispatch(const pn_qweight *w, const float *vec, float *out) {
 void pn_qmv(const pn_qweight *w, const float *vec, float *out) {
     if (!w || !vec || !out)
         return;
-    note_activations(w, vec, 1);
     qmv_dispatch(w, vec, out);
 }
 
@@ -679,8 +664,6 @@ void pn_qmv_group(const pn_qweight *const *w, const float *const *vec,
         n = QWEIGHT_GROUP_MAX;
     for (int i = 0; i < n; i++) {
         pn_qweight_note_dispatch(w[i], PN_QWEIGHT_OP_MATVEC);
-        if (w[i] && vec[i] && out[i])
-            note_activations(w[i], vec[i], 1);
     }
 #ifdef USE_THREADS
     if (qmv_group_coalesced(w, vec, out, n))
@@ -836,7 +819,6 @@ static void qmm_per_batch(const pn_qweight *w, const float *acts, int B, float *
 void pn_qmm(const pn_qweight *w, const float *acts, int B, float *out) {
     if (!w || !acts || !out || B <= 0)
         return;
-    note_activations(w, acts, B);
     pn_qweight_note_dispatch(w, PN_QWEIGHT_OP_MATMUL);
     if (pn_tiled_is_type(w->type)) {
         pn_qmm_tiled(w, acts, B, out, tiled_pool());
@@ -881,7 +863,6 @@ static void prefill_range(int bs, int be, void *arg) {
 void pn_qmm_prefill(const pn_qweight *w, const float *acts, int B, float *out) {
     if (!w || !acts || !out || B <= 0)
         return;
-    note_activations(w, acts, B);
     pn_qweight_note_dispatch(w, PN_QWEIGHT_OP_MATMUL);
     if (pn_tiled_is_type(w->type)) {
         pn_qmm_tiled(w, acts, B, out, tiled_pool());

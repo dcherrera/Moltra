@@ -68,7 +68,19 @@ typedef struct {
                                  * PN_SESSION_MAX_CTX. Set per model at load so
                                  * ornith can run a 40K window without changing
                                  * saber's (they share the global env otherwise). */
+    int pooling_type;           /* pn_pooling_type from GGUF <arch>.pooling_type;
+                                 * PN_POOLING_NONE for a generative model */
 } pn_config;
+
+/* GGUF <arch>.pooling_type values (the llama.cpp numbering). Pantheon embeds
+ * with PN_POOLING_LAST only; the others are named so a GGUF declaring them is
+ * refused by name rather than misread. */
+typedef enum {
+    PN_POOLING_NONE = 0,
+    PN_POOLING_MEAN = 1,
+    PN_POOLING_CLS  = 2,
+    PN_POOLING_LAST = 3,
+} pn_pooling_type;
 
 /* The dense (llama-family) per-session KV ring length in positions: the GGUF
  * context, bounded by sliding_window, ctx_cap and PN_SESSION_MAX_CTX

@@ -14,6 +14,7 @@ All bodies are JSON unless noted (SSE for streaming).
 | `OPTIONS` | `*` | CORS preflight | client |
 | `GET` | `/v1/models` | list models | client |
 | `POST` | `/v1/chat/completions` | chat completion | client |
+| `POST` | `/v1/embeddings` | text embeddings | client |
 | `GET` | `/admin/models` | list live model instances | operator |
 | `POST` | `/admin/models/load` | load a model | operator |
 | `POST` | `/admin/models/unload` | unload a model | operator |
@@ -280,7 +281,7 @@ Includes reasoning (`<think>…</think>` split) and tool-call support.
 | `max_completion_tokens` | int | `1024` | Alias; `max_tokens` wins if both are present. |
 | `stop` | string or array | unset | Stop strings. |
 | `stream` | bool | `false` | `true` → SSE (`text/event-stream`). |
-| `stream_options.include_usage` | bool | `false` | Streaming only: send a terminal `usage` chunk before `[DONE]`. |
+| `stream_options.include_usage` | bool | `false` | Streaming only: send a terminal `usage` chunk before `[DONE]`. When the serve runs with `--stream-include-usage` (or `PN_STREAM_INCLUDE_USAGE=1`) the default is `true`; an explicit value in the request always wins. |
 | `seed` | number | unset | Makes sampling reproducible. With `n` > 1, choice *i* uses `seed + i`. |
 | `presence_penalty` | float | `0` | Clamped to [-2, 2]. |
 | `frequency_penalty` | float | `0` | Clamped to [-2, 2]. |
@@ -381,7 +382,13 @@ carries tools, tools win and `response_format_status` is `"ignored_tools_present
     "kv_used": 12,
     "kv_cap": 32000,
     "resume": "cold",
-    "prefill_tokens": 12
+    "prefill_tokens": 12,
+    "timings": {
+      "prompt_n": 12, "prompt_ms": 31.2,
+      "prompt_per_token_ms": 2.6, "prompt_per_second": 384.6,
+      "predicted_n": 7, "predicted_ms": 175.0,
+      "predicted_per_token_ms": 25.0, "predicted_per_second": 40.0
+    }
   }
 }
 ```
@@ -397,6 +404,13 @@ carries tools, tools win and `response_format_status` is `"ignored_tools_present
 - `logprobs` — on the choice, when requested.
 - `prompt_tokens_details.cached_tokens` — prompt tokens reused from the prefix
   cache rather than computed. Always present (`0` on a cold turn).
+- `timings` (inside `usage`; non-streaming body and the stream usage chunk) —
+  numbers only, llama.cpp's field names. `prompt_n` is the prompt tokens
+  actually computed (`prefill_tokens`) and `prompt_ms` the prefill wall time;
+  `predicted_n` / `predicted_ms` the generated tokens and the generation wall
+  time (from the end of prefill). `*_per_second` is `n / (ms / 1000)`,
+  `*_per_token_ms` is `ms / n`; a rate is `0` when its tokens or time are `0`.
+  With `n` > 1 the counts and times are summed across choices.
 - `kv_used` — this session's KV occupancy in tokens after this turn.
 - `kv_cap` — the **effective** per-session context window, the same number
   `GET /v1/models` advertises as `context_window`, re-read every turn. If the
@@ -446,7 +460,7 @@ Delta fields emitted in order:
    - Arguments: `{"tool_calls":[{"index":0,"function":{"arguments":"..."}}]}`
 5. Closing chunk: `{"delta":{},"finish_reason":"..."}`. Carries `tool_call_error`
    on the choice and `response_format_status` top-level when applicable.
-6. With `stream_options.include_usage`: a chunk with `"choices":[]` and `usage`.
+6. With `stream_options.include_usage` (or the serve-wide `--stream-include-usage` default): a chunk with `"choices":[]` and `usage`, including `timings`.
 7. Terminal sentinel: `data: [DONE]`
 
 With `n` > 1 the choices stream one after another, told apart by `choices[].index`.
@@ -475,6 +489,82 @@ and the stream ends; other generation failures close the choice with
 
 Source: `openai_chat.c:oai_handle_chat`, `serve_generation.c:sg_run_completion`,
 `serve_command.c:dispatch`.
+
+---
+
+## POST /v1/embeddings
+
+OpenAI-compatible text embeddings, from a model whose GGUF declares last-token pooling
+(`<arch>.pooling_type` = 3), e.g. Qwen3-Embedding. Load it like any other model:
+
+```sh
+pantheon serve --model Qwen3-Embedding-0.6B-Q8_0.gguf --name qwen3-embedding-0.6b --ctx-cap 8192
+curl -s localhost:8080/v1/embeddings -H 'Content-Type: application/json' \
+    -d '{"model":"qwen3-embedding-0.6b","input":["first text","second text"]}'
+```
+
+### Request body
+
+| Field | Type | Notes |
+|---|---|---|
+| `input` | string or array of strings | Required. 1-2048 non-empty strings. Token-id arrays are refused. |
+| `model` | string | Routed like chat: with one model loaded any name reaches it (outside gateway mode). |
+| `encoding_format` | `"float"` (default) or `"base64"` | `base64` is the vector's little-endian float32 bytes. |
+| `dimensions` | integer | Keep the first N components and re-normalise (Matryoshka). Only meaningful for models trained for it; Qwen3-Embedding supports 32-1024. |
+| `user` | string | Accepted, ignored. |
+
+### What a vector is
+
+- The final-RMSNorm hidden state of the **last token**, after the tokenizer's EOS is
+  appended to the text (what the reference tokenizer does), **L2-normalised**: cosine
+  similarity is a plain dot product.
+- Dimension: the model's hidden size (1024 for Qwen3-Embedding-0.6B), or `dimensions`.
+- Each input runs alone from position 0, so a vector is bit-identical whether the text
+  came alone, inside a batch, or in another order.
+- Inputs are not altered. Qwen3-Embedding expects **queries** to carry an instruction,
+  `Instruct: <task>\nQuery:<query>`, and documents to go in as-is; the client adds it.
+- Every input must fit the model's context window (`--ctx-cap`, default the GGUF context
+  clamped by host RAM). All inputs are tokenized and checked before any is embedded.
+- Runs on the CPU forward. A model placed on accelerator dies answers 400.
+
+### Response — 200
+
+```json
+{
+  "object": "list",
+  "data": [
+    {"object": "embedding", "index": 0, "embedding": [-0.0115829874, 0.019742066, "..."]}
+  ],
+  "model": "qwen3-embedding-0.6b",
+  "usage": {"prompt_tokens": 11, "total_tokens": 11}
+}
+```
+
+Floats are printed with 9 significant digits, so they parse back to the exact float32.
+`usage.prompt_tokens` counts every input's tokens, EOS included. Each request writes one
+`[usage]` line (`id=embd-…`, `choices` = number of inputs).
+
+A chat request to an embedding model is refused (`400 model_not_supported`): the
+embeddings route owns that model's state.
+
+### Error responses
+
+All errors use the OpenAI shape (`error.type`, `error.code`, `error.param`).
+
+| Status | `code` | Condition |
+|--------|--------|-----------|
+| 400 | `invalid_json` | Body is not a JSON object |
+| 400 | `missing_required_parameter` | No `input` |
+| 400 | `invalid_input` | Empty string, empty array, more than 2048 inputs |
+| 400 | `unsupported_parameter` | Token-id input; `encoding_format` other than `float` / `base64` |
+| 400 | `invalid_type` / `invalid_value` | `model` not a string; `dimensions` not an integer in 1..dimension |
+| 400 | `context_length_exceeded` | An input has more tokens than the context window (the message names it) |
+| 400 | `model_not_supported` | The model is not an embedding model, or is placed on accelerator dies |
+| 404 | `model_not_found` | Several models loaded (or gateway mode) and `model` matches none |
+| 503 | `no_models_loaded` | No model loaded |
+| 503 | `server_shutting_down` | Server is draining |
+
+Source: `openai_embeddings.c`, `embeddings_request.c`, `src/core/embed.c`.
 
 ---
 

@@ -263,12 +263,27 @@ const char *hs_thread_response_headers(void)
 static _Thread_local char t_principal[HS_PRINCIPAL_MAX];
 static _Thread_local int  t_principal_admin;
 
+static _Thread_local char t_key[HS_KEY_ID_MAX];
+
 void hs_set_thread_principal(const char *principal, int admin)
 {
     if (!principal || strlen(principal) >= sizeof(t_principal))
         principal = "";
     snprintf(t_principal, sizeof(t_principal), "%s", principal);
     t_principal_admin = principal[0] && admin;
+    t_key[0] = '\0';
+}
+
+void hs_set_thread_key(const char *key_id)
+{
+    if (!key_id || strlen(key_id) >= sizeof(t_key))
+        key_id = "";
+    snprintf(t_key, sizeof(t_key), "%s", key_id);
+}
+
+const char *hs_thread_key(void)
+{
+    return t_key[0] ? t_key : NULL;
 }
 
 const char *hs_thread_principal(void)

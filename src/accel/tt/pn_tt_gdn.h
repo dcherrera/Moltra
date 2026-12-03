@@ -295,6 +295,32 @@ int pn_tt_gdn_gate_upload(pn_tt_device *device, const float *decay, const float 
 /** PHASE CONV's INPUT — where the widened `ssm_qkv` strip has to land. */
 ft_tt_op_operand pn_tt_gdn_stream_in_operand(const pn_tt_device *device);
 
+/**
+ * G2a: PHASE CONV reads its stream from `bf16` (the bf16 projection strip) and widens it in
+ * the reader, so no render_widen runs; NULL restores the fp32 `stream_in`. Bit-identical to
+ * render_widen + CONV (foundry kGdnFlagConvBf16In: `x + 0`'s bits, row by row). Setting a
+ * source flushes the pending projections first (render_widen's on-card op did).
+ *
+ * @return 0 set or cleared, -1 refused (not a bf16 strip, or `PN_TT_GDN_CONV_STRIP=0`)
+ *
+ * Thread-safe: no (the forward's thread)    Reentrant: no    Signal-safe: no
+ */
+int pn_tt_gdn_conv_source(pn_tt_device *device, const ft_tt_op_operand *bf16);
+
+/** G2a's default for this load when `PN_TT_GDN_WIDEN_FOLD` is unset (every qwen35 load sets it:
+ *  on for Qwen3.8-27B, qwen35moe_tt_decode_defaults.h). Thread-safe: no (set at load). */
+void pn_tt_device_prefer_gdn_widen_fold(pn_tt_device *device, bool on);
+
+/** True when the GDN strip skips render_widen and CONV widens the bf16 projection itself. */
+bool pn_tt_gdn_widen_fold_mode(void);
+
+/** G-sched's default for this load when `PN_TT_GDN_EARLY_CONV` is unset (on for Qwen3.8-27B,
+ *  qwen35moe_tt_decode_defaults.h). Thread-safe: no (set at load). */
+void pn_tt_device_prefer_gdn_early_conv(pn_tt_device *device, bool on);
+
+/** True when the decode GDN block issues CONV right after the qkv projection (deferred). */
+bool pn_tt_gdn_early_conv_mode(void);
+
 /** PHASE CONV's OUTPUT and PHASE DELTA's INPUT, which are ONE buffer. */
 ft_tt_op_operand pn_tt_gdn_stream_operand(const pn_tt_device *device);
 

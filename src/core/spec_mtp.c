@@ -44,17 +44,66 @@ void pn_mtp_recent_push(uint32_t *recent, int *n, int cap, uint32_t tok)
     recent[cap - 1] = tok;
 }
 
+/* The fill a short verify row hands the sampler: verify row `r` dense into the row. */
+typedef struct {
+    pn_mtp_row_fetch_fn fetch;
+    void *fetch_ctx;
+    int r;
+    int fetched;   /* the row now holds dense values (every entry may be finite) */
+    int failed;
+} mtp_short_fill;
+
+static int mtp_short_fill_row(void *ctx, float *row, int n_vocab)
+{
+    mtp_short_fill *f = (mtp_short_fill *)ctx;
+    (void)n_vocab;
+    f->fetched = 1;
+    if (f->fetch(f->fetch_ctx, f->r, row) != 0) {
+        f->failed = 1;
+        return -1;
+    }
+    return 0;
+}
+
+/* Present row r short into `row`. A row a draw ran on dense may hold finite values anywhere,
+ * so it is reset whole; after a short draw only the presented ids can be finite (every step
+ * of the draw maps -inf to -inf), so clearing those is enough. */
+static void mtp_present_short(float *row, int n_vocab, int *dense, int *prev, int *n_prev,
+                              const pn_mtp_short_rows *sr, int r)
+{
+    if (*dense) {
+        for (int i = 0; i < n_vocab; i++)
+            row[i] = -INFINITY;
+        *n_prev = 0;
+        *dense = 0;
+    }
+    pn_mtp_present_row(row, prev, n_prev, sr->ids + (size_t)r * sr->stride,
+                       sr->vals + (size_t)r * sr->stride, sr->k);
+}
+
 int pn_mtp_draw_rows_grammar(pn_mtp_row_fetch_fn fetch, void *fetch_ctx, const uint32_t *toks,
                              int n_drafts, float *row, int n_vocab, pn_sampling_params *params,
                              uint32_t *recent, int *n_recent, int repeat_window, uint32_t *emit)
+{
+    return pn_mtp_draw_rows_grammar_short(fetch, fetch_ctx, NULL, toks, n_drafts, row, n_vocab,
+                                          params, recent, n_recent, repeat_window, emit, NULL);
+}
+
+int pn_mtp_draw_rows_grammar_short(pn_mtp_row_fetch_fn fetch, void *fetch_ctx,
+                                   const pn_mtp_short_rows *sr, const uint32_t *toks,
+                                   int n_drafts, float *row, int n_vocab,
+                                   pn_sampling_params *params, uint32_t *recent, int *n_recent,
+                                   int repeat_window, uint32_t *emit, int *n_fetched)
 {
     const pn_tool_grammar_hook *hook = params ? params->tool_grammar : NULL;
     const char *red = getenv("PN_MTP_RED");
     const bool red_accept = red && strcmp(red, "1") == 0;
     pn_tool_grammar_hook stale;
-    int n_emit = 0;
+    int prev[PN_SHORT_ROW_K], n_prev = 0, dense = 1, fetched = 0, n_emit = 0;
 
-    if (!fetch || !toks || !row || !hook || !recent || !n_recent || !emit || n_drafts < 0)
+    if (!fetch || !toks || !row || !hook || !recent || !n_recent || !emit || n_drafts < 0 ||
+        (sr && (!sr->ids || !sr->vals || !sr->clean || sr->k < 1 || sr->k > PN_SHORT_ROW_K ||
+                sr->stride < sr->k)))
         return -1;
     if (red && strcmp(red, "grammar_live_walk") == 0) {
         stale = *hook;
@@ -62,11 +111,22 @@ int pn_mtp_draw_rows_grammar(pn_mtp_row_fetch_fn fetch, void *fetch_ctx, const u
         params->tool_grammar = &stale;
     }
     for (int r = 0; r <= n_drafts; r++) {
-        if (fetch(fetch_ctx, r, row) != 0) {
+        mtp_short_fill fill = { fetch, fetch_ctx, r, 0, 0 };
+        if (sr && sr->clean[r]) {
+            mtp_present_short(row, n_vocab, &dense, prev, &n_prev, sr, r);
+            pn_sampler_short_row(row, sr->vals[(size_t)r * sr->stride + PN_SHORT_ROW_K - 1],
+                                 mtp_short_fill_row, &fill);
+        } else if (mtp_short_fill_row(&fill, row, n_vocab) != 0) {
             n_emit = -1;
             break;
         }
         uint32_t tok = pn_sample_next_token(row, n_vocab, params, recent, *n_recent);
+        fetched += fill.fetched;
+        dense |= fill.fetched;
+        if (fill.failed) {
+            n_emit = -1;
+            break;
+        }
         if (r < n_drafts && red_accept)
             tok = toks[r + 1];
         pn_mtp_recent_push(recent, n_recent, repeat_window, tok);
@@ -75,6 +135,8 @@ int pn_mtp_draw_rows_grammar(pn_mtp_row_fetch_fn fetch, void *fetch_ctx, const u
             break;
     }
     params->tool_grammar = hook;
+    if (n_fetched)
+        *n_fetched = fetched;
     return n_emit;
 }
 

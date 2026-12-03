@@ -47,6 +47,7 @@ typedef struct pn_install_worker    pn_install_worker;
 typedef struct pn_loaded_set        pn_loaded_set;
 typedef struct pn_reg               pn_reg;
 typedef struct pn_hub               pn_hub;
+typedef struct pn_box_identity      pn_box_identity;
 
 typedef struct {
     char               state_dir[PN_LOCAL_PATH_MAX];  /* keys.json, pair_code, ... */
@@ -70,7 +71,8 @@ typedef struct {
     pn_pairing        *pairing;
     pn_invites        *invites;          /* one-time invite codes (memory only) */
     pn_rate_limiter   *limiter;          /* per key */
-    pn_rate_limiter   *pair_limiter;     /* box-wide, POST /local/pair */
+    pn_rate_limiter   *pair_limiter;     /* box-wide, POST /local/pair + GET /local/identity */
+    pn_box_identity   *identity;         /* box_identity.key; NULL = identity off */
     pn_mdns_responder *mdns;
     pn_catalog        *catalog;
     pn_install_worker *installer;

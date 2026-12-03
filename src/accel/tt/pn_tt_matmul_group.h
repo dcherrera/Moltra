@@ -94,6 +94,7 @@
 #ifdef USE_TT
 
 #include "pn_tt_grid_marks.h"
+#include "pn_tt_grid_amc.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -466,6 +467,8 @@ typedef struct pn_tt_matmul_group {
     bool grid_unsplit_ok; /**< pn_tt_matmul_grid_unsplit_allow() */
     uint32_t grid_stash_address;
     uint32_t grid_tile_bytes, grid_depth;
+    /** PIPELINED A-MULTICAST over grid groups (pn_tt_grid_amc.h; `PN_TT_GRID_AMC`). */
+    pn_tt_grid_amc grid_amc;
     bool grid_booted;
     bool grid_running;
     /** L1a.3: decode members 1.. serve as grid cores past `grid_lent_base` for this prompt
@@ -642,6 +645,14 @@ int pn_tt_matmul_group_configure(pn_tt_device *device);
 /** Arm a resident triad on every member, or retire the ones that came up and fail. */
 int pn_tt_matmul_group_arm(pn_tt_device *device, uint32_t weight_tile_bytes, uint32_t depth);
 
+/**
+ * May `program` run with the DST section the group was configured for? The section is sized
+ * at configure from `rtriad_bfp8`'s build record; another program armed instead (`rtriad_mixw`)
+ * must record SyncFull too when the section is eight tiles. Says why on stderr when not.
+ */
+bool pn_tt_matmul_group_program_serves_dst_section(const pn_tt_device *device,
+                                                   const char *program);
+
 /** Retire every member's residency by ASKING. Never parks and never resets. */
 void pn_tt_matmul_group_retire(pn_tt_device *device);
 
@@ -656,6 +667,12 @@ int pn_tt_matmul_group_keepalive(pn_tt_device *device, double min_idle_seconds);
  * @return NOPs sent, 0 if none were due, -1 on a card error
  */
 int pn_tt_matmul_grid_keepalive(pn_tt_device *device, double min_idle_seconds);
+
+/** P7.2 timeline NEGATIVE CONTROL: one DELAY descriptor (a0 = `ticks`; the FT_TIMELINE matmul
+ *  reader spins exactly that many wall-clock ticks, the shipped one that many iterations) on
+ *  member `member` of an idle group, staged, published and awaited. 0, or -1 if the member
+ *  is not running, the group is mid-chain, or the descriptor failed. */
+int pn_tt_matmul_group_delay(pn_tt_device *device, uint32_t member, uint32_t ticks);
 
 /** Idle past `PN_TT_RESIDENCY_IDLE_RETIRE_MS` with nothing outstanding? See the .c. */
 bool pn_tt_matmul_group_idle_expired(const pn_tt_device *device, double *out_idle_seconds);

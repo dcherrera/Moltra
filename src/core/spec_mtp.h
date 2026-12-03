@@ -98,6 +98,34 @@ int pn_mtp_draw_rows_grammar(pn_mtp_row_fetch_fn fetch, void *fetch_ctx, const u
                              int n_drafts, float *row, int n_vocab, pn_sampling_params *params,
                              uint32_t *recent, int *n_recent, int repeat_window, uint32_t *emit);
 
+/** Each verify row's short presentation (engine.h pn_sampler_short_row): ids/vals hold row r's
+ *  exact top `stride` pairs (value desc, id asc) at [r * stride], clean[r] = 1 when the row may
+ *  be presented short (no NaN in it, the 256th value strictly above the 257th), and the first
+ *  `k` pairs are presented (PN_SHORT_ROW_K; fewer only in a red arm). */
+typedef struct {
+    const int *ids;
+    const float *vals;
+    const int *clean;
+    int stride;
+    int k;
+} pn_mtp_short_rows;
+
+/**
+ * pn_mtp_draw_rows_grammar with short rows: a clean row r is presented short (its top
+ * PN_SHORT_ROW_K, -inf elsewhere, bound = the 257th value) and handed to pn_sampler_short_row
+ * with `fetch` as the fill, so the draw fetches the dense row only where the short one cannot
+ * provably decide as it would. A row that is not clean is fetched dense first, as today. Same
+ * tokens, RNG stream and walk as pn_mtp_draw_rows_grammar (the short row's proof: engine.c
+ * SHORT ROW; each verify row is the plain step's row for its position). `sr` NULL = today's
+ * draw. *n_fetched (may be NULL) gets the dense rows fetched. Same reds; -1 also when a fill
+ * failed (the draw would have sampled the short row).
+ */
+int pn_mtp_draw_rows_grammar_short(pn_mtp_row_fetch_fn fetch, void *fetch_ctx,
+                                   const pn_mtp_short_rows *sr, const uint32_t *toks,
+                                   int n_drafts, float *row, int n_vocab,
+                                   pn_sampling_params *params, uint32_t *recent, int *n_recent,
+                                   int repeat_window, uint32_t *emit, int *n_fetched);
+
 /** Append tok to the repeat window recent[0..*n) of capacity cap (oldest drops out). */
 void pn_mtp_recent_push(uint32_t *recent, int *n, int cap, uint32_t tok);
 

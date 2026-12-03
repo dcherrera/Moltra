@@ -177,6 +177,7 @@ ifdef USE_TT
 	$(FOUNDRY)/tt/ft_tt_op_matmul_cooperative.c \
 	$(FOUNDRY)/tt/ft_tt_group_broadcast_partition.c \
 	$(FOUNDRY)/tt/ft_tt_op_matmul_resident_multicast.c \
+	$(FOUNDRY)/tt/ft_tt_op_matmul_grid_amc.c \
 	$(FOUNDRY)/tt/ft_tt_tilize.c \
 	$(FOUNDRY)/tt/ft_tt_tile_row0.c \
 	$(FOUNDRY)/tt/ft_tt_watchdog.c \
@@ -212,7 +213,9 @@ ifdef USE_TT
 	$(FOUNDRY)/tt/convert/ft_tt_weight_convert.c \
 	$(FOUNDRY)/tt/convert/ft_tt_capacity_plan.c \
 	$(FOUNDRY)/tt/convert/ft_tt_artifact_provenance.c \
-	$(FOUNDRY)/tt/convert/ft_tt_artifact_cache.c
+	$(FOUNDRY)/tt/convert/ft_tt_artifact_cache.c \
+	$(FOUNDRY)/tt/convert/ft_tt_ingottt.c \
+	$(FOUNDRY)/tt/convert/ft_tt_ingottt_file.c
 else
   TT_SRC =
 endif
@@ -246,6 +249,7 @@ TILED_SRC = src/formats/gguf_tiled.c $(FOUNDRY)/tt/convert/ft_bfp.c
 
 PN_SRC = \
 	src/core/engine.c \
+	src/core/embed.c \
 	src/core/load_guard.c \
 	src/core/load_progress.c \
 	src/core/mem/pn_host_signals.c \
@@ -259,17 +263,12 @@ PN_SRC = \
 	src/core/mem/pn_host_heap.c \
 	src/core/bench.c \
 	src/core/sample_profiler.c \
-	src/core/act_stats.c \
-	src/core/act_stats_file.c \
-	src/core/act_stats_xtx.c \
 	src/core/qweight.c \
 	src/core/qweight_tiled.c \
 	src/core/sampling_modifiers.c \
 	src/core/host_stage_timer.c \
-	src/core/host_row_dump.c \
 	src/core/sampler_margin_draw.c \
 	src/core/grammar_mask_shortlist.c \
-	src/core/grammar_row_dump.c \
 	src/core/sampler_topn_tail.c \
 	src/core/sampler_topn_surgery.c \
 	src/core/chat.c \
@@ -277,8 +276,8 @@ PN_SRC = \
 	src/core/ngram_draft.c \
 	src/core/spec_sampling_rule.c \
 	src/core/spec_sampling_chooser.c \
+	src/core/spec_draft_aim.c \
 	src/core/spec_depth.c \
-	src/core/dump_reqlog.c \
 	src/core/spec_mtp.c \
 	src/core/spec_mtp_step.c \
 	src/core/spec_mtp_couple.c \
@@ -293,6 +292,7 @@ PN_SRC = \
 	src/accel/tt/pn_tt_matmul_group.c \
 	src/accel/tt/pn_tt_core_list.c \
 	src/accel/tt/pn_tt_matmul_pull.c \
+	src/accel/tt/pn_tt_mixw_arm.c \
 	src/accel/tt/pn_tt_unmirrored_probe.c \
 	src/accel/tt/pn_tt_weight_banks.c \
 	src/accel/tt/pn_tt_residency.c \
@@ -319,10 +319,13 @@ PN_SRC = \
 	src/accel/tt/pn_tt_attn_fast.c \
 	src/accel/tt/pn_tt_grid_probe.c \
 	src/accel/tt/pn_tt_grid_msplit.c \
+	src/accel/tt/pn_tt_grid_amc.c \
+	src/accel/tt/pn_tt_grid_amc_policy.c \
 	src/accel/tt/pn_tt_grid_marks.c \
 	src/accel/tt/pn_tt_grid_idle.c \
 	src/accel/tt/pn_tt_kv_banks.c \
 	src/accel/tt/pn_tt_kv_append_split.c \
+	src/accel/tt/pn_tt_kv_rows.c \
 	src/accel/tt/pn_tt_kv_format.c \
 	src/accel/tt/pn_tt_kv_rotate.c \
 	src/accel/tt/pn_tt_gdn.c \
@@ -330,6 +333,9 @@ PN_SRC = \
 	src/accel/tt/pn_tt_gdn_verify_slots.c \
 	src/accel/tt/pn_tt_gdn_conv_share.c \
 	src/accel/tt/pn_tt_gdn_conv_split.c \
+	src/accel/tt/pn_tt_gdn_state_slices.c \
+	src/accel/tt/pn_tt_gdn_state_home.c \
+	src/accel/tt/pn_tt_gdn_round.c \
 	src/accel/tt/pn_tt_matmul_rows.c \
 	src/accel/tt/pn_tt_gdnc.c \
 	src/accel/tt/pn_tt_gdngate.c \
@@ -358,6 +364,10 @@ PN_SRC = \
 	src/accel/tt/pn_tt_precondition_verify.c \
 	src/accel/tt/pn_tt_precondition_dump.c \
 	src/accel/tt/pn_tt_host_gap.c \
+	src/accel/tt/pn_tt_idle_window.c \
+	src/accel/tt/pn_tt_timeline.c \
+	src/accel/tt/pn_tt_timeline_join.c \
+	src/accel/tt/pn_tt_timeline_report.c \
 	src/accel/tt/pn_tt_topk_tail.c \
 	src/accel/tt/pn_tt_topk_rows.c \
 	src/formats/gguf.c \
@@ -384,7 +394,6 @@ PN_SRC = \
 	src/models/qwen35moe_ssm.c \
 	src/models/qwen35moe_gate_tables.c \
 	src/models/qwen35moe_moe.c \
-	src/models/qwen35moe_routing_dump.c \
 	src/models/qwen35moe_pcie_stage.c \
 	src/models/qwen35moe_step_ledger.c \
 	src/models/qwen35moe_forward.c \
@@ -399,6 +408,7 @@ PN_SRC = \
 	src/models/qwen35moe_prefill_checkpoint_tt.c \
 	src/models/qwen35moe_fit_tt.c \
 	src/models/qwen35moe_tt_fit_plan.c \
+	src/models/qwen35moe_tt_decode_defaults.c \
 	src/models/qwen35moe_tt_mixw_census.c \
 	src/models/qwen35moe_mtp_prompt_defer_tt.c \
 	src/models/qwen35moe_outproj_mirrors_tt.c \
@@ -406,6 +416,7 @@ PN_SRC = \
 	src/models/qwen35moe_prefill_prefetch_tt.c \
 	src/models/qwen35moe_prefill_overlap_tt.c \
 	src/models/qwen35moe_prefill_ov_plan.c \
+	src/models/qwen35moe_prefill_embed.c \
 	src/models/qwen35moe_prefill_tt_wall.c \
 	src/models/qwen35moe_gdn_parity_tt.c \
 	src/models/qwen35moe_gdn_normcheck_tt.c \
@@ -440,8 +451,6 @@ SERVE_SRC = \
 	src/serve/serve_spec_lookup.c \
 	src/serve/serve_spec_census.c \
 	src/serve/serve_spec_mtp_cuda.c \
-	src/serve/serve_request_dump.c \
-	src/serve/serve_dump_reqlog.c \
 	src/serve/serve_generation.c \
 	src/serve/context_over_budget.c \
 	src/serve/model_registry.c \
@@ -457,11 +466,14 @@ SERVE_SRC = \
 	src/serve/base64.c \
 	src/serve/model_admin.c src/serve/load_env_scope.c \
 	src/serve/openai_chat.c \
+	src/serve/openai_embeddings.c \
+	src/serve/embeddings_request.c \
 	src/serve/gateway_auth.c \
 	src/serve/gateway_mode.c \
 	src/serve/gateway_request_gate.c \
 	src/serve/serve_gateway_setup.c \
 	src/serve/usage_record.c \
+	src/serve/usage_timings.c \
 	src/serve/sampling_defaults.c \
 	src/serve/request_profile.c \
 	src/serve/request_timing_line.c \
@@ -691,12 +703,14 @@ LOCAL_TESTS = tests/test_sampling_defaults tests/test_local_unit_place tests/tes
 	tests/test_local_attach_ticket tests/test_local_hub_relays $(LOCAL_TESTS_FULL)
 # Ingot Phase 1b: .ingot catalog downloads.
 LOCAL_TESTS += tests/test_local_ingot
+# Box identity key + signed challenge.
+LOCAL_TESTS_FULL += tests/test_local_box_identity
 # People registry P5: loads, keys and seats by person.
 LOCAL_TESTS_FULL += tests/test_local_loads_by_person tests/test_local_serve_principal \
 	tests/test_local_seats
 
 # Build + run tests
-test: tests/test_backend_guard tests/test_build tests/test_gguf tests/test_gguf_layer_bytes tests/test_admission_reserve tests/test_context_budget tests/test_reasoning_budget tests/test_host_admission tests/test_host_admit_serve tests/test_serve_nonstream_disconnect tests/test_die_scratch_ctx tests/test_qwen35_die_projection tests/test_die_layer_split tests/test_arena tests/test_qmv tests/test_tiled_fast_decode tests/test_simd tests/test_simd_props tests/test_chat tests/test_tool_calling tests/test_tool_call_defects tests/test_tool_call_truncation tests/test_empty_argument tests/test_frame_capture tests/test_json_value_grammar tests/test_tool_grammar tests/test_tool_grammar_json tests/test_tool_grammar_reasoned tests/test_tool_grammar_json_reasoned tests/test_field_pattern tests/test_tool_grammar_field_patterns tests/test_tool_grammar_json_field_patterns tests/test_tool_grammar_no_repeat_keys tests/test_field_pattern_steer tests/test_tool_grammar_forced_close_call tests/test_grammar_spec_chooser tests/test_grammar_mask_shortlist tests/test_grammar_topn_sampler tests/test_grammar_repeat_penalty tests/test_topn_surgery tests/test_grammar_exact_bound tests/test_grammar_dense_shortlist tests/test_grammar_select_shortlist tests/test_sampler_margin_draw tests/test_sampler_short_row tests/test_response_format_grammar tests/test_sampling_modifiers tests/test_chat_request tests/test_serve_emitter tests/test_tool_call_stream tests/test_repetition_loop_detector tests/test_serve_spec_lookup tests/test_registry tests/test_base64 tests/test_gateway_mode tests/test_prefix_cache_sys tests/test_host_heap_churn tests/test_sampler_thread_scratch tests/test_llama_state_snapshot tests/test_prefix_projection tests/test_think_history_as_sent tests/test_think_history_drop_last tests/test_template_parity_qwen tests/test_session_watch tests/test_session_affinity tests/test_bs_load tests/test_bs_finalize_yield tests/test_request_timing_line tests/test_bs_prefill_share tests/test_bs_pd_budget tests/test_decode_watchdog tests/test_think_flip_backlog tests/test_bpe_pretokenize tests/test_pretok_props tests/test_dequant_props tests/test_rwkvx tests/test_qwen35moe tests/test_qwen35_prefill_causality tests/test_qwen35moe_metal_coverage tests/test_qwen35moe_metal_coverage_fake tests/test_die_manager tests/test_model_registry tests/test_model_unload_reclaim tests/test_unload_closes_watch tests/test_embed_row tests/test_tt_column_runs tests/test_qwen35_ckpt_band tests/test_tt_name_list tests/test_tt_core_list tests/test_tt_eltwise_split tests/test_tt_norm_schedule tests/test_tt_norm_role tests/test_tt_role_table tests/test_tt_descriptor_census tests/test_tt_q38_mixw_fit tests/test_tt_q38_fit_banks tests/test_tt_q38_fit_levers tests/test_tt_weight_view tests/test_tt_gate_tables tests/test_tt_reader_runs tests/test_tt_grid_msplit tests/test_tt_grid_marks tests/test_tt_grid_idle tests/test_qwen35_ov_plan tests/test_tt_attn_splitk tests/test_tt_dispatch_shape_key tests/test_tt_attn_fast tests/test_tt_attn_deep tests/test_tt_lend_ledger tests/test_tt_dispatch_hoist tests/test_tt_precondition tests/test_tt_gdn_conv_split tests/test_tt_matmul_rows tests/test_tt_stage_pipeline tests/test_graph_capture_retry tests/test_attn_ring_retry tests/test_mtp_ring_clear tests/test_serve_shutdown tests/test_spec_depth tests/test_spec_mtp_couple tests/test_spec_grammar_draw tests/test_qwen35_tp_forget tests/test_qwen35_pcie_stage tests/test_qwen35_tp_restore_sync tests/test_dump_reqlog tests/test_act_stats tests/test_act_stats_model tests/test_act_stats_xtx tools/oracle/act_stats_merge tests/test_load_env_scope $(LOCAL_TESTS)
+test: tests/test_backend_guard tests/test_build tests/test_gguf tests/test_gguf_layer_bytes tests/test_admission_reserve tests/test_context_budget tests/test_reasoning_budget tests/test_host_admission tests/test_host_admit_serve tests/test_serve_nonstream_disconnect tests/test_die_scratch_ctx tests/test_qwen35_die_projection tests/test_die_layer_split tests/test_tp_head_split_flags tests/test_arena tests/test_qmv tests/test_tiled_fast_decode tests/test_simd tests/test_simd_props tests/test_chat tests/test_tool_calling tests/test_tool_call_defects tests/test_tool_call_truncation tests/test_empty_argument tests/test_frame_capture tests/test_json_value_grammar tests/test_tool_grammar tests/test_tool_grammar_json tests/test_tool_grammar_reasoned tests/test_tool_grammar_json_reasoned tests/test_field_pattern tests/test_tool_grammar_field_patterns tests/test_tool_grammar_json_field_patterns tests/test_tool_grammar_no_repeat_keys tests/test_field_pattern_steer tests/test_tool_grammar_forced_close_call tests/test_grammar_spec_chooser tests/test_grammar_mask_shortlist tests/test_grammar_topn_sampler tests/test_grammar_repeat_penalty tests/test_topn_surgery tests/test_grammar_exact_bound tests/test_grammar_dense_shortlist tests/test_grammar_select_shortlist tests/test_sampler_margin_draw tests/test_sampler_short_row tests/test_response_format_grammar tests/test_sampling_modifiers tests/test_chat_request tests/test_serve_emitter tests/test_tool_call_stream tests/test_repetition_loop_detector tests/test_serve_spec_lookup tests/test_registry tests/test_base64 tests/test_embeddings_request tests/test_gateway_mode tests/test_prefix_cache_sys tests/test_host_heap_churn tests/test_sampler_thread_scratch tests/test_llama_state_snapshot tests/test_prefix_projection tests/test_think_history_as_sent tests/test_think_history_drop_last tests/test_template_parity_qwen tests/test_session_watch tests/test_session_affinity tests/test_bs_load tests/test_bs_finalize_yield tests/test_bs_retire_waits_step tests/test_request_timing_line tests/test_bs_prefill_share tests/test_bs_pd_budget tests/test_decode_watchdog tests/test_think_flip_backlog tests/test_bpe_pretokenize tests/test_pretok_props tests/test_dequant_props tests/test_rwkvx tests/test_qwen35moe tests/test_qwen35_prefill_causality tests/test_qwen35moe_metal_coverage tests/test_qwen35moe_metal_coverage_fake tests/test_die_manager tests/test_model_registry tests/test_model_unload_reclaim tests/test_unload_closes_watch tests/test_embed_row tests/test_embed_model tests/test_tt_column_runs tests/test_qwen35_ckpt_band tests/test_tt_name_list tests/test_tt_core_list tests/test_tt_q38_decode_defaults tests/test_tt_gdn_state_slices tests/test_tt_gdn_ckpt_gate tests/test_tt_gdn_round tests/test_tt_eltwise_split tests/test_tt_norm_schedule tests/test_tt_norm_role tests/test_tt_role_table tests/test_tt_descriptor_census tests/test_tt_timeline tests/test_tt_timeline_e2e tests/test_tt_idle_window tests/test_tt_q38_mixw_fit tests/test_tt_q38_fit_banks tests/test_tt_q38_fit_levers tests/test_tt_weight_view tests/test_tt_gate_tables tests/test_tt_reader_runs tests/test_tt_grid_msplit tests/test_tt_grid_amc tests/test_tt_grid_marks tests/test_tt_grid_idle tests/test_qwen35_ov_plan tests/test_qwen35_prefill_embed tests/test_tt_attn_splitk tests/test_tt_dispatch_shape_key tests/test_tt_attn_fast tests/test_tt_attn_deep tests/test_tt_lend_ledger tests/test_tt_dispatch_hoist tests/test_tt_precondition tests/test_tt_gdn_conv_split tests/test_tt_kv_rows tests/test_tt_matmul_rows tests/test_tt_stage_pipeline tests/test_graph_capture_retry tests/test_attn_ring_retry tests/test_mtp_ring_clear tests/test_serve_shutdown tests/test_spec_depth tests/test_spec_draft_aim tests/test_spec_sampling_rule tests/test_spec_rule_grammar tests/test_spec_mtp_couple tests/test_spec_grammar_draw tests/test_spec_grammar_draw_short tests/test_mtp_tool_defaults tests/test_qwen35_tp_forget tests/test_qwen35_pcie_stage tests/test_qwen35_tp_restore_sync tests/test_load_env_scope tests/test_qwen35_decode_split $(LOCAL_TESTS)
 	./tests/test_backend_guard
 	./tests/test_build
 	./tests/test_gguf
@@ -710,6 +724,7 @@ test: tests/test_backend_guard tests/test_build tests/test_gguf tests/test_gguf_
 	./tests/test_die_scratch_ctx
 	./tests/test_qwen35_die_projection
 	./tests/test_die_layer_split
+	./tests/test_tp_head_split_flags
 	./tests/test_arena
 	./tests/test_qmv
 	./tests/test_tiled_fast_decode
@@ -763,22 +778,28 @@ test: tests/test_backend_guard tests/test_build tests/test_gguf tests/test_gguf_
 	./tests/test_tool_call_stream
 	./tests/test_repetition_loop_detector
 	./tests/test_spec_depth
+	./tests/test_spec_draft_aim
+	! PN_TT_RED=aim_wrong_pair ./tests/test_spec_draft_aim > /dev/null
+	./tests/test_spec_sampling_rule
+	./tests/test_spec_sampling_rule --selftest
+	./tests/test_spec_rule_grammar
+	! PN_TT_RED=spec_q_unmasked ./tests/test_spec_rule_grammar > /dev/null
+	! PN_TT_RED=gspec_draft_unstepped ./tests/test_spec_rule_grammar > /dev/null
 	./tests/test_spec_mtp_couple
 	./tests/test_spec_mtp_couple --selftest
 	./tests/test_spec_grammar_draw
 	./tests/test_spec_grammar_draw --selftest
+	./tests/test_spec_grammar_draw_short
+	./tests/test_spec_grammar_draw_short --selftest
+	./tests/test_mtp_tool_defaults
 	./tests/test_qwen35_tp_forget
 	./tests/test_qwen35_pcie_stage
 	./tests/test_qwen35_tp_restore_sync
-	./tests/test_dump_reqlog
-	mkdir -p build && ./tests/test_act_stats
-	mkdir -p build && ./tests/test_act_stats_model
-	mkdir -p build && ./tests/test_act_stats_xtx
-	./tools/oracle/act_stats_merge build/act_stats/merged.imatrix build/act_stats/h1.imatrix \
-		build/act_stats/h2.imatrix && cmp build/act_stats/merged.imatrix build/act_stats/full.imatrix
 	./tests/test_load_env_scope
+	./tests/test_qwen35_decode_split
 	./tests/test_registry
 	./tests/test_base64
+	./tests/test_embeddings_request
 	./tests/test_gateway_mode
 	./tests/test_prefix_cache_sys
 	./tests/test_host_heap_churn
@@ -792,6 +813,7 @@ test: tests/test_backend_guard tests/test_build tests/test_gguf tests/test_gguf_
 	./tests/test_session_affinity
 	./tests/test_bs_load
 	./tests/test_bs_finalize_yield
+	./tests/test_bs_retire_waits_step
 	./tests/test_request_timing_line
 	./tests/test_bs_prefill_share
 	./tests/test_bs_pd_budget
@@ -811,6 +833,7 @@ test: tests/test_backend_guard tests/test_build tests/test_gguf tests/test_gguf_
 	./tests/test_model_unload_reclaim
 	./tests/test_unload_closes_watch
 	./tests/test_embed_row
+	./tests/test_embed_model
 	./tests/test_tt_column_runs
 	./tests/test_qwen35_ckpt_band
 	./tests/test_tt_eltwise_split
@@ -818,6 +841,12 @@ test: tests/test_backend_guard tests/test_build tests/test_gguf tests/test_gguf_
 	./tests/test_tt_norm_role
 	./tests/test_tt_role_table
 	./tests/test_tt_descriptor_census
+	./tests/test_tt_timeline
+	./tests/test_tt_timeline_e2e off
+	./tests/test_tt_timeline_e2e on
+	./tests/test_tt_timeline_e2e red
+	./tests/test_tt_timeline_e2e full
+	./tests/test_tt_idle_window
 	./tests/test_tt_q38_mixw_fit
 	./tests/test_tt_q38_fit_banks
 	./tests/test_tt_q38_fit_levers
@@ -825,10 +854,16 @@ test: tests/test_backend_guard tests/test_build tests/test_gguf tests/test_gguf_
 	./tests/test_tt_gate_tables
 	./tests/test_tt_reader_runs
 	./tests/test_tt_grid_msplit
+	./tests/test_tt_grid_amc
 	./tests/test_tt_grid_marks
 	./tests/test_tt_grid_idle
 	./tests/test_qwen35_ov_plan
+	./tests/test_qwen35_prefill_embed
 	./tests/test_tt_core_list
+	./tests/test_tt_q38_decode_defaults
+	./tests/test_tt_gdn_state_slices
+	./tests/test_tt_gdn_ckpt_gate
+	./tests/test_tt_gdn_round
 	./tests/test_tt_attn_splitk
 	./tests/test_tt_dispatch_shape_key
 	./tests/test_tt_attn_fast
@@ -838,6 +873,7 @@ test: tests/test_backend_guard tests/test_build tests/test_gguf tests/test_gguf_
 	./tests/test_tt_dispatch_hoist
 	./tests/test_tt_precondition
 	./tests/test_tt_gdn_conv_split
+	./tests/test_tt_kv_rows
 	./tests/test_tt_matmul_rows
 	./tests/test_graph_capture_retry
 	./tests/test_graph_capture_retry --latch
@@ -878,6 +914,9 @@ tests/test_host_admission: tests/test_host_admission.c src/core/mem/pn_host_admi
 
 tests/test_die_layer_split: tests/test_die_layer_split.c src/accel/die_layer_split.c src/accel/die_layer_split.h
 	$(CC) $(CFLAGS) -o $@ tests/test_die_layer_split.c src/accel/die_layer_split.c -lm
+
+tests/test_tp_head_split_flags: tests/test_tp_head_split_flags.c src/accel/tp_head_split_flags.h
+	$(CC) $(CFLAGS) -o $@ tests/test_tp_head_split_flags.c
 
 tests/test_qwen35_die_projection: tests/test_qwen35_die_projection.c src/models/qwen35moe_die_projection.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen35_die_projection.c src/models/qwen35moe_die_projection.c -lm
@@ -1047,8 +1086,8 @@ tests/test_sampling_modifiers: tests/test_sampling_modifiers.c src/core/sampling
 # src/accel/backend_identity.c joins the link line because oai_handle_models now
 # names the compiled backend on /v1/models. The module is a handful of string
 # literals with no dependencies of its own, so it costs this harness nothing.
-tests/test_chat_request: tests/test_chat_request.c src/serve/tool_calling.c src/serve/request_id.c src/serve/gateway_mode.c src/serve/gateway_auth.c src/serve/usage_record.c src/serve/json_value_grammar.c src/serve/json_reader.c src/serve/json_writer.c src/serve/serve_shutdown.c src/serve/serve_request_dump.c src/serve/openai_chat.c src/serve/tool_call_stream.c src/serve/json_canonical_stream.c src/serve/serve_emitter.c src/serve/sampling_defaults.c src/serve/field_pattern.c src/serve/field_patterns_request.c src/accel/backend_identity.c $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_chat_request.c src/serve/sampling_defaults.c src/serve/tool_calling.c src/serve/request_id.c src/serve/gateway_mode.c src/serve/gateway_auth.c src/serve/usage_record.c src/serve/json_value_grammar.c src/serve/json_reader.c src/serve/json_writer.c src/serve/request_profile.c src/serve/serve_shutdown.c src/serve/serve_request_dump.c src/serve/tool_call_stream.c src/serve/json_canonical_stream.c src/serve/serve_emitter.c src/serve/field_pattern.c src/serve/field_patterns_request.c src/accel/backend_identity.c \
+tests/test_chat_request: tests/test_chat_request.c src/serve/tool_calling.c src/serve/request_id.c src/serve/gateway_mode.c src/serve/gateway_auth.c src/serve/usage_record.c src/serve/usage_timings.c src/serve/json_value_grammar.c src/serve/json_reader.c src/serve/json_writer.c src/serve/serve_shutdown.c src/serve/openai_chat.c src/serve/tool_call_stream.c src/serve/json_canonical_stream.c src/serve/serve_emitter.c src/serve/sampling_defaults.c src/serve/field_pattern.c src/serve/field_patterns_request.c src/accel/backend_identity.c $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_chat_request.c src/serve/sampling_defaults.c src/serve/tool_calling.c src/serve/request_id.c src/serve/gateway_mode.c src/serve/gateway_auth.c src/serve/usage_record.c src/serve/usage_timings.c src/serve/json_value_grammar.c src/serve/json_reader.c src/serve/json_writer.c src/serve/request_profile.c src/serve/serve_shutdown.c src/serve/tool_call_stream.c src/serve/json_canonical_stream.c src/serve/serve_emitter.c src/serve/field_pattern.c src/serve/field_patterns_request.c src/accel/backend_identity.c \
 		-lm $(LDFLAGS)
 
 # Stream tool-call detection (serve_generation.c emitter, Phase 2). The emitter
@@ -1101,10 +1140,15 @@ tests/test_registry: tests/test_registry.c src/serve/registry.c src/serve/json_r
 # the [usage] line). libc only.
 GATEWAY_TEST_SRC = src/serve/gateway_mode.c src/serve/gateway_auth.c src/serve/request_id.c \
 	src/serve/gateway_request_gate.c src/serve/http_server.c \
-	src/serve/usage_record.c src/serve/tool_calling.c src/serve/json_value_grammar.c \
+	src/serve/usage_record.c src/serve/usage_timings.c src/serve/tool_calling.c src/serve/json_value_grammar.c \
 	src/serve/json_reader.c src/serve/json_writer.c
 tests/test_gateway_mode: tests/test_gateway_mode.c $(GATEWAY_TEST_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_gateway_mode.c $(GATEWAY_TEST_SRC) -lm $(LDFLAGS)
+
+tests/test_embeddings_request: tests/test_embeddings_request.c src/serve/embeddings_request.c \
+		src/serve/json_reader.c src/serve/json_writer.c src/serve/base64.c $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_embeddings_request.c src/serve/embeddings_request.c \
+		src/serve/json_reader.c src/serve/json_writer.c src/serve/base64.c -lm $(LDFLAGS)
 
 tests/test_base64: tests/test_base64.c src/serve/base64.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_base64.c src/serve/base64.c \
@@ -1298,6 +1342,13 @@ tests/test_tt_q38_fit: tests/test_tt_q38_fit.c $(PN_SRC) $(FOUNDRY_SRC) $(TT_Q38
 	$(CC) $(CFLAGS) -o $@ tests/test_tt_q38_fit.c $(PN_SRC) $(FOUNDRY_SRC) $(TT_Q38_FIT_LOCAL_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# The resident matmul program decision (rtriad_bfp8 / rtriad_mixw), the extra artifact's part in
+# it, token_embd Bfp4, word 13's weight-format bit and the pre-send check, against real FTTW
+# directories and the embedded blob. USE_TT=1, no card. Red: tests/run_tt_mixw_arm_red.sh.
+tests/test_tt_mixw_arm: tests/test_tt_mixw_arm.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_tt_mixw_arm.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # K4H (pn_tt_kv_rotate.h): H exact in every weight tile format, the matmul view emulated
 # against a per-head rotation, q.k invariance, the state-file round trip, knob + catalog.
 # Needs USE_TT=1, NOT a card.
@@ -1344,6 +1395,12 @@ tests/test_tt_q38_reserve: tests/test_tt_q38_reserve.c $(PN_SRC) $(FOUNDRY_SRC) 
 # The GDN PHASE CONV split (4 / 8 / 16 members, narrow and wide column encodings) against the
 # whole descriptor on a host model of the kernels' column walk, all 48 Qwen3.8 layers, with
 # the slice reds. Pure: the production slicer, foundry's encoder and the kernels' decode.
+# The verify KV append row batch's knob and descriptor plan (foundry's split). Pure.
+tests/test_tt_kv_rows: tests/test_tt_kv_rows.c src/accel/tt/pn_tt_kv_rows.c src/accel/tt/pn_tt_kv_rows.h \
+	$(FOUNDRY)/tt/ft_tt_op_memory.c $(FOUNDRY)/tt/ft_tt_op_memory.h
+	$(CC) $(CFLAGS) -I$(FOUNDRY)/tt -o $@ tests/test_tt_kv_rows.c src/accel/tt/pn_tt_kv_rows.c \
+	  $(FOUNDRY)/tt/ft_tt_op_memory.c -lm
+
 tests/test_tt_gdn_conv_split: tests/test_tt_gdn_conv_split.c src/accel/tt/pn_tt_gdn_conv_split.c \
 	src/accel/tt/pn_tt_gdn_conv_split.h $(FOUNDRY)/tt/ft_tt_op_gdn.c $(FOUNDRY)/tt/ft_tt_op_gdn.h \
 	$(FOUNDRY)/tt/kernels/resident_gdn_protocol.h
@@ -1462,12 +1519,6 @@ tests/test_grammar_dense_shortlist: tests/test_grammar_dense_shortlist.c $(PN_SR
 	$(CC) $(CFLAGS) -o $@ tests/test_grammar_dense_shortlist.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
-# Census of real grammar-masked rows dumped on the Mac (PN_GRAMMAR_ROW_DUMP): what the outside
-# bound decides, and its draws against the plain path's (tools/grammar_exact/run_mac_rows.sh).
-tools/grammar_exact/grammar_row_census: tools/grammar_exact/grammar_row_census.c tests/grammar_exact/grammar_row_compare.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tools/grammar_exact/grammar_row_census.c tests/grammar_exact/grammar_row_compare.c $(PN_SRC) $(FOUNDRY_SRC) \
-		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
-
 # Gate for the top-N tail planner: a sampled draw with top-k off or past the N, taken from a
 # top-64 row (plain and as a deferring verify row), is distributed as the dense draw
 # (`--selftest`: the reds tail_nobound / tail_nocarry must fail).
@@ -1477,9 +1528,17 @@ tests/test_topn_tail_sampler: tests/test_topn_tail_sampler.c $(PN_SRC) $(FOUNDRY
 
 # True speculative sampling: the rule's emitted distribution is p (analytic TVD + chi-square
 # over many draws, against p and against the plain sampler's draws) on random rows at the
-# shipped settings; `--selftest`: the reds accept-always / residual = p must fail.
+# shipped settings, and who takes the rule (default on at T > 0); `--selftest`: the reds
+# accept-always / residual = p must fail.
 tests/test_spec_sampling_rule: tests/test_spec_sampling_rule.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_spec_sampling_rule.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# True speculative sampling under a grammar mask: a speculative decoder over a stateful toy
+# grammar emits the plain constrained joint (q and p masked, the walk stepped through the drafts).
+# Reds (PN_TT_RED) spec_q_unmasked / gspec_draft_unstepped must fail.
+tests/test_spec_rule_grammar: tests/test_spec_rule_grammar.c $(PN_SRC) src/serve/grammar_spec_chooser.c $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_spec_rule_grammar.c $(PN_SRC) src/serve/grammar_spec_chooser.c $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # forget_state under QWEN35_TP drops both rank halves' host bindings (CUDA build; no GPU
@@ -1512,6 +1571,14 @@ tests/test_spec_mtp_couple: tests/test_spec_mtp_couple.c $(PN_SRC) $(FOUNDRY_SRC
 # decoding's stream (tokens, RNG, walk), greedy and seeded; `--selftest`: both reds must fail.
 tests/test_spec_grammar_draw: tests/test_spec_grammar_draw.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_spec_grammar_draw.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+tests/test_mtp_tool_defaults: tests/test_mtp_tool_defaults.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_mtp_tool_defaults.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+tests/test_spec_grammar_draw_short: tests/test_spec_grammar_draw_short.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_spec_grammar_draw_short.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Context-DEPTH decode bench: per-user steady-state DECODE tok/s as the seeded
@@ -1592,39 +1659,21 @@ tests/bench_mtp_e2e: tests/bench_mtp_e2e.c src/serve/serve_spec_lookup.c $(PN_SR
 	$(CC) $(CFLAGS) -o $@ tests/bench_mtp_e2e.c src/serve/serve_spec_lookup.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+tests/test_qwen35_decode_split: tests/test_qwen35_decode_split.c src/models/pn_qwen35_decode_split.h
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen35_decode_split.c
+
 tests/test_spec_depth: tests/test_spec_depth.c src/core/spec_depth.c src/core/spec_depth.h
 	$(CC) $(CFLAGS) -o $@ tests/test_spec_depth.c src/core/spec_depth.c -lm
+
+# Aimed MTP drafts (spec_draft_aim.h): hand cases + random rows against the plain sampler's own
+# penalised ranking (pn_sampler_row_final_probs). Red: drop the penalty in pn_spec_aimed_draft.
+tests/test_spec_draft_aim: tests/test_spec_draft_aim.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_spec_draft_aim.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # The environment one model load sets and puts back (model_admin.c). Pure: no model.
 tests/test_load_env_scope: tests/test_load_env_scope.c src/serve/load_env_scope.c src/serve/load_env_scope.h
 	$(CC) $(CFLAGS) -o $@ tests/test_load_env_scope.c src/serve/load_env_scope.c
-
-tests/test_dump_reqlog: tests/test_dump_reqlog.c src/core/dump_reqlog.c src/core/dump_reqlog.h \
-		src/serve/serve_dump_reqlog.c src/serve/serve_dump_reqlog.h src/local/sha256.c
-	$(CC) $(CFLAGS) -o $@ tests/test_dump_reqlog.c src/core/dump_reqlog.c \
-		src/serve/serve_dump_reqlog.c src/local/sha256.c -lpthread
-
-# PN_ACT_STATS (mixw imatrix): every qweight entry point vs a naive per-channel reference,
-# outputs byte-identical with the stats on; then a tiny synthetic qwen35 model end to end
-# (logits identical knob on/off, coverage, post-norm semantics, split halves merge = whole;
-# the test recipe then merges the halves with tools/oracle/act_stats_merge: = the unsplit file).
-tests/test_act_stats: tests/test_act_stats.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_act_stats.c $(PN_SRC) $(FOUNDRY_SRC) \
-		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
-
-# The batched X^T X accumulator (dsyrk/ssyrk vs the scalar path, f32) and the sequential .xtx
-# write streamed through a FIFO (src/core/act_stats_xtx.h).
-tests/test_act_stats_xtx: tests/test_act_stats_xtx.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_act_stats_xtx.c $(PN_SRC) $(FOUNDRY_SRC) \
-		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
-
-tests/test_act_stats_model: tests/test_act_stats_model.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_act_stats_model.c $(PN_SRC) $(FOUNDRY_SRC) \
-		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
-
-# Sums PN_ACT_STATS files (split halves, separate runs): src/core/act_stats_file.h.
-tools/oracle/act_stats_merge: tools/oracle/act_stats_merge.c src/core/act_stats_file.c src/core/act_stats_file.h
-	$(CC) $(CFLAGS) -o $@ tools/oracle/act_stats_merge.c src/core/act_stats_file.c
 
 # Phase 9.2 ACCEPTANCE bench: what fraction of prompt-lookup drafts the verify
 # actually accepts, on real code-edit prompts, counted separately for the
@@ -1702,10 +1751,10 @@ tests/test_prefix_projection: tests/test_prefix_projection.c $(PN_SRC) $(FOUNDRY
 # Pantheon's prompt rendering vs the Qwen3.6 / Qwen3.8 chat templates (goldens
 # from tests/host/render_qwen_template_goldens.py; no Python at test time). Reaches
 # the static request parse by #including openai_chat.c, like test_chat_request.
-TEMPLATE_PARITY_SERVE_SRC = src/serve/serve_prompt_tokens.c src/serve/sampling_defaults.c src/serve/gateway_mode.c src/serve/gateway_auth.c src/serve/usage_record.c \
+TEMPLATE_PARITY_SERVE_SRC = src/serve/serve_prompt_tokens.c src/serve/sampling_defaults.c src/serve/gateway_mode.c src/serve/gateway_auth.c src/serve/usage_record.c src/serve/usage_timings.c \
 	src/serve/tool_calling.c src/serve/request_id.c src/serve/json_value_grammar.c src/serve/json_reader.c \
 	src/serve/json_writer.c src/serve/request_profile.c src/serve/serve_shutdown.c \
-	src/serve/serve_request_dump.c src/serve/tool_call_stream.c \
+	src/serve/tool_call_stream.c \
 	src/serve/json_canonical_stream.c src/serve/serve_emitter.c \
 	src/serve/field_pattern.c src/serve/field_patterns_request.c
 tests/test_template_parity_qwen: tests/test_template_parity_qwen.c \
@@ -1807,11 +1856,6 @@ tests/test_host_heap_churn: tests/test_host_heap_churn.c src/core/mem/pn_host_he
 	$(CC) $(CFLAGS) -o $@ tests/test_host_heap_churn.c src/core/mem/pn_host_heap.c \
 		src/models/qwen35moe_state_snapshot.c $(HOST_ADMIT_SRC) -lm $(LDFLAGS)
 
-# Offline sampler bench on dense rows dumped by a serve (PN_HOST_ROW_DUMP).
-tests/bench_sampler_rows: tests/bench_sampler_rows.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/bench_sampler_rows.c $(PN_SRC) $(FOUNDRY_SRC) \
-		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
-
 # The margin draw returns the dense draw's token for the same uniform (sampler_margin_draw.h).
 tests/test_sampler_margin_draw: tests/test_sampler_margin_draw.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_sampler_margin_draw.c $(PN_SRC) $(FOUNDRY_SRC) \
@@ -1892,6 +1936,12 @@ tests/test_bs_load: tests/test_bs_load.c src/serve/batch_sched.c src/serve/batch
 
 # A finished slot queued in bs_slot_finalize makes a long prefill yield at its next
 # chunk boundary (its reply waits on finalize). Hand-built scheduler, no GPU.
+# A slot retired mid-step waits for the step (a driver MTP cycle frees nothing under it). Hand-built scheduler, no GPU.
+tests/test_bs_retire_waits_step: tests/test_bs_retire_waits_step.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_bs_retire_waits_step.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c \
+		$(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 tests/test_bs_finalize_yield: tests/test_bs_finalize_yield.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_bs_finalize_yield.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c \
 		$(PN_SRC) $(FOUNDRY_SRC) \
@@ -1935,6 +1985,7 @@ FTTW_ORACLE_TEST_SRC = tests/test_fttw_oracle.c src/formats/gguf.c src/formats/g
 	$(FOUNDRY)/tt/convert/ft_bfp.c $(FOUNDRY)/tt/convert/ft_float_convert.c $(FOUNDRY)/tt/convert/ft_gguf_map.c \
 	$(FOUNDRY)/tt/convert/ft_gguf_dequant.c $(FOUNDRY)/tt/convert/ft_gguf_write.c \
 	$(FOUNDRY)/tt/convert/ft_tt_precision_ledger.c $(FOUNDRY)/tt/convert/ft_tt_weight_convert.c \
+	$(FOUNDRY)/tt/convert/ft_tt_ingottt.c $(FOUNDRY)/tt/convert/ft_tt_ingottt_file.c \
 	$(FOUNDRY)/tt/ft_tt_tilize.c
 # The oracle's tile-column decode (NEON fast path) vs foundry's codec + the scalar transpose, and the
 # fused one-row matvec vs pn_dot_f32 over that reference.
@@ -1962,6 +2013,10 @@ tests/test_embed_row: tests/test_embed_row.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_embed_row.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+tests/test_embed_model: tests/test_embed_model.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_embed_model.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # The column-tile permutation that de-interleaves a joint Q+gate projection. Links ONLY the
 # module under test: it has no device, no artifact and no USE_TT, which is the point — the
 # de-interleave is the one Phase 5 item with no proven shape to inherit, so its arithmetic
@@ -1977,6 +2032,11 @@ tests/test_tt_column_runs: tests/test_tt_column_runs.c src/accel/tt/pn_tt_column
 tests/test_tt_grid_msplit: tests/test_tt_grid_msplit.c src/accel/tt/pn_tt_grid_msplit.c \
                            src/accel/tt/pn_tt_grid_msplit.h
 	$(CC) $(CFLAGS) -o $@ tests/test_tt_grid_msplit.c src/accel/tt/pn_tt_grid_msplit.c
+
+# The grid A-multicast policy (pn_tt_grid_amc_policy.h): the module alone, no card.
+tests/test_tt_grid_amc: tests/test_tt_grid_amc.c src/accel/tt/pn_tt_grid_amc_policy.c \
+                        src/accel/tt/pn_tt_grid_amc_policy.h
+	$(CC) $(CFLAGS) -o $@ tests/test_tt_grid_amc.c src/accel/tt/pn_tt_grid_amc_policy.c
 
 # G.2 grid step marks (pn_tt_grid_marks.h): the module alone, no card.
 tests/test_tt_grid_marks: tests/test_tt_grid_marks.c src/accel/tt/pn_tt_grid_marks.c \
@@ -2000,6 +2060,23 @@ test-tt-grid-idle-red:
 tests/test_qwen35_ov_plan: tests/test_qwen35_ov_plan.c src/models/qwen35moe_prefill_ov_plan.c \
                            src/models/qwen35moe_prefill_ov_plan.h
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen35_ov_plan.c src/models/qwen35moe_prefill_ov_plan.c
+
+# U.3 levers 2 and 3, the prefill's embedding gathers (qwen35moe_prefill_embed.h): the module alone.
+tests/test_qwen35_prefill_embed: tests/test_qwen35_prefill_embed.c \
+                                 src/models/qwen35moe_prefill_embed.c \
+                                 src/models/qwen35moe_prefill_embed.h
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen35_prefill_embed.c src/models/qwen35moe_prefill_embed.c
+
+# The same with a take that does not join the worker, then with the MTP rows unshifted: both FAIL.
+test-qwen35-prefill-embed-red:
+	rm -f tests/test_qwen35_prefill_embed_red
+	$(CC) $(CFLAGS) -DPN_PREFILL_EMBED_RED_NO_JOIN -o tests/test_qwen35_prefill_embed_red \
+	  tests/test_qwen35_prefill_embed.c src/models/qwen35moe_prefill_embed.c
+	! ./tests/test_qwen35_prefill_embed_red
+	$(CC) $(CFLAGS) -DPN_PREFILL_EMBED_RED_SHIFT -o tests/test_qwen35_prefill_embed_red \
+	  tests/test_qwen35_prefill_embed.c src/models/qwen35moe_prefill_embed.c
+	! ./tests/test_qwen35_prefill_embed_red
+	rm -f tests/test_qwen35_prefill_embed_red
 
 # Split-K decode attention's plan (pn_tt_attn_splitk.h): the module alone, no card, no USE_TT.
 tests/test_tt_attn_splitk: tests/test_tt_attn_splitk.c src/accel/tt/pn_tt_attn_splitk.c \
@@ -2079,6 +2156,31 @@ test-tt-attn-deep-red:
 	  tests/test_tt_attn_deep.c src/accel/tt/pn_tt_attn_deep.c
 	! ./tests/test_tt_attn_deep_red_overrun
 
+# Which qwen35 loads get the fastest exact decode defaults (S3a, H2): the module alone, no card.
+# Build with -DPN_TT_Q38_DEFAULTS_RED to see it fail (Ornith's shape expected on).
+tests/test_tt_q38_decode_defaults: tests/test_tt_q38_decode_defaults.c \
+	src/models/qwen35moe_tt_decode_defaults.c src/models/qwen35moe_tt_decode_defaults.h
+	$(CC) $(CFLAGS) -o $@ tests/test_tt_q38_decode_defaults.c src/models/qwen35moe_tt_decode_defaults.c
+
+# Gb's slice arithmetic (decode GDN state across banks): the module alone, no card.
+# Build with -DPN_TT_GDN_STATE_SLICES_RED to see it fail (a straddling range accepted).
+tests/test_tt_gdn_state_slices: tests/test_tt_gdn_state_slices.c \
+	src/accel/tt/pn_tt_gdn_state_slices.c src/accel/tt/pn_tt_gdn_state_slices.h
+	$(CC) $(CFLAGS) -o $@ tests/test_tt_gdn_state_slices.c src/accel/tt/pn_tt_gdn_state_slices.c
+
+# When the multi-turn checkpoint capture may copy (pn_tt_gdn_checkpoint_gate.h): also while a
+# long prompt's prefill LEND has stopped the decode GDN residency. -DPN_TT_GDN_CKPT_GATE_RED fails.
+tests/test_tt_gdn_ckpt_gate: tests/test_tt_gdn_ckpt_gate.c src/accel/tt/pn_tt_gdn_checkpoint_gate.h
+	$(CC) $(CFLAGS) -o $@ tests/test_tt_gdn_ckpt_gate.c
+
+# d1 `PN_TT_GDN_ROUND`: the knob and the gdn / gdnc state round bits, no card.
+# Build with -DPN_TT_GDN_ROUND_RED to see it fail (CONV gets the bit).
+tests/test_tt_gdn_round: tests/test_tt_gdn_round.c src/accel/tt/pn_tt_gdn_round.c \
+	src/accel/tt/pn_tt_gdn_round.h src/accel/tt/pn_tt_gdn_conv_split.c \
+	$(FOUNDRY)/tt/ft_tt_op_gdn.c $(FOUNDRY)/tt/ft_tt_op_gdn.h $(FOUNDRY)/tt/ft_tt_op_gdnc.h
+	$(CC) $(CFLAGS) -I$(FOUNDRY)/tt -o $@ tests/test_tt_gdn_round.c src/accel/tt/pn_tt_gdn_round.c \
+	  src/accel/tt/pn_tt_gdn_conv_split.c $(FOUNDRY)/tt/ft_tt_op_gdn.c -lm
+
 tests/test_tt_name_list: tests/test_tt_name_list.c \
 	src/accel/tt/pn_tt_name_list.c src/accel/tt/pn_tt_name_list.h
 	$(CC) $(CFLAGS) -o $@ tests/test_tt_name_list.c \
@@ -2115,6 +2217,30 @@ tests/test_tt_descriptor_census: tests/test_tt_descriptor_census.c \
 	src/accel/tt/pn_tt_name_list.c src/accel/tt/pn_tt_name_list.h
 	$(CC) $(CFLAGS) -o $@ tests/test_tt_descriptor_census.c \
 	  src/accel/tt/pn_tt_descriptor_census.c src/accel/tt/pn_tt_name_list.c -lm
+
+# P7.2 card timeline: the host mirror of the kernel's L1 layout (parsed from the foundry
+# header), the ring decode, the join and its checks, the summary arithmetic and the negative
+# control, with REDs that must fail. Pure: no card, no USE_TT.
+tests/test_tt_timeline: tests/test_tt_timeline.c src/accel/tt/pn_tt_timeline_join.c \
+	src/accel/tt/pn_tt_timeline_join.h src/accel/tt/pn_tt_timeline_report.c \
+	src/accel/tt/pn_tt_timeline_report.h src/accel/tt/pn_tt_timeline_wire.h \
+	$(FOUNDRY)/tt/kernels/resident_queue_protocol.h
+	$(CC) $(CFLAGS) -DPN_TEST_FOUNDRY_DIR='"$(FOUNDRY)"' -o $@ tests/test_tt_timeline.c \
+	  src/accel/tt/pn_tt_timeline_join.c src/accel/tt/pn_tt_timeline_report.c -lm
+
+# P7.2 card timeline, the device glue end to end against a fake card (USE_TT headers, stubs
+# for what the glue calls outside itself; no card). Three arms: knob off, on, red.
+tests/test_tt_timeline_e2e: tests/test_tt_timeline_e2e.c src/accel/tt/pn_tt_timeline.c \
+	src/accel/tt/pn_tt_timeline.h src/accel/tt/pn_tt_timeline_join.c \
+	src/accel/tt/pn_tt_timeline_report.c src/accel/tt/pn_tt_timeline_wire.h
+	$(CC) $(CFLAGS) -DUSE_TT -DFT_TT_PHASE1B_NOC_ENABLED -I$(FOUNDRY)/tt -o $@ \
+	  tests/test_tt_timeline_e2e.c src/accel/tt/pn_tt_timeline.c \
+	  src/accel/tt/pn_tt_timeline_join.c src/accel/tt/pn_tt_timeline_report.c -lm
+
+# P7.2 IDLE CLOCK window: spanning waits, a family not running at the start, the clip.
+tests/test_tt_idle_window: tests/test_tt_idle_window.c src/accel/tt/pn_tt_idle_window.c \
+	src/accel/tt/pn_tt_idle_window.h
+	$(CC) $(CFLAGS) -o $@ tests/test_tt_idle_window.c src/accel/tt/pn_tt_idle_window.c
 
 # A per-tensor Bfp8/Bfp4 format map priced per DRAM bank for Qwen3.8 (mixw plan 1.3): the
 # modules alone, no card, no USE_TT. The catalog parser checks the 262,144 tier profile.

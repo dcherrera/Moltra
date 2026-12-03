@@ -15,7 +15,7 @@
  *         die budget, total - reserve, minus placements).
  *
  *         Grid: context on power-of-two steps from 4096 inside [ctx_min, ctx_max],
- *         users 1, 2, 4, 8, ... up to sessions_max; plus the profile's own load
+ *         users 1, 2, 3, ... up to sessions_max; plus the profile's own load
  *         settings (the recommended default). Pure functions: no I/O, no locks.
  *
  * @status None

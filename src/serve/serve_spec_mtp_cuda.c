@@ -176,7 +176,7 @@ int sg_mtp_cuda_cycle(sg_mtp_cuda *mtp, pn_model *model, pn_state *state, uint32
     double t0 = sg_mtp_cuda_now_ms();
     int ne = pn_qwen35moe_cuda_spec_step_ex(model, state, seed, drafts, nd, emit, params,
                                             mtp->recent, &n_recent, mtp->max_recent,
-                                            &mtp->couple);
+                                            &mtp->couple, &mtp->step);
     if (ne < 1)
         return -1;
     const double verify_ms = sg_mtp_cuda_now_ms() - t0;
@@ -223,6 +223,11 @@ void sg_mtp_cuda_report(const sg_mtp_cuda *mtp, int generated)
     if (mtp->grammar_rows)
         fprintf(stderr, "[spec] mtp-cuda grammar draw: rows %ld, masked %ld\n",
                 mtp->grammar_rows, mtp->grammar_masked);
+    fprintf(stderr, "[spec] mtp-cuda verify parts: %ld cycles, ms/cycle forward %.2f draw %.2f "
+                    "commit %.2f, rows drawn %ld, dense rows fetched %ld, short cycles %ld\n",
+            mtp->cycles, mtp->step.ms_forward / mtp->cycles, mtp->step.ms_draw / mtp->cycles,
+            mtp->step.ms_commit / mtp->cycles, mtp->step.rows_drawn, mtp->step.rows_fetched,
+            mtp->step.short_cycles);
     if (mtp->lookup_cycles)
         fprintf(stderr, "[spec] mtp-cuda lookup cycles %ld, drafted %ld, accepted %ld\n",
                 mtp->lookup_cycles, mtp->lookup_drafted, mtp->lookup_accepted);

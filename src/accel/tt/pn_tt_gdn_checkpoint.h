@@ -31,7 +31,9 @@
  * Copy SSM layer `layer`'s live window + state into its checkpoint twin (the set is allocated
  * on first use). Called between two 32-row bands of a prefill pass, when that layer's state is
  * the state at the checkpoint position. Flushes the card first. RED `ckpt_copy_short` leaves
- * each buffer's last 4 KiB uncopied.
+ * each buffer's last 4 KiB uncopied. Needs the carried regions, not a running GDN residency: a
+ * long prompt's prefill LEND stops those residencies and the capture still runs. RED
+ * `ckpt_capture_armed_only` refuses it then (no checkpoint past the lend threshold).
  *
  * @return 0, or -1 (the checkpoint must then be treated as absent)
  */

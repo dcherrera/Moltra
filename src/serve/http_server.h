@@ -44,6 +44,8 @@ typedef struct {
 #define HS_THREAD_HEADERS_MAX 128
 /* Room for hs_set_thread_principal (a person id). */
 #define HS_PRINCIPAL_MAX      32
+/* Room for hs_set_thread_key (a key id). */
+#define HS_KEY_ID_MAX         32
 
 /**
  * Auth hook, checked by the serve before routing (Pantheon Local, A3).
@@ -151,6 +153,19 @@ const char *hs_thread_principal(void);
 
 /** 1 when this thread's principal is an admin. Thread-safe: yes (thread-local). */
 int hs_thread_principal_admin(void);
+
+/**
+ * Set the key this thread's request came with (Pantheon Local: the caller's key
+ * id). hs_set_thread_principal clears it, so set it after the principal. A
+ * session-capacity refusal may release a closed-watch session of the same key
+ * (session_watch.h). NULL, "" or longer than HS_KEY_ID_MAX - 1 clears.
+ *
+ * Thread-safe: yes (thread-local).
+ */
+void hs_set_thread_key(const char *key_id);
+
+/** This thread's key id, or NULL when none. Thread-safe: yes (thread-local). */
+const char *hs_thread_key(void);
 
 /**
  * The send timeout every SSE stream gets, in ms: PN_SSE_SEND_TIMEOUT_MS when set

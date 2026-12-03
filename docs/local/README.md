@@ -42,6 +42,20 @@ curl -s -H "Authorization: Bearer $KEY" $BOX/local/keys
 curl -s -H "Authorization: Bearer $KEY" -X POST $BOX/local/keys/revoke -d '{"id":"k…"}'
 ```
 
+## Box identity
+
+The box makes an Ed25519 identity key once (`box_identity.key` in the state dir, 0600,
+never sent). Pairing returns its public key as `box_pub`; the mDNS TXT carries
+`id=<first 16 hex of SHA-512 of the public key>`. A client that pinned `box_pub` can
+check, with no key, that an address is the same box:
+
+```sh
+curl -s "$BOX/local/identity?nonce=<32 hex>&addr=<host:port you dialled>"
+# → {"pub":"…","sig":"…"}  sig = Ed25519 over "pantheon-local-identity-v1\n" nonce "\n" addr
+```
+
+A nonce is answered once; the route is rate limited.
+
 ## Load a model
 
 ```sh

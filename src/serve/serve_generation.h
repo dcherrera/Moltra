@@ -405,6 +405,10 @@ typedef struct {
                                     * "" for a memory-pressure denial */
     pn_resume_kind resume_kind;    /* the rung this turn resumed on (usage
                                     * `resume`); COLD on a full prefill */
+    double      prefill_ms;        /* wall time of this turn's prefill (0 = not
+                                    * measured); reported in usage.timings */
+    double      decode_ms;         /* wall time from the end of prefill to the end
+                                    * of generation (0 = not measured) */
     int         prefill_tokens;    /* prompt tokens this turn prefilled (usage
                                     * `prefill_tokens`): n_prompt minus the
                                     * resume point, in the request's own index

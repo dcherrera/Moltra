@@ -20,6 +20,7 @@
 
 #include "pn_tt_device_internal.h"
 #include "pn_tt_gdn.h"
+#include "pn_tt_gdn_round.h"
 
 /** Extra cores this probe will ever hold. 90 is the GDN's own and 91 is the head norm's, so
  *  the extras start after them and eight of them clears every other residency's default. */
@@ -124,6 +125,8 @@ static double probe_time_width(pn_tt_device *device, pn_tt_residency **residency
         ft_tt_op_gdn_request request = *template_request;
 
         request.state_recurrent = probe_operand(device, &device->gdn_region[index].state);
+        /* Time the DELTA the run issues: gdn_submit adds this after the template is built. */
+        request.flags |= pn_tt_gdn_round_gdn_flags(request.phase, pn_tt_gdn_round_level());
         if (ft_tt_op_gdn_parameters(&request, words[index]) != FT_TT_OK) {
             *out_ok = false;
             return 0.0;

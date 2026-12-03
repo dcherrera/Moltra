@@ -27,6 +27,7 @@ look absent):
 | Route | Notes |
 |---|---|
 | `POST /v1/chat/completions` | |
+| `POST /v1/embeddings` | An embedding model only ([HTTP API](../reference/http-api.md#post-v1embeddings)). Usage lines carry the tenant. |
 | `GET /v1/models` | |
 | `GET /health/live` | 200 while the process runs. |
 | `GET /health/ready` | 200 when a model is loaded and the serve is not draining; 503 otherwise, including during a SIGTERM drain. |

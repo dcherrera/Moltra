@@ -33,6 +33,14 @@ const char *bs_slot_session_owner(const bs_slot *sl);
 /** Does some slot (idle or mid-turn) belong to `sid`'s family? Under mu. */
 bool bs_family_holds_slot_locked(const pn_batch_sched *sched, const char *sid);
 
+/**
+ * Release `base`'s session family (the id and every "<base>-*") only when none of
+ * its slots is mid-turn. Takes sched->mu. @return -1 when a slot of the family is
+ * mid-turn (nothing released), 1 when the family held a slot and now holds none,
+ * else 0.
+ */
+int bs_session_release_family_if_idle(pn_batch_sched *sched, const char *base);
+
 /** Distinct session families holding slots. Under mu. */
 int bs_family_count_locked(const pn_batch_sched *sched);
 

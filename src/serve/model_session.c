@@ -25,6 +25,7 @@
 #include <time.h>
 
 #include "batch_sched.h"
+#include "batch_sched_admission.h"
 #include "replica_affinity.h"
 #include "../core/prefix_cache.h"
 #include "../core/session_family.h"
@@ -229,6 +230,31 @@ void ms_session_release_by_prefix(mr_entry *entry, const char *base_prefix)
         pthread_mutex_unlock(&entry->gen_lock);
     }
     principal_forget(base_prefix, true);
+}
+
+int ms_session_release_family_if_idle(mr_entry *entry, const char *base)
+{
+    char prefix[MS_SID_KEY + 1];
+    int rc = 0;
+
+    if (!entry || !base || !base[0])
+        return 0;
+    snprintf(prefix, sizeof(prefix), "%s-", base);
+    if (entry->sched) {
+        rc = bs_session_release_family_if_idle(entry->sched, base);
+    } else if (entry->prefix_cache) {
+        if (pthread_mutex_trylock(&entry->gen_lock) != 0)
+            return -1;
+        rc = pn_prefix_cache_family_entries(entry->prefix_cache, base) > 0;
+        pn_prefix_cache_release_by_prefix(entry->prefix_cache, prefix);
+        pn_prefix_cache_release_session(entry->prefix_cache, base);
+        pthread_mutex_unlock(&entry->gen_lock);
+    }
+    if (rc < 0)
+        return rc;
+    principal_forget(prefix, true);
+    principal_forget(base, false);
+    return rc;
 }
 
 /* A slot for a new binding: a free one, else the least recently used (logged:

@@ -364,6 +364,16 @@ static long td_env_long(const char *name)
     return (value && *value) ? strtol(value, NULL, 10) : 0;
 }
 
+/* The live puller's first learning forward when `PN_TT_DISPATCH_FROM` is unset: the load's
+ * preference (pn_tt_device_prefer_dispatch_from; 2 on Qwen3.8-27B), 4 before any load. */
+static long g_dispatch_from = 4;
+
+void pn_tt_device_prefer_dispatch_from(pn_tt_device *device, long from)
+{
+    (void)device;
+    g_dispatch_from = from > 0 ? from : 4;
+}
+
 /** `PN_TT_DISPATCH`: on-card dispatch (A, the single puller). DEFAULT 1; 0 = host-issued. */
 static long td_dispatch_live(void)
 {
@@ -4072,7 +4082,7 @@ void pn_tt_dispatch_token_begin(pn_tt_device *device, uint64_t forward)
     const long observe = td_env_long("PN_TT_DISPATCH_RECORD");
     const long live = td_dispatch_live();
     const long shadow = live > 0 ? (td_env_long("PN_TT_DISPATCH_FROM") > 0
-                                        ? td_env_long("PN_TT_DISPATCH_FROM") : 4)
+                                        ? td_env_long("PN_TT_DISPATCH_FROM") : g_dispatch_from)
                                  : td_env_long("PN_TT_DISPATCH_SHADOW");
     td_token *into = NULL;
 

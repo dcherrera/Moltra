@@ -62,7 +62,8 @@ read once into a static cache on first call and never re-read.
 |------|--------|---------|-------|--------|--------|
 | `QWEN35_FLASH` | `0` or anything | ON | `env[0]=='0'` disables | Flash attention for batched prefill. NOT bit-exact vs host softmax (~1e-6 relative drift). `=0` restores host-softmax path. | `qwen35moe_forward_cuda.c:3257` |
 | `QWEN35_FLASH_DECODE` | `0` or anything | ON | `env[0]=='0'` disables | Flash attention for single-token decode. `=0` restores host-softmax decode path. | `qwen35moe_forward_cuda.c:3406` |
-| `QWEN35_FLASH_DECODE_KPS` | integer `>=16` | `PN_QWEN35MOE_DEC_KEYS_PER_SPLIT` | `atoi`, floor 16 | Keys per decode split (tune for multi-split combine path in tests). | `qwen35moe_forward_cuda.c:3419` |
+| `QWEN35_FLASH_DECODE_KPS` | integer `>=16` | `128` (`256` when the split cap is `<=32`) | `atoi`, floor 16 | Keys per decode split. Unset, it follows the split cap so `QWEN35_FLASH_DECODE_SPLIT_MAX=32` restores the old pair exactly. | `pn_qwen35_decode_split.h` |
+| `QWEN35_FLASH_DECODE_SPLIT_MAX` | integer `1..256` | `64` | `atoi`, clamped | Cap on decode flash splits (single, slots and verify paths). Default 64 runs 64 splits of 128 keys at depth (1 slot at 32k +9.7%, 8k/14k +2-4%, 4 slots flat). The partials merge in a different order than cap 32, so output is not byte-identical to it. `=32` restores the previous behaviour exactly. | `pn_qwen35_decode_split.h` |
 | `QWEN35_FLASH_SLOTS` | `0` or anything | ON | `env[0]=='0'` disables | Flash attention on the batched-decode (slots) path (L7). `=0` → host-softmax slots path. | `qwen35moe_forward_cuda.c:4917` |
 | `QWEN35_ATTN_WINDOW` | integer `>0` | `0` (full) | `strtol` | StreamingLLM sliding-window attention recent-window size. `0`/unset = full attention. Applies to all 10 global attention layers. | `qwen35moe_forward_cuda.c:3272` |
 | `QWEN35_ATTN_SINK` | integer `>=0` | `4` | `strtol` | StreamingLLM attention-sink prefix size (used with `QWEN35_ATTN_WINDOW`). | `qwen35moe_forward_cuda.c:3283` |
@@ -76,6 +77,8 @@ read once into a static cache on first call and never re-read.
 | `QWEN35_TWO_THREAD` | any non-`0` | OFF | `env[0] && env[0]!='0'` | Two-die two-thread decode (small-BAR, 2 dies, nslots≥1). | `qwen35moe_forward_cuda.c:5965` |
 | `QWEN35_DIE_PIPELINE` | any non-`0` | OFF | `env[0] && env[0]!='0'` | Software-pipeline two batch groups across the die pair so both dies compute simultaneously (L5). Requires 2 dies + grouped MoE + nslots≥2. | `qwen35moe_forward_cuda.c:5979` |
 | `QWEN35_VOCAB_SPLIT` | any non-`0` | OFF | `env[0] && env[0]!='0'` | Split LM head across 2 dies (T3). Only useful in 2-die non-barswap mode with peer access. | `qwen35moe_forward_cuda.c:5991` |
+| `QWEN35_TP_HEAD_SPLIT` | `0` to disable | ON | `env[0]!='0'` | Under TP (4 dies), split the LM head's vocab rows across stage 1's two dies: die 2 runs the final norm on its own replica of the rows and the top half, the head die the bottom half, then pulls die 2's half into place. Exact (same dot products, same bytes). Costs die 2 half the head's weights. | `qwen35moe_forward_cuda.c` `tp_head_split_on` |
+| `QWEN35_TP_HEAD_SPLIT_MAX_N` | integer `>=1` | `3` | `atoi`, floor 1 | Widest head (rows) the TP head split takes; wider runs the full head on the head die. At 4 rows die 2 hit HW-slowdown bursts on a K80. | `qwen35moe_forward_cuda.c` `tp_head_split_max_n` |
 
 ### SSM
 
@@ -105,6 +108,7 @@ read once into a static cache on first call and never re-read.
 | `PN_LADDER_DISABLE` | any non-`0` | unset (enabled) | `env[0] && env[0]!='0'` | Disable the reactive degradation ladder entirely. The plan mirrors the config at all pressure levels. | `pn_ladder.c:21` |
 | `PN_LOAD_SPIKE_BYTES` | integer (bytes) | `2516582400` (~2.4 GB) | `strtoull`; ≤0 falls back to default | Host anon RSS budget for GPU-upload transient (measured on a Tesla K80 host: ~2.4 GB for ~55 s). Admission checks this before starting a load. | `pn_admission.c:280` |
 | `PN_VLM_DEBUG` | any | unset | presence check | Print top-3 logits + sampled token for the first 6 steps. Diagnoses empty VLM output. | `engine.c:1686` |
+| `PN_STREAM_INCLUDE_USAGE` | `1` | unset (off) | `env[0]=='1'`, read per request | Same as `serve --stream-include-usage`: a streaming request that did not set `stream_options.include_usage` still ends with the usage chunk. An explicit `include_usage:false` in the request wins. | `openai_chat.c:oai_stream_include_usage_default` |
 | `PN_GPU_PREFILL` | any | unset | presence check | (llama/Metal) Upload Q4\_K decoder weights + run prefill GEMMs on the GPU. Off by default (measured net loss for bulk OCR vs CPU+GPU overlap). | `llama.c:2068` |
 | `PN_BATCH_GPU` | any | unset | presence check | (llama/Metal, batch≤32) Upload Q4\_K decoder weights for GPU-based batched GEMM decode. Experimental. | `llama.c:2398` |
 

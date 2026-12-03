@@ -20,6 +20,8 @@
  * chooser would fall back to the plain draw: there the rule is driven directly.
  * Also: point-mass drafts, same seed -> same tokens, and the rule's acceptance is above the
  * shared-randomness rule's p(argmax q) on average.
+ * Who takes the rule (pn_spec_rule_applies): on by default at T > 0, off with
+ * `PN_TT_SPEC_SAMPLE_RULE=0`, never at T = 0, under a tool grammar or with top-k off or past 64.
  * `--selftest`: the reds accept-always and residual = p must FAIL the gates.
  */
 
@@ -300,6 +302,57 @@ static int pairs_match_rows(void)
     return bad == 0;
 }
 
+/* Who takes the rule: one case per line, `env` NULL = unset. */
+static int applies_ok(void)
+{
+    static const pn_tool_grammar_hook hook;
+    static const struct {
+        const char *env;
+        float t;
+        int k;
+        int grammar, want;
+        const char *what;
+    } cases[] = {
+        { NULL, 1.0f, 20, 0, 1, "default, Argus's 1.0 / top-k 20" },
+        { NULL, 0.6f, 20, 0, 1, "default, 0.6 / top-k 20" },
+        { NULL, 0.0f, 20, 0, 0, "default, greedy" },
+        { NULL, 1.0f, 20, 1, 0, "default, tool grammar" },
+        { NULL, 1.0f, 0, 0, 0, "default, top-k off" },
+        { NULL, 1.0f, 65, 0, 0, "default, top-k 65" },
+        { NULL, 1.0f, 64, 0, 1, "default, top-k 64" },
+        { "", 1.0f, 20, 0, 1, "empty = default" },
+        { "0", 1.0f, 20, 0, 0, "=0, sampled" },
+        { "1", 0.0f, 20, 0, 0, "=1, greedy" },
+        { "1", 0.6f, 20, 0, 1, "=1, 0.6" },
+        { "2", 0.8f, 20, 0, 0, "=2, 0.8" },
+        { "2", 1.0f, 20, 0, 1, "=2, 1.0" },
+        { "2", 0.0f, 20, 0, 0, "=2, greedy" },
+    };
+    const char *saved = getenv("PN_TT_SPEC_SAMPLE_RULE");
+    char *keep = saved ? strdup(saved) : NULL;
+    size_t i;
+    int bad = 0;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        pn_sampling_params p = pn_sampling_defaults();
+        bool got;
+
+        if (cases[i].env) setenv("PN_TT_SPEC_SAMPLE_RULE", cases[i].env, 1);
+        else unsetenv("PN_TT_SPEC_SAMPLE_RULE");
+        p.temperature = cases[i].t; p.top_k = cases[i].k; p.top_p = 0.95f;
+        p.tool_grammar = cases[i].grammar ? &hook : NULL;
+        got = pn_spec_rule_applies(&p);
+        if (got != (cases[i].want != 0)) {
+            printf("  applies: %s: got %d, want %d\n", cases[i].what, got, cases[i].want);
+            bad++;
+        }
+    }
+    if (pn_spec_rule_applies(NULL)) { printf("  applies: NULL params took the rule\n"); bad++; }
+    if (keep) { setenv("PN_TT_SPEC_SAMPLE_RULE", keep, 1); free(keep); }
+    else unsetenv("PN_TT_SPEC_SAMPLE_RULE");
+    return bad == 0;
+}
+
 int main(int argc, char **argv)
 {
     const int selftest = argc > 1 && strcmp(argv[1], "--selftest") == 0;
@@ -339,6 +392,8 @@ int main(int argc, char **argv)
     else printf("draft pair path == row path (to 1e-5), 500 random rows\n");
     if (!point_mass_ok()) { printf("point-mass drafts  FAIL\n"); fails++; }
     else printf("point-mass drafts: emitted == p, acceptance = p(x)\n");
+    if (!applies_ok()) { printf("who takes the rule  FAIL\n"); fails++; }
+    else printf("who takes the rule: default on at T > 0, =0 off, never greedy / grammar / top-k 0 or 65\n");
     printf(fails ? "FAIL (%d)\n" : "PASS\n", fails);
     return fails ? 1 : 0;
 }

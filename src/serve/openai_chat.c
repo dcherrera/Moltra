@@ -83,7 +83,6 @@
 #include "replica_pin.h"
 #include "request_id.h"
 #include "serve_generation.h"
-#include "serve_request_dump.h"
 #include "serve_shutdown.h"
 #include "tool_call_stream.h"
 #include "tool_calling.h"
@@ -100,6 +99,7 @@
 #include "../core/session_snapshot.h"
 #include "../core/think_history.h"
 #include "../models/qwen35moe.h"
+#include "usage_timings.h"
 
 #define OAI_DEFAULT_MAX_TOKENS  1024
 
@@ -109,6 +109,23 @@
  * silently trimmed: it returns this many completions and says so in `n_status`. */
 #define OAI_MAX_CHOICES      8
 #define OAI_MAX_CHOICES_STR "8"
+
+/* Serve-wide default for a streaming request that did not say whether it wants
+ * the terminal usage chunk. Set once at startup by the --stream-include-usage
+ * flag; PN_STREAM_INCLUDE_USAGE=1 in the environment turns it on too. Off by
+ * default, which is OpenAI's own behaviour. */
+static volatile int oai_stream_include_usage_flag = 0;
+
+void oai_set_stream_include_usage(int on)
+{
+    oai_stream_include_usage_flag = on ? 1 : 0;
+}
+
+static bool oai_stream_include_usage_default(void)
+{
+    const char *env = getenv("PN_STREAM_INCLUDE_USAGE");
+    return oai_stream_include_usage_flag || (env && env[0] == '1');
+}
 
 /* Parsed request: sampling params + message array + stream flag + the model
  * routing name. Owns the messages/stop arrays it allocates and any synthesized
@@ -722,9 +739,16 @@ static int parse_chat_request(const jr_value *root, chat_request *req,
     /* OpenAI stream_options.include_usage: when set, the stream ends with an
      * extra chunk carrying `usage` (and empty `choices`), so a proxy can meter
      * streamed generations (which otherwise carry no token counts). */
-    req->include_usage = jr_as_bool(
-        jr_object_get(jr_object_get(root, "stream_options"), "include_usage"),
-        false);
+    {
+        /* An explicit boolean from the client wins either way; absent, the
+         * serve-wide default (--stream-include-usage / PN_STREAM_INCLUDE_USAGE)
+         * decides, and that default is off. */
+        const jr_value *iu = jr_object_get(jr_object_get(root, "stream_options"),
+                                           "include_usage");
+        req->include_usage = (jr_kind(iu) == JR_BOOL)
+                                 ? jr_as_bool(iu, false)
+                                 : oai_stream_include_usage_default();
+    }
     req->model = jr_as_string(jr_object_get(root, "model"));
     /* PC0.1: a body session key (borrowed) overrides the X-Session-Id header the
      * caller passes in separately. `session_id`, `prompt_cache_key` (OpenAI) or
@@ -1307,8 +1331,14 @@ static void send_completion_json(int client_fd, const char *id, long created,
      * decoded from the same prefill), the completions add up. */
     const sg_result *first = &choices[0].res;
     int completion_total = 0;
-    for (int i = 0; i < n_choices; i++)
+    int computed_prompt_total = 0;
+    double prefill_ms_total = 0.0, decode_ms_total = 0.0;
+    for (int i = 0; i < n_choices; i++) {
         completion_total += choices[i].res.completion_tokens;
+        computed_prompt_total += choices[i].res.prefill_tokens;
+        prefill_ms_total += choices[i].res.prefill_ms;
+        decode_ms_total += choices[i].res.decode_ms;
+    }
     /* `session_conflict` is written INSIDE the usage object (hence the %s before
      * its closing brace, not a jw_raw after it): it tells the client it is
      * running two conversations under one session id, so the serve can resume
@@ -1330,13 +1360,16 @@ static void send_completion_json(int client_fd, const char *id, long created,
                    "\"total_tokens\":%d,"
                    "\"prompt_tokens_details\":{\"cached_tokens\":%d},"
                    "\"kv_used\":%d,\"kv_cap\":%d,"
-                   "\"resume\":\"%s\",\"prefill_tokens\":%d%s}",
+                   "\"resume\":\"%s\",\"prefill_tokens\":%d%s,",
               first->prompt_tokens, completion_total,
               first->prompt_tokens + completion_total,
               first->cached_prompt_tokens,
               first->kv_used_tokens, first->kv_cap_tokens,
               pn_resume_kind_name(first->resume_kind), first->prefill_tokens,
               first->session_conflict ? ",\"session_conflict\":true" : "");
+    ut_write_timings(&jw, computed_prompt_total, prefill_ms_total,
+                     completion_total, decode_ms_total);
+    jw_raw(&jw, "}");
     /* Tell the client when admission clamped its context (MemoryAware §6.2
      * rung 3): the oldest prompt tokens were dropped to the fitting window, so
      * the model did not see the full conversation. Top-level, mirroring the
@@ -1409,6 +1442,9 @@ typedef struct {
     sg_result   usage;            /* the request's usage so far: counts only
                                    * (stream_usage_add), never owned strings */
     int         usage_choices;    /* completions folded into `usage` */
+    int         timing_prompt_n;  /* prompt tokens computed over every completion
+                                   * folded in (usage.timings.prompt_n); `usage`
+                                   * sums prefill_ms/decode_ms to match */
     bool        usage_sent;       /* the one usage chunk is on the wire */
     const char *end_reason;       /* how the last completion ended, for the
                                    * [usage] line (wire finish_reason, or what
@@ -1481,7 +1517,8 @@ static void send_chunk(stream_ctx *sc, const char *delta_json,
 
 /* Emit the OpenAI terminal usage chunk: an extra chat.completion.chunk with an
  * empty `choices` array and a `usage` object. Sent last (just before [DONE])
- * only when the request set stream_options.include_usage, so a metering proxy
+ * when the request set stream_options.include_usage (or the serve-wide default
+ * is on and the request did not say otherwise), so a metering proxy
  * can read token counts off the stream. Mirrors the non-streaming `usage`.
  * KV Phase 1: also carries kv_used/kv_cap (the session's true KV occupancy vs
  * its per-session cap) so the client can trigger compaction at ~80% BEFORE the
@@ -1503,7 +1540,7 @@ static void send_usage_chunk(stream_ctx *sc, const sg_result *res)
                    "\"completion_tokens\":%d,\"total_tokens\":%d,"
                    "\"prompt_tokens_details\":{\"cached_tokens\":%d},"
                    "\"kv_used\":%d,\"kv_cap\":%d,"
-                   "\"resume\":\"%s\",\"prefill_tokens\":%d%s}}",
+                   "\"resume\":\"%s\",\"prefill_tokens\":%d%s,",
               res->prompt_tokens, res->completion_tokens,
               res->prompt_tokens + res->completion_tokens,
               res->cached_prompt_tokens, res->kv_used_tokens,
@@ -1514,6 +1551,9 @@ static void send_usage_chunk(stream_ctx *sc, const sg_result *res)
                * resume. Rides `usage` because that is the object a streaming
                * client already reads for kv_used/kv_cap. */
               res->session_conflict ? ",\"session_conflict\":true" : "");
+    ut_write_timings(&jw, sc->timing_prompt_n, res->prefill_ms,
+                     res->completion_tokens, res->decode_ms);
+    jw_raw(&jw, "}}");
     if (hs_send_sse(sc->client_fd, jw.data) != 0)
         sc->client_gone = true;
     jw_free(&jw);
@@ -1535,6 +1575,9 @@ static void stream_usage_add(stream_ctx *sc, const sg_result *res)
         sc->usage.session_conflict     = res->session_conflict;
     }
     sc->usage.completion_tokens += res->completion_tokens;
+    sc->usage.prefill_ms += res->prefill_ms;
+    sc->usage.decode_ms += res->decode_ms;
+    sc->timing_prompt_n += res->prefill_tokens;
     sc->usage_choices++;
 }
 
@@ -2198,9 +2241,39 @@ static bs_acquire_result acquire_with_failover(int client_fd, mr_registry *reg,
         pn_replica_pin_announce(at);
         ar = acquire_decode_slot_quiet(at->sched, sid, &client_fd, slot_out, &retry_after);
     }
+    /* Still no seat: an idle session of this key whose watch already closed gives
+     * its seat up now instead of at the end of its grace. */
+    while (ar == BS_ACQUIRE_AT_CAPACITY && mr_take_over_session(reg, at, sid))
+        ar = acquire_decode_slot_quiet(at->sched, sid, &client_fd, slot_out, &retry_after);
     if (ar != BS_ACQUIRE_OK)
         send_acquire_refusal(client_fd, ar, retry_after, route, at, sid);
     return ar;
+}
+
+/* Single-user admission of `sid`, under gen_lock (held on entry). At capacity, a
+ * seat of this key is freed now (pn_session_watch_take_over; it needs the model
+ * lock, so gen_lock is dropped around it) and admission runs again.
+ * Returns with gen_lock held, except when another request took it in that gap:
+ * then *lock_lost is set and gen_lock is not held. */
+static pn_session_admit admit_single_user_session(mr_registry *reg, mr_entry *entry,
+                                                  const char *sid, int *restart_tokens,
+                                                  bool *lock_lost)
+{
+    *lock_lost = false;
+    for (;;) {
+        pn_session_admit v = pn_prefix_cache_admit(entry->prefix_cache, sid, ms_now_ms(),
+                                                   ms_session_idle_ttl_ms(), restart_tokens);
+        if (v != PN_SESSION_ADMIT_AT_CAPACITY)
+            return v;
+        pthread_mutex_unlock(&entry->gen_lock);
+        int released = mr_take_over_session(reg, entry, sid);
+        if (mr_trylock_generation(entry) != 0) {
+            *lock_lost = true;
+            return v;
+        }
+        if (!released)
+            return v;
+    }
 }
 
 /* Is a model of this name loaded? */
@@ -2286,7 +2359,6 @@ void oai_handle_chat(int client_fd, mr_registry *reg, const char *body,
                      const char *session_id, const char *replica_header)
 {
     if (!body) { hs_send_error(client_fd, 400, "invalid_request_error", "empty request body"); return; }
-    sg_request_dump_body(body);
 
     pn_reqprof_phase_start(PN_REQ_JSON_PARSE);
     jr_value *root = jr_parse(body);
@@ -2356,6 +2428,18 @@ void oai_handle_chat(int client_fd, mr_registry *reg, const char *body,
                                    MS_PRINCIPAL_BIND) != MS_OK) {
         pn_reqprof_phase_end(PN_REQ_ROUTE);
         hs_send_error(client_fd, 403, "session_not_yours", MS_NOT_YOURS_MESSAGE);
+        mr_release(reg, entry);
+        chat_request_free(&req);
+        jr_free(root);
+        return;
+    }
+
+    /* An embedding model's state belongs to /v1/embeddings, which rewinds it
+     * per input; a chat turn on it would reuse that KV as conversation. */
+    if (pn_embed_dim(entry->model) > 0) {
+        pn_reqprof_phase_end(PN_REQ_ROUTE);
+        hs_send_openai_error(client_fd, 400, "invalid_request_error", "model_not_supported",
+                             "model", "this is an embedding model; use POST /v1/embeddings");
         mr_release(reg, entry);
         chat_request_free(&req);
         jr_free(root);
@@ -2611,10 +2695,21 @@ void oai_handle_chat(int client_fd, mr_registry *reg, const char *body,
      * returns 429 without ever reaching the reaper. */
     if (entry->prefix_cache && sid) {
         int restart_tokens = 0;
-        pn_session_admit v = pn_prefix_cache_admit(entry->prefix_cache, sid,
-                                                   ms_now_ms(),
-                                                   ms_session_idle_ttl_ms(),
-                                                   &restart_tokens);
+        bool lock_lost = false;
+        pn_session_admit v = gateway
+            ? pn_prefix_cache_admit(entry->prefix_cache, sid, ms_now_ms(),
+                                    ms_session_idle_ttl_ms(), &restart_tokens)
+            : admit_single_user_session(reg, entry, sid, &restart_tokens, &lock_lost);
+        if (lock_lost) {
+            hs_send_error(client_fd, 429, "server_busy",
+                          "a generation is already in progress on this model; retry shortly");
+            pn_usage_line_log(id, tenant, model_id, &usage, "slot_unavailable");
+            pn_replica_pin_undo(&route, entry, sid);
+            mr_release(reg, entry);
+            chat_request_free(&req);
+            jr_free(root);
+            return;
+        }
         if (v == PN_SESSION_ADMIT_AT_CAPACITY && gateway) {
             /* Gateway mode: a seat is a cache, never a reason to refuse. With
              * every seat taken the turn runs anonymously (full prefill). */

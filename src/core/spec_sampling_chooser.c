@@ -20,13 +20,15 @@
 bool pn_spec_rule_applies(const pn_sampling_params *params)
 {
     const char *env = getenv("PN_TT_SPEC_SAMPLE_RULE");
-    const int mode = env && *env ? atoi(env) : 0;
+    const int mode = env && *env ? atoi(env) : 1;
 
     if (mode == 0 || !params || params->temperature <= 0.0f || params->tool_grammar ||
         params->top_k < 1 || params->top_k > PN_SPEC_PROPOSAL_MAX)
         return false;
-    /* Off by default: +~1% at temperature 1.0 is not worth losing byte-identity with plain
-     * sampling. `=2` only where it accepts more than the argmax draft (the proposal probe). */
+    /* On by default (David, 2026-12-02): Qwen3.8 on the p150 at T 1.0 / top-p 0.95 / top-k 20,
+     * 2.9k context, decodes at 17.73 tok/s against the byte-equal rule's 14.02 (accept 0.65
+     * vs 0.49, j-0261). Same distribution as plain sampling; the bytes for a seed differ.
+     * `=2` only where it accepts more than the argmax draft (the proposal probe). */
     return mode == 1 || (mode == 2 && params->temperature >= PN_SPEC_RULE_MIN_TEMP);
 }
 
@@ -158,6 +160,48 @@ uint32_t pn_spec_sample_draft(void *opaque, int draft_index, const uint32_t *ind
     c->n_q = draft_index + 1;
     c->stats.drafted++;
     return q->token;
+}
+
+static bool spec_red_q_unmasked(void)
+{
+    static int red = -1;
+
+    if (red < 0)
+        red = getenv("PN_TT_RED") && strcmp(getenv("PN_TT_RED"), "spec_q_unmasked") == 0;
+    return red != 0;
+}
+
+uint32_t pn_spec_sample_draft_masked(pn_spec_sample_ctx *c, int draft_index,
+                                     const uint32_t *index, const float *value, uint32_t count,
+                                     pn_spec_allowed_fn allowed, void *allowed_ctx)
+{
+    uint32_t ids[PN_SPEC_PROPOSAL_MAX], i, n = 0;
+    float vals[PN_SPEC_PROPOSAL_MAX], penalty;
+    uint32_t token;
+
+    if (!c->q || draft_index < 0 || draft_index >= PN_SPEC_SAMPLE_MAX_DRAFTS)
+        return spec_best_pair(index, value, count, c->n_vocab);
+    for (i = 0; i < count && n < PN_SPEC_PROPOSAL_MAX; i++) {
+        if (!spec_red_q_unmasked() && !allowed(allowed_ctx, index[i]))
+            continue;
+        ids[n] = index[i];
+        vals[n++] = value[i];
+    }
+    if (n == 0) {
+        pn_spec_proposal *q = &c->q[draft_index];
+
+        q->n = 0;
+        q->token = spec_best_pair(index, value, count, c->n_vocab);
+        c->n_q = draft_index + 1;
+        c->stats.drafted++;
+        return q->token;
+    }
+    /* A masked row is drawn with no repeat penalty (plain constrained decoding's step). */
+    penalty = c->params->repeat_penalty;
+    c->params->repeat_penalty = 1.0f;
+    token = pn_spec_sample_draft(c, draft_index, ids, vals, n);
+    c->params->repeat_penalty = penalty;
+    return token;
 }
 
 void pn_spec_sample_point_drafts(pn_spec_sample_ctx *c, int from, const uint32_t *drafts, int n)
@@ -416,12 +460,27 @@ static void spec_probe_report(void)
     fprintf(stderr, " (64 pairs / top 8)\n");
 }
 
+/* Row `row` with p = (ids, probs, S): min(1, p/q) + residual, the checks and the counts. */
+static uint32_t spec_rule_decide(pn_spec_sample_ctx *c, int row, const int *ids,
+                                 const float *probs, int S)
+{
+    const pn_spec_proposal *q = &c->q[row];
+    bool accepted = false;
+    uint32_t token;
+
+    spec_dist_check(ids, probs, S, q);
+    spec_probe_row(c, row, ids, probs, S);
+    token = pn_spec_rule_verify(ids, probs, S, q, spec_request_uniform, c->params, &accepted);
+    c->stats.rule_rows++;
+    c->stats.accepted += accepted ? 1u : 0u;
+    c->stats.sum_acceptance += pn_spec_rule_acceptance(ids, probs, S, q);
+    return token;
+}
+
 bool pn_spec_rule_choose_row(pn_spec_sample_ctx *c, int row, uint32_t *token)
 {
     int ids[PN_SPEC_PROPOSAL_MAX];
     float probs[PN_SPEC_PROPOSAL_MAX];
-    const pn_spec_proposal *q = &c->q[row];
-    bool accepted = false;
     const int S = pn_sampler_row_final_probs(c->row, c->n_vocab, c->params, c->recent,
                                              c->n_recent, true, ids, probs, PN_SPEC_PROPOSAL_MAX);
 
@@ -429,12 +488,30 @@ bool pn_spec_rule_choose_row(pn_spec_sample_ctx *c, int row, uint32_t *token)
         c->stats.fallback++;
         return false;
     }
-    spec_dist_check(ids, probs, S, q);
-    spec_probe_row(c, row, ids, probs, S);
-    *token = pn_spec_rule_verify(ids, probs, S, q, spec_request_uniform, c->params, &accepted);
-    c->stats.rule_rows++;
-    c->stats.accepted += accepted ? 1u : 0u;
-    c->stats.sum_acceptance += pn_spec_rule_acceptance(ids, probs, S, q);
+    *token = spec_rule_decide(c, row, ids, probs, S);
+    return true;
+}
+
+bool pn_spec_rule_choose_final_row(pn_spec_sample_ctx *c, int row, float *final_row,
+                                   pn_sampling_params *params, uint32_t *token)
+{
+    int ids[PN_SPEC_PROPOSAL_MAX];
+    float probs[PN_SPEC_PROPOSAL_MAX];
+    pn_sampling_params *own = c->params;
+    int S;
+
+    if (!c->q || row < 0 || row >= c->n_q)
+        return false;
+    S = pn_sampler_row_final_probs(final_row, c->n_vocab, params, c->recent, c->n_recent,
+                                   false, ids, probs, PN_SPEC_PROPOSAL_MAX);
+    if (S < 1) {
+        c->stats.fallback++;
+        return false;
+    }
+    /* The masked row's params (no repeat penalty) share the request's RNG stream. */
+    c->params = params;
+    *token = spec_rule_decide(c, row, ids, probs, S);
+    c->params = own;
     return true;
 }
 

@@ -34,6 +34,7 @@
 
 #ifdef USE_TT
 
+#include "../src/accel/tt/pn_tt_gdnc.h"
 #include "../src/accel/tt/pn_tt_prefill_reserve.h"
 #include "../src/accel/tt/pn_tt_strip_placement.h"
 #include "../src/models/qwen35moe_tt_internal.h"
@@ -53,10 +54,14 @@
 #define ALT_BYTES (2ull * 320u * 4096u + 48ull * 4u * 4096u) /* PIPE 2: 2 streams + y */
 #define ROPE_SLOT_BYTES 8192ull                         /* a 32-row, 64-dim rotary block */
 #define ROPE_SLOTS 62u
+/* S.1 / S.2 span chain (PN_TT_GDN_SPAN=B): per parity one buffer of B bands x (2 streams + y). */
+#define SPAN_PARITY_BYTES(b) ((uint64_t)(b) * ALT_BYTES)
 /* Option D: decode's own 5.00 MiB conv weight a layer, round-robin, 6 layers a bank. */
 #define D_FREED_PER_BANK (6ull * 5u * 1024u * 1024u)
 
 static int g_checks, g_failures;
+/** The span chain's bands in the mandatory reserve (the shipped default; 0 = off). */
+static uint32_t g_span_bands = PN_TT_GDNC_SPAN_DEFAULT;
 
 static void check(bool ok, const char *what)
 {
@@ -146,6 +151,10 @@ static void mandatory_need(pn_tt_bank_need *need)
     pn_tt_bank_need_any(need, ALT_BYTES);
     for (uint32_t slot = 0; slot < ROPE_SLOTS; slot++)
         pn_tt_bank_need_any(need, ROPE_SLOT_BYTES);
+    if (g_span_bands != 0u) {
+        pn_tt_bank_need_any(need, SPAN_PARITY_BYTES(g_span_bands));
+        pn_tt_bank_need_any(need, SPAN_PARITY_BYTES(g_span_bands));
+    }
 }
 
 static void checkpoint_need(pn_tt_bank_need *need)
@@ -321,10 +330,42 @@ static void check_abort_invalidates(void)
     check(g.prefill_last_batched == -1, "no batched positions are reported");
 }
 
+/** S.1 / S.2: the span buffers at the shipped 30,720 (option D): the load keeps its checkpoint
+ *  up to which B, and B = 4 (the card block's arm) keeps it. */
+static void check_span_buffers(void)
+{
+    uint32_t largest = 0u;
+
+    for (uint32_t bands = 1u; bands <= 16u; bands++) {
+        ctx_verdict v;
+
+        g_span_bands = bands;
+        v = judge_ctx(30720, D_FREED_PER_BANK);
+        if (v.mandatory && v.checkpoint)
+            largest = bands;
+    }
+    g_span_bands = 4u;
+    {
+        const ctx_verdict v = judge_ctx(30720, D_FREED_PER_BANK);
+
+        printf("  span chain at 30,720 with D: B = 4 takes 2 x %.1f MiB -> %s (fullest bank "
+               "%.1f MiB after the reserve); the checkpoint stays ON up to B = %u\n",
+               (double)SPAN_PARITY_BYTES(4u) / MIB,
+               !v.mandatory ? "REFUSED" : v.checkpoint ? "LOADS, checkpoint ON"
+                                                       : "LOADS, checkpoint OFF",
+               v.fullest_after_reserve_mib, largest);
+        check(v.mandatory && v.checkpoint, "span B = 4 at 30,720 loads with the checkpoint ON");
+    }
+    g_span_bands = 16u;
+    check(!judge_ctx(36864, 0u).mandatory, "span B = 16 does not make 36,864 load");
+    g_span_bands = PN_TT_GDNC_SPAN_DEFAULT;
+}
+
 int main(void)
 {
     check_load_refusal();
     check_checkpoint_sweep();
+    check_span_buffers();
     check_abort_invalidates();
     printf("test_tt_q38_reserve: %d checks, %d failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

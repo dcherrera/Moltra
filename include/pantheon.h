@@ -607,9 +607,62 @@ float* pn_detect(pn_model *model, pn_state *state,
                  float confidence_threshold, int *n_boxes_out);
 
 /*
- * Embedding extraction: compute a vector representation.
- * Returns float[n_embd] (caller frees with free()).
- * Returns NULL if model does not support embeddings.
+ * Text embeddings. A model embeds when its GGUF declares last-token pooling
+ * (`<arch>.pooling_type` = 3, e.g. Qwen3-Embedding). A vector is the final
+ * RMSNorm hidden state of the last token, after the tokenizer's EOS is
+ * appended to the text, L2-normalised to unit length. Each text runs alone
+ * from position 0, so a vector never depends on what else was embedded.
+ */
+typedef enum {
+    PN_EMBED_OK           =  0,
+    PN_EMBED_EINVAL       = -1,  /* NULL argument or empty text */
+    PN_EMBED_EUNSUPPORTED = -2,  /* the model does not declare last-token pooling */
+    PN_EMBED_ETOOLONG     = -3,  /* more tokens than the state's context window */
+    PN_EMBED_ENOMEM       = -4,
+    PN_EMBED_EBACKEND     = -5,  /* this placement has no embedding forward (CPU only) */
+} pn_embed_error;
+
+/* Human-readable text for a pn_embed_error. Never NULL. */
+const char *pn_embed_strerror(int err);
+
+/*
+ * Vector length for an embedding model, else 0.
+ *
+ * Thread-safe: yes  Reentrant: yes  Signal-safe: no
+ */
+int pn_embed_dim(const pn_model *model);
+
+/*
+ * Most tokens one text may have (EOS included): the state's context window.
+ *
+ * Thread-safe: yes  Reentrant: yes  Signal-safe: no
+ */
+int pn_embed_max_tokens(const pn_model *model);
+
+/*
+ * Tokenize `text` the way pn_embed_tokens expects it: the model's tokenizer,
+ * then EOS appended. *ids_out is malloc'd (caller frees with free()).
+ * Returns the token count (> 0) or a negative pn_embed_error.
+ *
+ * Thread-safe: yes  Reentrant: yes  Signal-safe: no
+ */
+int pn_embed_tokenize(pn_model *model, const char *text, uint32_t **ids_out);
+
+/*
+ * Embed one tokenized text into out[pn_embed_dim(model)]. Rewinds the state
+ * to position 0 first and leaves it holding this text's KV. Returns PN_EMBED_OK or a
+ * negative pn_embed_error.
+ *
+ * Thread-safe: no (one caller per state)  Reentrant: no  Signal-safe: no
+ */
+int pn_embed_tokens(pn_model *model, pn_state *state, const uint32_t *ids,
+                    int n_ids, float *out);
+
+/*
+ * Tokenize and embed one text. Returns float[n_embd] (caller frees with
+ * free()), or NULL if the model does not embed or the text cannot be embedded.
+ *
+ * Thread-safe: no (one caller per state)  Reentrant: no  Signal-safe: no
  */
 float* pn_embed(pn_model *model, pn_state *state,
                 const char *text, int *n_dims_out);

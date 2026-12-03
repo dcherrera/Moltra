@@ -9,8 +9,10 @@
  * the RESADD code too) and turns a decode / verify-row `ssm_out` / `attn_output` / `ffn_down`
  * projection into `project` plus the eltwise `hidden' = hidden + project` into one member
  * descriptor each that writes hidden + bf16(input . W) straight into the spare residual strip.
- * 0 (the default) is today's path. A shape the fused descriptor cannot serve is refused before
- * anything is written and runs unfused.
+ * 0 is the unfused path. The default is the load's preference (pn_tt_device_prefer_fuse_resadd:
+ * on for Qwen3.8-27B, qwen35moe_tt_decode_defaults.h; off otherwise); the env wins when set.
+ * A shape the fused descriptor cannot serve is refused before anything is written and runs
+ * unfused.
  *
  * Exactness: the fused compute packs the projection bf16 into its panel CB (the same pack of the
  * same DST the unfused matmul writes to `project`), then runs eltwise ADD's own verbs on
@@ -20,7 +22,7 @@
  * RED (PN_TT_RED): `fuse_resadd_skip` sets word-15 bit 28, so the kernel skips the add and the
  * residual stream loses every layer's input (must DIFFER).
  *
- * @status Added with S3a (q38dec-p5-s3). Card gate not run.
+ * @status S3a (q38dec-p5-s3); default on for Qwen3.8-27B since 2026-11-20.
  * @issues None
  * @todo None
  */
@@ -34,15 +36,25 @@
 
 #include "pn_tt_device.h"
 
-/** `PN_TT_FUSE_RESADD`: 0 today's path (default), 1 fuse decode and verify-row residual adds. */
+/** `PN_TT_FUSE_RESADD`: 0 unfused, 1 fuse decode and verify-row residual adds; unset = the
+ *  load's preference. */
 #define PN_TT_FUSE_RESADD_ENV "PN_TT_FUSE_RESADD"
 
 /**
- * The knob, read once per process.
+ * The load's default for `PN_TT_FUSE_RESADD` when the env is unset. Set before the resident
+ * arm (the RESADD CB is placed there); every qwen35 load sets it, so a later load never
+ * inherits an earlier model's choice.
+ *
+ * Thread-safe: no (set at load, before any forward)    Reentrant: no    Signal-safe: no
+ */
+void pn_tt_device_prefer_fuse_resadd(pn_tt_device *device, bool on);
+
+/**
+ * The knob: the env (read once) when set, else the load's preference.
  *
  * @return 0 off, 1 on
  *
- * Thread-safe: no (first call caches)    Reentrant: no    Signal-safe: no
+ * Thread-safe: no (the env read caches)    Reentrant: no    Signal-safe: no
  */
 int pn_tt_fuse_resadd_mode(void);
 

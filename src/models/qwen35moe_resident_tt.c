@@ -82,6 +82,7 @@
 #include "../accel/tt/pn_tt_attention_splitk.h"
 #include "../accel/tt/pn_tt_dispatch.h"
 #include "../accel/tt/pn_tt_host_gap.h"
+#include "../accel/tt/pn_tt_timeline.h"
 #include "../accel/tt/pn_tt_gdn.h"
 #include "../accel/tt/pn_tt_gdnc.h"
 #include "../accel/tt/pn_tt_topk_rows.h"
@@ -91,7 +92,6 @@
 #include "../accel/tt/pn_tt_norm_role.h"
 #include "../accel/tt/pn_tt_resadd_fuse.h"
 #include "../core/bench.h"
-#include "../core/dump_reqlog.h"
 #include "../core/sample_profiler.h"
 #include "../memory/arena.h"
 
@@ -604,6 +604,8 @@ void pn_qwen35_tt_resident_release(pn_qwen35_tt *g)
 {
     if (!g)
         return;
+    /* A timeline window the run ended inside is reported before anything is torn down. */
+    pn_tt_timeline_finish(g->device);
     pn_qwen35_tt_gdn_parity_report(g);
     pn_qwen35_tt_gdn_normcheck_report(g);
     pn_qwen35_tt_gdn_parity_release(g);
@@ -756,11 +758,30 @@ static int qwen35_tt_ssm_block(pn_qwen35_tt *g, const pn_qwen35moe_ssm_layer *l,
     pn_qwen35_tt_strips *s = &g->card;
     uint32_t gated_n = (uint32_t)(cfg->ssm_state * cfg->ssm_dt_rank);
 
-    if (pn_qwen35_tt_project(g, &d->attn_qkv, &s->normed, &s->ssm_qkv, false) != 0 ||
-        pn_qwen35_tt_project(g, &d->attn_gate, &s->normed, &s->ssm_z, false) != 0 ||
-        pn_qwen35_tt_project(g, &d->ssm_alpha, &s->normed, &s->ssm_alpha, false) != 0 ||
-        pn_qwen35_tt_project(g, &d->ssm_beta, &s->normed, &s->ssm_beta, false) != 0)
+    /* G-sched: CONV goes in right after `ssm_qkv` (it reads nothing else), deferred, so it runs
+     * beside the other three projections instead of after them; the strip layer settles it.
+     * RED `gdn_early_conv_before_qkv`: CONV is issued and settled BEFORE the qkv projection, so
+     * it convolves the previous layer's strip (legal addresses, the wrong data): must DIFFER. */
+    const bool early = g->gdn_strip && pn_tt_gdn_early_conv_mode();
+    const char *red = getenv("PN_TT_RED");
+    const bool red_before = early && red && strcmp(red, "gdn_early_conv_before_qkv") == 0;
+
+    if (red_before && (pn_qwen35_tt_gdn_strip_conv_early(g, ssm_index, &s->ssm_qkv) < 0 ||
+                       pn_tt_gdn_await_deferred(g->device) != 0))
         return -1;
+    if (pn_qwen35_tt_project(g, &d->attn_qkv, &s->normed, &s->ssm_qkv, false) != 0)
+        return -1;
+    if (early && !red_before && pn_qwen35_tt_gdn_strip_conv_early(g, ssm_index, &s->ssm_qkv) < 0)
+        return -1;
+    if (pn_qwen35_tt_project(g, &d->attn_gate, &s->normed, &s->ssm_z, false) != 0 ||
+        pn_qwen35_tt_project(g, &d->ssm_alpha, &s->normed, &s->ssm_alpha, false) != 0 ||
+        pn_qwen35_tt_project(g, &d->ssm_beta, &s->normed, &s->ssm_beta, false) != 0) {
+        if (g->gdn_conv_early) {
+            g->gdn_conv_early = false;
+            (void)pn_tt_gdn_await_deferred(g->device);
+        }
+        return -1;
+    }
 
     /* THE STRIP BRIDGE: `ssm_qkv` and `ssm_z` DO NOT COME DOWN. The block runs whole on the
      * card and the only two things that cross are `alpha` and `beta` — one tile each, 256 B —
@@ -1244,39 +1265,6 @@ int pn_qwen35_tt_head_row(pn_qwen35_tt *g, pn_qwen35moe_state *st)
     return rc;
 }
 
-/**
- * DFlash acceptance measurement (`PN_TT_DUMP_HIDDEN=<file>`): after layers 1,5,9,... below the
- * last trunk layer (the drafter's `target_layer_ids`, HF `hidden_states[l+1]`) append this
- * position's residual row, plus the last trunk layer (n_layer - 1: final norm + LM head must
- * reproduce the next token, the dump's own check). Ornith (32 layers): 1,5,...,29 + 31, 9 planes.
- * Record: int32 pos, int32 token, then planes x n_embd float32. Instrumentation only — every
- * record is a card read; run it with PN_TT_SPEC=0 PN_TT_PREFILL=0 PN_TT_DISPATCH=0.
- * Each record written is counted for the request log (`PN_TT_DUMP_REQLOG`, dump_reqlog.h).
- */
-static FILE *g_dump_out;
-static int g_dump_armed = -1, g_dump_last = -1;
-static float *g_dump_row;
-
-static bool qwen35_tt_dump_arm(const pn_qwen35moe_config *cfg)
-{
-    if (g_dump_armed < 0) {
-        const char *path = getenv("PN_TT_DUMP_HIDDEN");
-
-        g_dump_armed = 0;
-        if (path && *path) {
-            g_dump_out = fopen(path, "wb");
-            g_dump_row = calloc((size_t)cfg->n_embd, sizeof(float));
-            g_dump_armed = (g_dump_out && g_dump_row) ? 1 : 0;
-            if (!g_dump_armed)
-                fprintf(stderr, "qwen35_tt: PN_TT_DUMP_HIDDEN %s could not be opened\n", path);
-        }
-        /* `PN_TT_DUMP_HIDDEN_LAST=1`: the last trunk layer only (1 x n_embd a record) — MTP
-         * training data (mtpft pack, tools/mtp_accept.py --planes 1, tools/mtp_finetune.py). */
-        g_dump_last = getenv("PN_TT_DUMP_HIDDEN_LAST") && atoi(getenv("PN_TT_DUMP_HIDDEN_LAST")) != 0;
-    }
-    return g_dump_armed == 1;
-}
-
 /** P0: the persistent norm role's schedule for this model, armed once. Steps name the
  *  strips the forward already uses: step 0 LOADs `hidden[0]` (the embedding upload), every
  *  later step ADDs `project`; every step writes `normed`. */
@@ -1352,69 +1340,6 @@ static int qwen35_tt_norm_role_end(pn_qwen35_tt *g)
     return 0;
 }
 
-/** The last TRUNK layer: the hidden the MTP head chains on (Ornith 31, Qwen3.8 63). The bench's
- *  extra layer (QWEN35_BENCH_EXTRA_LAYER_FROM) runs after the trunk and is not part of it. */
-static int qwen35_tt_dump_last_layer(const pn_qwen35moe_config *cfg)
-{
-    return cfg->n_layer - 1 - (cfg->bench_extra_layer >= 0 ? 1 : 0);
-}
-
-static void qwen35_tt_dump_hidden(pn_qwen35_tt *g, const pn_qwen35moe_config *cfg, int layer,
-                                  uint32_t token, int pos)
-{
-    int32_t head[2];
-    int last;
-
-    if (!qwen35_tt_dump_arm(cfg))
-        return;
-    last = qwen35_tt_dump_last_layer(cfg);
-    if (layer < 1 || layer > last || (layer != last && ((layer - 1) % 4 != 0 || g_dump_last)))
-        return;
-    if (layer == (g_dump_last ? last : 1)) {
-        head[0] = pos;
-        head[1] = (int32_t)token;
-        fwrite(head, sizeof(head), 1, g_dump_out);
-    }
-    if (pn_tt_activation_download(g->device, &g->card.hidden[g->card.slot], g_dump_row,
-                                  (uint32_t)cfg->n_embd) != 0)
-        memset(g_dump_row, 0, (size_t)cfg->n_embd * sizeof(float));
-    fwrite(g_dump_row, sizeof(float), (size_t)cfg->n_embd, g_dump_out);
-    if (layer == last) {
-        fflush(g_dump_out);
-        pn_dump_reqlog_count_records(1);
-    }
-}
-
-int pn_qwen35_tt_dump_verify_rows(pn_qwen35_tt *g, const pn_qwen35moe_config *cfg,
-                                  const pn_tt_activation *src, const uint32_t *tokens, int rows,
-                                  int pos)
-{
-    static pn_tt_activation scratch;
-    static bool have;
-    int32_t head[2];
-    int r;
-
-    if (!qwen35_tt_dump_arm(cfg) || !g_dump_last)
-        return 0;
-    if (!have) {
-        if (pn_tt_activation_alloc(g->device, qwen35_tt_tiles(cfg->n_embd), &scratch) != 0)
-            return -1;
-        have = true;
-    }
-    for (r = 0; r < rows; r++) {
-        if (pn_tt_row_copy(g->device, src, (uint32_t)r, &scratch, 0u) != 0 ||
-            pn_tt_activation_download(g->device, &scratch, g_dump_row, (uint32_t)cfg->n_embd) != 0)
-            return -1;
-        head[0] = pos + r;
-        head[1] = (int32_t)tokens[r];
-        fwrite(head, sizeof(head), 1, g_dump_out);
-        fwrite(g_dump_row, sizeof(float), (size_t)cfg->n_embd, g_dump_out);
-    }
-    fflush(g_dump_out);
-    pn_dump_reqlog_count_records((uint64_t)rows);
-    return 0;
-}
-
 float *pn_qwen35_tt_resident_forward(pn_qwen35_tt *g, pn_qwen35moe_model *m, uint32_t token,
                                      pn_qwen35moe_state *st, int pos, struct fw_pool *pool)
 {
@@ -1467,7 +1392,9 @@ float *pn_qwen35_tt_resident_forward(pn_qwen35_tt *g, pn_qwen35moe_model *m, uin
     /* L10 (`PN_TT_ROPE_EARLY=1`): the rotary row for this position next to the embedding
      * row, before any descriptor — otherwise it is written at the first attention layer and
      * splits the token into two puller segments (a host round trip mid-token). */
-    if (getenv("PN_TT_ROPE_EARLY") && atoi(getenv("PN_TT_ROPE_EARLY")) != 0 &&
+    /* A (`PN_TT_ATTN_OVERLAP`) needs it too: its window must not contain a data write. */
+    if (((getenv("PN_TT_ROPE_EARLY") && atoi(getenv("PN_TT_ROPE_EARLY")) != 0) ||
+         pn_tt_attn_overlap_mode()) &&
         pn_tt_rope_prepare(g->device, (uint32_t)pos) != 0) {
         g->norm_role_active = false;
         return NULL;
@@ -1478,14 +1405,15 @@ float *pn_qwen35_tt_resident_forward(pn_qwen35_tt *g, pn_qwen35moe_model *m, uin
     pn_tt_device_set_single_row(g->device, true);
     pn_tt_host_gap_split("layers");
     for (layer = 0; layer < cfg->n_layer; layer++) {
+        pn_tt_timeline_layer(layer, g->layers[layer].is_attention ? 'a' : 's');
         if (qwen35_tt_layer(g, m, layer, cfg, st, pos, pool) != 0) {
             pn_tt_device_set_single_row(g->device, false);
             g->norm_role_active = false;
             return NULL;
         }
-        qwen35_tt_dump_hidden(g, cfg, layer, token, pos);
     }
     pn_tt_device_set_single_row(g->device, false);
+    pn_tt_timeline_layer(PN_TT_TL_LAYER_HEAD, '-');
     pn_qwen35_tt_gdn_parity_token(g, pos);
     /* STEP 3a: `PN_TT_HEAD_ROW0` (default 1; 0 = off) keeps the single-row promise over the head too (final
      * norm, LM head, top-k) — the LM head then reads row-0 half tiles like every projection. */
@@ -1608,6 +1536,11 @@ int pn_qwen35_tt_mtp_arm(pn_qwen35_tt *g, pn_qwen35moe_model *m, const pn_qwen35
     pn_qwen35_tt_layer *d = &g->mtp.layer;
     const uint32_t n_embd = (uint32_t)cfg->n_embd, head_dim = (uint32_t)cfg->head_dim;
     const float *qn, *kn;
+    /* NAMES: the MTP artifact calls the nextn block `mtp.*` (tools/build_mtp_gguf.py renames
+     * `blk.<N>.*` and splits `blk.<N>.nextn.eh_proj` into mtp.eh_proj_e / _h). A per-tensor
+     * format map keyed by GGUF names (the mixw converter map, the fit model) reaches these
+     * through that table. The draft-vocab head (head_sub below) has no artifact name: it is
+     * staged from the trunk's `output.weight` at that entry's format. */
     struct { const char *name; pn_tt_weight *w; } place[] = {
         { "mtp.eh_proj_e.weight", &g->mtp.eh_e },  { "mtp.eh_proj_h.weight", &g->mtp.eh_h },
         { "mtp.attn_k.weight", &d->attn_k },       { "mtp.attn_v.weight", &d->attn_v },
@@ -1628,7 +1561,10 @@ int pn_qwen35_tt_mtp_arm(pn_qwen35_tt *g, pn_qwen35moe_model *m, const pn_qwen35
     }
     memset(d, 0, sizeof(*d));
     d->is_attention = true;
-    if (pn_tt_device_extra_open(g->device, path) != 0)
+    /* Normally already open: the load opens it before the trunk places so its tile sizes
+     * choose the resident program. Opening it here (after the arm) refuses a head the armed
+     * program cannot read. */
+    if (!pn_tt_device_extra_is_open(g->device) && pn_tt_device_extra_open(g->device, path) != 0)
         return -1;
     for (i = 0; i < sizeof(place) / sizeof(place[0]); i++)
         if (pn_tt_device_place_extra_weight(g->device, place[i].name, place[i].w) != 0)
@@ -1921,6 +1857,7 @@ int pn_qwen35_tt_mtp_step(pn_qwen35_tt *g, pn_qwen35moe_model *m, const pn_qwen3
 
     if (!g->mtp.on || pos < 0 || pos >= max_seq)
         return -1;
+    pn_tt_timeline_layer(PN_TT_TL_LAYER_MTP, '-');
     if (h_src && pn_tt_row_copy(g->device, h_src, h_row, &g->mtp.h, 0u) != 0)
         return -1;
     pn_qwen35moe_model_embed_row(m, token, g->h_embed);

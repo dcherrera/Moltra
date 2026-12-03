@@ -146,6 +146,20 @@ void ms_session_release(mr_entry *entry, const char *sid);
 void ms_session_release_by_prefix(mr_entry *entry, const char *base_prefix);
 
 /**
+ * Release `base`'s session family (the id and every "<base>-*") on this model,
+ * but never mid-turn: what a takeover of another session's seat uses.  Batched
+ * arm: refused while one of its slots runs a turn.  Single-user arm: refused
+ * while the model's generation lock is taken (a turn is running), never waited
+ * for.  Bindings are forgotten as ms_session_release_by_prefix does.
+ *
+ * @return -1 when a turn was in flight (nothing released), 1 when the family held
+ *         a seat here and now holds none, else 0
+ *
+ * Thread-safe: yes.
+ */
+int ms_session_release_family_if_idle(mr_entry *entry, const char *base);
+
+/**
  * Session families holding state on this model now — what max_sessions counts
  * and what `sessions_used` reports.  Batched arm: families holding decode
  * slots (warm or mid-turn).  Single-user arm: families holding prefix-cache

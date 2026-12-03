@@ -14,6 +14,7 @@
 #include "pn_tt_dispatch.h"
 #include "pn_tt_host_gap.h"
 #include "pn_tt_residency.h"
+#include "pn_tt_timeline.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -326,6 +327,9 @@ static int residency_start(pn_tt_residency *residency)
     if (rc == FT_TT_OK)
         rc = pn_tt_residency_clear_precondition(&residency->runtime->noc, residency->core_x,
                                                 residency->core_y);
+    if (rc == FT_TT_OK)
+        rc = pn_tt_timeline_clear_headers(&residency->runtime->noc, residency->core_x,
+                                          residency->core_y);
     /* ASKED, NOT ASSUMED. `FT_TT_OP_QUEUE_BASE` is 16-byte aligned today, so `line` is
      * reachable today — but a queue placed on a word boundary is legal to
      * `ft_tt_queue_init()`, works through the WORD32 accessor, and would make every BLOCK16
@@ -928,7 +932,8 @@ static int residency_enqueue(pn_tt_residency *residency, uint32_t opcode,
     }
 
     at = pn_tt_residency_now();
-    rc = ft_tt_queue_stage(payload, &residency->queue, descriptor, repeat);
+    rc = pn_tt_timeline_queue_stage(payload, &residency->queue, descriptor, repeat,
+                                    residency->name, parameters);
     residency->issue_ring_seconds += pn_tt_residency_now() - at;
     if (rc == FT_TT_OK) {
         at = pn_tt_residency_now();
@@ -997,7 +1002,8 @@ int pn_tt_residency_enqueue_cached(pn_tt_residency *residency, uint32_t opcode,
     descriptor.a4 = a4;
     descriptor.a5 = a5;
     at = pn_tt_residency_now();
-    rc = ft_tt_queue_stage(payload, &residency->queue, &descriptor, 1u);
+    rc = pn_tt_timeline_queue_stage(payload, &residency->queue, &descriptor, 1u,
+                                    residency->name, NULL);
     residency->issue_ring_seconds += pn_tt_residency_now() - at;
     if (rc == FT_TT_OK) {
         at = pn_tt_residency_now();

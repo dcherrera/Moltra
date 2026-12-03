@@ -74,7 +74,7 @@ same parser.
 | `options` | optional (load options, Phase L). Without it the profile loads with its fixed `load` settings. |
 | `options.kv_type` | `q4`, `fp32` or `bf16`: the KV the numbers were measured with, and the KV the box loads with. `q4` (TurboQuant Q4, the K80 default) and `fp32` are explicit: the serve never switches them (under host memory pressure an `fp32` load is refused with a reason, not made Q4). `bf16` (p150) and no `options` = the serve default. A p150 profile may also name a block-float KV: `bfp8`, `bfp4`, `k8v4`, `k16v4`, `k4v16`, `k16v8` (`PN_TT_KV_TYPE=<value>` for that load). Boxes built before these values refuse the whole catalog and keep the version they accepted. |
 | `options.ctx_min`, `ctx_max` | context per user the user may pick; the box offers power-of-two steps from 4096 inside the range, plus `load.ctx_cap` |
-| `options.sessions_max` | users at once, 1–64; the box offers 1, 2, 4, … up to it, plus `load.max_sessions` |
+| `options.sessions_max` | users at once, 1–64; the box offers every count 1, 2, 3, … up to it, plus `load.max_sessions` |
 | `options.mem` | the measured device memory model, bytes on the heaviest unit: `need = fixed + ctx × ctx_per_token + users × (per_session + ctx × kv_per_token)`. `fixed` and `kv_per_token` are required. Measure with `tests/local/mem_model_measure.sh`. |
 | `load.ctx_cap`, `load.max_sessions` | with `options`: the recommended choice; must lie inside the ranges |
 | `sampling.*` | per-model defaults; temperature [0,5], top_p (0,1], top_k [0,1000], **min_p 0 only** (no sampler support yet), presence_penalty [-2,2] |

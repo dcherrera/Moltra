@@ -67,9 +67,39 @@ static uint64_t overlay_stored_tiles(const ft_tt_artifact_entry *e)
     return kt * nt * e->dims[2] * e->dims[3];
 }
 
-/** The 2-D (or expert-stack) entries that become tensors; 0 = skip, -1 = refuse. */
-static int overlay_entry_usable(const pn_gguf_file *file, const ft_tt_artifact_entry *e, pn_gguf_quant *type)
+/**
+ * An IngotTT-coded entry as the CPU would see it: the Bfp8_b weight of its tile grid. Its
+ * bytes never reach the host (they are expanded on the way to the card), so only the shape
+ * is used. Any other entry is returned unchanged.
+ */
+static ft_tt_artifact_entry overlay_logical_entry(const ft_tt_artifact_entry *e)
 {
+    ft_tt_artifact_entry logical = *e;
+
+    if (e->format == FT_TT_FORMAT_INGOTTT_E2) {
+        logical.format = FT_TT_FORMAT_BFP8_B;
+        logical.byte_count = (uint64_t)e->tile_rows * e->tile_cols * pn_tiled_tile_bytes(PN_QUANT_TILED_BFP8);
+    }
+    return logical;
+}
+
+/** Bytes of the PROT_NONE reservation the coded entries' tensors point into (page multiples). */
+static size_t overlay_card_only_bytes(const ft_tt_artifact_entry *dir, uint32_t count, size_t page)
+{
+    size_t total = 0;
+
+    for (uint32_t i = 0; i < count; i++)
+        if (dir[i].format == FT_TT_FORMAT_INGOTTT_E2)
+            total += (size_t)((overlay_logical_entry(&dir[i]).byte_count + page - 1u) / page * page);
+    return total;
+}
+
+/** The 2-D (or expert-stack) entries that become tensors; 0 = skip, -1 = refuse. */
+static int overlay_entry_usable(const pn_gguf_file *file, const ft_tt_artifact_entry *stored, pn_gguf_quant *type)
+{
+    const ft_tt_artifact_entry logical = overlay_logical_entry(stored);
+    const ft_tt_artifact_entry *e = &logical;
+
     uint64_t tiles;
     size_t tile_bytes;
 
@@ -95,18 +125,20 @@ static int overlay_entry_usable(const pn_gguf_file *file, const ft_tt_artifact_e
  * and move every pointer into it (the data section, raw array values) by the same delta.
  * A hint address is not enough: Linux placed the artifact BELOW the GGUF on the first try.
  */
-static unsigned char *overlay_map_after(pn_gguf_file *file, int fd, size_t bytes)
+static unsigned char *overlay_map_after(pn_gguf_file *file, int fd, size_t bytes, size_t reserve)
 {
     const long page = sysconf(_SC_PAGESIZE) > 0 ? sysconf(_SC_PAGESIZE) : 4096;
     const size_t head = (file->mmap_size + (size_t)page - 1) / (size_t)page * (size_t)page;
-    unsigned char *range = mmap(NULL, head + bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    const size_t body = (bytes + (size_t)page - 1) / (size_t)page * (size_t)page;
+    /* `reserve` stays PROT_NONE after the artifact: the IngotTT card-only tensors. */
+    unsigned char *range = mmap(NULL, head + body + reserve, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     ptrdiff_t delta;
 
     if (range == MAP_FAILED)
         return NULL;
     if (mmap(range, file->mmap_size, PROT_READ, MAP_PRIVATE | MAP_FIXED, file->fd, 0) == MAP_FAILED ||
         mmap(range + head, bytes, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0) == MAP_FAILED) {
-        munmap(range, head + bytes);
+        munmap(range, head + body + reserve);
         return NULL;
     }
     delta = range - (unsigned char *)file->mmap_base;
@@ -119,8 +151,10 @@ static unsigned char *overlay_map_after(pn_gguf_file *file, int fd, size_t bytes
     return range + head;
 }
 
-/** Append the usable entries; returns the count, or -1. */
-static int overlay_append(pn_gguf_file *file, const unsigned char *base, const ft_tt_artifact_header *h)
+/** Append the usable entries; returns the count, or -1. A coded entry's tensor points at the
+ *  next slot of `card_only` (the PROT_NONE reservation after the artifact). */
+static int overlay_append(pn_gguf_file *file, const unsigned char *base, const ft_tt_artifact_header *h,
+                          const unsigned char *card_only, size_t page)
 {
     const ft_tt_artifact_entry *dir = (const ft_tt_artifact_entry *)(base + h->directory_offset);
     pn_gguf_tensor_info *grown = realloc(file->tensors, (size_t)(file->n_tensors + h->tensor_count) * sizeof(*grown));
@@ -146,7 +180,12 @@ static int overlay_append(pn_gguf_file *file, const unsigned char *base, const f
         t->n_dims = dir[i].n_dims;
         memcpy(t->dims, dir[i].dims, sizeof(t->dims));
         t->type = type;
-        t->offset = (uint64_t)((base + dir[i].data_offset) - (const unsigned char *)file->data);
+        if (dir[i].format == FT_TT_FORMAT_INGOTTT_E2) {
+            t->offset = (uint64_t)(card_only - (const unsigned char *)file->data);
+            card_only += (overlay_logical_entry(&dir[i]).byte_count + page - 1u) / page * page;
+        } else {
+            t->offset = (uint64_t)((base + dir[i].data_offset) - (const unsigned char *)file->data);
+        }
         file->n_tensors++;
         added++;
     }
@@ -155,9 +194,11 @@ static int overlay_append(pn_gguf_file *file, const unsigned char *base, const f
 
 int pn_gguf_attach_fttw(pn_gguf_file *file, const char *fttw_path)
 {
+    const size_t page = sysconf(_SC_PAGESIZE) > 0 ? (size_t)sysconf(_SC_PAGESIZE) : 4096u;
     ft_tt_artifact_header header;
     struct stat st;
     unsigned char *base;
+    size_t card_only, body;
     int added;
     int fd;
 
@@ -174,20 +215,47 @@ int pn_gguf_attach_fttw(pn_gguf_file *file, const char *fttw_path)
             close(fd);
         return -1;
     }
-    base = overlay_map_after(file, fd, (size_t)st.st_size);
+    if (header.flags & ~(FT_TT_ARTIFACT_FLAGS_KNOWN | FT_TT_ARTIFACT_FLAG_INGOTTT)) {
+        fprintf(stderr, "gguf_fttw: '%s' header flags 0x%08x carry bits this build does not know\n",
+                fttw_path, header.flags);
+        close(fd);
+        return -1;
+    }
+    {
+        const size_t dir_bytes = (size_t)header.tensor_count * FT_TT_ARTIFACT_ENTRY_BYTES;
+        ft_tt_artifact_entry *dir = malloc(dir_bytes ? dir_bytes : 1u);
+
+        if (!dir || pread(fd, dir, dir_bytes, (off_t)header.directory_offset) != (ssize_t)dir_bytes) {
+            free(dir);
+            close(fd);
+            return -1;
+        }
+        card_only = (header.flags & FT_TT_ARTIFACT_FLAG_INGOTTT)
+                        ? overlay_card_only_bytes(dir, header.tensor_count, page) : 0u;
+        free(dir);
+    }
+    base = overlay_map_after(file, fd, (size_t)st.st_size, card_only);
     close(fd);
     if (!base) {
         fprintf(stderr, "gguf_fttw: could not map '%s' after the GGUF\n", fttw_path);
         return -1;
     }
     file->overlay_base = base;
-    file->overlay_size = (size_t)st.st_size;
-    added = overlay_append(file, base, &header);
+    body = ((size_t)st.st_size + page - 1u) / page * page;
+    file->overlay_size = card_only ? body + card_only : (size_t)st.st_size;
+    file->overlay_card_only = (header.flags & FT_TT_ARTIFACT_FLAG_INGOTTT) != 0u;
+    added = overlay_append(file, base, &header, base + body, page);
     if (added < 0)
         return -1;
-    file->data_size = (size_t)((base + st.st_size) - (unsigned char *)file->data);
-    fprintf(stderr, "gguf_fttw: %d tensors from %s (FTTW v%u) overlaid on the GGUF — the CPU now "
-                    "reads the card's weight bytes\n", added, fttw_path, header.version);
+    file->data_size = (size_t)((base + (card_only ? body + card_only : (size_t)st.st_size)) -
+                               (unsigned char *)file->data);
+    if (file->overlay_card_only)
+        fprintf(stderr, "gguf_fttw: %d tensors from %s (FTTW v%u, IngotTT) overlaid on the GGUF; the "
+                        "coded matmul weights are card-only (%zu MiB reserved, never host-read)\n",
+                added, fttw_path, header.version, card_only >> 20);
+    else
+        fprintf(stderr, "gguf_fttw: %d tensors from %s (FTTW v%u) overlaid on the GGUF — the CPU now "
+                        "reads the card's weight bytes\n", added, fttw_path, header.version);
     return added;
 }
 

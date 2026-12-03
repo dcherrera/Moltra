@@ -43,6 +43,7 @@
 #include "pn_tt_matmul_rows.h"
 #include "pn_tt_unmirrored_probe.h"
 #include "pn_tt_grid_probe.h"
+#include "pn_tt_timeline.h"
 #include "pn_tt_weight_banks.h"
 #include "pn_tt_replica_map.h"
 #include "pn_tt_resadd_fuse.h"
@@ -1057,23 +1058,38 @@ static int pn_tt_group_place_rectangle(pn_tt_device *device)
  * `dst_section_tiles`, which is what makes the first fact harmless rather than a second thing
  * to guard.
  */
-static bool pn_tt_matmul_group_image_is_sync_full(const char **out_where)
+static bool pn_tt_matmul_group_image_is_sync_full(const char *program, const char **out_where)
 {
     const char *root = pn_tt_program_override_root();
     char defines[512];
     int rc;
 
     *out_where = pn_tt_program_where(root);
-    rc = ft_tt_program_recorded_defines(PN_TT_RESIDENT_PROGRAM, root, FT_TT_PROC_MATH0,
-                                        defines, sizeof(defines));
+    rc = ft_tt_program_recorded_defines(program, root, FT_TT_PROC_MATH0, defines,
+                                        sizeof(defines));
     if (rc != FT_TT_OK) {
         fprintf(stderr, "pn_tt: %s carries no readable build record in the %s programs "
                         "(rc=%d) — reading that as DstSync::SyncHalf, because a record that "
                         "cannot answer must never be read as permission\n",
-                PN_TT_RESIDENT_PROGRAM, *out_where, rc);
+                program, *out_where, rc);
         return false;
     }
     return ft_tt_program_defines_contain(defines, PN_TT_MATMUL_SYNC_FULL_DEFINE) != 0;
+}
+
+bool pn_tt_matmul_group_program_serves_dst_section(const pn_tt_device *device,
+                                                   const char *program)
+{
+    const char *where = "none";
+
+    if (device->group.dst_section_tiles <= FT_TT_MATMUL_DST_SECTION_TILES_HALF ||
+        pn_tt_matmul_group_image_is_sync_full(program, &where))
+        return true;
+    fprintf(stderr, "pn_tt: REFUSED — the matmul group was configured for %u DST tiles from "
+                    "%s's build record, and the %s %s compute image does not record %s\n",
+            device->group.dst_section_tiles, PN_TT_RESIDENT_PROGRAM, where, program,
+            PN_TT_MATMUL_SYNC_FULL_DEFINE);
+    return false;
 }
 
 /**
@@ -1089,7 +1105,7 @@ static bool pn_tt_matmul_group_image_is_sync_full(const char **out_where)
 static uint32_t pn_tt_matmul_group_dst_section_tiles(void)
 {
     const char *where = "none";
-    const bool full = pn_tt_matmul_group_image_is_sync_full(&where);
+    const bool full = pn_tt_matmul_group_image_is_sync_full(PN_TT_RESIDENT_PROGRAM, &where);
     const uint32_t available =
         full ? FT_TT_MATMUL_DST_SECTION_TILES_FULL : FT_TT_MATMUL_DST_SECTION_TILES_HALF;
     const uint32_t asked = pn_tt_env_u32(PN_TT_MATMUL_DST_TILES_ENV, available);
@@ -1474,7 +1490,7 @@ static uint32_t pn_tt_a_reuse_tiles(void)
 static int pn_tt_group_place_cbs(uint32_t weight_tile_bytes, uint32_t depth,
                                  uint32_t column_block, uint32_t row_block,
                                  unsigned char *cb_buffer, size_t cb_bytes,
-                                 uint64_t *cb_mask, uint32_t stash_tiles)
+                                 uint64_t *cb_mask, uint32_t stash_tiles, bool fused)
 {
     ft_tt_op_cb_request requests[7];
     ft_tt_launch_cb_entry placed[7];
@@ -1521,8 +1537,10 @@ static int pn_tt_group_place_cbs(uint32_t weight_tile_bytes, uint32_t depth,
     count = stash_tiles ? 4u : 3u;
     /* S3b: the fused SwiGLU program's STAGE and PANEL CBs (resident_matmul_swiglu_protocol.h),
      * on a decode member only — a grid core never runs a fused descriptor and its stash keeps
-     * the L1. Placed after every other CB, so cb 0/1/16 land where they always have. */
-    if (pn_tt_fused_program_armed() && stash_tiles == 0u) {
+     * the L1. Placed after every other CB, so cb 0/1/16 land where they always have. Only for
+     * an image with the fused code (`fused`: pn_tt_resident_serves_fusion); `rtriad_mixw`
+     * places today's table. */
+    if (fused && stash_tiles == 0u) {
         requests[count].index = FT_TT_MATMUL_SWIGLU_CB_STAGE;
         requests[count].page_bytes = PN_TT_TILE_BF16;
         requests[count].page_count = FT_TT_MATMUL_SWIGLU_STAGE_PAGES;
@@ -1534,7 +1552,7 @@ static int pn_tt_group_place_cbs(uint32_t weight_tile_bytes, uint32_t depth,
     }
     /* S3a: the RESIDUAL CB the RESADD reader lands a column block's residual tiles in, two
      * blocks deep (resident_matmul_resadd_protocol.h); decode members only, after the rest. */
-    if (pn_tt_fuse_resadd_mode() && stash_tiles == 0u) {
+    if (fused && pn_tt_fuse_resadd_mode() && stash_tiles == 0u) {
         requests[count].index = FT_TT_MATMUL_RESADD_CB_RESIDUAL;
         requests[count].page_bytes = PN_TT_TILE_BF16;
         requests[count].page_count = ftra_residual_cb_pages(column_block);
@@ -1606,7 +1624,8 @@ static int pn_tt_slot_start(pn_tt_device *device, pn_tt_matmul_member *slot, uin
      * ten plus the cooperative tail. The other four processors are still HANDED ten — the
      * tail is DM0's alone, and `ftq_context_init()` reads exactly the ten it always did, so
      * the other four resident families' images are untouched by its existing. */
-    uint32_t args[5][kArgCoopCount];
+    uint32_t args[5][kArgAmcCount];
+    const bool amc_slot = grid && pn_tt_grid_amc_slot(device, member);
     ft_tt_op_args blocks[5];
     unsigned index;
     int rc;
@@ -1644,6 +1663,9 @@ static int pn_tt_slot_start(pn_tt_device *device, pn_tt_matmul_member *slot, uin
     rc = pn_tt_residency_clear_precondition(&device->runtime.noc, slot->core_x, slot->core_y);
     if (rc != FT_TT_OK)
         return rc;
+    rc = pn_tt_timeline_clear_headers(&device->runtime.noc, slot->core_x, slot->core_y);
+    if (rc != FT_TT_OK)
+        return rc;
     /* THE ISSUE SHAPE, decided once per armed member and DEMOTED rather than refused if this
      * queue's blocks are not 16-byte addressable. Every member is placed at the same
      * `FT_TT_OP_QUEUE_BASE`, so they agree; taking the minimum makes that a fact rather than
@@ -1651,15 +1673,22 @@ static int pn_tt_slot_start(pn_tt_device *device, pn_tt_matmul_member *slot, uin
     if (pn_tt_issue_shape_for(&device->runtime, slot->queue) != PN_TT_ISSUE_WIDE)
         device->group.issue_shape = PN_TT_ISSUE_WORD;
 
+    /* The decided program (pn_tt_mixw_arm.h): `rtriad_mixw` only for an artifact with Bfp4_b
+     * dense weights or under PN_TT_MIXW_FORCE; both place the same CB table shape below. */
     rc = ft_tt_op_program_load(&device->runtime.noc, slot->core_x, slot->core_y,
-                               &device->program_resident.program, NULL, &slot->config);
+                               amc_slot ? &device->program_grid_amc.program
+                               : device->resident_program == PN_TT_RESIDENT_MIXW
+                                   ? &device->program_mixw.program
+                                   : &device->program_resident.program,
+                               NULL, &slot->config);
     if (rc != FT_TT_OK)
         return rc;
     rc = pn_tt_group_place_cbs(weight_tile_bytes, depth, group->column_block, group->row_block,
                                slot->cb_buffer, sizeof(slot->cb_buffer),
                                &slot->config.local_cb_mask,
                                grid ? group->grid_stash_tiles
-                                    : pn_tt_env_u32("PN_TT_G0_STASH_TILES", 0u));
+                                    : pn_tt_env_u32("PN_TT_G0_STASH_TILES", 0u),
+                               pn_tt_resident_serves_fusion(device));
     if (grid && rc == FT_TT_OK)
         group->grid_stash_address = g_stash_address;
     if (rc != FT_TT_OK)
@@ -1733,6 +1762,14 @@ static int pn_tt_slot_start(pn_tt_device *device, pn_tt_matmul_member *slot, uin
                     return rc;
             }
             blocks[index].count = kArgCoopCount;
+            /* The AMC tail (group, tag words, ready index), and the words it counts in zeroed
+             * before this launch (pn_tt_grid_amc.h). */
+            if (amc_slot) {
+                rc = pn_tt_grid_amc_prepare_slot(device, member, args[index]);
+                if (rc != FT_TT_OK)
+                    return rc;
+                blocks[index].count = kArgAmcCount;
+            }
         }
     }
 
@@ -2307,8 +2344,9 @@ static bool pn_tt_group_descriptor_is_executable(const pn_tt_device *device,
     uint32_t chunk = device->resident_depth * block;
     uint32_t a_chunk = device->resident_depth * rows;
 
-    if (weight->tile_bytes != device->resident_tile_bytes)
-        return false; /* the residency is bound to ONE weight tile size */
+    /* `rtriad_bfp8` is bound to ONE weight tile size; `rtriad_mixw` also takes 576 B. */
+    if (!pn_tt_mixw_serves_tile(device, weight->tile_bytes))
+        return false;
     if (weight->tile_rows == 0u || columns == 0u)
         return false;
     /* MB * NB OUTPUT TILES ARE LIVE IN DST AT ONCE. The kernel refuses this too; asked here
@@ -2558,6 +2596,9 @@ static void pn_tt_group_parameters(pn_tt_device *device, const pn_tt_weight *wei
             !*getenv(PN_TT_MATMUL_PROBE_ONLY_ENV))
             parameters[FT_TT_QUEUE_MATMUL_B_N_MAJOR] |=
                 (pn_tt_env_u32("PN_TT_MATMUL_PROBE", 0u) & 0xFu) << 12;
+        /* BIT 30, the weight's format, on a `rtriad_mixw` residency only (pn_tt_mixw_arm.h).
+         * Part of the sixteen words, so the parameter cache keys on it. */
+        pn_tt_mixw_apply_flag(device, weight->tile_bytes, parameters);
     }
     /* THE SAME VALUE ON EVERY DESCRIPTOR OF THE RESIDENCY, because CB_IN1's chunk is
      * `depth * NB` and a chunk size that changes walks the write pointer off the grid the
@@ -2951,7 +2992,7 @@ static void pn_tt_group_count_reads(pn_tt_device *device, const pn_tt_weight *we
     if ((parameters[FT_TT_QUEUE_MATMUL_B_N_MAJOR] & (1u << 18)) != 0u &&
         pn_tt_a_reuse_fires(pn_tt_a_reuse_tiles(), tile_inner, rows))
         a_bytes = tile_rows * tile_inner * (uint64_t)PN_TT_TILE_BF16;
-    b_bytes = row_blocks * tile_cols * tile_inner * (uint64_t)device->resident_tile_bytes;
+    b_bytes = row_blocks * tile_cols * tile_inner * (uint64_t)weight->tile_bytes;
 
     group->read_blocks += blocks;
     group->a_read_bytes += a_bytes;
@@ -2976,7 +3017,7 @@ static void pn_tt_group_count_reads(pn_tt_device *device, const pn_tt_weight *we
             memset(&group->read_census[row], 0, sizeof(group->read_census[row]));
             group->read_census[row].kt = weight->tile_rows;
             group->read_census[row].nt = weight->tile_cols;
-            group->read_census[row].tile_bytes = device->resident_tile_bytes;
+            group->read_census[row].tile_bytes = weight->tile_bytes;
             group->read_census_rows++;
         }
         if (row < group->read_census_rows) {
@@ -3023,6 +3064,33 @@ static void pn_tt_group_chain_begin(pn_tt_matmul_group *group, double now, bool 
     group->chain_projections = 0u;
 }
 
+/** "matmul m<k>" for decode member k, "grid g<k>" for prefill grid core k: the timeline's
+ *  family name (pn_tt_timeline.h). Each array is tested by address, never by subtraction
+ *  across arrays. */
+static const char *pn_tt_member_label(const pn_tt_matmul_group *group,
+                                      const pn_tt_matmul_member *slot)
+{
+    static char labels[PN_TT_MATMUL_MAX_CORES][16];
+    static char grid_labels[sizeof(group->grid) / sizeof(group->grid[0])][16];
+    const size_t grid_cores = sizeof(group->grid) / sizeof(group->grid[0]);
+
+    for (size_t member = 0; member < PN_TT_MATMUL_MAX_CORES; member++) {
+        if (slot != &group->member[member])
+            continue;
+        if (labels[member][0] == '\0')
+            snprintf(labels[member], sizeof(labels[member]), "matmul m%u", (unsigned)member);
+        return labels[member];
+    }
+    for (size_t core = 0; core < grid_cores; core++) {
+        if (slot != &group->grid[core])
+            continue;
+        if (grid_labels[core][0] == '\0')
+            snprintf(grid_labels[core], sizeof(grid_labels[core]), "grid g%u", (unsigned)core);
+        return grid_labels[core];
+    }
+    return "matmul";
+}
+
 /**
  * Publish member 0's held descriptor (pn_tt_matmul_pull.h). `last`: the flush awaits it, so it
  * keeps the pull it was written with; otherwise another projection of the chain follows and it
@@ -3042,8 +3110,8 @@ static int pn_tt_group_release_m0(pn_tt_device *device, bool last)
         descriptor.a4 = 0u;
         group->pulls_deferred++;
     }
-    rc = ft_tt_queue_stage(pn_tt_issue_access(&device->runtime, group->issue_shape),
-                           group->member[0].queue, &descriptor, 1u);
+    rc = pn_tt_timeline_queue_stage(pn_tt_issue_access(&device->runtime, group->issue_shape),
+                                    group->member[0].queue, &descriptor, 1u, "matmul m0", NULL);
     if (rc == FT_TT_OK)
         rc = ft_tt_queue_publish(&device->runtime.noc, group->member[0].queue);
     return rc;
@@ -3097,6 +3165,11 @@ static int pn_tt_group_issue(pn_tt_device *device, const pn_tt_weight *weight,
             parameters[FT_TT_QUEUE_MATMUL_TILE_COLS] = 0u;
             device->red_bad_descriptor = 0u;
         }
+        /* THE PRE-SEND CHECK: bit 30 against the weight's tile size, before the card can
+         * read a 576 B weight at 1,088 B (pn_tt_mixw_arm.h). */
+        rc = pn_tt_mixw_check_parameters(device, weight->tile_bytes, parameters);
+        if (rc != FT_TT_OK)
+            return rc;
 
         /* The parameter slot is THIS descriptor's own index modulo the slot count, so a
          * chained projection cannot overwrite the parameters of one the card has not read
@@ -3192,8 +3265,9 @@ static int pn_tt_group_issue(pn_tt_device *device, const pn_tt_weight *weight,
             group->m0_held = true;
             rc = FT_TT_OK;
         } else {
-            rc = ft_tt_queue_stage(pn_tt_issue_access(&device->runtime, group->issue_shape),
-                                   slot->queue, &descriptor, 1u);
+            rc = pn_tt_timeline_queue_stage(
+                pn_tt_issue_access(&device->runtime, group->issue_shape), slot->queue,
+                &descriptor, 1u, pn_tt_member_label(group, slot), parameters);
             if (rc == FT_TT_OK)
                 rc = ft_tt_queue_publish(&device->runtime.noc, slot->queue);
         }
@@ -3406,8 +3480,9 @@ int pn_tt_matmul_group_keepalive(pn_tt_device *device, double min_idle_seconds)
             continue;
         memset(&descriptor, 0, sizeof(descriptor));
         descriptor.opcode = FT_TT_QUEUE_OP_NOP;
-        if (ft_tt_queue_stage(pn_tt_issue_access(&device->runtime, group->issue_shape),
-                              slot->queue, &descriptor, 1u) != FT_TT_OK ||
+        if (pn_tt_timeline_queue_stage(pn_tt_issue_access(&device->runtime, group->issue_shape),
+                                       slot->queue, &descriptor, 1u,
+                                       pn_tt_member_label(group, slot), NULL) != FT_TT_OK ||
             ft_tt_queue_publish(&device->runtime.noc, slot->queue) != FT_TT_OK)
             return -1;
         sent++;
@@ -3490,6 +3565,7 @@ static int pn_tt_grid_boot(pn_tt_device *device)
     fprintf(stderr, "pn_tt: prefill GRID — %u cores from %u, %u column pieces per decode "
                     "shard, B stash %u tiles\n",
             count, first, group->grid_pieces, group->grid_stash_tiles);
+    pn_tt_grid_amc_configure(device, pn_tt_grid_idle_spins());
     return 0;
 }
 
@@ -4027,6 +4103,21 @@ void pn_tt_matmul_grid_end(pn_tt_device *device)
                 (unsigned long long)group->grid_mark_full);
     pn_tt_dispatch_report_await_retries(device);
     pn_tt_grid_probe_report();
+    pn_tt_grid_amc_report(device);
+}
+
+/** The grid B stash in tiles of `weight`, 0 when there is no stash. THE STASH IS PRICED IN
+ *  BYTES: `grid_stash_tiles` pages of the residency's 1,088 B hold 2,176 Bfp4_b tiles; the same
+ *  count for a Bfp8_b weight (pn_tt_mixw_stash_tiles). */
+static uint32_t pn_tt_grid_weight_stash_tiles(const pn_tt_device *device,
+                                              const pn_tt_weight *weight)
+{
+    const pn_tt_matmul_group *group = &device->group;
+
+    if (group->grid_stash_address == 0u)
+        return 0u;
+    return pn_tt_mixw_stash_tiles(group->grid_stash_tiles, device->resident_tile_bytes,
+                                  weight->tile_bytes);
 }
 
 /** One grid descriptor: columns [col_first, col_first + cols) of shard `m` (local to the shard)
@@ -4036,6 +4127,7 @@ typedef struct pn_tt_grid_piece {
     bool by_rows;
     bool shift_b; /**< RED `grid_chunk_b_shift` on this descriptor */
     bool unsplit; /**< an UNSPLIT weight's row piece (O.0): B is the whole weight */
+    bool amc;     /**< its group multicasts A for it (pn_tt_grid_amc.h) */
 } pn_tt_grid_piece;
 
 static int pn_tt_grid_issue_piece(pn_tt_device *device, const pn_tt_weight *weight,
@@ -4048,6 +4140,7 @@ static int pn_tt_grid_issue_piece(pn_tt_device *device, const pn_tt_weight *weig
     pn_tt_matmul_member *slot = &group->grid[g];
     const uint32_t replica = input->replica_count > 1u ? g % input->replica_count : 0u;
     const bool red = pn_tt_red("grid_piece_shift");
+    const uint32_t stash = pn_tt_grid_weight_stash_tiles(device, weight);
     uint32_t parameters[FT_TT_QUEUE_PARAM_WORDS];
     ft_tt_queue_descriptor descriptor;
     uint32_t address = 0u;
@@ -4095,6 +4188,11 @@ static int pn_tt_grid_issue_piece(pn_tt_device *device, const pn_tt_weight *weig
                 parameters[5], parameters[6], parameters[7], parameters[8], parameters[9],
                 parameters[10], parameters[11], parameters[12], parameters[13], parameters[15],
                 parameters[14], group->grid_stash_address);
+    if (piece->amc)
+        parameters[FT_TT_QUEUE_MATMUL_COOPERATIVE] = group->grid_amc.cooperate_word;
+    rc = pn_tt_mixw_check_parameters(device, weight->tile_bytes, parameters);
+    if (rc != FT_TT_OK)
+        return rc;
     rc = ft_tt_queue_write_op_parameters(
         pn_tt_issue_access(&device->runtime, group->issue_shape), slot->queue,
         slot->queue->issued & (PN_TT_QUEUE_PARAM_SLOTS - 1u), parameters, &address);
@@ -4103,30 +4201,55 @@ static int pn_tt_grid_issue_piece(pn_tt_device *device, const pn_tt_weight *weig
     memset(&descriptor, 0, sizeof(descriptor));
     descriptor.opcode = FT_TT_QUEUE_OP_MATMUL;
     descriptor.a0 = address;
-    if (group->grid_stash_address != 0u &&
-        (uint64_t)piece->cols * kt <= group->grid_stash_tiles) {
+    if (stash != 0u && (uint64_t)piece->cols * kt <= stash) {
         descriptor.a1 = 0x80000000u | (group->grid_stash_address >> 4);
         group->grid_stashed++;
     } else {
         group->grid_fallbacks++;
     }
     descriptor.a2 = parameters[FT_TT_QUEUE_MATMUL_TILE_ROWS] > 1u ? weight->tile_cols : 0u;
-    rc = ft_tt_queue_stage(pn_tt_issue_access(&device->runtime, group->issue_shape),
-                           slot->queue, &descriptor, 1u);
+    rc = pn_tt_timeline_queue_stage(pn_tt_issue_access(&device->runtime, group->issue_shape),
+                                    slot->queue, &descriptor, 1u,
+                                    pn_tt_member_label(group, slot), parameters);
     if (rc == FT_TT_OK)
         rc = ft_tt_queue_publish(&device->runtime.noc, slot->queue);
-    if (rc == FT_TT_OK)
+    if (rc == FT_TT_OK) {
         group->grid_pending[g] = true;
+        pn_tt_grid_amc_issued(device, g, parameters, piece->amc);
+    }
     return rc;
 }
 
-/** Shard `m`'s M split decision (pn_tt_grid_msplit.h): narrow shards cut by rows. */
-static bool pn_tt_grid_shard_by_rows(const pn_tt_matmul_group *group, uint32_t cols, uint32_t kt,
-                                     uint32_t mt)
+int pn_tt_matmul_group_delay(pn_tt_device *device, uint32_t member, uint32_t ticks)
 {
-    return group->grid_stash_address != 0u &&
-           pn_tt_grid_msplit_applies(cols, kt, group->grid_stash_tiles, mt, group->grid_pieces,
-                                     pn_tt_grid_msplit_max_columns());
+    pn_tt_matmul_group *group;
+    pn_tt_matmul_member *slot;
+    ft_tt_queue_descriptor descriptor;
+
+    if (!device || member >= device->group.member_count)
+        return -1;
+    group = &device->group;
+    slot = &group->member[member];
+    if (!slot->running || !slot->queue || group->chained != 0u || group->m0_held ||
+        group->pending[member])
+        return -1;
+    memset(&descriptor, 0, sizeof(descriptor));
+    descriptor.opcode = FT_TT_QUEUE_OP_DELAY;
+    descriptor.a0 = ticks;
+    if (pn_tt_timeline_queue_stage(pn_tt_issue_access(&device->runtime, group->issue_shape),
+                                   slot->queue, &descriptor, 1u, "control", NULL) != FT_TT_OK ||
+        ft_tt_queue_publish(&device->runtime.noc, slot->queue) != FT_TT_OK)
+        return -1;
+    return pn_tt_group_await(device, slot, slot->queue->issued) == FT_TT_OK ? 0 : -1;
+}
+
+/** Shard `m`'s M split decision (pn_tt_grid_msplit.h): narrow shards cut by rows. `stash` is
+ *  pn_tt_grid_weight_stash_tiles() of the weight. */
+static bool pn_tt_grid_shard_by_rows(const pn_tt_matmul_group *group, uint32_t stash,
+                                     uint32_t cols, uint32_t kt, uint32_t mt)
+{
+    return stash != 0u && pn_tt_grid_msplit_applies(cols, kt, stash, mt, group->grid_pieces,
+                                                    pn_tt_grid_msplit_max_columns());
 }
 
 /** Column piece `p` of a shard of `cols` columns when it is cut by columns. */
@@ -4143,14 +4266,14 @@ static uint32_t pn_tt_grid_projection_depth(const pn_tt_device *device,
 {
     const pn_tt_matmul_group *group = &device->group;
     const uint32_t kt = weight->tile_rows, mt = pn_tt_group_tile_rows(input, output);
-    const uint32_t stash = group->grid_stash_address != 0u ? group->grid_stash_tiles : 0u;
+    const uint32_t stash = pn_tt_grid_weight_stash_tiles(device, weight);
     uint32_t depth = 1u;
 
     for (uint32_t m = 0; m < weight->shard_count; m++) {
         const uint32_t cols = weight->shard_tile_cols[m];
         /* The widest piece is piece 0. */
         const uint32_t chunks =
-            pn_tt_grid_shard_by_rows(group, cols, kt, mt)
+            pn_tt_grid_shard_by_rows(group, stash, cols, kt, mt)
                 ? 1u
                 : pn_tt_grid_stash_chunks(pn_tt_grid_piece_columns(cols, group->grid_pieces, 0u),
                                           kt, stash, pn_tt_grid_stash_chunks_enabled());
@@ -4292,8 +4415,9 @@ int pn_tt_matmul_grid_keepalive(pn_tt_device *device, double min_idle_seconds)
             continue;
         memset(&descriptor, 0, sizeof(descriptor));
         descriptor.opcode = FT_TT_QUEUE_OP_NOP;
-        if (ft_tt_queue_stage(pn_tt_issue_access(&device->runtime, group->issue_shape),
-                              slot->queue, &descriptor, 1u) != FT_TT_OK ||
+        if (pn_tt_timeline_queue_stage(pn_tt_issue_access(&device->runtime, group->issue_shape),
+                                       slot->queue, &descriptor, 1u,
+                                       pn_tt_member_label(group, slot), NULL) != FT_TT_OK ||
             ft_tt_queue_publish(&device->runtime.noc, slot->queue) != FT_TT_OK)
             return -1;
         group->grid_pending[i] = true;
@@ -4377,6 +4501,65 @@ int pn_tt_matmul_grid_wait_mark(pn_tt_device *device, uint32_t mark)
 /** One multi-row projection over the grid: every decode shard cut into `grid_pieces` column
  *  pieces, piece p of shard m on grid core m * pieces + p; a piece wider than the B stash goes
  *  as stash-sized column chunks on its core (pn_tt_grid_stash_chunks). */
+/**
+ * The A sweep of every descriptor each grid core takes for this projection — the issue loop
+ * below, walked without issuing — and from it which cores' descriptors go AMC
+ * (pn_tt_grid_amc_choose). All false when AMC is off.
+ */
+static void pn_tt_grid_amc_plan_projection(pn_tt_device *device, const pn_tt_weight *weight,
+                                           const pn_tt_activation *input,
+                                           const pn_tt_activation *output, uint32_t mt,
+                                           uint32_t stash, bool chunked, bool *amc)
+{
+    static pn_tt_grid_amc_core cores[PN_TT_GRID_AMC_MAX_CORES];
+    pn_tt_matmul_group *group = &device->group;
+    const uint32_t kt = weight->tile_rows, pieces = group->grid_pieces;
+    const uint32_t k_blocks = device->resident_depth ? kt / device->resident_depth : 0u;
+    uint32_t parameters[FT_TT_QUEUE_PARAM_WORDS];
+
+    memset(amc, 0, PN_TT_GRID_AMC_MAX_CORES * sizeof(*amc));
+    if (!group->grid_amc.on)
+        return;
+    /* Word 13 is the same on every piece of a projection; a flag the AMC reader refuses (an
+     * AMC ring is two chunks) keeps the whole projection SOLO rather than refused on the card. */
+    pn_tt_group_parameters(device, weight, input, output, 0u, true, parameters);
+    if (ftamc_flags_refused(parameters[FT_TT_QUEUE_MATMUL_B_N_MAJOR],
+                            2u * device->resident_depth, kt)) {
+        group->grid_amc.flag_refusals++;
+        return;
+    }
+    for (uint32_t g = 0; g < group->grid_count; g++) {
+        cores[g].count = 0u;
+        cores[g].column_pieces = true;
+    }
+    for (uint32_t m = 0; m < weight->shard_count; m++) {
+        const uint32_t cols = weight->shard_tile_cols[m];
+        const bool by_rows = pn_tt_grid_shard_by_rows(group, stash, cols, kt, mt);
+
+        for (uint32_t p = 0; p < pieces && m * pieces + p < group->grid_count; p++) {
+            pn_tt_grid_amc_core *core = &cores[m * pieces + p];
+            const uint32_t pc = by_rows ? cols : pn_tt_grid_piece_columns(cols, pieces, p);
+            const uint32_t chunks = by_rows ? 1u : pn_tt_grid_stash_chunks(pc, kt, stash, chunked);
+
+            if (pc == 0u)
+                continue;
+            core->column_pieces = core->column_pieces && !by_rows;
+            for (uint32_t c = 0; c < chunks; c++) {
+                uint32_t first = 0u, width = pc;
+
+                if (chunks > 1u)
+                    pn_tt_grid_stash_chunk_columns(pc, chunks, c, &first, &width);
+                if (core->count < PN_TT_GRID_AMC_MAX_DESCRIPTORS)
+                    core->sweep[core->count] = (pn_tt_grid_amc_sweep){
+                        mt, (width + group->column_block - 1u) / group->column_block, k_blocks
+                    };
+                core->count++;
+            }
+        }
+    }
+    pn_tt_grid_amc_choose(device, cores, group->grid_count, amc);
+}
+
 static int pn_tt_grid_issue_descriptors(pn_tt_device *device, const pn_tt_weight *weight,
                                         const pn_tt_activation *input,
                                         const pn_tt_activation *output)
@@ -4384,20 +4567,23 @@ static int pn_tt_grid_issue_descriptors(pn_tt_device *device, const pn_tt_weight
     pn_tt_matmul_group *group = &device->group;
     const uint32_t kt = weight->tile_rows, pieces = group->grid_pieces;
     const uint32_t mt = pn_tt_group_tile_rows(input, output);
-    const uint32_t stash = group->grid_stash_address != 0u ? group->grid_stash_tiles : 0u;
+    const uint32_t stash = pn_tt_grid_weight_stash_tiles(device, weight);
     const bool chunked = pn_tt_grid_stash_chunks_enabled();
     const bool red_chunk = pn_tt_red("grid_chunk_b_shift");
+    bool amc[PN_TT_GRID_AMC_MAX_CORES];
+
+    pn_tt_grid_amc_plan_projection(device, weight, input, output, mt, stash, chunked, amc);
 
     for (uint32_t m = 0; m < weight->shard_count; m++) {
         const uint32_t cols = weight->shard_tile_cols[m];
-        const bool by_rows = pn_tt_grid_shard_by_rows(group, cols, kt, mt);
+        const bool by_rows = pn_tt_grid_shard_by_rows(group, stash, cols, kt, mt);
         uint32_t first_local = 0u;
 
         for (uint32_t p = 0; p < pieces; p++) {
             const uint32_t pc = by_rows ? cols : pn_tt_grid_piece_columns(cols, pieces, p);
             const uint32_t chunks = by_rows ? 1u : pn_tt_grid_stash_chunks(pc, kt, stash, chunked);
             pn_tt_grid_piece piece = { m * pieces + p, m, first_local, pc, 0u, mt, by_rows, false,
-                                       false };
+                                       false, !by_rows && amc[m * pieces + p] };
 
             if (by_rows)
                 pn_tt_grid_msplit_rows(mt, pieces, group->row_block, p, &piece.row_first,
@@ -4473,7 +4659,8 @@ static int pn_tt_grid_issue_unsplit(pn_tt_device *device, const pn_tt_weight *we
     if (!detached)
         pn_tt_group_chain_begin(group, pn_tt_now_seconds(), true);
     for (uint32_t p = 0; p < issued; p++) {
-        pn_tt_grid_piece piece = { p, 0u, 0u, weight->tile_cols, 0u, 0u, true, false, true };
+        pn_tt_grid_piece piece = { p, 0u, 0u, weight->tile_cols, 0u, 0u, true, false, true,
+                                   false };
 
         pn_tt_grid_msplit_rows(mt, pieces, group->row_block, p, &piece.row_first, &piece.rows);
         if (piece.rows == 0u)
@@ -4832,7 +5019,8 @@ static bool pn_tt_group_swiglu_fits(const pn_tt_device *device, const pn_tt_weig
     const pn_tt_matmul_group *group = &device->group;
     uint32_t member;
 
-    if (!pn_tt_fuse_swiglu_mode() || !device->resident_running || !input || !output ||
+    if (!pn_tt_fuse_swiglu_mode() || !pn_tt_resident_serves_fusion(device) ||
+        !device->resident_running || !input || !output ||
         !pn_tt_swiglu_shards_pair(gate, up) || group->member_count < gate->shard_count ||
         pn_tt_group_tile_rows(input, output) != 1u || pn_tt_matmul_pipe() == 0 ||
         group->cooperative || group->g0_a1 != 0u || group->row_block > 1u ||
@@ -4880,7 +5068,8 @@ static bool pn_tt_group_resadd_fits(const pn_tt_device *device, const pn_tt_weig
     const pn_tt_matmul_group *group = &device->group;
     uint32_t member;
 
-    if (!pn_tt_fuse_resadd_mode() || !device->resident_running || !weight || !input ||
+    if (!pn_tt_fuse_resadd_mode() || !pn_tt_resident_serves_fusion(device) ||
+        !device->resident_running || !weight || !input ||
         !residual || !output || weight->shard_count < 2u ||
         group->member_count < weight->shard_count ||
         !pn_tt_resadd_strips_pair(residual, output, weight->tile_cols) ||

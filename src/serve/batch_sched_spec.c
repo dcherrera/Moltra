@@ -16,6 +16,7 @@
 #include "../core/engine.h"
 #include "../core/spec_mtp.h"
 #include "../models/qwen35moe.h"
+#include "../models/qwen35moe_pcie_stage.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,16 +52,14 @@ static bool bs_spec_grammar_lookahead(const pn_tool_grammar_hook *tgh)
            tgh->st && bs_spec_arm_window_on();
 }
 
-/* PN_MTP_GRAMMAR=1 turns the grammar draw on. Default off: exact, but no gain yet at real
- * tool-turn depth (~19k), where a multi-row verify costs ~2.7 plain steps. Off, a tool-grammar
- * slot never speculates (off:tool-grammar unless the arming-window look-ahead applies). */
+/* PN_MTP_GRAMMAR (default on; "0" = off): the grammar draw, exact and 1.05-1.10x at T 0.6 at
+ * real tool-turn depth with the refit priors. Off, a tool-grammar slot never speculates
+ * (off:tool-grammar unless the arming-window look-ahead applies). */
 static bool bs_spec_grammar_env_on(void)
 {
     static int v = -1;
-    if (v < 0) {
-        const char *env = getenv("PN_MTP_GRAMMAR");
-        v = env && atoi(env) != 0;
-    }
+    if (v < 0)
+        v = qw_env_flag_default_on(getenv("PN_MTP_GRAMMAR"));
     return v;
 }
 

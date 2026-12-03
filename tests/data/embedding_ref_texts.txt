@@ -1,0 +1,8 @@
+Hello world, this is a test.
+Week 6 of writing my own inference engine in plain C. Q4 matmul finally beats the naive loop by 9x.
+Instruct: Given a goal, retrieve social media posts relevant to it\nQuery:People building local or self-hosted LLM inference engines
+Small law office here. We'd pay for a box we plug in that answers questions about our own documents.
+Ünïcödé, emoji 🚀🔥 and CJK 你好世界 in one line — with a dash.
+int main(void) { printf("%d", 42); return 0; }
+a
+The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump! Sphinx of black quartz, judge my vow. The five boxing wizards jump quickly. Jackdaws love my big sphinx of quartz. Waltz, bad nymph, for quick jigs vex. Glib jocks quiz nymph to vex dwarf. Bright vixens jump; dozy fowl quack. Quick wafting zephyrs vex bold Jim. How razorback-jumping frogs can level six piqued gymnasts! Crazy Fredrick bought many very exquisite opal jewels. We promptly judged antique ivory buckles for the next prize. A mad boxer shot a quick, gloved jab to the jaw of his dizzy opponent. The job requires extra pluck and zeal from every young wage earner. Sixty zippers were quickly picked from the woven jute bag. Jack quietly moved up front and seized the big ball of wax.

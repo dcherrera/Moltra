@@ -726,6 +726,45 @@ static int gdn_gate_card(pn_qwen35_tt *g, int ssm_index, uint32_t rows)
                               &g->card.ssm_beta, rows, bank, address, stride);
 }
 
+/** Step 3's format change: G2a hands CONV the bf16 projection to widen in its own reader
+ *  (pn_tt_gdn_conv_source; Qwen3.8's default), else a render_widen descriptor writes the fp32
+ *  stream. The caller clears the source after its CONV descriptors are built. */
+static int gdn_strip_widen(pn_qwen35_tt *g, const pn_tt_activation *qkv, uint32_t stream_tiles)
+{
+    if (pn_tt_gdn_widen_fold_mode()) {
+        const ft_tt_op_operand bf16 = pn_tt_operand(g->device, qkv);
+
+        if (pn_tt_gdn_conv_source(g->device, &bf16) == 0)
+            return 0;
+    }
+    return pn_tt_render_widen(g->device, pn_tt_operand(g->device, qkv),
+                              pn_tt_gdn_stream_in_operand(g->device), stream_tiles);
+}
+
+int pn_qwen35_tt_gdn_strip_conv_early(pn_qwen35_tt *g, int ssm_index,
+                                      const pn_tt_activation *qkv)
+{
+    ft_tt_op_operand bf16;
+    int rc;
+
+    if (!g || !qkv || ssm_index < 0 || !g->gdn_strip || !pn_tt_gdn_widen_fold_mode())
+        return 1;
+    bf16 = pn_tt_operand(g->device, qkv);
+    /* The source flushes the projections issued so far: `ssm_qkv` alone. */
+    if (pn_tt_gdn_conv_source(g->device, &bf16) != 0)
+        return 1;
+    (void)pn_tt_gdn_defer(g->device, true);
+    rc = pn_tt_gdn_conv_oncard(g->device, (uint32_t)ssm_index);
+    (void)pn_tt_gdn_defer(g->device, false);
+    (void)pn_tt_gdn_conv_source(g->device, NULL);
+    if (rc != 0) {
+        (void)pn_tt_gdn_await_deferred(g->device);
+        return -1;
+    }
+    g->gdn_conv_early = true;
+    return 0;
+}
+
 int pn_qwen35_tt_gdn_strip_layer(pn_qwen35_tt *g, const pn_qwen35moe_ssm_layer *l,
                                  const pn_qwen35moe_config *cfg, int ssm_index,
                                  const pn_tt_activation *qkv, const pn_tt_activation *z,
@@ -741,6 +780,8 @@ int pn_qwen35_tt_gdn_strip_layer(pn_qwen35_tt *g, const pn_qwen35moe_ssm_layer *
      * exact table gates). */
     const bool card = !alpha && !beta_raw && g;
     const bool table = card && !g->gdn_det_gates; /* bound by the caller */
+    bool early;
+    int rc;
 
     if (!g || !l || !cfg || !qkv || !z || (!card && (!beta_raw || !alpha)) || !gated)
         return -1;
@@ -754,12 +795,22 @@ int pn_qwen35_tt_gdn_strip_layer(pn_qwen35_tt *g, const pn_qwen35moe_ssm_layer *
     if (!card)
         gdn_gate_host(g, l, alpha, beta_raw, v_heads, g->gdn_decay, g->gdn_beta);
 
-    /* 3. The bf16 projection becomes the fp32 stream PHASE CONV reads, in card DRAM. */
-    if (pn_tt_render_widen(g->device, pn_tt_operand(g->device, qkv),
-                           pn_tt_gdn_stream_in_operand(g->device), stream_tiles) != 0)
-        return -1;
-    if (pn_tt_gdn_conv_oncard(g->device, (uint32_t)ssm_index) != 0)
-        return -1;
+    /* 3. The bf16 projection becomes the fp32 stream PHASE CONV reads: widened by CONV's
+     * own reader (G2a) or by a render_widen descriptor into card DRAM. G-sched issued it
+     * already (pn_qwen35_tt_gdn_strip_conv_early): settle it instead. */
+    early = g->gdn_conv_early;
+    if (early) {
+        g->gdn_conv_early = false;
+        if (pn_tt_gdn_await_deferred(g->device) != 0)
+            return -1;
+    } else {
+        if (gdn_strip_widen(g, qkv, stream_tiles) != 0)
+            return -1;
+        rc = pn_tt_gdn_conv_oncard(g->device, (uint32_t)ssm_index);
+        (void)pn_tt_gdn_conv_source(g->device, NULL);
+        if (rc != 0)
+            return -1;
+    }
 
     /* 4. The q/k L2 norm, IN PLACE over the first `2*k_heads*state_tiles` tiles of the conv
      * output — one row block per head, `state_tiles` tile columns wide, exactly the
@@ -773,11 +824,16 @@ int pn_qwen35_tt_gdn_strip_layer(pn_qwen35_tt *g, const pn_qwen35moe_ssm_layer *
         g->gdn_strip_checks++;
         if (gdn_strip_l2_checked(g, cfg, ssm_index, stream, stream_tiles) != 0)
             return -1;
-    } else if (pn_tt_head_norm_operands(g->device, FT_TT_OP_REDUCE_FN_L2_NORM, &g->gdn_l2,
-                                        (uint32_t)(2 * cfg->ssm_n_group), stream, stream,
-                                        stream_tiles, stream_tiles) != 0) {
+    } else if ((early ? pn_tt_head_norm_operands_unflushed : pn_tt_head_norm_operands)(
+                   g->device, FT_TT_OP_REDUCE_FN_L2_NORM, &g->gdn_l2,
+                   (uint32_t)(2 * cfg->ssm_n_group), stream, stream, stream_tiles,
+                   stream_tiles) != 0) {
         return -1;
     }
+    /* G-sched: the L2 above did not wait for z / alpha / beta; DELTA reads alpha / beta (the
+     * table gates) and the gdn submit does not flush, so they are awaited here. */
+    if (early && pn_tt_matvec_flush(g->device) != 0)
+        return -1;
 
     /* 5. PHASE DELTA over that same buffer, plus 256 B of gate block (ITEM 6: written by the
      * card, not uploaded). */
@@ -886,8 +942,7 @@ int pn_qwen35_tt_gdn_strip_rows(pn_qwen35_tt *g, const pn_qwen35moe_ssm_layer *l
         return -1;
     if (gdn_strip_rms_constants(g, l, cfg, ssm_index) != 0)
         return -1;
-    if (pn_tt_render_widen(g->device, pn_tt_operand(g->device, qkv),
-                           pn_tt_gdn_stream_in_operand(g->device), stream_tiles) != 0)
+    if (gdn_strip_widen(g, qkv, stream_tiles) != 0)
         return -1;
     /* PM 6 MULTI-ROW CONV: every row in ONE descriptor per member (not deferred: one await). */
     r = 0;
@@ -895,8 +950,10 @@ int pn_qwen35_tt_gdn_strip_rows(pn_qwen35_tt *g, const pn_qwen35moe_ssm_layer *l
         const int multi = pn_tt_gdn_conv_rows_oncard(g->device, (uint32_t)ssm_index,
                                                      (uint32_t)conv_rows);
 
-        if (multi == -1)
+        if (multi == -1) {
+            (void)pn_tt_gdn_conv_source(g->device, NULL);
             return -1;
+        }
         if (multi == 0)
             r = conv_rows; /* done; a refusal (-2) leaves r at 0 and the per-row walk runs */
     }
@@ -911,6 +968,7 @@ int pn_qwen35_tt_gdn_strip_rows(pn_qwen35_tt *g, const pn_qwen35moe_ssm_layer *l
     (void)pn_tt_gdn_defer(g->device, false);
     if (pn_tt_gdn_await_deferred(g->device) != 0)
         rc = -1;
+    (void)pn_tt_gdn_conv_source(g->device, NULL);
     (void)pn_tt_gdn_state_out(g->device, -1);
     (void)pn_tt_gdn_set_row(g->device, 0u);
     if (rc != 0)
@@ -1289,16 +1347,17 @@ static int gdn_pipe_gate(pn_qwen35_tt *g)
     return pn_tt_silu_mul(g->device, &g->gdn_pipe_z, &g->gdn_y_bridge, &g->gdn_pipe_gated);
 }
 
-/** Band b's RMS (deferred), its tail then pending with z / gated kept for the next band. */
-static int gdn_pipe_rms(pn_qwen35_tt *g, int ssm_index, int v_heads, uint32_t value_tiles,
-                        const pn_tt_activation *z, const pn_tt_activation *gated)
+/** Band b's RMS (deferred) of the y at `y`, its tail then pending with z / gated kept for the
+ *  next band. */
+static int gdn_pipe_rms_from(pn_qwen35_tt *g, int ssm_index, int v_heads, uint32_t value_tiles,
+                             ft_tt_op_operand y, const pn_tt_activation *z,
+                             const pn_tt_activation *gated)
 {
     int rc;
 
     pn_tt_head_norm_defer(g->device, g->gdn_rms[ssm_index].tile_cols, true);
     rc = pn_tt_head_norm_operands(g->device, FT_TT_OP_REDUCE_FN_RMS_NORM,
-                                  &g->gdn_rms[ssm_index], (uint32_t)v_heads,
-                                  pn_tt_gdn_y_operand(g->device),
+                                  &g->gdn_rms[ssm_index], (uint32_t)v_heads, y,
                                   pn_tt_fp32_strip_operand(g->device, &g->gdn_y_norm),
                                   value_tiles, g->gdn_y_norm.tile_count);
     pn_tt_head_norm_defer(g->device, g->gdn_rms[ssm_index].tile_cols, false);
@@ -1307,6 +1366,14 @@ static int gdn_pipe_rms(pn_qwen35_tt *g, int ssm_index, int v_heads, uint32_t va
     g->gdn_pipe_layer = ssm_index;
     g->gdn_pipe_stage = rc == 0 ? 1 : 0;
     return rc;
+}
+
+/** gdn_pipe_rms_from() of the family's own y. */
+static int gdn_pipe_rms(pn_qwen35_tt *g, int ssm_index, int v_heads, uint32_t value_tiles,
+                        const pn_tt_activation *z, const pn_tt_activation *gated)
+{
+    return gdn_pipe_rms_from(g, ssm_index, v_heads, value_tiles, pn_tt_gdn_y_operand(g->device),
+                             z, gated);
 }
 
 /* PIPE 2's in-flight band, finished: its DELTA settled, the band before it fully drained, its
@@ -1331,13 +1398,17 @@ static int gdn_pipe2_land(pn_qwen35_tt *g)
     return rc;
 }
 
+static int gdn_span_drain(pn_qwen35_tt *g);
+
 int pn_qwen35_tt_gdn_pipe_drain(pn_qwen35_tt *g)
 {
     int rc;
 
     if (!g)
         return 0;
-    rc = gdn_pipe2_land(g);
+    rc = gdn_span_drain(g);
+    if (gdn_pipe2_land(g) != 0)
+        rc = -1;
     if (pn_qwen35_tt_gdn_pipe_drain_tail(g) != 0)
         rc = -1;
     /* Everything above is settled: the primaries go back for decode and the next prefill. */
@@ -1486,6 +1557,150 @@ static int gdn_strip_chunk_pipe2(pn_qwen35_tt *g, const pn_qwen35moe_config *cfg
     return 0;
 }
 
+
+/* =======================================================================================
+ * S.1 / S.2 — THE SPAN CHAIN (`PN_TT_GDN_SPAN=B`, pn_tt_gdnc.h). Bands are widened into the
+ * span buffer of parity p, slot j, until the band loop ends the span (`gdn_span_end`) or B are
+ * gathered. Then, for span k:
+ *     CONV(k) queued behind DELTA(k-1) | settle gdnc | L2(k) per band | DELTA(k) left IN
+ *     FLIGHT | tail(k-1): RMS / narrow / gate per band of y parity p^1, drained
+ * One CONV and one DELTA descriptor per span instead of one CONV and two DELTA per band; the
+ * per-band ops are the ones PIPE 2 runs, on the same bytes at other addresses: bit-exact.
+ * Hazards, each closed by the settle before it: CONV(k) rewrites OUT[p] (DELTA(k-2) settled
+ * last span), DELTA(k) rewrites Y[p] (tail(k-2) drained last span), widen(k+1) rewrites IN[p^1]
+ * (CONV(k-1) settled). A band's gate is issued at most 2B-1 bands after the band (the overlap
+ * plan's pipe depth, qwen35moe_prefill_tt.c).
+ * ======================================================================================= */
+
+_Static_assert(PN_QWEN35_TT_SPAN_MAX == PN_TT_GDNC_SPAN_MAX, "one span bound");
+
+/** The previous span's tail: per band, narrow / gate the band before, then this band's RMS;
+ *  drained at the end (its gates issued and settled). */
+static int gdn_span_tail(pn_qwen35_tt *g)
+{
+    const uint32_t value_tiles = pn_tt_gdn_value_tiles(g->device);
+
+    for (uint32_t i = 0; i < g->gdn_span_if_count; i++) {
+        if (g->gdn_pipe_stage == 1 && (gdn_pipe_narrow(g, value_tiles) != 0 ||
+                                       gdn_pipe_gate(g) != 0))
+            return -1;
+        if (gdn_pipe_rms_from(g, g->gdn_span_if_layer, g->gdn_span_if_vheads, value_tiles,
+                              pn_tt_gdnc_span_operand(g->device, PN_TT_GDNC_SPAN_Y,
+                                                      g->gdn_span_if_parity, i),
+                              &g->gdn_span_if_z[i], &g->gdn_span_if_gated[i]) != 0)
+            return -1;
+    }
+    return pn_qwen35_tt_gdn_pipe_drain_tail(g);
+}
+
+/** Close the gathered span: CONV, settle, L2, DELTA in flight, the previous span's tail. */
+static int gdn_span_flush(pn_qwen35_tt *g)
+{
+    const uint32_t stream_tiles = pn_tt_gdn_stream_tiles(g->device);
+    const uint32_t parity = g->gdn_span_parity;
+    const uint32_t bands = g->gdn_span_count;
+    const uint32_t layer = (uint32_t)g->gdn_span_layer;
+    const bool inflight = g->gdn_span_inflight;
+    int rc;
+
+    if (bands == 0u)
+        return 0;
+    g->gdn_span_count = 0u;
+    pn_tt_gdnc_defer(g->device, inflight);
+    rc = gdn_probe_skips("conv") ? 0
+                                 : pn_tt_gdnc_conv_span(g->device, layer, parity, bands,
+                                                        g->gdn_span_rows);
+    pn_tt_gdnc_defer(g->device, false);
+    if (rc != 0)
+        return -1;
+    if (inflight && pn_tt_gdnc_settle(g->device) != 0)
+        return -1;
+    for (uint32_t j = 0; j < bands; j++) {
+        const ft_tt_op_operand out =
+            pn_tt_gdnc_span_operand(g->device, PN_TT_GDNC_SPAN_OUT, parity, j);
+
+        if (pn_tt_head_norm_operands(g->device, FT_TT_OP_REDUCE_FN_L2_NORM, &g->gdn_l2,
+                                     (uint32_t)g->gdn_span_l2_heads, out, out,
+                                     stream_tiles, stream_tiles) != 0)
+            return -1;
+    }
+    pn_tt_gdnc_defer(g->device, true);
+    rc = gdn_probe_skips("delta")
+             ? 0
+             : pn_tt_gdnc_delta_span(g->device, layer, parity, bands, g->gdn_span_rows,
+                                     pn_qwen35_tt_gdn_gate_sub_rows(), g->gdn_span_band0);
+    pn_tt_gdnc_defer(g->device, false);
+    if (rc != 0)
+        return -1;
+    if (inflight && gdn_span_tail(g) != 0)
+        return -1;
+    g->gdn_span_inflight = true;
+    g->gdn_span_if_parity = parity;
+    g->gdn_span_if_count = bands;
+    g->gdn_span_if_layer = (int)layer;
+    g->gdn_span_if_vheads = g->gdn_span_vheads;
+    memcpy(g->gdn_span_if_z, g->gdn_span_z, bands * sizeof(g->gdn_span_z[0]));
+    memcpy(g->gdn_span_if_gated, g->gdn_span_gated, bands * sizeof(g->gdn_span_gated[0]));
+    g->gdn_span_parity = parity ^ 1u;
+    return 0;
+}
+
+/** Everything gathered or in flight, finished: flush, settle, the last tail. */
+static int gdn_span_drain(pn_qwen35_tt *g)
+{
+    int rc = 0;
+
+    if (g->gdn_span_count != 0u && gdn_span_flush(g) != 0)
+        rc = -1;
+    if (g->gdn_span_inflight) {
+        g->gdn_span_inflight = false;
+        if (pn_tt_gdnc_settle(g->device) != 0)
+            rc = -1;
+        if (rc == 0 && gdn_span_tail(g) != 0)
+            rc = -1;
+    }
+    g->gdn_span_count = 0u;
+    g->gdn_span_parity = 0u;
+    return rc;
+}
+
+/** One band of the span chain: widen into the span buffer; close the span when it ends. */
+static int gdn_strip_chunk_span(pn_qwen35_tt *g, const pn_qwen35moe_config *cfg, int ssm_index,
+                                const pn_tt_activation *qkv, const pn_tt_activation *z,
+                                int rows, const pn_tt_activation *gated)
+{
+    const uint32_t stream_tiles = pn_tt_gdn_stream_tiles(g->device);
+    uint32_t slot;
+
+    /* A band of another layer must not inherit this one's chain. */
+    if (((g->gdn_span_inflight && g->gdn_span_if_layer != ssm_index) ||
+         (g->gdn_span_count != 0u && g->gdn_span_layer != ssm_index)) &&
+        pn_qwen35_tt_gdn_pipe_drain(g) != 0)
+        return -1;
+    /* Only a span's LAST band may be short: the kernels take every other band as 32 rows. */
+    if (g->gdn_span_count != 0u && g->gdn_span_rows != 32u)
+        return -1;
+    slot = g->gdn_span_count;
+    if (slot == 0u) {
+        g->gdn_span_band0 = gdn_table_band(g);
+        g->gdn_span_layer = ssm_index;
+        g->gdn_span_vheads = cfg->ssm_dt_rank;
+        g->gdn_span_l2_heads = 2 * cfg->ssm_n_group;
+    }
+    if (pn_tt_render_widen(g->device, pn_tt_operand(g->device, qkv),
+                           pn_tt_gdnc_span_operand(g->device, PN_TT_GDNC_SPAN_IN,
+                                                   g->gdn_span_parity, slot),
+                           stream_tiles) != 0)
+        return -1;
+    g->gdn_span_z[slot] = *z;
+    g->gdn_span_gated[slot] = *gated;
+    g->gdn_span_rows = (uint32_t)rows;
+    g->gdn_span_count = slot + 1u;
+    if (!g->gdn_span_end && g->gdn_span_count < pn_tt_gdnc_span_bands(g->device))
+        return 0;
+    return gdn_span_flush(g);
+}
+
 int pn_qwen35_tt_gdn_strip_chunk(pn_qwen35_tt *g, const pn_qwen35moe_ssm_layer *l,
                                  const pn_qwen35moe_config *cfg, int ssm_index,
                                  const pn_tt_activation *qkv, const pn_tt_activation *z,
@@ -1530,9 +1745,12 @@ int pn_qwen35_tt_gdn_strip_chunk(pn_qwen35_tt *g, const pn_qwen35moe_ssm_layer *
                                     pn_time_ms() / 1000.0 - at);
     }
 
-    if (g->gdn_pipe && g->gdn_card_gate)
+    if (g->gdn_pipe && g->gdn_card_gate) {
+        if (g->gdn_span)
+            return gdn_strip_chunk_span(g, cfg, ssm_index, qkv, z, rows, gated);
         return g->gdn_pipe2 ? gdn_strip_chunk_pipe2(g, cfg, ssm_index, qkv, z, rows, gated)
                             : gdn_strip_chunk_piped(g, cfg, ssm_index, qkv, z, rows, gated);
+    }
 
     /* 3. The bf16 projection becomes the fp32 stream, WHOLE TILES — the render is per tile, so
      * all 32 rows cross in the same descriptor one row used to. Rows at and above the chunk are

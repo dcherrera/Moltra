@@ -84,6 +84,8 @@ typedef struct {
     unsigned long rows_masked;     /**< rows chosen under an active mask */
     unsigned long rows_deferred;   /**< rows deferred (undecidable, or past the call) */
     unsigned long drafts_cut;      /**< drafts removed by gsc_truncate_drafts */
+    bool draft_end;                /**< drafting: a draft completed the call or was refused */
+    unsigned long drafts_masked;   /**< drafts made under an active mask */
 } gsc_chooser;
 
 /**
@@ -93,6 +95,20 @@ typedef struct {
  * @return the number of drafts kept (0..n).
  */
 int gsc_truncate_drafts(gsc_chooser *c, const uint32_t *drafts, int n);
+
+/**
+ * Drafting under the grammar: the walk stepped through the drafted prefix, so each draft
+ * position sees the mask plain decode would apply there (spec_sampling_chooser.h,
+ * pn_spec_sample_draft_masked). gsc_draft_begin: c->walk = c->live. gsc_draft_masked: is the
+ * mask active at the next draft (false once a draft completed the call or was refused: the
+ * cycle is cut there). gsc_draft_allowed: may the next draft be `id`. gsc_draft_step: step
+ * over the draft just made. Uses (and clobbers) c->walk; call before gsc_truncate_drafts.
+ * Red `gspec_draft_unstepped` (PN_TT_RED): the walk is never stepped.
+ */
+void gsc_draft_begin(gsc_chooser *c);
+bool gsc_draft_masked(const gsc_chooser *c);
+bool gsc_draft_allowed(void *ctx, uint32_t id);
+void gsc_draft_step(gsc_chooser *c, uint32_t id);
 
 /** Start a verify cycle: c->walk = c->live, row 0. */
 void gsc_begin_cycle(gsc_chooser *c);

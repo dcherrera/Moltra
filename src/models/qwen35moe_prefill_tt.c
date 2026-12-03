@@ -87,9 +87,11 @@
 #include "../accel/tt/pn_tt_dispatch.h"
 #include "../accel/tt/pn_tt_eltwise_group.h"
 #include "../accel/tt/pn_tt_gdn.h"
+#include "../accel/tt/pn_tt_timeline.h"
 #include "../accel/tt/pn_tt_gdnc.h"
 #include "../accel/tt/pn_tt_gdngate.h"
 #include "../accel/tt/pn_tt_head_norm.h"
+#include "../accel/tt/pn_tt_kv_rows.h"
 #include "../accel/tt/pn_tt_lend_ledger.h"
 #include "../accel/tt/pn_tt_matmul_group.h"
 #include "../accel/tt/pn_tt_prefill_lend.h"
@@ -99,6 +101,7 @@
 #include "../core/bench.h"
 #include "qwen35moe.h"
 #include "qwen35moe_prefill_tt_wall.h"
+#include "qwen35moe_prefill_embed.h"
 #include "../core/sample_profiler.h"
 
 /**
@@ -147,7 +150,13 @@
 struct pn_qwen35_tt_batch {
     int rows;
 
-    float *hidden;   /**< n_embd, the embedding rows going up */
+    float *hidden;   /**< n_embd, the embedding rows going up (one spare row past `rows`) */
+    /** U.3 lever 3 (`PN_TT_PREFILL_EMBED_AHEAD`): the next pass's rows, gathered on a worker
+     *  under this pass (`ahead.spare` is the second buffer); `ahead_tokens` / `ahead_rows` name
+     *  them for the pass about to run (set by the driver, consumed after the stage). */
+    pn_prefill_embed_ahead ahead;
+    const uint32_t *ahead_tokens;
+    int ahead_rows;
     float *ssm_qkv;  /**< the fused q|k|v stream, conv_dim */
     float *ssm_z;
     float *ssm_alpha;
@@ -196,6 +205,21 @@ static bool prefill_red(const char *name)
     const char *value = getenv("PN_TT_RED");
 
     return value && *value && strcmp(value, name) == 0;
+}
+
+/** S3.2 KV row batch (pn_tt_kv_rows.h): the verify's K and V rows one descriptor a position
+ *  tile. Read once; the state is printed once. */
+static bool spec_kv_batch_enabled(void)
+{
+    static int cached = -1;
+
+    if (cached < 0) {
+        cached = pn_tt_spec_kv_batch_enabled(getenv(PN_TT_SPEC_KV_BATCH_ENV));
+        if (cached)
+            fprintf(stderr, "qwen35_tt: verify KV row batch on — one append a position tile "
+                            "(%s)\n", PN_TT_SPEC_KV_BATCH_ENV);
+    }
+    return cached != 0;
 }
 
 /** Default ON: only an explicit `0` puts the attention layers back per position. */
@@ -764,11 +788,46 @@ void pn_qwen35_tt_prefill_release(pn_qwen35_tt *g)
     if (!g || !g->batch)
         return;
     b = g->batch;
+    pn_prefill_embed_ahead_cancel(&b->ahead);
+    free(b->ahead.spare);
     free(b->hidden); free(b->ssm_qkv); free(b->ssm_z); free(b->ssm_alpha); free(b->ssm_beta);
     free(b->ssm_gated); free(b->attn_q); free(b->attn_z); free(b->attn_k); free(b->attn_v);
     free(b->attn_gated);
     free(b);
     g->batch = NULL;
+}
+
+/** U.3 lever 3: `PN_TT_PREFILL_EMBED_AHEAD` (default on; `=0` turns it off) — pass n+1's
+ *  embedding gather on a worker thread under pass n. */
+static bool prefill_embed_ahead_wanted(void)
+{
+    const char *value = getenv("PN_TT_PREFILL_EMBED_AHEAD");
+
+    return !value || !*value || atoi(value) != 0;
+}
+
+/** U.3 lever 2: `PN_TT_MTP_EMBED_REUSE` (default on; `=0` turns it off) — the MTP prompt
+ *  layer's next-token rows from the trunk's gather. */
+static bool prefill_mtp_embed_reuse_wanted(void)
+{
+    const char *value = getenv("PN_TT_MTP_EMBED_REUSE");
+
+    return !value || !*value || atoi(value) != 0;
+}
+
+/** Every exit from the pass loop: the worker joined, and no pass after it starts one on the
+ *  rows this prefill named. */
+static void prefill_embed_ahead_stop(struct pn_qwen35_tt_batch *b)
+{
+    pn_prefill_embed_ahead_cancel(&b->ahead);
+    b->ahead_tokens = NULL;
+    b->ahead_rows = 0;
+}
+
+/** pn_qwen35moe_model_embed_row as a pn_prefill_embed_fn (read-only: safe off the main thread). */
+static void prefill_embed_row(void *ctx, uint32_t token, float *dst)
+{
+    pn_qwen35moe_model_embed_row((const pn_qwen35moe_model *)ctx, token, dst);
 }
 
 static int prefill_alloc(pn_qwen35_tt *g, const pn_qwen35moe_config *cfg, int rows)
@@ -783,7 +842,13 @@ static int prefill_alloc(pn_qwen35_tt *g, const pn_qwen35moe_config *cfg, int ro
     b = calloc(1, sizeof(*b));
     if (!b)
         return -1;
-    b->hidden     = calloc((size_t)rows * (size_t)cfg->n_embd, sizeof(float));
+    /* +1 row: U.3 lever 2 embeds the MTP layer's last next-token past the trunk's rows. */
+    b->hidden     = calloc((size_t)(rows + 1) * (size_t)cfg->n_embd, sizeof(float));
+    if (prefill_embed_ahead_wanted()) {
+        b->ahead.spare = calloc((size_t)(rows + 1) * (size_t)cfg->n_embd, sizeof(float));
+        if (!b->ahead.spare)
+            fprintf(stderr, "qwen35_tt: prefill EMBED AHEAD — no second buffer, gathers inline\n");
+    }
     b->ssm_qkv    = calloc((size_t)rows * prefill_width(&s->ssm_qkv), sizeof(float));
     b->ssm_z      = calloc((size_t)rows * prefill_width(&s->ssm_z), sizeof(float));
     b->ssm_alpha  = calloc((size_t)rows * prefill_width(&s->ssm_alpha), sizeof(float));
@@ -933,6 +998,7 @@ static void prefill_chain_settle(pn_qwen35_tt *g)
     (void)pn_qwen35_tt_gdn_pipe_drain(g);
     g->gdn_pipe = false;
     g->gdn_pipe2 = false;
+    g->gdn_span = false;
     (void)pn_tt_eltwise_group_settle(g->device);
     (void)prefill_stream_close();
     pn_qwen35_tt_overlap_abort(g);
@@ -1219,10 +1285,21 @@ static int prefill_ssm_layer(pn_qwen35_tt *g, pn_qwen35moe_model *m,
         /* PM 7 ITEM 7 step 1: the pipelined band (`PN_TT_GDN_PIPE=0` off). */
         g->gdn_pipe = card_gates && g_prefill_streaming && prefill_gdn_pipe_wanted();
         g->gdn_pipe2 = g->gdn_pipe && prefill_gdn_pipe2_wanted();
-        /* O.1: the super-band jobs' steps placed behind the chain's gates (PIPE 2 trails 2). */
-        if (overlap && pn_qwen35_tt_overlap_layer_begin(g, d, bands,
-                                                        g->gdn_pipe2 ? 2u : g->gdn_pipe ? 1u : 0u,
-                                                        &next, &s->ssm_gated, &d->ssm_out) != 0)
+        /* S.1 / S.2: the span chain (`PN_TT_GDN_SPAN`) on PIPE 2 with the exact table gates,
+         * at a face-aligned sub-chunk (16 or 32 rows: the per-band split it replaces). */
+        g->gdn_span = g->gdn_pipe2 && g->gdn_table_gate &&
+                      pn_tt_gdnc_span_bands(g->device) != 0u &&
+                      (pn_qwen35_tt_gdn_gate_sub_rows() % 16u) == 0u;
+        /* O.1: the super-band jobs' steps placed behind the chain's gates (PIPE 2 trails 2; a
+         * span of B trails at most 2B-1, qwen35moe_gdn_strip_tt.c). */
+        if (overlap &&
+            pn_qwen35_tt_overlap_layer_begin(
+                g, d, bands,
+                g->gdn_span    ? 2u * pn_tt_gdnc_span_bands(g->device) - 1u
+                : g->gdn_pipe2 ? 2u
+                : g->gdn_pipe  ? 1u
+                               : 0u,
+                &next, &s->ssm_gated, &d->ssm_out) != 0)
             overlap = false;
         pn_qwen35_tt_overlap_set_card_gates(card_gates);
         /* PM 7: streamed, each band's output gate is left pending (its AWAIT moves to the next
@@ -1281,6 +1358,10 @@ static int prefill_ssm_layer(pn_qwen35_tt *g, pn_qwen35moe_model *m,
             }
             prefill_sequential_bracket bracket;
             prefill_sequential_open(g, &bracket);
+            /* S.1 / S.2: a span ends at the layer's last band and wherever the checkpoint
+             * reads the state (it must be in DRAM there). */
+            g->gdn_span_end = band + 1u >= bands || done + take >= rows ||
+                              g->ckpt.pending_at == base_pos + done + take;
             rc = pn_qwen35_tt_gdn_strip_chunk(g, l, cfg, ssm_index, &s->ssm_qkv, &s->ssm_z,
                                               b->ssm_beta + (size_t)done * beta_w, beta_w,
                                               b->ssm_alpha + (size_t)done * alpha_w, alpha_w,
@@ -1301,15 +1382,16 @@ static int prefill_ssm_layer(pn_qwen35_tt *g, pn_qwen35moe_model *m,
                     prefill_chain_settle(g);
                     return -1;
                 }
-                pn_qwen35_tt_ckpt_band_done(g, ssm_index, base_pos + done);
+                pn_qwen35_tt_ckpt_band_done(g, ssm_index, base_pos + done, 1);
                 prefill_stream_open(g);
             } else {
-                if (!g_prefill_streaming && g->ckpt.pending_at == base_pos + done &&
-                    pn_tt_gdnc_state_split_sync(g->device, (uint32_t)ssm_index) != 0) {
+                const int sync_here = !g_prefill_streaming && g->ckpt.pending_at == base_pos + done;
+
+                if (sync_here && pn_tt_gdnc_state_split_sync(g->device, (uint32_t)ssm_index) != 0) {
                     prefill_chain_settle(g);
                     return -1;
                 }
-                pn_qwen35_tt_ckpt_band_done(g, ssm_index, base_pos + done);
+                pn_qwen35_tt_ckpt_band_done(g, ssm_index, base_pos + done, sync_here);
             }
             /* PHASE W2 / O.1: the super-band jobs' steps due after this band (plan in
              * qwen35moe_prefill_ov_plan.h). Streamed, each one's waits are puller AWAITs, and
@@ -1350,6 +1432,7 @@ static int prefill_ssm_layer(pn_qwen35_tt *g, pn_qwen35moe_model *m,
         }
         g->gdn_pipe = false;
         g->gdn_pipe2 = false;
+        g->gdn_span = false;
         pn_qwen35_tt_ab_reader_end(g);
         /* The state back where the decode family, the tail forward and the next turn read it. */
         if (pn_tt_gdnc_state_split_exit(g->device, (uint32_t)ssm_index) != 0)
@@ -1549,7 +1632,8 @@ static int prefill_attn_deep(pn_qwen35_tt *g, const pn_qwen35_tt_layer *d,
             const int chunk_base = prefill_red("prefill_pos") ? 0 : base_pos + done;
 
             if (prefill_seek(g, band, 1u) != 0 ||
-                pn_tt_attention_chunk(g->device, (uint32_t)attn_index, &a->q_rot, &s->attn_out,
+                pn_tt_attention_chunk(g->device, (uint32_t)attn_index,
+                                      pn_qwen35_tt_attn_query(g), &s->attn_out,
                                       (uint32_t)chunk_base, (uint32_t)take) != 0)
                 rc = -1;
             done += take;
@@ -1706,7 +1790,20 @@ static int prefill_attn_layer(pn_qwen35_tt *g, const pn_qwen35_tt_layer *d,
                             (uint32_t)base_pos, (uint32_t)rows) != 0 ||
             pn_qwen35_tt_attn_rotate(g, cfg) != 0)
             return -1;
-        for (int r = 0; rc == 0 && r < rows; r++)
+        /* S3.2 KV row batch (pn_tt_kv_rows.h, `PN_TT_SPEC_KV_BATCH`): K's rows, then V's, one
+         * descriptor a position tile; else one a row. RED `spec_kv_rows_shift`: the batch reads
+         * from source row 1, so each row appends the next row's K/V — must DIFFER. */
+        if (spec_kv_batch_enabled()) {
+            const uint32_t row0 = prefill_red("spec_kv_rows_shift") ? 1u : 0u;
+
+            rc = (pn_tt_kv_append_rows(g->device, (uint32_t)attn_index, false,
+                                       pn_qwen35_tt_attn_key(g), row0, (uint32_t)base_pos,
+                                       (uint32_t)rows) != 0 ||
+                  pn_tt_kv_append_rows(g->device, (uint32_t)attn_index, true, &s->attn_v, row0,
+                                       (uint32_t)base_pos, (uint32_t)rows) != 0)
+                     ? -1 : 0;
+        }
+        for (int r = 0; rc == 0 && !spec_kv_batch_enabled() && r < rows; r++)
             rc = (pn_tt_kv_append_row(g->device, (uint32_t)attn_index, false,
                                       pn_qwen35_tt_attn_key(g), (uint32_t)r,
                                       (uint32_t)(base_pos + r)) != 0 ||
@@ -1993,6 +2090,38 @@ static int prefill_grid_min_rows(void)
     return env ? atoi(env) : PN_QWEN35_TT_GRID_MIN_ROWS;
 }
 
+/* EMBED BOOK (q38-tt-grid-abort): each pass's host embedding gather — the host work at a pass
+ * boundary that faults the mmap'd table from disk once the page cache has dropped it. */
+static struct {
+    unsigned passes;
+    double seconds, longest;
+    long faults;
+    int longest_at;
+    /* U.3 levers 2 / 3: rows the worker gathered (taken), and `PN_TT_PREFILL_EMBED_CHECK=1`'s
+     * byte comparisons against the serial gather (checked / differed). */
+    unsigned ahead_taken, ahead_checked, ahead_differ;
+    unsigned mtp_reused, mtp_checked, mtp_differ;
+} g_prefill_embed;
+
+/** `PN_TT_PREFILL_EMBED_CHECK=1`: compare `rows` rows at `got` with the serial gather of
+ *  `tokens`, byte for byte. @return 1 identical, 0 differs, -1 not checked. */
+static int prefill_embed_check(pn_qwen35moe_model *m, size_t width, const uint32_t *tokens,
+                               int rows, const float *got)
+{
+    float *want;
+    int same;
+
+    if (!prefill_env_on("PN_TT_PREFILL_EMBED_CHECK"))
+        return -1;
+    want = malloc((size_t)rows * width * sizeof(float));
+    if (!want)
+        return -1;
+    pn_prefill_embed_gather(prefill_embed_row, m, width, tokens, rows, want);
+    same = memcmp(want, got, (size_t)rows * width * sizeof(float)) == 0;
+    free(want);
+    return same;
+}
+
 /** ONE batched pass: `rows` consecutive positions from `base_pos` through the whole stack,
  *  leaving the card's carried state and K/V where the sequential path would leave them, and
  *  computing no logits at all. */
@@ -2004,17 +2133,36 @@ static int prefill_grid_min_rows(void)
  */
 static int prefill_mtp_layer(pn_qwen35_tt *g, pn_qwen35moe_model *m,
                              const pn_qwen35moe_config *cfg, const uint32_t *next, int rows,
-                             int base_pos)
+                             int base_pos, bool trunk_rows)
 {
     struct pn_qwen35_tt_batch *b = g->batch;
     pn_qwen35_tt_strips *s = &g->card;
     const pn_qwen35_tt_layer *d = &g->mtp.layer;
     const uint32_t bands = prefill_span_for(g, rows);
     pn_tt_activation *e = &s->hidden[s->slot ^ 1];
+    const float *up = b->hidden;
     int staged = 0;
 
-    for (int r = 0; r < rows; r++)
-        pn_qwen35moe_model_embed_row(m, next[r], b->hidden + (size_t)r * (size_t)cfg->n_embd);
+    /* U.3 lever 2: `trunk_rows` = b->hidden holds this pass's gather of next[-1..rows-1), so
+     * next[r] is its row r+1: one token embedded past the last row, uploaded one row in.
+     * RED `mtp_embed_unshifted`: the trunk rows as they are — the MTP K/V of position p is
+     * built from token p, not p+1 (the draft acceptance moves; the text cannot). */
+    if (trunk_rows) {
+        int same;
+
+        up = pn_prefill_embed_next_rows(prefill_embed_row, m, (size_t)cfg->n_embd, b->hidden,
+                                        rows, next[rows - 1]);
+        if (prefill_red("mtp_embed_unshifted"))
+            up = b->hidden;
+        same = prefill_embed_check(m, (size_t)cfg->n_embd, next, rows, up);
+        g_prefill_embed.mtp_reused++;
+        g_prefill_embed.mtp_checked += same >= 0;
+        g_prefill_embed.mtp_differ += same == 0;
+    } else {
+        for (int r = 0; r < rows; r++)
+            pn_qwen35moe_model_embed_row(m, next[r],
+                                         b->hidden + (size_t)r * (size_t)cfg->n_embd);
+    }
     /* Prefill lane: as the hidden stage — the upload below rewrites bands [0, bands). */
     if (prefill_seek(g, 0u, bands) != 0 ||
         (!(g_verify_mode && bands == 1u) &&
@@ -2030,7 +2178,7 @@ static int prefill_mtp_layer(pn_qwen35_tt *g, pn_qwen35moe_model *m,
         const int take = (rows - staged) < 32 ? (rows - staged) : 32;
 
         if (prefill_seek(g, band, 1u) != 0 ||
-            prefill_push(g, e, b->hidden + (size_t)staged * (size_t)cfg->n_embd, take) != 0)
+            prefill_push(g, e, up + (size_t)staged * (size_t)cfg->n_embd, take) != 0)
             return -1;
         staged += take;
     }
@@ -2066,7 +2214,7 @@ int pn_qwen35_tt_prefill_mtp_prompt_run(pn_qwen35_tt *g, pn_qwen35moe_model *m,
     prefill_tall_enter(g);
     rc = prefill_publish_tall_span(g, prefill_span_for(g, rows));
     if (rc == 0)
-        rc = prefill_mtp_layer(g, m, cfg, next, rows, base_pos);
+        rc = prefill_mtp_layer(g, m, cfg, next, rows, base_pos, false);
     if (rc == 0 && pn_tt_matvec_flush(g->device) != 0)
         rc = -1;
     pn_tt_matmul_grid_end(g->device);
@@ -2101,15 +2249,6 @@ static long prefill_major_faults(void)
     return getrusage(RUSAGE_SELF, &usage) == 0 ? usage.ru_majflt : 0;
 }
 
-/* EMBED BOOK (q38-tt-grid-abort): each pass's host embedding gather — the host work at a pass
- * boundary that faults the mmap'd table from disk once the page cache has dropped it. */
-static struct {
-    unsigned passes;
-    double seconds, longest;
-    long faults;
-    int longest_at;
-} g_prefill_embed;
-
 static void prefill_embed_book(int base_pos, int rows, double seconds, long faults)
 {
     g_prefill_embed.passes++;
@@ -2131,6 +2270,12 @@ static void prefill_embed_report(void)
                         "(the pass at %d), %ld major page faults\n",
                 g_prefill_embed.passes, g_prefill_embed.seconds, g_prefill_embed.longest,
                 g_prefill_embed.longest_at, g_prefill_embed.faults);
+    if (g_prefill_embed.ahead_taken || g_prefill_embed.mtp_reused)
+        fprintf(stderr, "qwen35_tt: prefill EMBED — ahead %u passes taken (check %u, %u differ), "
+                        "MTP rows from the trunk %u passes (check %u, %u differ)\n",
+                g_prefill_embed.ahead_taken, g_prefill_embed.ahead_checked,
+                g_prefill_embed.ahead_differ, g_prefill_embed.mtp_reused,
+                g_prefill_embed.mtp_checked, g_prefill_embed.mtp_differ);
 }
 
 static int prefill_pass(pn_qwen35_tt *g, pn_qwen35moe_model *m,
@@ -2160,9 +2305,18 @@ static int prefill_pass(pn_qwen35_tt *g, pn_qwen35moe_model *m,
         const double embed_from = prefill_now();
         const long faults_from = prefill_major_faults();
 
-        for (int r = 0; r < rows; r++)
-            pn_qwen35moe_model_embed_row(m, tokens[r],
-                                         b->hidden + (size_t)r * (size_t)cfg->n_embd);
+        /* U.3 lever 3: these rows may have been gathered on the worker under the last pass. */
+        if (pn_prefill_embed_ahead_take(&b->ahead, tokens, rows, &b->hidden)) {
+            const int same = prefill_embed_check(m, (size_t)cfg->n_embd, tokens, rows, b->hidden);
+
+            g_prefill_embed.ahead_taken++;
+            g_prefill_embed.ahead_checked += same >= 0;
+            g_prefill_embed.ahead_differ += same == 0;
+        } else {
+            for (int r = 0; r < rows; r++)
+                pn_qwen35moe_model_embed_row(m, tokens[r],
+                                             b->hidden + (size_t)r * (size_t)cfg->n_embd);
+        }
         prefill_embed_book(base_pos, rows, prefill_now() - embed_from,
                            prefill_major_faults() - faults_from);
     }
@@ -2219,6 +2373,15 @@ static int prefill_pass(pn_qwen35_tt *g, pn_qwen35moe_model *m,
     if (prefill_seek(g, 0u, bands) != 0)
         return -1;
     PREFILL_WALL_CLOSE(g, PN_PREFILL_WALL_STAGE);
+    /* U.3 lever 3: the next pass's rows, gathered under this pass into the second buffer (this
+     * pass's stays put: the MTP layer below may read it). */
+    if (b->ahead_rows > 0 && b->ahead.spare) {
+        b->ahead.fn = prefill_embed_row;
+        b->ahead.ctx = m;
+        b->ahead.width = (size_t)cfg->n_embd;
+        (void)pn_prefill_embed_ahead_start(&b->ahead, b->ahead_tokens, b->ahead_rows);
+    }
+    b->ahead_rows = 0;
     /* GRID IDLE GUARD at the pass boundary, the one place a host stall (the MTP layer, the
      * embedding gather above) leaves the grid unfed for seconds: NOP it, or re-arm it if it
      * sat near its cores' own idle exit. Quiet here: no stream is open. */
@@ -2231,6 +2394,7 @@ static int prefill_pass(pn_qwen35_tt *g, pn_qwen35moe_model *m,
         int idx = pn_qwen35moe_model_layer_index(m, layer);
         const double layer_mark = prefill_now();
 
+        pn_tt_timeline_layer(layer, d->is_attention ? 'a' : 's');
         mark = layer_mark;
         /* (W wavefront: a prepared SSM layer's attn-norm already ran, super-band by super-band.) */
         if (!(!d->is_attention && !g_verify_mode &&
@@ -2292,13 +2456,15 @@ static int prefill_pass(pn_qwen35_tt *g, pn_qwen35moe_model *m,
     /* `PN_TT_MTP_PROMPT=0`: no MTP KV for the prompt (prices what the prefill cost buys). */
     /* TTFT lane: the LAST pass only RECORDS it (qwen35moe_mtp_prompt_defer_tt.c) — it runs
      * after the first token, on the hidden this pass leaves in the tall set. */
+    pn_tt_timeline_layer(PN_TT_TL_LAYER_HEAD, '-');
     PREFILL_WALL_OPEN(g, PN_PREFILL_WALL_MTP);
     if (g->mtp.on && !g_verify_mode &&
         !(getenv("PN_TT_MTP_PROMPT") && atoi(getenv("PN_TT_MTP_PROMPT")) == 0)) {
         if (last && pn_qwen35_tt_mtp_prompt_defer_wanted(g)) {
             if (pn_qwen35_tt_mtp_prompt_owe(g, tokens + 1, rows, base_pos) != 0)
                 return -1;
-        } else if (prefill_mtp_layer(g, m, cfg, tokens + 1, rows, base_pos) != 0) {
+        } else if (prefill_mtp_layer(g, m, cfg, tokens + 1, rows, base_pos,
+                                     !g_verify_mode && prefill_mtp_embed_reuse_wanted()) != 0) {
             return -1;
         }
     }
@@ -2602,12 +2768,20 @@ tm_tensor *pn_qwen35moe_prefill_tt(pn_model *model, const uint32_t *tokens, int 
     memset(&g_prefill_embed, 0, sizeof(g_prefill_embed));
     done = 0;
     while (batched - done >= rows) {
+        /* U.3 lever 3: the pass after this one, for the worker. */
+        if (g->batch->ahead.spare) {
+            const int after = batched - done - rows;
+
+            g->batch->ahead_tokens = tokens + done + rows;
+            g->batch->ahead_rows = after <= 0 ? 0 : after < rows ? after : rows;
+        }
         if (prefill_fault(done) ||
             prefill_pass(g, m, cfg, tokens + done, rows, state->pos, done + rows == batched) !=
                 0) {
             (void)pn_tt_prefill_lend_end(g->device);
             pn_tt_matmul_grid_end(g->device);
             (void)prefill_tall_exit(g);
+            prefill_embed_ahead_stop(g->batch);
             prefill_embed_report();
             return pn_qwen35_tt_prefill_abort(g, state, "a batched pass failed on the card",
                                               done);
@@ -2621,17 +2795,20 @@ tm_tensor *pn_qwen35moe_prefill_tt(pn_model *model, const uint32_t *tokens, int 
      * below then ran its positions per token on top of the state the failed pass half wrote,
      * and Qwen3.8 at 34,816 served that corrupted answer on the p150. */
     if (batched - done > 0) {
+        g->batch->ahead_rows = 0;
         if (prefill_fault(done) ||
             prefill_pass(g, m, cfg, tokens + done, batched - done, state->pos, true) != 0) {
             (void)pn_tt_prefill_lend_end(g->device);
             pn_tt_matmul_grid_end(g->device);
             (void)prefill_tall_exit(g);
+            prefill_embed_ahead_stop(g->batch);
             prefill_embed_report();
             return pn_qwen35_tt_prefill_abort(g, state, "the short tail pass failed", done);
         }
         state->pos += batched - done;
         done = batched;
     }
+    prefill_embed_ahead_stop(g->batch);
     prefill_embed_report();
     pn_qwen35_tt_ckpt_commit(g, state, tokens, base, pn_qwen35moe_model_n_ssm(m));
     PREFILL_WALL_OPEN(g, PN_PREFILL_WALL_FLUSH);
@@ -2905,7 +3082,7 @@ int pn_qwen35_tt_mtp_catchup_rows(pn_qwen35_tt *g, pn_qwen35moe_model *m,
     g_verify_mode = true;
     pn_tt_device_set_verify_rows(g->device, (uint32_t)rows);
     if (rc == 0)
-        rc = prefill_mtp_layer(g, m, cfg, next, rows, base_pos);
+        rc = prefill_mtp_layer(g, m, cfg, next, rows, base_pos, false);
     pn_tt_device_set_verify_rows(g->device, 0u);
     g_verify_mode = false;
     if (rc == 0 && pn_tt_matvec_flush(g->device) != 0)

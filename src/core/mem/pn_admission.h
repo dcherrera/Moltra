@@ -105,7 +105,7 @@ uint64_t pn_admit_die_kv_bytes(uint64_t kv_per_token, bool kv_q4, int max_ctx,
  *   [slots][n_vocab] logits buffer, captured-graph descriptors and per-die
  *   staging. These do NOT grow with the context: prefill runs in
  *   QWEN35_PREFILL_CHUNK-sized chunks, and the decode split partials are
- *   allocated to PN_QWEN35MOE_DEC_SPLIT_MAX splits, not to seq_len
+ *   allocated to the decode split cap (dec_split_max), not to seq_len
  *   (qwen35moe_forward_cuda.c).
  *
  *   PER-TOKEN — the batched serving path allocates the on-die KV as a PER-SLOT

@@ -1502,6 +1502,15 @@ typedef struct {
  *  the same lock (out may be NULL; zeroed when the slot was already IDLE). */
 void bs_slot_release_stats(pn_batch_sched *sched, int idx, bs_request_stats *out);
 
+/** Release a DECODE slot whose owner stopped consuming it (client gone, finished,
+ *  max tokens): waits for the GPU turn first, so a driver step already running on
+ *  the slot (an MTP cycle draws from the request's grammar and writes its ring on the
+ *  host AFTER the forward) ends before the ring, recent and mtp state are freed and
+ *  before the owner frees the grammar hook.  The turn is held across the release, so
+ *  no new step can start on the slot either.  NOT for the stalled path: a wedged
+ *  step never gives the turn back — use bs_slot_release_stats there. */
+void bs_slot_retire(pn_batch_sched *sched, int idx, bs_request_stats *out);
+
 /* Returns true when QWEN35_BATCH_SLOTS=1 (env check, cached). */
 bool bs_enabled(void);
 

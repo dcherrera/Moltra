@@ -343,6 +343,11 @@ static int family_entry_count(const pn_prefix_cache *c, const char *sid)
     return n;
 }
 
+int pn_prefix_cache_family_entries(const pn_prefix_cache *c, const char *sid)
+{
+    return c && sid && sid[0] ? family_entry_count(c, sid) : 0;
+}
+
 /* Distinct session families holding at least one entry (what max_sessions
  * counts — the batched scheduler counts the same way). */
 static int live_family_count(const pn_prefix_cache *c)
@@ -382,6 +387,9 @@ static void free_slot(pn_prefix_cache *c, pn_prefix_entry *e)
         return;
     if (c->live == e->state)
         c->live = NULL;
+#ifdef USE_TT
+    pn_qwen35moe_tt_state_released(c->model, e->state);
+#endif
     pn_state_free(e->state);
     e->state = NULL;
     e->n_tok = 0;

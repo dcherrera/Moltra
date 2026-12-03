@@ -57,11 +57,11 @@ int pn_load_options_grid(const pn_cat_profile *p, pn_load_option *out, int max)
     for (int ctx = 4096; ctx <= o->ctx_max; ctx *= 2) {
         if (ctx < o->ctx_min)
             continue;
-        for (int s = 1; s <= o->sessions_max; s *= 2)
+        for (int s = 1; s <= o->sessions_max; s++)
             n = add_choice(out, n, max, ctx, s);
         n = add_choice(out, n, max, ctx, profile_sessions(p));
     }
-    for (int s = 1; s <= o->sessions_max; s *= 2)
+    for (int s = 1; s <= o->sessions_max; s++)
         n = add_choice(out, n, max, p->ctx_cap, s);
     n = add_choice(out, n, max, p->ctx_cap, profile_sessions(p));
     for (int i = 0; i < n; i++)

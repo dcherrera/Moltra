@@ -45,8 +45,9 @@ int pn_qwen35moe_cuda_mtp_draft(pn_model *model, pn_state *state, uint32_t seed,
  * drafts (state->pos advances by that many) and feed those rows to the MTP head's backlog.
  * `emit` receives the accepted drafts then the drawn next token (uncommitted: the next call's
  * seed). n_drafts = 0 is one plain step through the verify. With params->tool_grammar set
- * (its `st` a scratch clone of the request's walk) every row is fetched dense and drawn as
- * plain grammar decoding draws it (pn_mtp_draw_rows_grammar).
+ * (its `st` a scratch clone of the request's walk) every row is drawn as plain grammar
+ * decoding draws it: fetched dense (pn_mtp_draw_rows_grammar), or short with a dense refill
+ * (QWEN35_SHORT_ROW_VERIFY, below).
  * RED arm (gates only): PN_MTP_RED=1 accepts every draft without the compare.
  *
  * @return the number of tokens in `emit` (1..n_drafts + 1), or -1 (bad args / model failure)
@@ -56,13 +57,30 @@ int pn_qwen35moe_cuda_spec_step(pn_model *model, pn_state *state, uint32_t seed,
                                 pn_sampling_params *params, uint32_t *recent, int *n_recent,
                                 int repeat_window);
 
+/** Where a cycle's verify time goes (accumulated; timing and counts only). */
+typedef struct {
+    long rows_drawn;     /* verify rows drawn */
+    long rows_fetched;   /* of those, dense rows that crossed the host link */
+    long short_cycles;   /* cycles whose rows were presented short */
+    double ms_forward;   /* verify forward + the rows' device top-k */
+    double ms_draw;      /* row fetches and draws */
+    double ms_commit;    /* accept + the head's backlog */
+} pn_cuda_spec_step_stats;
+
 struct pn_mtp_couple_s;
 /** pn_qwen35moe_cuda_spec_step, with the cycle's coupled-draft state (spec_mtp_couple.h; NULL
- *  = none) for the acceptance probe. The draws are the same either way. */
+ *  = none) for the acceptance probe, and `stats` (NULL = none) to add the cycle's parts to.
+ *  The draws are the same either way.
+ *  QWEN35_SHORT_ROW_VERIFY (default on, "0" = off; needs QWEN35_SHORT_ROW): under a tool grammar the
+ *  verify returns each row's exact top PN_SHORT_ROW_K and NaN flag instead of the top 40, and
+ *  the rows are drawn short (pn_mtp_draw_rows_grammar_short): a dense row crosses the host
+ *  link only where the short one cannot decide. RED PN_SHORT_ROW_RED=fill (the fill writes
+ *  nothing) / k40 (that, with 40 pairs presented) must break the identity. */
 int pn_qwen35moe_cuda_spec_step_ex(pn_model *model, pn_state *state, uint32_t seed,
                                    const uint32_t *drafts, int n_drafts, uint32_t *emit,
                                    pn_sampling_params *params, uint32_t *recent, int *n_recent,
-                                   int repeat_window, const struct pn_mtp_couple_s *couple);
+                                   int repeat_window, const struct pn_mtp_couple_s *couple,
+                                   pn_cuda_spec_step_stats *stats);
 
 #endif /* USE_CUDA */
 

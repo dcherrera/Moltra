@@ -71,6 +71,7 @@
 #include "../accel/die_manager.h"
 #include "gateway_mode.h"
 #include "gateway_request_gate.h"
+#include "openai_embeddings.h"
 #include "http_server.h"
 #include "model_admin.h"
 #include "model_registry.h"
@@ -199,6 +200,10 @@ static void print_serve_usage(void)
     printf("                        then get 429/503. Distinct from --max-sessions,\n");
     printf("                        which caps resident sessions. 0/absent = the\n");
     printf("                        resolved --max-sessions)\n");
+    printf("  --stream-include-usage  End every streamed response with the usage chunk,\n");
+    printf("                        even when the request did not set\n");
+    printf("                        stream_options.include_usage (an explicit false still\n");
+    printf("                        wins). Also PN_STREAM_INCLUDE_USAGE=1. Serve-wide.\n");
     printf("  --ctx-cap <n>         Per-session context cap in tokens for this model:\n");
     printf("                        the KV ring window. A prompt past it is refused with\n");
     printf("                        context_over_budget (client compacts + retries) — no\n");
@@ -406,6 +411,18 @@ static int dispatch(int cfd, serve_ctx *ctx, const hs_request *req)
             return 0;
         }
         oai_handle_chat(cfd, ctx->reg, req->body, req->session_id, req->replica);
+        pn_serve_generation_leave();
+        return 0;
+    }
+    if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/v1/embeddings") == 0) {
+        /* Bracketed like chat: a drain waits for in-flight embeddings too. */
+        if (pn_serve_generation_enter() != 0) {
+            hs_send_error_ex(cfd, 503, "server_shutting_down",
+                             "the server is shutting down; retry shortly",
+                             "Retry-After: 1\r\n");
+            return 0;
+        }
+        oai_handle_embeddings(cfd, ctx->reg, req->body);
         pn_serve_generation_leave();
         return 0;
     }
@@ -886,6 +903,8 @@ int pn_serve_main(int argc, char **argv)
                 return 1;
             }
             specs[n_specs - 1].max_concurrent = (int)mc;
+        } else if (strcmp(argv[i], "--stream-include-usage") == 0) {
+            oai_set_stream_include_usage(1);
         } else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) {
             host = argv[++i];
         } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {

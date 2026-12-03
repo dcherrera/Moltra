@@ -33,6 +33,7 @@
 #include "pn_tt_group_pull.h"
 #include "pn_tt_kv_format.h"
 #include "pn_tt_matmul_group.h"
+#include "pn_tt_mixw_arm.h"
 #include "pn_tt_norm_schedule.h"
 #include "pn_tt_attn_deep.h"
 #include "pn_tt_lend_ledger.h"
@@ -238,6 +239,21 @@ struct pn_tt_device {
     /* The resident triad: the same three kernels, built to not return between ops. */
     ft_tt_runtime_images program_resident;
     bool have_resident;      /**< the images loaded and the firmware matches */
+    /** `program_resident` is `rtriad_bfp8_swiglu`, the image with the fused code, as opened at
+     *  bring-up (a resadd preference set after the open does not change the image). */
+    bool resident_image_fused;
+    /** `rtriad_mixw` (pn_tt_mixw_arm.h): opened only when the decision asks for it, so a
+     *  Bfp8-only artifact never loads it. */
+    ft_tt_runtime_images program_mixw;
+    bool have_mixw;          /**< loaded, firmware = rtriad_bfp8's, DST section agrees */
+    /** `rtriad_grid_amc` (pn_tt_grid_amc.h): opened only when `PN_TT_GRID_AMC` asks for it,
+     *  booted on prefill grid cores only. */
+    ft_tt_runtime_images program_grid_amc;
+    bool have_grid_amc;      /**< loaded, firmware = rtriad_bfp8's, DST section agrees */
+    /** The program the residency runs, decided ONCE before the first arm from the dense tile
+     *  mask (trunk + extra artifact) and `PN_TT_MIXW_FORCE`; every re-arm reuses it. */
+    pn_tt_resident_program resident_program;
+    bool resident_decided;   /**< pn_tt_mixw_choose() has run for this load */
     bool resident_requested; /**< PN_TT_DISPATCH did not say `oneshot` */
     bool resident_running;   /**< a residency is live on the core RIGHT NOW */
     /** Member 0's work queue. It lives here rather than in the group because the device
@@ -249,7 +265,7 @@ struct pn_tt_device {
     uint32_t poll_backoff_us;     /**< sleep between completion polls; 0 = tight loop */
     uint32_t resident_tile_bytes; /**< the ONE weight tile size the residency serves */
     uint32_t resident_depth;      /**< the ONE prefetch depth every descriptor carries */
-    uint32_t artifact_tile_bytes; /**< the artifact's single matmul tile size, 0 if mixed */
+    uint32_t artifact_tile_mask;  /**< PN_TT_TILE_MASK_* of the dense matmul weights (+ extra) */
     uint32_t artifact_kt_gcd;     /**< every matmul Kt divides by this */
     uint64_t red_bad_descriptor;  /**< RED PROOF: malform this matvec's parameters, 0 = never */
     /** RED PROOF `PN_TT_RED=fast_check`: ask the one-line completion check about one
@@ -609,6 +625,9 @@ struct pn_tt_device {
     pn_tt_gdn_region *gdn_checkpoint;
     uint32_t gdn_state_out_plus1; /**< 0 = in place; else slot + 1 takes the state writes */
     uint32_t gdn_row;             /**< S2c: the CONV/DELTA row select, 0 = decode */
+    /** G2a: the bf16 projection strip PHASE CONV reads and widens itself (tile_bytes 0 =
+     *  render_widen's fp32 `gdn_stream_in`). pn_tt_gdn_conv_source(). */
+    ft_tt_op_operand gdn_conv_bf16;
     /** S2c: deferred awaits — split CONV/DELTA descriptors are enqueued and awaited together
      *  by pn_tt_gdn_await_deferred(); one gate block a row so queued DELTAs never share one. */
     bool gdn_defer;
@@ -711,6 +730,9 @@ struct pn_tt_device {
     pn_tt_gdn_buffer *gdnc_state_split;
     bool *gdnc_state_split_live;
     uint32_t gdnc_state_split_members;
+    /** Gb (pn_tt_gdn_state_home.h): the decode state home's slice table over the gdnc state
+     *  banks, NULL when not armed. */
+    struct pn_tt_gdn_state_home_table *gdn_home;
     /** Prefill lane PIPE 2 (`PN_TT_GDN_PIPE=2`): a second stream_in / stream_out / y triple
      *  (one bank, the two activation pairs' contract) so band b+1's widen + CONV and band b's
      *  DELTA / RMS never share a buffer. `gdnc_parity` 1 = the alternates are swapped into
@@ -718,6 +740,13 @@ struct pn_tt_device {
     pn_tt_gdn_buffer gdnc_alt_stream_in, gdnc_alt_stream_out, gdnc_alt_y;
     bool gdnc_alt_ready;
     uint32_t gdnc_parity;
+    /** S.1 / S.2 span chain (`PN_TT_GDN_SPAN=B`): per parity ONE buffer in one bank (both
+     *  activation pairs' contract), band-major stream_in | stream_out | y of B bands each.
+     *  `gdnc_span_bands` = B (0 off); `gdnc_span_ready` once reserved. */
+    pn_tt_gdn_buffer gdnc_span[2];
+    uint32_t gdnc_span_bands;
+    bool gdnc_span_ready;
+    uint64_t gdnc_span_ops; /**< span descriptors (CONV + DELTA) issued, for the report */
     /** The next PHASE DELTA descriptor carries kGdncFlagSerialize (its reader waits for the
      *  previous descriptor's published completion: the state carries through DRAM). */
     bool gdnc_serialize;
@@ -829,16 +858,6 @@ struct pn_tt_device {
     uint16_t *rows_stage;       /**< rows * count bf16, row-major — the tilizer's input */
     size_t rows_stage_bytes;
 
-    /* THE MULTI-CORE CORRECTNESS GATE. `PN_TT_MATVEC_DUMP=<file>` appends logical row 0 of
-     * EVERY projection's output, in dispatch order, as raw bf16 — so one run at N=1 and one
-     * at N=4 are two files that must be byte-identical. It is a byte comparison and not a
-     * score on purpose: two members overwriting each other completed every kernel, kept
-     * every status word clean and left the aggregate GB/s unchanged, and only bytes saw it
-     * (foundry/tt/DEV_NOTES.md §3). Off by default; it costs a readback per op. */
-    FILE *matvec_dump;
-    uint64_t matvec_dump_bytes;
-    uint64_t matvec_dump_rows;
-
     /** WHAT HAS BEEN ISSUED AND NOT AWAITED, so a card refusal can be REPLAYED onto a
      *  re-armed residency rather than costing the token. Chained projections are
      *  independent by contract, so replaying them is the same computation in the same
@@ -908,6 +927,26 @@ void pn_tt_oncard_account(pn_tt_device *device, const char *family, const char *
 /** `name`'s value as an unsigned, or `fallback` when unset or unparsable. */
 uint32_t pn_tt_env_u32(const char *name, uint32_t fallback);
 
+/** A routed-expert stack or the fp32 router: the MoE block's weights, which no dense family
+ *  reads and whose tile sizes never decide the dense program. */
+bool pn_tt_entry_is_moe_block(const ft_tt_artifact_entry *entry);
+
+/**
+ * Open `rtriad_mixw` into `program_mixw` (embedded blob, or `PN_TT_PROGRAM_DIR`): its firmware
+ * must be `rtriad_bfp8`'s and its compute image must record the DST section the group was
+ * configured for. Sets `have_mixw`. Idempotent. Needs no card.
+ * @return 0, or -1 with the refusal on stderr
+ */
+int pn_tt_device_open_mixw_program(pn_tt_device *device);
+
+/**
+ * Open `rtriad_grid_amc` into `program_grid_amc`, on the same terms as the mixw program (the
+ * firmware is `rtriad_bfp8`'s, the compute image records the configured DST section). Sets
+ * `have_grid_amc`. Idempotent. Needs no card.
+ * @return 0, or -1 with the refusal on stderr
+ */
+int pn_tt_device_open_grid_amc_program(pn_tt_device *device);
+
 /** E3 SPLIT PROBE: OR `PN_TT_VEC_PROBE` (kVecProbe* bits) into the top byte of word 3 of an
  *  ELTWISE or REDUCE parameter block. Timing only — an armed run's text is not evidence. */
 void pn_tt_vec_probe_apply(uint32_t *words);
@@ -950,6 +989,13 @@ int pn_tt_matvec_dispatch(pn_tt_device *device, const pn_tt_weight *weight,
  *  `PN_TT_FUSE_SWIGLU=1` (pn_tt_swiglu_fuse.h) — still through this one macro, so the device
  *  open and the DST interlock below can never ask for two different programs. */
 #define PN_TT_RESIDENT_PROGRAM (pn_tt_resident_program_name())
+
+/** The DUAL-FORMAT resident triad (foundry plan 3.2): `rtriad_bfp8` built with
+ *  -DFT_RTRIAD_MIXW=1, Bfp8_b or Bfp4_b weights per descriptor (word 13 bit 30) in the same
+ *  1,088 B cb1 pages. Armed only when pn_tt_mixw_arm.h's decision says so. */
+#define PN_TT_RESIDENT_MIXW_PROGRAM "rtriad_mixw"
+/** The prefill grid's pipelined A-multicast build of the fused program (pn_tt_grid_amc.h). */
+#define PN_TT_GRID_AMC_PROGRAM "rtriad_grid_amc"
 
 #define PN_TT_GDN_PROGRAM "gdn"
 
@@ -1067,7 +1113,7 @@ int pn_tt_read_dram(pn_tt_device *device, uint32_t bank, uint32_t address, void 
                     size_t bytes);
 
 /** An explicitly-named program directory to read INSTEAD of the embedded blob. */
-#define PN_TT_PROGRAM_ROOT_ENV "PN_TT_PROGRAM_DIR"
+#define PN_TT_PROGRAM_DIR_ENV "PN_TT_PROGRAM_DIR"
 
 /**
  * The program root this process was told to use, or NULL for the embedded blob.

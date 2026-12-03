@@ -233,15 +233,6 @@ int main(int argc, char **argv) {
                     continue;
                 }
 
-                /* The exact token ids this turn prefills with. A parity harness takes token
-                 * ids, so without this the only way to re-run a chat prompt against the CPU
-                 * oracle is to guess at the template's own tokenization. */
-                if (getenv("PN_PROMPT_TOKEN_DUMP")) {
-                    fprintf(stderr, "PROMPT_TOKENS %d:", seq.n_tokens);
-                    for (int t = 0; t < seq.n_tokens; t++)
-                        fprintf(stderr, " %d", seq.tokens[t]);
-                    fprintf(stderr, "\n");
-                }
 
                 pn_stream_tokens(model, state, seq.tokens, seq.n_tokens,
                                  max_tokens, &params, stream_print_cb, NULL);

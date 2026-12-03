@@ -38,7 +38,7 @@ typedef enum {
 } sg_plain_reason;
 
 typedef struct {
-    const char *mode;                       /**< "greedy", "sampled", "grammar-…" or "off:<why>" */
+    const char *mode;                       /**< "greedy", "sampled[-rule]", "grammar-…" or "off:<why>" */
     unsigned long plain[SG_PLAIN_REASONS];  /**< plain forwards by reason */
     unsigned long from_verify;              /**< tokens emitted that a verify already committed */
     unsigned long region_tokens[2];         /**< decode-loop steps: [0] free, [1] mask active */

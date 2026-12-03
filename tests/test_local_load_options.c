@@ -99,7 +99,7 @@ static void test_grid_and_need(void)
     int n = pn_load_options_grid(&p, o, PN_LOAD_OPTIONS_MAX);
 
     printf("grid_and_need:\n");
-    CHECK(n == 4 * 3, "8k/16k/32k/64k x 1/2/4 users");
+    CHECK(n == 4 * 4, "8k/16k/32k/64k x 1/2/3/4 users");
     CHECK(o[0].ctx_cap == 8192 && o[0].max_sessions == 1, "sorted: smallest first");
     CHECK(o[n - 1].ctx_cap == 65536 && o[n - 1].max_sessions == 4, "largest last");
     CHECK(pn_load_option_need(&p.options, 8192, 2) ==
@@ -107,12 +107,28 @@ static void test_grid_and_need(void)
           "need = fixed + ctx*shared + users*(per_session + ctx*kv)");
     p.ctx_cap = 40960;   /* a non-round default is offered too */
     n = pn_load_options_grid(&p, o, PN_LOAD_OPTIONS_MAX);
-    CHECK(find(o, n, 40960, 1) && !find(o, n, 40960, 3), "the default's context, round users");
+    CHECK(find(o, n, 40960, 1) && find(o, n, 40960, 3) && !find(o, n, 40960, 5),
+          "the default's context, every user count up to the maximum");
     pn_cat_profile fixed = k80_profile();
     fixed.options.present = false;
     n = pn_load_options_grid(&fixed, o, PN_LOAD_OPTIONS_MAX);
     CHECK(n == 1 && o[0].ctx_cap == 16384 && o[0].max_sessions == 1,
           "no options block: the profile's fixed settings only");
+}
+
+static void test_every_user_count(void)
+{
+    pn_cat_profile p = k80_profile();
+    pn_load_option o[PN_LOAD_OPTIONS_MAX];
+
+    printf("every_user_count:\n");
+    p.options.sessions_max = 6;
+    p.options.ctx_max = 262144;
+    int n = pn_load_options_grid(&p, o, PN_LOAD_OPTIONS_MAX);
+    CHECK(n == 6 * 6, "8k..256k x 1..6 users, every user count");
+    CHECK(find(o, n, 131072, 3) && find(o, n, 65536, 5) && find(o, n, 65536, 6) &&
+              !find(o, n, 65536, 7), "3 x 128k, 5 and 6 x 64k present; 7 absent");
+    CHECK(n < PN_LOAD_OPTIONS_MAX, "the grid leaves room under the option cap");
 }
 
 static void test_fit_on_free_units(void)
@@ -176,8 +192,10 @@ static void test_choose_and_refuse(void)
     CHECK(pn_load_options_choose(&p, &hw, 20000, 1, &chosen, why, sizeof(why)) != 0 &&
               strstr(why, "20000 tokens is not an offered context (8192, 16384, 32768, 65536)"),
           "an off-grid context: refused with the offered ones");
-    CHECK(pn_load_options_choose(&p, &hw, 8192, 3, &chosen, why, sizeof(why)) != 0 &&
-              strstr(why, "3 users is not an offered number of users (1, 2, 4)"),
+    CHECK(pn_load_options_choose(&p, &hw, 8192, 3, &chosen, why, sizeof(why)) == 0 &&
+              chosen.max_sessions == 3, "3 users: offered and taken");
+    CHECK(pn_load_options_choose(&p, &hw, 8192, 5, &chosen, why, sizeof(why)) != 0 &&
+              strstr(why, "5 users is not an offered number of users (1, 2, 3, 4)"),
           "an off-grid user count: refused with the offered ones");
     make_box(&hw, "k80-gpu", 1, GIB(12), busy, 1);
     CHECK(pn_load_options_choose(&p, &hw, 8192, 1, &chosen, why, sizeof(why)) != 0 &&
@@ -454,9 +472,37 @@ static void test_catalog_vs_measured(void)
     CHECK(q8p && q8p->hardware.count == 4 && q8p->hardware.per_card == 2 &&
               !q8p->hardware.same_card && q8p->mtp && strcmp(q8p->options.kv_type, "q4") == 0,
           "qwen3.6 Q8_0: 4 k80-gpu as two whole boards, Q4 KV + MTP");
-    if (q8p)
+    if (q8p) {
         check_profile_vs_measured(q8p, k80_q8_two_boards, 8, 12799180800ull, MODEL_TOLERANCE,
                                   "k80-two-boards q8");
+        /* The model's native 262,144 window, one user. Not measured: the 64k -> 128k slope
+         * (4,032 B a token on the heaviest die) carries 128k's peak to ~12.42e9, under the
+         * model's 12.43e9, and the offer keeps the 256 MiB margin on a 12.8e9 die. */
+        pn_load_option o8[PN_LOAD_OPTIONS_MAX];
+        pn_hw_report hw8;
+        make_box(&hw8, "k80-gpu", 2, 12799180800ull, NULL, 0);
+        int k8 = pn_load_options_fit(q8p, &hw8, o8, PN_LOAD_OPTIONS_MAX);
+        bool f256 = false, f256x2 = false;
+        for (int i = 0; i < k8; i++) {
+            f256 |= o8[i].ctx_cap == 262144 && o8[i].max_sessions == 1 && o8[i].fits;
+            f256x2 |= o8[i].ctx_cap == 262144 && o8[i].max_sessions == 2 && o8[i].fits;
+        }
+        CHECK(f256 && !f256x2, "k80-two-boards q8: 262,144 x 1 offered; 262,144 x 2 is not");
+        /* Every user count is offered at each context, and only what fits an idle die is
+         * accepted: 3 x 128k (12.40e9) and 6 x 64k (12.29e9) fit, 4 x 128k (12.64e9) and
+         * 8 x 64k (12.55e9) do not, 7 x 64k (12.42e9) fits but is not offered (cap 6). */
+        pn_load_option ch;
+        char why[200];
+        CHECK(pn_load_options_choose(q8p, &hw8, 131072, 3, &ch, why, sizeof(why)) == 0 &&
+                  ch.max_sessions == 3, "k80-two-boards q8: 3 users x 131,072 is taken");
+        CHECK(pn_load_options_choose(q8p, &hw8, 65536, 6, &ch, why, sizeof(why)) == 0 &&
+                  ch.max_sessions == 6, "k80-two-boards q8: 6 users x 65,536 is taken");
+        CHECK(pn_load_options_choose(q8p, &hw8, 131072, 4, &ch, why, sizeof(why)) != 0 &&
+                  strstr(why, "needs"), "k80-two-boards q8: 4 users x 131,072 does not fit");
+        CHECK(pn_load_options_choose(q8p, &hw8, 65536, 7, &ch, why, sizeof(why)) != 0 &&
+                  strstr(why, "not an offered number of users"),
+              "k80-two-boards q8: 7 users is not offered");
+    }
     const pn_cat_model *q38 = pn_cat_find_model(m, "qwen3.8-27b-q8");
     const pn_cat_profile *q38k = q38 ? pn_cat_find_profile(q38, "k80-two-boards") : NULL;
     CHECK(q38k && q38k->hardware.count == 4 && q38k->hardware.per_card == 2 &&
@@ -479,7 +525,7 @@ static void test_catalog_vs_measured(void)
         }
         CHECK(r32 && f128, "qwen3.8 k80-two-boards: 32k x 1 recommended, 128k x 1 offered");
     }
-    CHECK(m->version == 8, "catalog version 8 (Qwen3.8 27B p150-one-100k)");
+    CHECK(m->version == 11, "catalog version 11 (Qwen3.6 Q8 k80-two-boards offers up to 6 users)");
     const pn_cat_profile *ok80 = o ? pn_cat_find_profile(o, "k80-one") : NULL;
     CHECK(ok80 && ok80->hardware.count == 1 && strcmp(ok80->hardware.unit_type, "k80-gpu") == 0 &&
               ok80->mtp && strcmp(ok80->options.kv_type, "q4") == 0,
@@ -600,13 +646,13 @@ static void test_tt_load_env(void)
             const char *sp = pn_local_tt_spec_of(p->hardware.unit_type, p->mtp, p->mtp_drafts,
                                                  spec, sizeof(spec));
             const bool q38 = strcmp(m->models[i].id, "qwen3.8-27b-q8") == 0;
-            const bool k8v4 = q38 && (strcmp(p->id, "p150-one") == 0 ||
-                                      strcmp(p->id, "p150-one-100k") == 0);
+            const bool k3 = q38 && strcmp(p->id, "p150-one") == 0;
+            const bool k8v4 = k3 || (q38 && strcmp(p->id, "p150-one-100k") == 0);
             const bool bf16 = q38 && strcmp(p->id, "p150-one-bf16") == 0;
 
             snprintf(what, sizeof(what), "%s %s: PN_TT_KV_TYPE %s, PN_TT_SPEC %s",
                      m->models[i].id, p->id, kv ? kv : "(process)", sp ? sp : "(process)");
-            CHECK(k8v4 ? kv && strcmp(kv, "k8v4") == 0 && sp && strcmp(sp, "1") == 0
+            CHECK(k8v4 ? kv && strcmp(kv, "k8v4") == 0 && sp && strcmp(sp, k3 ? "3" : "1") == 0
                   : bf16 ? !kv && sp && strcmp(sp, "0") == 0
                   : !kv && !sp, what);
         }
@@ -622,6 +668,7 @@ int main(void)
     test_kv_format_of();
     test_tt_load_env();
     test_grid_and_need();
+    test_every_user_count();
     test_fit_on_free_units();
     test_choose_and_refuse();
     test_options_parse();

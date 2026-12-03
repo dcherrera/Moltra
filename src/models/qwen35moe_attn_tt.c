@@ -346,6 +346,91 @@ int pn_qwen35_tt_attn_project_card(pn_qwen35_tt *g, const pn_qwen35_tt_layer *d)
     return 0;
 }
 
+/** `PN_TT_RED` names `name` (a model file does not reach into pn_tt_device_internal.h). */
+static bool qwen35_attn_red(const char *name)
+{
+    const char *value = getenv("PN_TT_RED");
+
+    return value && *value && strcmp(value, name) == 0;
+}
+
+/** A's window, in program order: the ops that do not depend on q's norm or k's rope are
+ *  issued deferred, so the replay's preconditions name their real producer. */
+static int attn_core_window(pn_qwen35_tt *g, const pn_qwen35_tt_layer *d,
+                            const pn_qwen35moe_config *cfg, int attn_index, int pos)
+{
+    pn_qwen35_tt_strips *s = &g->card;
+    pn_qwen35_tt_attn_strips *a = &g->attn_card;
+    const uint32_t norm_cols = d->attn_q_norm.tile_cols;
+    int rc;
+
+    pn_tt_kv_append_defer(g->device, true);
+    pn_tt_head_norm_defer(g->device, norm_cols, true);
+    rc = pn_tt_kv_append(g->device, (uint32_t)attn_index, true, &s->attn_v, (uint32_t)pos);
+    if (rc == 0)
+        rc = pn_tt_head_norm_bf16(g->device, FT_TT_OP_REDUCE_FN_RMS_NORM, &d->attn_q_norm,
+                                  (uint32_t)cfg->n_head, &a->q, &a->q);
+    pn_tt_head_norm_defer(g->device, norm_cols, false);
+    if (rc == 0)
+        rc = pn_tt_rope(g->device, &s->attn_k, &a->k_rot, (uint32_t)cfg->n_head_kv,
+                        (uint32_t)pos);
+    if (rc == 0 && pn_tt_kv_rotating(g->device))
+        rc = pn_tt_kv_rotate(g->device, &a->k_rot, &s->attn_k, (uint32_t)cfg->n_head_kv);
+    if (rc == 0)
+        rc = pn_tt_kv_append(g->device, (uint32_t)attn_index, false, pn_qwen35_tt_attn_key(g),
+                             (uint32_t)pos);
+    pn_tt_kv_append_defer(g->device, false);
+    return rc;
+}
+
+/**
+ * A: the same descriptors as the serial block below, on the same
+ * inputs, issued so each waits only for what it reads. k's norm first (it ends the
+ * projections' flush), then one window — V's append and q's norm deferred, k's rope and
+ * K's append behind it — then q's rope once q's norm is settled, and the attention once both
+ * appends are. Same arithmetic, same operands; only start times move. Every strip written
+ * here is read only after its producer is settled, and no op writes a strip an earlier
+ * unsettled op still reads (q and attn_k are normed in place before anything reads them).
+ */
+static int attn_core_overlap(pn_qwen35_tt *g, const pn_qwen35_tt_layer *d,
+                             const pn_qwen35moe_config *cfg, int attn_index, int pos,
+                             int seq_len)
+{
+    pn_qwen35_tt_strips *s = &g->card;
+    pn_qwen35_tt_attn_strips *a = &g->attn_card;
+    /* RED `attn_overlap_rope_before_qnorm`: q's rope is issued before q's norm, the order the
+     * q settle below enforces, made certain: it reads q un-normed (legal addresses, wrong data)
+     * — must DIFFER. Skipping the settle alone is no red: q's norm is done long before the
+     * rope core reads q (block p4a3 red_qsettle came out exact). */
+    const bool red_rope_first = qwen35_attn_red("attn_overlap_rope_before_qnorm");
+
+    if (red_rope_first &&
+        pn_tt_rope(g->device, &a->q, &a->q_rot, (uint32_t)cfg->n_head, (uint32_t)pos) != 0)
+        return -1;
+    /* The token's rope table was written before its first layer (the resident forward calls
+     * pn_tt_rope_prepare when this mode is on), so no data write lands in the window below. */
+    if (pn_tt_head_norm_bf16(g->device, FT_TT_OP_REDUCE_FN_RMS_NORM, &d->attn_k_norm,
+                             (uint32_t)cfg->n_head_kv, &s->attn_k, &s->attn_k) != 0)
+        return -1;
+    if (attn_core_window(g, d, cfg, attn_index, pos) != 0) {
+        (void)pn_tt_head_norm_settle(g->device, d->attn_q_norm.tile_cols);
+        (void)pn_tt_kv_append_settle(g->device);
+        return -1;
+    }
+    if (pn_tt_head_norm_settle(g->device, d->attn_q_norm.tile_cols) != 0 ||
+        (!red_rope_first &&
+         pn_tt_rope(g->device, &a->q, &a->q_rot, (uint32_t)cfg->n_head, (uint32_t)pos) != 0) ||
+        (pn_tt_kv_rotating(g->device) &&
+         pn_tt_kv_rotate(g->device, &a->q_rot, &a->q, (uint32_t)cfg->n_head) != 0))
+        return -1;
+    if (pn_tt_kv_append_settle(g->device) != 0 ||
+        pn_tt_head_norm_settle(g->device, d->attn_q_norm.tile_cols) != 0 ||
+        pn_tt_attention(g->device, (uint32_t)attn_index, pn_qwen35_tt_attn_query(g),
+                        &s->attn_out, (uint32_t)seq_len) != 0)
+        return -1;
+    return pn_tt_sigmoid_mul(g->device, &a->z, &s->attn_out, &a->gate, &a->gated);
+}
+
 int pn_qwen35_tt_attn_core_card(pn_qwen35_tt *g, const pn_qwen35_tt_layer *d,
                                 const pn_qwen35moe_config *cfg, int attn_index, int pos,
                                 int seq_len)
@@ -355,6 +440,8 @@ int pn_qwen35_tt_attn_core_card(pn_qwen35_tt *g, const pn_qwen35_tt_layer *d,
 
     if (!g || !d || !cfg || seq_len <= 0)
         return -1;
+    if (pn_tt_attn_overlap_mode())
+        return attn_core_overlap(g, d, cfg, attn_index, pos, seq_len);
 
     /* IN PLACE IS CORRECT HERE and not elsewhere: the reduce reader has read a whole row
      * block before the writer can emit it, and the row blocks do not alias
@@ -467,18 +554,21 @@ int pn_qwen35_tt_attn_chunk_issue(pn_qwen35_tt *g, int attn_index, int base_pos,
     return rc;
 }
 
-/** Deep path (pn_tt_attn_deep.h): the band's K/V appends, awaited. */
+/** Deep path (pn_tt_attn_deep.h): the band's K/V appends, awaited. K from the strip the prep's
+ *  rotation chose, as every other path (raw `k_rot` cached an unrotated K under k4h that the
+ *  decode's rotated q then read). */
 int pn_qwen35_tt_attn_chunk_append(pn_qwen35_tt *g, int attn_index, int base_pos, int rows)
 {
-    return pn_tt_kv_append_chunk_pair(g->device, (uint32_t)attn_index, &g->attn_card.k_rot,
+    return pn_tt_kv_append_chunk_pair(g->device, (uint32_t)attn_index, pn_qwen35_tt_attn_key(g),
                                       &g->card.attn_v, (uint32_t)base_pos, (uint32_t)rows);
 }
 
 /** Deep path: the band's head descriptors queued on the members, nothing awaited. */
 int pn_qwen35_tt_attn_chunk_queue(pn_qwen35_tt *g, int attn_index, int base_pos, int rows)
 {
-    return pn_tt_attention_chunk_queue(g->device, (uint32_t)attn_index, &g->attn_card.q_rot,
-                                       &g->card.attn_out, (uint32_t)base_pos, (uint32_t)rows);
+    return pn_tt_attention_chunk_queue(g->device, (uint32_t)attn_index,
+                                       pn_qwen35_tt_attn_query(g), &g->card.attn_out,
+                                       (uint32_t)base_pos, (uint32_t)rows);
 }
 
 int pn_qwen35_tt_attn_block_card(pn_qwen35_tt *g, const pn_qwen35_tt_layer *d,

@@ -42,13 +42,14 @@
 /** Proposals a cycle can hold (the verify's 15 drafts + the bonus row). */
 #define PN_SPEC_SAMPLE_MAX_DRAFTS 16
 
-/** Does this request take the rule? OFF by default (`PN_TT_SPEC_SAMPLE_RULE` unset or 0).
- *  Sampled with 1 <= top_k <= 64 (the top-N rows then give p exactly; a row that does not
- *  falls back per row); `=2` only at temperature >= 0.9: on the same rows
- *  the MTP head's q accepts sum min(p,q) 0.622 vs the argmax draft's p(argmax) 0.557 at 1.0,
- *  but 0.620 vs 0.617 at 0.8 and 0.641 vs 0.649 at Ornith's 0.6 (`PN_SPEC_SAMPLE_Q_PROBE`).
- *  Other requests keep argmax drafts + the shared-randomness rule (byte-identical to plain
- *  sampling). `=1`: at any temperature. */
+/** Does this request take the rule? ON by default (`PN_TT_SPEC_SAMPLE_RULE` unset or 1;
+ *  `=0` restores argmax drafts + the shared-randomness rule, byte-identical to plain sampling).
+ *  Never at temperature 0 (greedy) or under a tool grammar. Sampled with 1 <= top_k <= 64 (the
+ *  top-N rows then give p exactly; a row that does not falls back per row). Other requests
+ *  keep argmax drafts + the shared-randomness rule. `=1`: at any temperature above 0.
+ *  `=2` only at temperature >= 0.9: on the same rows the MTP head's q accepts sum min(p,q)
+ *  0.622 vs the argmax draft's p(argmax) 0.557 at 1.0, but 0.620 vs 0.617 at 0.8 and 0.641 vs
+ *  0.649 at Ornith's 0.6 (`PN_SPEC_SAMPLE_Q_PROBE`). */
 bool pn_spec_rule_applies(const pn_sampling_params *params);
 
 /** Allocate c->q and c->draft_recent (c->max_recent set). @return 0, or -1 */
@@ -66,6 +67,21 @@ void pn_spec_sample_begin_drafts(pn_spec_sample_ctx *c);
 uint32_t pn_spec_sample_draft(void *ctx, int draft_index, const uint32_t *index,
                               const float *value, uint32_t count);
 
+/** Under a grammar: may the walk at this draft position take `id`? */
+typedef bool (*pn_spec_allowed_fn)(void *ctx, uint32_t id);
+
+/**
+ * pn_spec_sample_draft at a position where the grammar mask is active (the walk stepped
+ * through the drafts before it): q is built from the pairs the grammar allows only (masked,
+ * then the sampler's tail: renormalised), with no repeat penalty, as a masked row is drawn.
+ * A drawn draft is then never refused, so the cycle is never cut by a drawn draft's value.
+ * No allowed pair: a point mass at the best pair (refused; the cycle ends there).
+ * Red `spec_q_unmasked` (PN_TT_RED): q keeps the refused pairs. @return the draft
+ */
+uint32_t pn_spec_sample_draft_masked(pn_spec_sample_ctx *c, int draft_index,
+                                     const uint32_t *index, const float *value, uint32_t count,
+                                     pn_spec_allowed_fn allowed, void *allowed_ctx);
+
 /** Drafts from..n-1 replaced by deterministic ones (prompt lookup): point masses. */
 void pn_spec_sample_point_drafts(pn_spec_sample_ctx *c, int from, const uint32_t *drafts, int n);
 
@@ -77,6 +93,17 @@ void pn_spec_sample_cut_drafts(pn_spec_sample_ctx *c, int n_drafts);
  * decide it by min(1, p/q) + residual and return true with *token; else false (row untouched).
  */
 bool pn_spec_rule_choose_row(pn_spec_sample_ctx *c, int row, uint32_t *token);
+
+/**
+ * Verify row `row` (< c->n_q) under an active grammar mask, from `final_row`: the row the
+ * grammar shortlist decided (pn_sampler_grammar_shortlist rewrote it to the masked
+ * survivors), with `params` the row's draw params with the hook detached (as
+ * pn_sample_decided_row takes them). p is the masked row's final distribution; decide it by
+ * min(1, p/q) + residual and return true with *token. False (row untouched): draw the row
+ * with pn_sample_decided_row, which is exact for any draft.
+ */
+bool pn_spec_rule_choose_final_row(pn_spec_sample_ctx *c, int row, float *final_row,
+                                   pn_sampling_params *params, uint32_t *token);
 
 /** One `[spec sampling]` line: drafts, rule rows, accepted, mean sum min(p, q), fallbacks. */
 void pn_spec_rule_report(const pn_spec_sample_ctx *c, const char *who);
