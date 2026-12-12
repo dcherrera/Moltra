@@ -256,7 +256,7 @@ static fc_buffer *at(fc_buffer *buf, size_t off) {
 
 /* Token t's expert selection (top_idx / top_wt rows) read back into dv (a sync). 0 or -1. */
 static int read_selection(pn_q4c *g, pn_q4c_die *dv, int t) {
-    const size_t k = (size_t)g->m->hp.n_expert_used;
+    const size_t k = (size_t)g->moe_k;
     pn_q4c_scratch *s = &dv->sc;
     fc_sync_ctx(dv->ctx);
     if (t == 0) {
@@ -281,7 +281,7 @@ static int moe_up_fallback(pn_q4c *g, pn_q4c_die *dv, const pn_q4c_moe *d, int n
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     pn_q4c_scratch *s = &dv->sc;
     fc_cuda_ctx *c = dv->ctx;
-    const int k = hp->n_expert_used, ffl = g->loc.ff;
+    const int k = g->moe_k, ffl = g->loc.ff;
     for (int t = 0; t < n; t++) {
         fc_buffer *x = n == 1 ? s->m : at(s->m, (size_t)t * (size_t)hp->n_embd);
         int rc = x ? read_selection(g, dv, t) : -1;
@@ -328,7 +328,7 @@ int pn_q4c_moe_up(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     const pn_q4c_moe *d = &g->layers[p][il].moe;
     pn_q4c_scratch *s = &dv->sc;
     fc_cuda_ctx *c = dv->ctx;
-    const int k = hp->n_expert_used, ffl = g->loc.ff;
+    const int k = g->moe_k, ffl = g->loc.ff;
     if (pn_q4c_matvec_n(c, &d->router, s->m, s->logits_r, n) != 0)
         return -1;
     if (n == 1 && p == 0 && pn_qwen4exp_router_dump_on()) {   /* G3 replay dump: rank 0's routing */
@@ -338,6 +338,9 @@ int pn_q4c_moe_up(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
         fc_moe_router_topk_ctx(c, s->logits_r, s->top_idx, s->top_wt, hp->n_expert, k, 1.0f);
     else
         fc_moe_router_topk_nx_ctx(c, s->logits_r, s->top_idx, s->top_wt, hp->n_expert, k, 1.0f, n);
+    if (g->moe_k_norm > 0 &&   /* opt-in Eq. 4 token alpha: weights over the trained top-k's mass */
+        fc_moe_topk_rescale_nx_ctx(c, s->top_wt, k, g->moe_k_norm, 1.0f, n) != 0)
+        return -1;
     if (!d->grouped) {
         if (moe_up_fallback(g, dv, d, n) != 0)
             return -1;
@@ -377,7 +380,7 @@ int pn_q4c_moe_down(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     const pn_q4c_moe *d = &g->layers[p][il].moe;
     pn_q4c_scratch *s = &dv->sc;
     fc_cuda_ctx *c = dv->ctx;
-    const int k = hp->n_expert_used, out = g->loc.out, ff = hp->expert_ff;
+    const int k = g->moe_k, out = g->loc.out, ff = hp->expert_ff;
     if (d->grouped && n == 1) {
         fc_moe_down_accum_ctx(c, d->exp_type, d->down_all, s->hidf, s->top_idx, s->top_wt, s->mol,
                               k, out, ff, d->down_stride);

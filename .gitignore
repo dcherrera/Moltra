@@ -114,6 +114,7 @@ tests/qwen4exp_router_dump_compare
 tests/test_qwen4exp_replay
 tests/qwen4exp_kv_compare
 tests/qwen4exp_kv_long
+tests/qwen4exp_moe_k_k80
 tests/qwen4exp_numdiff
 tests/qwen4exp_numdiff_fm
 tests/qwen4exp_numdiff_asan

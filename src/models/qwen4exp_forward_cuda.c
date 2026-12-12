@@ -84,7 +84,7 @@ static void scratch_list(pn_q4c_scratch *s, fc_buffer ***out) {
 static int scratch_views(pn_q4c *g, pn_q4c_die *dv) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     pn_q4c_scratch *s = &dv->sc;
-    const size_t F = sizeof(float), e = (size_t)hp->n_embd, k = (size_t)hp->n_expert_used;
+    const size_t F = sizeof(float), e = (size_t)hp->n_embd, k = (size_t)g->moe_k_max;
     const size_t core = max_sz((size_t)hp->n_head * (size_t)hp->head_dim_k,
                                (size_t)hp->ssm_dt_rank * (size_t)hp->ssm_state);
     const size_t n = (size_t)g->rows;
@@ -121,7 +121,7 @@ static int scratch_alloc(pn_q4c *g, pn_q4c_die *dv) {
     const size_t F = sizeof(float), e = (size_t)hp->n_embd, hcd = (size_t)hp->hc_count * e;
     const size_t S = (size_t)hp->ssm_state, hd = (size_t)hp->head_dim_k, vh = (size_t)L->nv * S;
     const size_t nq = (size_t)L->n_head * hd, nkv = (size_t)L->n_head_kv * hd;
-    const size_t ku = (size_t)hp->n_expert_used, budget = (size_t)(hp->idx_top_k / hp->compress_ratio);
+    const size_t ku = (size_t)g->moe_k_max, budget = (size_t)(hp->idx_top_k / hp->compress_ratio);
     const size_t sp = (size_t)L->n_head * (size_t)g->splits, ffl = (size_t)L->ff;
     const size_t n = (size_t)g->rows, ld = (size_t)g->cap / (size_t)hp->compress_ratio + 1;
     const size_t sr = n > 1 ? (size_t)g->score_rows : 1;
@@ -513,12 +513,12 @@ static int buffers_alloc(pn_q4c *g) {
 
 /* Host staging for the largest cross-die copy or host exchange (two parts + full rows) of one
  * token; a pass of n tokens needs n times that. */
-static size_t xfer_floats(const pn_qwen4exp_hparams *hp) {
+static size_t xfer_floats(const pn_qwen4exp_hparams *hp, int k) {
     const size_t core = max_sz((size_t)hp->n_head * (size_t)hp->head_dim_k,
                                (size_t)hp->ssm_dt_rank * (size_t)hp->ssm_state);
     size_t n = (size_t)hp->hc_count * (size_t)hp->n_embd;
     n = max_sz(n, 2 * core);
-    n = max_sz(n, 2 * ((size_t)hp->n_expert_used + 1) * (size_t)hp->expert_ff);
+    n = max_sz(n, 2 * ((size_t)k + 1) * (size_t)hp->expert_ff);
     return max_sz(n, 4 * (size_t)hp->n_embd);
 }
 
@@ -536,6 +536,53 @@ int pn_qwen4exp_cuda_max_cap(const pn_qwen4exp_cuda *g) {
             most = most < 0 || c < most ? c : most;
         }
     return most;
+}
+
+/* An int environment value in [lo, hi], else def. */
+static int env_int(const char *name, int lo, int hi, int def) {
+    const char *v = getenv(name);
+    if (!v || !*v)
+        return def;
+    char *end = NULL;
+    const long x = strtol(v, &end, 10);
+    return end && *end == '\0' && x >= lo && x <= hi ? (int)x : def;
+}
+
+/* Routed experts per token (opt-in, default the model's): QWEN4EXP_MOE_K active k, QWEN4EXP_MOE_K_MAX
+ * the largest k pn_qwen4exp_cuda_set_moe may switch to, QWEN4EXP_MOE_ALPHA=1 the Eq. 4 reweighting.
+ * Unset, everything is as before (same buffers, same kernels). */
+static int moe_init(pn_q4c *g) {
+    const int trained = g->m->hp.n_expert_used;
+    const int k = env_int("QWEN4EXP_MOE_K", 1, PN_Q4C_MAX_TOPK, trained);
+    const int kmax = env_int("QWEN4EXP_MOE_K_MAX", 1, PN_Q4C_MAX_TOPK, trained);
+    g->moe_k_max = k > kmax ? k : kmax;
+    g->moe_k = trained;
+    if (pn_qwen4exp_cuda_set_moe(g, k, env_int("QWEN4EXP_MOE_ALPHA", 0, 1, 0)) != 0)
+        return -1;
+    if (g->moe_k != trained || g->moe_k_max != trained)
+        fprintf(stderr, "qwen4exp cuda: %d routed experts per token (trained %d, up to %d), weights %s\n",
+                g->moe_k, trained, g->moe_k_max,
+                g->moe_k_norm ? "x token alpha (Eq. 4)" : "renormalized over k");
+    return 0;
+}
+
+int pn_qwen4exp_cuda_set_moe(pn_qwen4exp_cuda *g, int k, int alpha) {
+    const int trained = g ? g->m->hp.n_expert_used : 0;
+    if (!g || k < 1 || k > g->moe_k_max || k > g->m->hp.n_expert || (alpha && k < trained)) {
+        fprintf(stderr, "qwen4exp cuda: MoE k %d%s refused (1..%d; alpha only for k >= %d)\n", k,
+                alpha ? " with alpha" : "", g ? g->moe_k_max : 0, trained);
+        return -1;
+    }
+    if (alpha && k > trained && g->die[0][0].ctx && !fc_moe_topk_rescale_available_ctx(g->die[0][0].ctx)) {
+        fprintf(stderr, "qwen4exp cuda: MoE alpha needs fc_moe_topk_rescale in the foundry PTX\n");
+        return -1;
+    }
+    const int k_norm = alpha && k > trained ? trained : 0;
+    if (k != g->moe_k || k_norm != g->moe_k_norm)
+        pn_q4c_gr_flush(g);   /* captured decode graphs hold the old k's launches */
+    g->moe_k = k;
+    g->moe_k_norm = k_norm;
+    return 0;
 }
 
 pn_qwen4exp_cuda *pn_qwen4exp_cuda_new(const pn_qwen4exp_model *m, const pn_qwen4exp_cuda_opts *o) {
@@ -572,9 +619,11 @@ pn_qwen4exp_cuda *pn_qwen4exp_cuda_new(const pn_qwen4exp_model *m, const pn_qwen
     if (pn_qwen4exp_kv_shadowed(g->kv_type) && g->rows > FC_QSA_Q4_MAX_ROWS(g->kv_win))
         g->rows = FC_QSA_Q4_MAX_ROWS(g->kv_win);
     g->score_rows = g->rows < Q4C_SCORE_ROWS ? g->rows : Q4C_SCORE_ROWS;
-    g->dedup_wmax = g->rows > 1 && fc_moe_dedup_wmax(hp->n_expert, hp->n_expert_used, g->rows,
+    if (moe_init(g) != 0)
+        goto fail;
+    g->dedup_wmax = g->rows > 1 && fc_moe_dedup_wmax(hp->n_expert, g->moe_k_max, g->rows,
                                                      g->rows) > 0
-                        ? fc_moe_dedup_wmax(hp->n_expert, hp->n_expert_used, g->rows, g->rows) : 0;
+                        ? fc_moe_dedup_wmax(hp->n_expert, g->moe_k_max, g->rows, g->rows) : 0;
     g->splits = fc_qsa_attn_splits(hp->compress_ratio, hp->idx_top_k / hp->compress_ratio,
                                    g->split_len);
     const size_t hcd = (size_t)hp->hc_count * (size_t)hp->n_embd;
@@ -588,7 +637,7 @@ pn_qwen4exp_cuda *pn_qwen4exp_cuda_new(const pn_qwen4exp_model *m, const pn_qwen
         if (!g->layers[p])
             goto fail;
     }
-    g->xfer_host = calloc((size_t)g->rows * xfer_floats(hp), sizeof(float));
+    g->xfer_host = calloc((size_t)g->rows * xfer_floats(hp, g->moe_k_max), sizeof(float));
     g->taps_host = g->taps ? calloc((size_t)hp->n_layer * hcd, sizeof(float)) : NULL;
     if (g->splits < 1 || !g->xfer_host || (g->taps && !g->taps_host) || dies_init(g, o) != 0 ||
         (g->mtp && pn_q4c_mtp_dies(g) != 0))
@@ -607,6 +656,10 @@ pn_qwen4exp_cuda *pn_qwen4exp_cuda_new(const pn_qwen4exp_model *m, const pn_qwen
     dpos_init(g);
     if (pn_q4c_tp_init(g) != 0 || pn_q4c_slog_open(g) != 0 || pn_q4c_gr_init(g) != 0)
         goto fail;
+    if (g->moe_k_norm > 0 && !fc_moe_topk_rescale_available_ctx(g->die[0][0].ctx)) {
+        fprintf(stderr, "qwen4exp cuda: QWEN4EXP_MOE_ALPHA needs fc_moe_topk_rescale in the foundry PTX\n");
+        goto fail;
+    }
     g->n_seq = 1;
     g->sq = &g->seq[0];
     for (int s = 0; s < g->n_stage; s++)
@@ -819,7 +872,7 @@ static int pc_hc_ffn(pn_q4c *g, const pn_q4c_piece_arg *a) {
 /* gate / up -> E3 -> down -> E4 -> sum. */
 static int pc_moe(pn_q4c *g, const pn_q4c_piece_arg *a) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
-    const int s = a->s, n = a->n, R = g->n_rank, k = hp->n_expert_used;
+    const int s = a->s, n = a->n, R = g->n_rank, k = g->moe_k;
     for (int p = 0; p < R; p++)
         if (pn_q4c_moe_up(g, &g->die[s][p], p, a->il, n) != 0)
             return -1;

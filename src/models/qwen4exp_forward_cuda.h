@@ -91,6 +91,22 @@ pn_qwen4exp_cuda *pn_qwen4exp_cuda_new(const pn_qwen4exp_model *m, const pn_qwen
  */
 int pn_qwen4exp_cuda_max_cap(const pn_qwen4exp_cuda *g);
 
+/**
+ * Routed experts per token (opt-in; the default is the model's expert_used_count, as trained).
+ * k > the trained count runs more experts per token; alpha = 1 then reweights them by the Eq. 4
+ * token alpha of "Watch Your Norms" (arXiv 2612.13386): weights renormalized over the trained
+ * top-k's probability mass instead of all k (fc_moe_topk_rescale_nx_ctx). alpha needs k >= the
+ * trained count and is a no-op at it. k must be <= QWEN4EXP_MOE_K_MAX / QWEN4EXP_MOE_K at
+ * pn_qwen4exp_cuda_new (the scratch is sized there). Takes effect at the next step or prefill;
+ * the sequences' state is not touched. QWEN4EXP_MOE_K / QWEN4EXP_MOE_ALPHA set the same at new.
+ *
+ * @return  0, or -1 (stderr: k out of range, alpha with k below the trained count, or the
+ *          foundry PTX lacks the kernel); the setting is then unchanged
+ *
+ * Thread-safe: no. Reentrant: no. Signal-safe: no
+ */
+int pn_qwen4exp_cuda_set_moe(pn_qwen4exp_cuda *g, int k, int alpha);
+
 /** Free the device copy and the state. NULL-safe. */
 void pn_qwen4exp_cuda_free(pn_qwen4exp_cuda *g);
 

@@ -211,6 +211,10 @@ struct pn_qwen4exp_cuda {
     int rows;                               /* prefill tokens per pass (scratch rows) */
     int score_rows;                         /* QSA prefill query rows scored per pass */
     int dedup_wmax;                         /* work-list length of the dedup gate/up, 0 = off */
+    int moe_k;                              /* routed experts per token (default expert_used_count) */
+    int moe_k_max;                          /* the largest moe_k the scratch is sized for */
+    int moe_k_norm;                         /* > 0: top-k weights renormalized over the first moe_k_norm
+                                             * (Eq. 4 token alpha, pn_qwen4exp_cuda_set_moe); 0 = over moe_k */
     int n_stage, n_rank, ple_stage;
     int layer_lo[PN_Q4C_MAX_STAGES + 1];    /* stage s runs layers [layer_lo[s], layer_lo[s+1]) */
     int peer[PN_Q4C_MAX_STAGES];            /* 1: the stage's rank pair exchanges on device */

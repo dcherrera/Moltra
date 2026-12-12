@@ -2145,6 +2145,12 @@ tests/qwen4exp_kv_long: tests/qwen4exp_kv_long.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_
 	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_kv_long.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# Qwen4 with more routed experts per token (k 8 / 12 / 16, Eq. 4 token alpha) on one six-die copy:
+# greedy answers, KL vs k = 8, speed (tests/host/qwen4exp_moe_k_k80.sh).
+tests/qwen4exp_moe_k_k80: tests/qwen4exp_moe_k_k80.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_moe_k_k80.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 tests/test_qwen4exp_layouts: tests/test_qwen4exp_layouts.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_layouts.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
