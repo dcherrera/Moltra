@@ -198,6 +198,19 @@ const float *pn_qwen4exp_cuda_layer_out(const pn_qwen4exp_cuda *g, int il);
  */
 int pn_qwen4exp_cuda_seqs(pn_qwen4exp_cuda *g, int n);
 
+/**
+ * Decode graphs on or off (on by default where they apply; PN_QWEN4_GRAPH=0 starts them off). The
+ * graphs replay the same launches, so the logits are the same bits either way; a switch drops
+ * every graph. captures / replays / fails: segments recorded, replayed, and refused (run direct).
+ *
+ * @return  1 when graphs now run, 0 when they do not apply to this handle (layout, taps, dumps)
+ *
+ * Thread-safe: no. Reentrant: no. Signal-safe: no
+ */
+int pn_qwen4exp_cuda_set_graphs(pn_qwen4exp_cuda *g, int on);
+void pn_qwen4exp_cuda_graph_stats(const pn_qwen4exp_cuda *g, unsigned long long *captures,
+                                  unsigned long long *replays, unsigned long long *fails);
+
 /** Sequences the handle holds. */
 int pn_qwen4exp_cuda_n_seq(const pn_qwen4exp_cuda *g);
 
