@@ -1,0 +1,216 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/*
+ * Inkling 2 Mini on p150, gate G5 (Nex-n2 inkling2_p150 plan 3.11): a teacher-forced forward over a prompt that
+ * writes tools/oracle/qwen36_oracle_compare's three files, so the card and the CPU oracle compare position by
+ * position:
+ *   OUT.pos.bin     one record a position: position, input token, target (the next prompt token, -1 at the end),
+ *                   argmax, logsumexp, the target's logit, the top-16 ids and logits;
+ *   OUT.logits.f32  the whole vocabulary a position (vocab floats);
+ *   OUT.routing.bin one record a visit (48 a token): the k expert ids (int32, rank order), the k selection keys and
+ *                   the best unchosen key (fp32; 0 on the card, which does not report them).
+ *
+ *   inkling2_g5_dump MODEL.gguf TOKENS OUT POSITIONS [--threads N] [--bf16-moe] [--card]
+ *
+ * MODEL: the metadata GGUF with PN_FTTW_ORACLE=<release .fttw> (plan 3.3). TOKENS: ids or a ".txt" prompt
+ * (inkling2_tokens.h). --bf16-moe: the CPU forward rounds the MoE operands as the card does (the bf16-operand
+ * floor). --card: the MoE of every visit runs on the p150 (inkling2_tt.h; USE_TT builds), over the same FTTW.
+ * Prints tokens/s and the logits fnv64 (two runs over the same tokens must print the same).
+ */
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "inkling2_tokens.h"
+#ifdef USE_TT
+#include "../src/models/inkling2_tt.h"
+#endif
+#ifdef USE_THREADS
+#include "threadpool/threadpool.h"
+#endif
+
+#define TOP 16
+#define MAX_K 16
+
+typedef struct {
+    int32_t position, input_token, target_token, argmax;
+    float logsumexp, target_logit;
+    int32_t top_ids[TOP];
+    float top_logits[TOP];
+} pos_record;
+
+typedef struct {
+    FILE *f;
+    int k, bad;
+    int32_t ids[MAX_K];
+    float keys[MAX_K + 1];
+    int have_ids;
+} route_sink;
+
+/* "ffn_route" then, on the CPU, "ffn_route_key": one record a visit, written at the next visit or the end. */
+static void flush_route(route_sink *r) {
+    if (!r->have_ids)
+        return;
+    r->bad |= fwrite(r->ids, sizeof(int32_t), (size_t)r->k, r->f) != (size_t)r->k;
+    r->bad |= fwrite(r->keys, sizeof(float), (size_t)r->k + 1, r->f) != (size_t)r->k + 1;
+    r->have_ids = 0;
+}
+
+static void on_trace(const char *name, int slot, const float *v, int n, void *user) {
+    route_sink *r = user;
+
+    (void)slot;
+    if (strcmp(name, "ffn_route") == 0) {
+        flush_route(r);
+        if (n != r->k) {
+            r->bad = 1;
+            return;
+        }
+        for (int i = 0; i < n; i++)
+            r->ids[i] = (int32_t)v[i];
+        memset(r->keys, 0, sizeof(r->keys));
+        r->have_ids = 1;
+    } else if (strcmp(name, "ffn_route_key") == 0) {
+        if (!r->have_ids || n != r->k + 1)
+            r->bad = 1;
+        else
+            memcpy(r->keys, v, (size_t)n * sizeof(float));
+    }
+}
+
+static void fill_record(const float *logits, int vocab, pos_record *rec) {
+    double m = -INFINITY, s = 0.0;
+    float floor_logit;
+
+    for (int i = 0; i < TOP; i++)
+        rec->top_ids[i] = -1, rec->top_logits[i] = -INFINITY;
+    for (int v = 0; v < vocab; v++) {
+        if (logits[v] > m)
+            m = logits[v];
+        if (logits[v] > rec->top_logits[TOP - 1]) { /* insertion into the descending top list, lowest id on a tie */
+            int at = TOP - 1;
+            while (at > 0 && logits[v] > rec->top_logits[at - 1]) {
+                rec->top_logits[at] = rec->top_logits[at - 1];
+                rec->top_ids[at] = rec->top_ids[at - 1];
+                at--;
+            }
+            rec->top_logits[at] = logits[v];
+            rec->top_ids[at] = v;
+        }
+    }
+    for (int v = 0; v < vocab; v++)
+        s += exp((double)logits[v] - m);
+    floor_logit = rec->target_token >= 0 && rec->target_token < vocab ? logits[rec->target_token] : 0.0f;
+    rec->argmax = rec->top_ids[0];
+    rec->logsumexp = (float)(m + log(s));
+    rec->target_logit = floor_logit;
+}
+
+int main(int argc, char **argv) {
+    pn_ik_model *m;
+    pn_ik_state *s;
+    route_sink route = {0};
+    int n = 0, *tokens, positions, card = 0, threads = 1, failed = 0;
+    float *logits;
+    uint64_t h = 0xcbf29ce484222325ull;
+    struct timespec t0, t1;
+    char path[4096];
+    FILE *fpos, *flog;
+#ifdef USE_TT
+    pn_ik_tt *tt = NULL;
+#endif
+
+    if (argc < 5) {
+        fprintf(stderr, "usage: %s MODEL.gguf TOKENS OUT POSITIONS [--threads N] [--bf16-moe] [--card]\n", argv[0]);
+        return 2;
+    }
+    positions = atoi(argv[4]);
+    m = pn_ik_model_load(argv[1]);
+    if (!m || positions <= 0)
+        return 1;
+    for (int a = 5; a < argc; a++) {
+        if (strcmp(argv[a], "--threads") == 0 && a + 1 < argc)
+            threads = atoi(argv[++a]);
+        else if (strcmp(argv[a], "--bf16-moe") == 0)
+            m->moe_bf16 = 1;
+        else if (strcmp(argv[a], "--card") == 0)
+            card = 1;
+        else
+            return fprintf(stderr, "unknown option %s\n", argv[a]), 2;
+    }
+#ifdef USE_THREADS
+    fw_pool *pool = threads > 1 ? fw_pool_new(threads) : NULL;
+    pn_qmv_set_pool(pool);
+#else
+    (void)threads;
+#endif
+    if (card) {
+#ifdef USE_TT
+        const char *fttw = getenv("PN_FTTW_ORACLE");
+
+        if (m->moe_bf16 || !(tt = pn_ik_tt_open(m, fttw)))
+            return fprintf(stderr, "--card: needs PN_FTTW_ORACLE, no --bf16-moe, and the card\n"), 1;
+#else
+        return fprintf(stderr, "--card: built without USE_TT\n"), 2;
+#endif
+    }
+    tokens = inkling2_tokens(m, argv[2], &n);
+    if (!tokens || n == 0)
+        return fprintf(stderr, "no tokens in %s\n", argv[2]), 1;
+    if (positions > n)
+        positions = n;
+    route.k = m->hp.n_expert_used;
+    logits = malloc((size_t)m->hp.vocab * sizeof(float));
+    s = pn_ik_state_new(m, positions + 1);
+    snprintf(path, sizeof path, "%s.pos.bin", argv[3]);
+    fpos = fopen(path, "wb");
+    snprintf(path, sizeof path, "%s.logits.f32", argv[3]);
+    flog = fopen(path, "wb");
+    snprintf(path, sizeof path, "%s.routing.bin", argv[3]);
+    route.f = fopen(path, "wb");
+    if (route.k > MAX_K || !logits || !s || !fpos || !flog || !route.f)
+        return fprintf(stderr, "setup failed\n"), 1;
+    pn_ik_set_trace(on_trace, &route);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int p = 0; p < positions && !failed; p++) {
+        pos_record rec;
+
+        memset(&rec, 0, sizeof(rec));
+        rec.position = p;
+        rec.input_token = tokens[p];
+        rec.target_token = p + 1 < n ? tokens[p + 1] : -1;
+        if (tokens[p] < 0 || tokens[p] >= m->hp.vocab || pn_ik_step(m, s, tokens[p], logits) != 0) {
+            fprintf(stderr, "position %d (id %d): the forward failed\n", p, tokens[p]);
+            failed = 1;
+            break;
+        }
+        flush_route(&route);
+        fill_record(logits, m->hp.vocab, &rec);
+        failed |= fwrite(&rec, sizeof(rec), 1, fpos) != 1;
+        failed |= fwrite(logits, sizeof(float), (size_t)m->hp.vocab, flog) != (size_t)m->hp.vocab;
+        for (size_t i = 0; i < (size_t)m->hp.vocab * sizeof(float); i++)
+            h = (h ^ ((const unsigned char *)logits)[i]) * 0x100000001b3ull;
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        fprintf(stderr, "position %d: argmax %d target %d, %.3f tok/s\n", p, rec.argmax, rec.target_token,
+                (p + 1) / ((double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec)));
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    pn_ik_set_trace(NULL, NULL);
+    failed |= route.bad | (fclose(fpos) != 0) | (fclose(flog) != 0) | (fclose(route.f) != 0);
+    printf("positions %d, %s%s, %.3f tok/s, logits fnv64 %016llx: %s\n", positions, card ? "card MoE" : "CPU",
+           m->moe_bf16 ? " (bf16-operand MoE)" : "",
+           positions / ((double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec)),
+           (unsigned long long)h, failed ? "FAIL" : "ok");
+#ifdef USE_TT
+    pn_ik_tt_report(tt, positions);
+    pn_ik_tt_close(tt);
+#endif
+    pn_ik_state_free(s);
+    pn_ik_model_free(m);
+    free(logits);
+    free(tokens);
+    return failed;
+}

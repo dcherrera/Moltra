@@ -351,8 +351,9 @@ int pn_tt_moe_place_mxfp8_experts_from(pn_tt_device *device, const unsigned char
                               down_nt, PN_TT_MOE_MXFP8_TILE, PN_TT_MOE_FORMAT_MXFP8, gate_up, down);
 }
 
-/** An NVFP4_IN MATMUL_IN expert entry of the artifact, or NULL with the reason on stderr. */
-static const ft_tt_artifact_entry *moe_nvfp4_entry(const pn_tt_device *device, const char *name)
+/** An expert stack entry of the artifact in `format` (NVFP4_IN or MXFP8), MATMUL_IN, or NULL with the reason on
+ *  stderr. */
+static const ft_tt_artifact_entry *moe_expert_entry(const pn_tt_device *device, const char *name, uint32_t format)
 {
     const ft_tt_artifact_entry *entry = ft_tt_fttw_find(&device->artifact, name);
 
@@ -360,28 +361,29 @@ static const ft_tt_artifact_entry *moe_nvfp4_entry(const pn_tt_device *device, c
         fprintf(stderr, "pn_tt: the artifact has no %s\n", name);
         return NULL;
     }
-    if (entry->format != FT_TT_FORMAT_NVFP4_IN || entry->layout != FT_TT_LAYOUT_MATMUL_IN ||
+    if (entry->format != format || entry->layout != FT_TT_LAYOUT_MATMUL_IN ||
         ft_tt_fttw_expert_count(entry) <= 1u ||
         ft_tt_fttw_expert_stride(entry) * ft_tt_fttw_expert_count(entry) != entry->byte_count ||
         entry->data_offset + entry->byte_count > (uint64_t)device->artifact.bytes) {
-        fprintf(stderr, "pn_tt: %s is not an NVFP4_IN expert stack (format %u, layout %u, "
-                        "experts %u)\n",
-                name, entry->format, entry->layout, ft_tt_fttw_expert_count(entry));
+        fprintf(stderr, "pn_tt: %s is not a %s expert stack (format %u, layout %u, experts %u)\n", name,
+                format == FT_TT_FORMAT_MXFP8 ? "MXFP8" : "NVFP4_IN", entry->format, entry->layout,
+                ft_tt_fttw_expert_count(entry));
         return NULL;
     }
     return entry;
 }
 
-int pn_tt_moe_place_nvfp4_experts(pn_tt_device *device, const char *gate_up_name,
-                                  const char *down_name, pn_tt_moe_stack *gate_up,
-                                  pn_tt_moe_stack *down)
+/** Both stacks of one layer in `format`, from the artifact, through the format's placer. */
+static int moe_place_experts_named(pn_tt_device *device, const char *gate_up_name, const char *down_name,
+                                   uint32_t format, pn_tt_moe_stack *gate_up, pn_tt_moe_stack *down)
 {
     const ft_tt_artifact_entry *a, *b;
+    const unsigned char *base;
 
     if (!device || !gate_up_name || !down_name || !device->artifact_open)
         return -1;
-    a = moe_nvfp4_entry(device, gate_up_name);
-    b = moe_nvfp4_entry(device, down_name);
+    a = moe_expert_entry(device, gate_up_name, format);
+    b = moe_expert_entry(device, down_name, format);
     if (!a || !b)
         return -1;
     if (ft_tt_fttw_expert_count(a) != ft_tt_fttw_expert_count(b)) {
@@ -389,10 +391,41 @@ int pn_tt_moe_place_nvfp4_experts(pn_tt_device *device, const char *gate_up_name
                 down_name);
         return -1;
     }
-    return pn_tt_moe_place_nvfp4_experts_from(
-        device, device->artifact.base + a->data_offset, device->artifact.base + b->data_offset,
-        ft_tt_fttw_expert_count(a), a->tile_rows, a->tile_cols, b->tile_rows, b->tile_cols, gate_up,
-        down);
+    base = device->artifact.base;
+    if (format == FT_TT_FORMAT_MXFP8)
+        return pn_tt_moe_place_mxfp8_experts_from(device, base + a->data_offset, base + b->data_offset,
+                                                  ft_tt_fttw_expert_count(a), a->tile_rows, a->tile_cols,
+                                                  b->tile_rows, b->tile_cols, gate_up, down);
+    return pn_tt_moe_place_nvfp4_experts_from(device, base + a->data_offset, base + b->data_offset,
+                                              ft_tt_fttw_expert_count(a), a->tile_rows, a->tile_cols,
+                                              b->tile_rows, b->tile_cols, gate_up, down);
+}
+
+int pn_tt_moe_place_nvfp4_experts(pn_tt_device *device, const char *gate_up_name,
+                                  const char *down_name, pn_tt_moe_stack *gate_up,
+                                  pn_tt_moe_stack *down)
+{
+    return moe_place_experts_named(device, gate_up_name, down_name, FT_TT_FORMAT_NVFP4_IN, gate_up, down);
+}
+
+int pn_tt_moe_place_mxfp8_experts(pn_tt_device *device, const char *gate_up_name,
+                                  const char *down_name, pn_tt_moe_stack *gate_up,
+                                  pn_tt_moe_stack *down)
+{
+    return moe_place_experts_named(device, gate_up_name, down_name, FT_TT_FORMAT_MXFP8, gate_up, down);
+}
+
+int pn_tt_moe_expert_format(const pn_tt_device *device, const char *name)
+{
+    const ft_tt_artifact_entry *entry;
+
+    if (!device || !name || !device->artifact_open || !(entry = ft_tt_fttw_find(&device->artifact, name)))
+        return -1;
+    if (entry->format == FT_TT_FORMAT_NVFP4_IN)
+        return (int)PN_TT_MOE_FORMAT_NVFP4;
+    if (entry->format == FT_TT_FORMAT_MXFP8)
+        return (int)PN_TT_MOE_FORMAT_MXFP8;
+    return -1;
 }
 
 /** bf16 bits of `value`, or false when it is not exactly representable. */

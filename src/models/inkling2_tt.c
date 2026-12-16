@@ -1,0 +1,219 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   inkling2_tt.c
+ * @brief  Inkling 2 Mini on one p150: the MoE backend on the card (see inkling2_tt.h).
+ * @status New 2026-12-16 (Nex-n2 inkling2_p150 plan 3.11 stage A).
+ * @issues See inkling2_tt.h.
+ * @todo   None
+ */
+#ifdef USE_TT
+
+#include "inkling2_tt.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "../accel/tt/pn_tt_device.h"
+#include "../accel/tt/pn_tt_moe.h"
+
+#define IK_TT_TILE 32
+
+struct pn_ik_tt {
+    pn_ik_model *m;
+    pn_tt_device *device;
+    pn_tt_moe_router router[PN_IK_MAX_LAYERS];
+    pn_tt_moe_stack gate_up[PN_IK_MAX_LAYERS], down[PN_IK_MAX_LAYERS];
+    pn_tt_activation normed, act, scaled, out;
+    float *act_host, *scaled_host, *ones;
+    uint64_t visits;
+    double link_s, card_s; /* host wall: transfers + host staging, and the awaited card descriptors */
+};
+
+static double ik_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
+/* bf16 of v, round to nearest even (the down input's staging: the router strip's values). */
+static float ik_bf16(float v) {
+    uint32_t b;
+    memcpy(&b, &v, sizeof(b));
+    b = (b + 0x7FFFu + ((b >> 16) & 1u)) & 0xFFFF0000u;
+    memcpy(&v, &b, sizeof(v));
+    return v;
+}
+
+static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int *sel) {
+    pn_ik_tt *t = user;
+    const pn_ik_hparams *hp = &t->m->hp;
+    const int k = hp->n_expert_used, F = hp->expert_ff, E = hp->n_embd;
+    uint32_t index[64];
+    float weight[64];
+    double t0 = ik_now(), t1, t2, t3;
+    const char *step;
+
+    (void)slot;
+    if ((step = "upload", pn_tt_activation_upload(t->device, &t->normed, x, (uint32_t)E)) != 0 ||
+        (step = "route", pn_tt_moe_route(t->device, &t->router[il], &t->normed)) != 0 ||
+        (step = "gate/up", pn_tt_moe_gate_up_act(t->device, &t->gate_up[il], &t->normed, &t->act)) != 0 ||
+        (step = "gate/up await", pn_tt_moe_await(t->device)) != 0)
+        goto fail;
+    t1 = ik_now();
+    if ((step = "read slot", pn_tt_moe_read_slot(t->device, index, weight)) != 0 ||
+        (step = "download act", pn_tt_activation_download(t->device, &t->act, t->act_host, (uint32_t)(k * F))) != 0)
+        goto fail;
+    for (int r = 0; r < k; r++) {
+        const float w = ik_bf16(weight[r]); /* w x T2, folded by the router */
+
+        if (index[r] >= (uint32_t)hp->n_expert) {
+            step = "slot index";
+            goto fail;
+        }
+        sel[r] = (int)index[r];
+        for (int i = 0; i < F; i++)
+            t->scaled_host[r * F + i] = ik_bf16(t->act_host[r * F + i] * w);
+    }
+    if ((step = "upload A", pn_tt_activation_upload(t->device, &t->scaled, t->scaled_host, (uint32_t)(k * F))) != 0)
+        goto fail;
+    t2 = ik_now();
+    if ((step = "down", pn_tt_moe_down(t->device, &t->down[il], &t->scaled, &t->out)) != 0 ||
+        (step = "down await", pn_tt_moe_await(t->device)) != 0)
+        goto fail;
+    t3 = ik_now();
+    if ((step = "download out", pn_tt_activation_download(t->device, &t->out, y, (uint32_t)E)) != 0)
+        goto fail;
+    t->visits++;
+    t->card_s += (t1 - t0) + (t3 - t2);
+    t->link_s += (t2 - t1) + (ik_now() - t3);
+    return 0;
+fail:
+    fprintf(stderr, "inkling2_tt: layer %d: step '%s' failed\n", il, step);
+    return -1;
+}
+
+/* Router + side block (bias; T2, T13 of an NVFP4 layer, 1.0 on an MXFP8 one) and the two expert stacks of il. */
+static int ik_tt_place_layer(pn_ik_tt *t, int il, int *format) {
+    const pn_ik_layer *L = &t->m->layers[il];
+    char router[96], gate_up[96], down[96];
+
+    snprintf(router, sizeof router, "blk.%d.ffn_gate_inp.weight", il);
+    snprintf(gate_up, sizeof gate_up, "blk.%d.ffn_gate_up_exps.weight", il);
+    snprintf(down, sizeof down, "blk.%d.ffn_down_exps.weight", il);
+    *format = pn_tt_moe_expert_format(t->device, gate_up);
+    if (*format < 0 || pn_tt_moe_expert_format(t->device, down) != *format) {
+        fprintf(stderr, "inkling2_tt: layer %d: the experts are neither NVFP4 nor MXFP8 stacks\n", il);
+        return -1;
+    }
+    if (*format == (int)PN_TT_MOE_FORMAT_NVFP4 && (!L->gate_up_t || !L->down_t)) {
+        fprintf(stderr, "inkling2_tt: layer %d: NVFP4 experts without their T tables\n", il);
+        return -1;
+    }
+    if (pn_tt_moe_place_router_sigmoid(t->device, router, L->router_bias ? L->router_bias : t->ones + t->m->hp.n_expert,
+                                       L->down_t ? L->down_t : t->ones, L->gate_up_t ? L->gate_up_t : t->ones,
+                                       &t->router[il]) != 0)
+        return -1;
+    return *format == (int)PN_TT_MOE_FORMAT_MXFP8
+               ? pn_tt_moe_place_mxfp8_experts(t->device, gate_up, down, &t->gate_up[il], &t->down[il])
+               : pn_tt_moe_place_nvfp4_experts(t->device, gate_up, down, &t->gate_up[il], &t->down[il]);
+}
+
+pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw) {
+    const pn_ik_hparams *hp = &m->hp;
+    const uint32_t E_tiles = (uint32_t)(hp->expert_ff / IK_TT_TILE), H_tiles = (uint32_t)(hp->n_embd / IK_TT_TILE);
+    pn_ik_tt *t = calloc(1, sizeof(*t));
+    pn_tt_moe_shape shape;
+    uint32_t nv_stride = 0, mx_stride = 0;
+    float scale = hp->route_scale;
+    double t0 = ik_now();
+
+    if (!t || !fttw || hp->n_embd % IK_TT_TILE || hp->expert_ff % IK_TT_TILE ||
+        hp->n_expert_used > (int)PN_TT_MOE_MAX_K)
+        goto fail;
+    t->m = m;
+    t->act_host = calloc((size_t)(hp->n_expert_used * hp->expert_ff), sizeof(float));
+    t->scaled_host = calloc((size_t)(hp->n_expert_used * hp->expert_ff), sizeof(float));
+    t->ones = calloc((size_t)(2 * hp->n_expert), sizeof(float)); /* ones, then zeros (a missing bias) */
+    if (!t->act_host || !t->scaled_host || !t->ones)
+        goto fail;
+    for (int e = 0; e < hp->n_expert; e++)
+        t->ones[e] = 1.0f;
+    if (pn_tt_device_open(0, &t->device) != 0 || !t->device || pn_tt_device_open_artifact(t->device, fttw) != 0) {
+        fprintf(stderr, "inkling2_tt: cannot open the card or the artifact %s\n", fttw);
+        goto fail;
+    }
+    for (int il = 0; il < hp->n_layer; il++) {
+        int format;
+        uint32_t *stride;
+
+        if (ik_tt_place_layer(t, il, &format) != 0) {
+            fprintf(stderr, "inkling2_tt: layer %d could not be placed\n", il);
+            goto fail;
+        }
+        stride = format == (int)PN_TT_MOE_FORMAT_MXFP8 ? &mx_stride : &nv_stride;
+        if (*stride && *stride != t->gate_up[il].stride) {
+            fprintf(stderr, "inkling2_tt: layer %d: expert stride %u differs from the block's %u\n", il,
+                    t->gate_up[il].stride, *stride);
+            goto fail;
+        }
+        *stride = t->gate_up[il].stride;
+    }
+    memset(&shape, 0, sizeof(shape));
+    shape.hidden_tiles = H_tiles;
+    shape.experts = (uint32_t)hp->n_expert;
+    shape.k = (uint32_t)hp->n_expert_used;
+    shape.expert_tiles = E_tiles;
+    shape.stride = nv_stride;
+    shape.format = PN_TT_MOE_FORMAT_NVFP4;
+    memcpy(&shape.route_scale, &scale, sizeof(scale));
+    shape.mx_stride = mx_stride;
+    if (!nv_stride || pn_tt_moe_arm(t->device, &shape) != 0) {
+        fprintf(stderr, "inkling2_tt: the MoE block did not arm\n");
+        goto fail;
+    }
+    if (pn_tt_activation_alloc(t->device, H_tiles, &t->normed) != 0 ||
+        pn_tt_activation_alloc(t->device, shape.k * E_tiles, &t->act) != 0 ||
+        pn_tt_activation_alloc(t->device, shape.k * E_tiles, &t->scaled) != 0 ||
+        pn_tt_activation_alloc(t->device, H_tiles, &t->out) != 0)
+        goto fail;
+    m->moe_fn = ik_tt_moe;
+    m->moe_user = t;
+    fprintf(stderr, "inkling2_tt: %d layers placed, MoE block ARMED on %u members (NVFP4 stride %u, MXFP8 stride %u), "
+                    "%.1f s\n",
+            hp->n_layer, pn_tt_moe_member_count(t->device), nv_stride, mx_stride, ik_now() - t0);
+    return t;
+fail:
+    pn_ik_tt_close(t);
+    return NULL;
+}
+
+void pn_ik_tt_close(pn_ik_tt *t) {
+    if (!t)
+        return;
+    if (t->m && t->m->moe_user == t) {
+        t->m->moe_fn = NULL;
+        t->m->moe_user = NULL;
+    }
+    if (t->device) {
+        pn_tt_moe_release(t->device);
+        pn_tt_device_close(t->device);
+    }
+    free(t->act_host);
+    free(t->scaled_host);
+    free(t->ones);
+    free(t);
+}
+
+void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
+    if (!t || tokens <= 0.0)
+        return;
+    fprintf(stderr, "inkling2_tt: %llu visits, %.4f s/token card (route + gate/up + down awaited), %.4f s/token link "
+                    "(slot, act down, A up, out down)\n",
+            (unsigned long long)t->visits, t->card_s / tokens, t->link_s / tokens);
+    pn_tt_moe_report(t->device, tokens);
+}
+
+#endif /* USE_TT */

@@ -1986,8 +1986,14 @@ tests/inkling2_release_gate: tests/inkling2_release_gate.c $(INKLING2_RELEASE_SR
 	$(CC) $(CFLAGS) -I$(FOUNDRY)/tt -o $@ tests/inkling2_release_gate.c $(INKLING2_RELEASE_SRC) $(INKLING2_SRC) $(PN_SRC) \
 		$(FOUNDRY_SRC) $(LDFLAGS) -lm
 # Plan 2.1: the routing census dump (CPU forward over a token file; every visit's top-k).
-tests/inkling2_route_dump: tests/inkling2_route_dump.c $(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+tests/inkling2_route_dump: tests/inkling2_route_dump.c tests/inkling2_tokens.h $(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/inkling2_route_dump.c $(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(LDFLAGS) -lm
+# Plan 3.11 gate G5: teacher-forced dumps (tools/oracle/qwen36_oracle_compare format) from the CPU oracle, its
+# bf16-operand floor (--bf16-moe) or, built USE_TT=1, the card MoE (--card, src/models/inkling2_tt.c).
+tests/inkling2_g5_dump: tests/inkling2_g5_dump.c tests/inkling2_tokens.h src/models/inkling2_tt.c src/models/inkling2_tt.h \
+		$(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -Wno-attributes -o $@ tests/inkling2_g5_dump.c \
+		src/models/inkling2_tt.c $(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 test-inkling2-release: tests/inkling2_release_gate
 	./tests/inkling2_release_gate
 	! PN_TILED_RED=1 ./tests/inkling2_release_gate

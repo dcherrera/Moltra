@@ -22,9 +22,7 @@
 #include <string.h>
 #include <time.h>
 
-#include "../src/core/bpe_pretokenize.h"
-#include "../src/core/engine.h"
-#include "../src/models/inkling2.h"
+#include "inkling2_tokens.h"
 
 #ifdef USE_THREADS
 #include "threadpool/threadpool.h"
@@ -61,72 +59,6 @@ static void on_trace(const char *name, int slot, const float *v, int n, void *us
     sink->visits++;
 }
 
-/** Token ids of the text file `path` from the model's own tokenizer; the ids also written to `path`.ids. */
-static int *tokenize_text(pn_ik_model *m, const char *path, int *count) {
-    FILE *f = fopen(path, "rb");
-    char *text = NULL, ids_path[4096];
-    long size;
-    int *ids = NULL;
-    ft_tokenizer *tok;
-
-    if (!f || fseek(f, 0, SEEK_END) != 0 || (size = ftell(f)) < 0 || fseek(f, 0, SEEK_SET) != 0 ||
-        !(text = malloc((size_t)size + 1)) || fread(text, 1, (size_t)size, f) != (size_t)size) {
-        if (f)
-            fclose(f);
-        free(text);
-        return NULL;
-    }
-    fclose(f);
-    text[size] = '\0';
-    tok = pn_tokenizer_from_gguf(m->gguf);
-    if (tok)
-        ids = pn_bpe_encode(tok, text, count);
-    free(text);
-    snprintf(ids_path, sizeof ids_path, "%s.ids", path);
-    if (ids && (f = fopen(ids_path, "w"))) {
-        for (int i = 0; i < *count; i++)
-            fprintf(f, "%d\n", ids[i]);
-        fclose(f);
-    }
-    return ids;
-}
-
-/** Token ids from `path`: every maximal run of decimal digits. */
-static int *read_tokens(const char *path, int *count) {
-    FILE *f = fopen(path, "rb");
-    int *ids = NULL, n = 0, cap = 0, c, in = 0;
-    long value = 0;
-
-    if (!f)
-        return NULL;
-    while ((c = fgetc(f)) != EOF || in) {
-        if (c >= '0' && c <= '9') {
-            value = value * 10 + (c - '0');
-            in = 1;
-            continue;
-        }
-        if (in) {
-            if (n == cap) {
-                int *grown = realloc(ids, (size_t)(cap = cap ? 2 * cap : 4096) * sizeof(int));
-                if (!grown) {
-                    free(ids);
-                    fclose(f);
-                    return NULL;
-                }
-                ids = grown;
-            }
-            ids[n++] = (int)value;
-            value = 0;
-            in = 0;
-        }
-        if (c == EOF)
-            break;
-    }
-    fclose(f);
-    *count = n;
-    return ids;
-}
-
 static void put_u32(unsigned char *p, uint32_t v) {
     p[0] = (unsigned char)v, p[1] = (unsigned char)(v >> 8), p[2] = (unsigned char)(v >> 16), p[3] = (unsigned char)(v >> 24);
 }
@@ -153,12 +85,7 @@ int main(int argc, char **argv) {
     m = pn_ik_model_load(argv[1]);
     if (!m)
         return 1;
-    {
-        const size_t len = strlen(argv[2]);
-
-        tokens = len > 4 && strcmp(argv[2] + len - 4, ".txt") == 0 ? tokenize_text(m, argv[2], &n)
-                                                                   : read_tokens(argv[2], &n);
-    }
+    tokens = inkling2_tokens(m, argv[2], &n);
     if (!tokens || n == 0)
         return fprintf(stderr, "no tokens in %s\n", argv[2]), 1;
     if (argc > 4 && atoi(argv[4]) > 0 && atoi(argv[4]) < n)
