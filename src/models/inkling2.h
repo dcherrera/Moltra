@@ -61,6 +61,10 @@ typedef struct {
  */
 typedef int (*pn_ik_moe_fn)(void *user, int layer, int slot, const float *x, float *y, int *sel);
 
+/** A dense matmul backend: y = W x for the 2-D weight `w` of this model. 0 done, 1 not served here (the CPU
+ *  runs it), -1 failed (the token fails). */
+typedef int (*pn_ik_mv_fn)(void *user, const pn_qweight *w, const float *x, float *y);
+
 typedef struct {
     pn_ik_hparams hp;
     pn_gguf_file *gguf;
@@ -75,6 +79,10 @@ typedef struct {
      * router and gate/up input, the SwiGLU output, the down input bf16(act x bf16(w T2)) (T2 folded into the
      * weight) and the down output. */
     int moe_bf16;
+    pn_ik_mv_fn mv_fn; /* non-NULL: dense 2-D matmuls (attention, controllers, head) are offered there first */
+    void *mv_user;
+    /* CPU only, the stage-B floor: dense matmul inputs and outputs rounded to bf16 (the card's operands). */
+    int dense_bf16;
 } pn_ik_model;
 
 /** Per cache slot: K, V for every position, the conv inputs of the last conv-1 tokens. */

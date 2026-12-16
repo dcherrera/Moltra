@@ -54,6 +54,7 @@
  *  directory they were built in is a property of one machine and is gone from this file. */
 #define PN_TT_MATMUL_BFP8_PROGRAM "matmul_bfp8"
 #define PN_TT_MATMUL_BFP4_PROGRAM "matmul_bfp4"
+#define PN_TT_MATMUL_BF16_PROGRAM "matmul" /* the first one-shot triad: Float16_b weights, 2,048 B */
 
 /* PN_TT_RESIDENT_PROGRAM moved to pn_tt_device_internal.h: the matmul group's DST interlock
  * reads the ARMED program's recorded build defines, so the program's NAME is no longer
@@ -162,6 +163,8 @@ static const ft_tt_kernel_program *pn_tt_program_for(const pn_tt_device *device,
         return &device->program_bfp8.program;
     if (tile_bytes == FT_TT_OP_TILE_BYTES_BFP4_B && device->have_bfp4)
         return &device->program_bfp4.program;
+    if (tile_bytes == PN_TT_TILE_BYTES_BF16 && device->have_bf16_oneshot)
+        return &device->program_bf16_oneshot.program;
     return NULL;
 }
 
@@ -241,6 +244,30 @@ int pn_tt_device_open_mixw_program(pn_tt_device *device)
         return -1;
     }
     device->have_mixw = true;
+    return 0;
+}
+
+int pn_tt_device_open_bf16_program(pn_tt_device *device)
+{
+    const char *root = pn_tt_program_override_root();
+
+    if (device->have_bf16)
+        return 0;
+    if (!pn_tt_firmware_matches(PN_TT_MATMUL_BFP8_PROGRAM, PN_TT_RESIDENT_BF16_PROGRAM, root) ||
+        ft_tt_program_open_kernels(PN_TT_RESIDENT_BF16_PROGRAM, root, PN_TT_TRIAD_MASK,
+                                   &device->program_bf16) != FT_TT_OK) {
+        fprintf(stderr, "pn_tt: REFUSED — the artifact holds BF16 dense matmul weights and there is "
+                        "no usable %s program in %s (missing, or built against different firmware "
+                        "than %s). Regenerate the blob, or ask for the slow path with %s=oneshot.\n",
+                PN_TT_RESIDENT_BF16_PROGRAM, pn_tt_program_where(root), PN_TT_MATMUL_BFP8_PROGRAM,
+                PN_TT_DISPATCH_ENV);
+        return -1;
+    }
+    if (!pn_tt_matmul_group_program_serves_dst_section(device, PN_TT_RESIDENT_BF16_PROGRAM)) {
+        ft_tt_runtime_images_release(&device->program_bf16);
+        return -1;
+    }
+    device->have_bf16 = true;
     return 0;
 }
 
@@ -324,6 +351,12 @@ static int pn_tt_bring_up_core(pn_tt_device *device, const char *root)
         fprintf(stderr, "pn_tt: no usable Bfp4_b matmul program in %s "
                         "(missing, or built against different firmware)\n",
                 pn_tt_program_where(root));
+    /* BF16 one-shot, optional on the same terms: only a BF16 artifact (Inkling) asks for it. */
+    device->have_bf16_oneshot = pn_tt_firmware_matches(PN_TT_MATMUL_BFP8_PROGRAM,
+                                                       PN_TT_MATMUL_BF16_PROGRAM, root) &&
+                                ft_tt_program_open_kernels(PN_TT_MATMUL_BF16_PROGRAM, root,
+                                                           PN_TT_TRIAD_MASK,
+                                                           &device->program_bf16_oneshot) == FT_TT_OK;
 
     /* The resident triad is NOT optional, and the previous "serve one-shot rather than
      * refuse" is retracted (2026-08-15). The program went missing from the host's program
@@ -714,8 +747,10 @@ void pn_tt_device_close(pn_tt_device *device)
     device->attn_constants_host = NULL;
     ft_tt_runtime_images_release(&device->program_bfp8);
     ft_tt_runtime_images_release(&device->program_bfp4);
+    ft_tt_runtime_images_release(&device->program_bf16_oneshot);
     ft_tt_runtime_images_release(&device->program_resident);
     ft_tt_runtime_images_release(&device->program_mixw);
+    ft_tt_runtime_images_release(&device->program_bf16);
     ft_tt_runtime_images_release(&device->program_grid_amc);
     ft_tt_runtime_images_release(&device->firmware);
     ft_tt_runtime_close(&device->runtime);
@@ -827,6 +862,11 @@ static void pn_tt_arm_residency(pn_tt_device *device)
                         "dispatch\n", PN_TT_RESIDENT_MIXW_PROGRAM);
         return;
     }
+    if (device->resident_program == PN_TT_RESIDENT_BF16 && !device->have_bf16) {
+        fprintf(stderr, "pn_tt: the artifact needs %s and it is not usable — one-shot "
+                        "dispatch\n", PN_TT_RESIDENT_BF16_PROGRAM);
+        return;
+    }
     depth = ft_tt_op_block_depth(device->artifact_kt_gcd,
                                  pn_tt_env_u32(PN_TT_PREFETCH_TILES_ENV,
                                                device->prefetch_tiles_preferred
@@ -834,18 +874,24 @@ static void pn_tt_arm_residency(pn_tt_device *device)
                                                    : PN_TT_PREFETCH_TILES_DEFAULT));
     /* Both programs place cb1 at 1,088 B pages; `rtriad_mixw` lands a 576 B weight's chunk in
      * the front of the same pages, so the CB table and the residency's tile size agree. */
-    if (pn_tt_matmul_group_arm(device, FT_TT_OP_TILE_BYTES_BFP8_B, depth) != FT_TT_OK) {
+    /* `rtriad_bf16` places cb1 at 2,048 B BF16 pages. */
+    if (pn_tt_matmul_group_arm(device, device->resident_program == PN_TT_RESIDENT_BF16
+                                           ? PN_TT_TILE_BYTES_BF16
+                                           : FT_TT_OP_TILE_BYTES_BFP8_B,
+                               depth) != FT_TT_OK) {
         fprintf(stderr, "pn_tt: residency failed to launch — one-shot dispatch\n");
         device->resident_running = false;
         return;
     }
-    if (device->resident_program == PN_TT_RESIDENT_MIXW) {
+    if (device->resident_program == PN_TT_RESIDENT_MIXW ||
+        device->resident_program == PN_TT_RESIDENT_BF16) {
         char described[48];
 
         pn_tt_tile_mask_describe(device->artifact_tile_mask, described, sizeof(described));
         fprintf(stderr, "pn_tt: resident triad up on %u core(s), %s, weight tiles %s B in "
                         "%u B pages, depth %u (Kt gcd %u)\n",
-                device->group.member_count, PN_TT_RESIDENT_MIXW_PROGRAM, described,
+                device->group.member_count,
+                pn_tt_resident_program_kind_name(device->resident_program), described,
                 device->resident_tile_bytes, device->resident_depth, device->artifact_kt_gcd);
     } else {
         fprintf(stderr, "pn_tt: resident triad up on %u core(s), weight tile %u B, depth %u "
@@ -876,10 +922,12 @@ static void pn_tt_resident_decide(pn_tt_device *device)
         fprintf(stderr, "pn_tt: fused SwiGLU / residual add OFF on this residency — %s has no "
                         "fused code (only %s does); gate/up/silu_mul and the residual adds "
                         "run unfused\n",
-                device->resident_program == PN_TT_RESIDENT_MIXW
-                    ? PN_TT_RESIDENT_MIXW_PROGRAM
-                    : PN_TT_RESIDENT_PROGRAM_PLAIN,
+                device->resident_program == PN_TT_RESIDENT_BFP8
+                    ? PN_TT_RESIDENT_PROGRAM_PLAIN
+                    : pn_tt_resident_program_kind_name(device->resident_program),
                 PN_TT_RESIDENT_PROGRAM_SWIGLU);
+    if (device->resident_program == PN_TT_RESIDENT_BF16 && device->resident_requested)
+        (void)pn_tt_device_open_bf16_program(device);
     if (device->resident_program != PN_TT_RESIDENT_MIXW)
         return;
     if (forced && device->artifact_tile_mask == PN_TT_TILE_MASK_BFP8)

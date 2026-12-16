@@ -235,6 +235,10 @@ struct pn_tt_device {
     ft_tt_runtime_images program_bfp8;
     ft_tt_runtime_images program_bfp4;
     bool have_bfp4;
+    /** `matmul`, the one-shot triad over BF16 weight tiles (2,048 B): the place-time check and
+     *  the fallback for a BF16 artifact (Inkling p150 plan 1.4). Optional, like Bfp4_b. */
+    ft_tt_runtime_images program_bf16_oneshot;
+    bool have_bf16_oneshot;
 
     /* The resident triad: the same three kernels, built to not return between ops. */
     ft_tt_runtime_images program_resident;
@@ -246,6 +250,10 @@ struct pn_tt_device {
      *  Bfp8-only artifact never loads it. */
     ft_tt_runtime_images program_mixw;
     bool have_mixw;          /**< loaded, firmware = rtriad_bfp8's, DST section agrees */
+    /** `rtriad_bf16` (pn_tt_mixw_arm.h): opened at artifact open when the dense mask is {2,048}, so
+     *  a quantized artifact never loads it. */
+    ft_tt_runtime_images program_bf16;
+    bool have_bf16;          /**< loaded, firmware = rtriad_bfp8's, DST section agrees */
     /** `rtriad_grid_amc` (pn_tt_grid_amc.h): opened only when `PN_TT_GRID_AMC` asks for it,
      *  booted on prefill grid cores only. */
     ft_tt_runtime_images program_grid_amc;
@@ -940,6 +948,13 @@ bool pn_tt_entry_is_moe_block(const ft_tt_artifact_entry *entry);
 int pn_tt_device_open_mixw_program(pn_tt_device *device);
 
 /**
+ * Open `rtriad_bf16` into `program_bf16` on the same terms (firmware = `rtriad_bfp8`'s, the DST
+ * section recorded). Sets `have_bf16`. Idempotent. Needs no card.
+ * @return 0, or -1 with the refusal on stderr
+ */
+int pn_tt_device_open_bf16_program(pn_tt_device *device);
+
+/**
  * Open `rtriad_grid_amc` into `program_grid_amc`, on the same terms as the mixw program (the
  * firmware is `rtriad_bfp8`'s, the compute image records the configured DST section). Sets
  * `have_grid_amc`. Idempotent. Needs no card.
@@ -994,6 +1009,9 @@ int pn_tt_matvec_dispatch(pn_tt_device *device, const pn_tt_weight *weight,
  *  -DFT_RTRIAD_MIXW=1, Bfp8_b or Bfp4_b weights per descriptor (word 13 bit 30) in the same
  *  1,088 B cb1 pages. Armed only when pn_tt_mixw_arm.h's decision says so. */
 #define PN_TT_RESIDENT_MIXW_PROGRAM "rtriad_mixw"
+/** The BF16 resident triad (Inkling p150 plan 1.4): `rtriad_bfp8`'s build with 2,048 B Float16_b
+ *  weight pages (matmul_float16b.cbtable, HiFi4), no fused code. Armed for a {2,048} dense mask. */
+#define PN_TT_RESIDENT_BF16_PROGRAM "rtriad_bf16"
 /** The prefill grid's pipelined A-multicast build of the fused program (pn_tt_grid_amc.h). */
 #define PN_TT_GRID_AMC_PROGRAM "rtriad_grid_amc"
 

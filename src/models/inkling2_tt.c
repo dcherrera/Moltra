@@ -20,6 +20,12 @@
 #include "../accel/tt/pn_tt_moe.h"
 
 #define IK_TT_TILE 32
+#define IK_TT_MAX_DENSE 1024
+
+typedef struct {
+    const void *data; /* the model's pn_qweight data: the key */
+    pn_tt_weight w;
+} ik_tt_dense;
 
 struct pn_ik_tt {
     pn_ik_model *m;
@@ -30,6 +36,11 @@ struct pn_ik_tt {
     float *act_host, *scaled_host, *ones;
     uint64_t visits;
     double link_s, card_s; /* host wall: transfers + host staging, and the awaited card descriptors */
+    ik_tt_dense *dense;    /* stage B */
+    int n_dense;
+    float *dense_out;      /* the padded output row */
+    uint64_t dense_calls;
+    double dense_s;
 };
 
 static double ik_now(void) {
@@ -95,6 +106,79 @@ fail:
     return -1;
 }
 
+/* Stage B: y = W x on the card for a dense weight the artifact holds; 1 for any other (the CPU runs it). */
+static int ik_tt_mv(void *user, const pn_qweight *w, const float *x, float *y) {
+    pn_ik_tt *t = user;
+    const double t0 = ik_now();
+
+    for (int i = 0; i < t->n_dense; i++) {
+        if (t->dense[i].data != w->data)
+            continue;
+        if (pn_tt_matvec(t->device, &t->dense[i].w, x, t->dense_out) != 0) {
+            fprintf(stderr, "inkling2_tt: a dense matvec [%d x %d] failed on the card\n", w->rows, w->cols);
+            return -1;
+        }
+        memcpy(y, t->dense_out, (size_t)w->rows * sizeof(float));
+        t->dense_calls++;
+        t->dense_s += ik_now() - t0;
+        return 0;
+    }
+    return 1;
+}
+
+/* The artifact's resident twin of the model weight `q` named `name`; refused unless the shape agrees. */
+static int ik_tt_bind_dense(pn_ik_tt *t, const char *name, const pn_qweight *q) {
+    pn_tt_weight w;
+
+    if (!q->data || pn_tt_device_find_weight(t->device, name, &w) != 0)
+        return 0; /* not on the card: the CPU keeps it */
+    if (t->n_dense == IK_TT_MAX_DENSE || (int)w.in_features != q->cols || (int)w.out_features < q->rows ||
+        (int)w.out_features - q->rows >= IK_TT_TILE) {
+        fprintf(stderr, "inkling2_tt: %s is [%u x %u] on the card, [%d x %d] in the model\n", name, w.out_features,
+                w.in_features, q->rows, q->cols);
+        return -1;
+    }
+    t->dense[t->n_dense].data = q->data;
+    t->dense[t->n_dense++].w = w;
+    return 0;
+}
+
+static int ik_tt_bind_all_dense(pn_ik_tt *t) {
+    const pn_ik_model *m = t->m;
+    static const char *ctrl[PN_IK_CTRL] = {"q", "k", "v", "ffn"};
+    char n[128];
+    int bad = 0;
+
+    bad |= ik_tt_bind_dense(t, "output.weight", &m->output);
+    for (int il = 0; il < m->hp.n_layer; il++) {
+        const pn_ik_layer *L = &m->layers[il];
+        const struct {
+            const char *suffix;
+            const pn_qweight *q;
+        } one[] = {{"attn_q", &L->wq},       {"attn_k", &L->wk},
+                   {"attn_v", &L->wv},       {"attn_output", &L->wo},
+                   {"attn_gate", &L->wgate}, {"attn_sink_proj", &L->wsink},
+                   {"attn_rel", &L->wrel},   {"attn_k_conv_proj", &L->wk_dyn},
+                   {"attn_v_conv_proj", &L->wv_dyn}};
+
+        for (size_t i = 0; i < sizeof(one) / sizeof(one[0]); i++) {
+            snprintf(n, sizeof n, "blk.%d.%s.weight", il, one[i].suffix);
+            bad |= ik_tt_bind_dense(t, n, one[i].q);
+        }
+        if (il < m->hp.core_start || il >= m->hp.core_end)
+            continue;
+        for (int c = 0; c < PN_IK_CTRL; c++) {
+            snprintf(n, sizeof n, "blk.%d.loop_%s_ctrl_down.weight", il, ctrl[c]);
+            bad |= ik_tt_bind_dense(t, n, &L->ctrl_down[c]);
+            snprintf(n, sizeof n, "blk.%d.loop_%s_ctrl_gain.weight", il, ctrl[c]);
+            bad |= ik_tt_bind_dense(t, n, &L->ctrl_gain[c]);
+            snprintf(n, sizeof n, "blk.%d.loop_%s_ctrl_forget.weight", il, ctrl[c]);
+            bad |= ik_tt_bind_dense(t, n, &L->ctrl_forget[c]);
+        }
+    }
+    return bad ? -1 : 0;
+}
+
 /* Router + side block (bias; T2, T13 of an NVFP4 layer, 1.0 on an MXFP8 one) and the two expert stacks of il. */
 static int ik_tt_place_layer(pn_ik_tt *t, int il, int *format) {
     const pn_ik_layer *L = &t->m->layers[il];
@@ -121,7 +205,7 @@ static int ik_tt_place_layer(pn_ik_tt *t, int il, int *format) {
                : pn_tt_moe_place_nvfp4_experts(t->device, gate_up, down, &t->gate_up[il], &t->down[il]);
 }
 
-pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw) {
+pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags) {
     const pn_ik_hparams *hp = &m->hp;
     const uint32_t E_tiles = (uint32_t)(hp->expert_ff / IK_TT_TILE), H_tiles = (uint32_t)(hp->n_embd / IK_TT_TILE);
     pn_ik_tt *t = calloc(1, sizeof(*t));
@@ -144,6 +228,16 @@ pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw) {
     if (pn_tt_device_open(0, &t->device) != 0 || !t->device || pn_tt_device_open_artifact(t->device, fttw) != 0) {
         fprintf(stderr, "inkling2_tt: cannot open the card or the artifact %s\n", fttw);
         goto fail;
+    }
+    if (flags & PN_IK_TT_DENSE) { /* the dense load first: the MoE block's entries are left to it */
+        pn_tt_moe_defer_weights(t->device, true);
+        t->dense = calloc(IK_TT_MAX_DENSE, sizeof(*t->dense));
+        t->dense_out = calloc((size_t)hp->vocab_padded + IK_TT_TILE, sizeof(float));
+        if (!t->dense || !t->dense_out || pn_tt_device_place_artifact(t->device) != 0 ||
+            ik_tt_bind_all_dense(t) != 0) {
+            fprintf(stderr, "inkling2_tt: the dense weights could not be placed or bound\n");
+            goto fail;
+        }
     }
     for (int il = 0; il < hp->n_layer; il++) {
         int format;
@@ -181,9 +275,13 @@ pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw) {
         goto fail;
     m->moe_fn = ik_tt_moe;
     m->moe_user = t;
+    if (t->n_dense) {
+        m->mv_fn = ik_tt_mv;
+        m->mv_user = t;
+    }
     fprintf(stderr, "inkling2_tt: %d layers placed, MoE block ARMED on %u members (NVFP4 stride %u, MXFP8 stride %u), "
-                    "%.1f s\n",
-            hp->n_layer, pn_tt_moe_member_count(t->device), nv_stride, mx_stride, ik_now() - t0);
+                    "%d dense weights on the card, %.1f s\n",
+            hp->n_layer, pn_tt_moe_member_count(t->device), nv_stride, mx_stride, t->n_dense, ik_now() - t0);
     return t;
 fail:
     pn_ik_tt_close(t);
@@ -197,6 +295,10 @@ void pn_ik_tt_close(pn_ik_tt *t) {
         t->m->moe_fn = NULL;
         t->m->moe_user = NULL;
     }
+    if (t->m && t->m->mv_user == t) {
+        t->m->mv_fn = NULL;
+        t->m->mv_user = NULL;
+    }
     if (t->device) {
         pn_tt_moe_release(t->device);
         pn_tt_device_close(t->device);
@@ -204,6 +306,8 @@ void pn_ik_tt_close(pn_ik_tt *t) {
     free(t->act_host);
     free(t->scaled_host);
     free(t->ones);
+    free(t->dense);
+    free(t->dense_out);
     free(t);
 }
 
@@ -213,6 +317,9 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
     fprintf(stderr, "inkling2_tt: %llu visits, %.4f s/token card (route + gate/up + down awaited), %.4f s/token link "
                     "(slot, act down, A up, out down)\n",
             (unsigned long long)t->visits, t->card_s / tokens, t->link_s / tokens);
+    if (t->n_dense)
+        fprintf(stderr, "inkling2_tt: %llu dense matvecs, %.4f s/token (host wall, upload + card + readback)\n",
+                (unsigned long long)t->dense_calls, t->dense_s / tokens);
     pn_tt_moe_report(t->device, tokens);
 }
 

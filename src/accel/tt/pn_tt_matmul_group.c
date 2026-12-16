@@ -1674,11 +1674,14 @@ static int pn_tt_slot_start(pn_tt_device *device, pn_tt_matmul_member *slot, uin
         device->group.issue_shape = PN_TT_ISSUE_WORD;
 
     /* The decided program (pn_tt_mixw_arm.h): `rtriad_mixw` only for an artifact with Bfp4_b
-     * dense weights or under PN_TT_MIXW_FORCE; both place the same CB table shape below. */
+     * dense weights or under PN_TT_MIXW_FORCE, `rtriad_bf16` for a BF16 one; all place the same
+     * CB table shape below (bf16: 2,048 B weight pages). */
     rc = ft_tt_op_program_load(&device->runtime.noc, slot->core_x, slot->core_y,
                                amc_slot ? &device->program_grid_amc.program
                                : device->resident_program == PN_TT_RESIDENT_MIXW
                                    ? &device->program_mixw.program
+                               : device->resident_program == PN_TT_RESIDENT_BF16
+                                   ? &device->program_bf16.program
                                    : &device->program_resident.program,
                                NULL, &slot->config);
     if (rc != FT_TT_OK)

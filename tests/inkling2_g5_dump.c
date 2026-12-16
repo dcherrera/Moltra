@@ -10,11 +10,13 @@
  *   OUT.routing.bin one record a visit (48 a token): the k expert ids (int32, rank order), the k selection keys and
  *                   the best unchosen key (fp32; 0 on the card, which does not report them).
  *
- *   inkling2_g5_dump MODEL.gguf TOKENS OUT POSITIONS [--threads N] [--bf16-moe] [--card]
+ *   inkling2_g5_dump MODEL.gguf TOKENS OUT POSITIONS [--threads N] [--bf16-moe] [--bf16-dense] [--card] [--dense]
  *
  * MODEL: the metadata GGUF with PN_FTTW_ORACLE=<release .fttw> (plan 3.3). TOKENS: ids or a ".txt" prompt
  * (inkling2_tokens.h). --bf16-moe: the CPU forward rounds the MoE operands as the card does (the bf16-operand
- * floor). --card: the MoE of every visit runs on the p150 (inkling2_tt.h; USE_TT builds), over the same FTTW.
+ * floor). --bf16-dense: the dense matmuls' inputs and outputs too (the stage-B floor). --card: the MoE of every
+ * visit runs on the p150 (inkling2_tt.h; USE_TT builds), over the same FTTW; --dense with it: the dense matmuls
+ * too (stage B, PN_IK_TT_DENSE).
  * Prints tokens/s and the logits fnv64 (two runs over the same tokens must print the same).
  */
 #include <math.h>
@@ -113,7 +115,7 @@ int main(int argc, char **argv) {
     pn_ik_model *m;
     pn_ik_state *s;
     route_sink route = {0};
-    int n = 0, *tokens, positions, card = 0, threads = 1, failed = 0;
+    int n = 0, *tokens, positions, card = 0, dense = 0, threads = 1, failed = 0;
     float *logits;
     uint64_t h = 0xcbf29ce484222325ull;
     struct timespec t0, t1;
@@ -124,7 +126,8 @@ int main(int argc, char **argv) {
 #endif
 
     if (argc < 5) {
-        fprintf(stderr, "usage: %s MODEL.gguf TOKENS OUT POSITIONS [--threads N] [--bf16-moe] [--card]\n", argv[0]);
+        fprintf(stderr, "usage: %s MODEL.gguf TOKENS OUT POSITIONS [--threads N] [--bf16-moe] [--bf16-dense] [--card] [--dense]\n",
+                argv[0]);
         return 2;
     }
     positions = atoi(argv[4]);
@@ -136,8 +139,12 @@ int main(int argc, char **argv) {
             threads = atoi(argv[++a]);
         else if (strcmp(argv[a], "--bf16-moe") == 0)
             m->moe_bf16 = 1;
+        else if (strcmp(argv[a], "--bf16-dense") == 0)
+            m->dense_bf16 = 1;
         else if (strcmp(argv[a], "--card") == 0)
             card = 1;
+        else if (strcmp(argv[a], "--dense") == 0)
+            dense = 1;
         else
             return fprintf(stderr, "unknown option %s\n", argv[a]), 2;
     }
@@ -151,8 +158,8 @@ int main(int argc, char **argv) {
 #ifdef USE_TT
         const char *fttw = getenv("PN_FTTW_ORACLE");
 
-        if (m->moe_bf16 || !(tt = pn_ik_tt_open(m, fttw)))
-            return fprintf(stderr, "--card: needs PN_FTTW_ORACLE, no --bf16-moe, and the card\n"), 1;
+        if (m->moe_bf16 || m->dense_bf16 || !(tt = pn_ik_tt_open(m, fttw, dense ? PN_IK_TT_DENSE : 0u)))
+            return fprintf(stderr, "--card: needs PN_FTTW_ORACLE, no --bf16-*, and the card\n"), 1;
 #else
         return fprintf(stderr, "--card: built without USE_TT\n"), 2;
 #endif
@@ -200,8 +207,9 @@ int main(int argc, char **argv) {
     clock_gettime(CLOCK_MONOTONIC, &t1);
     pn_ik_set_trace(NULL, NULL);
     failed |= route.bad | (fclose(fpos) != 0) | (fclose(flog) != 0) | (fclose(route.f) != 0);
-    printf("positions %d, %s%s, %.3f tok/s, logits fnv64 %016llx: %s\n", positions, card ? "card MoE" : "CPU",
-           m->moe_bf16 ? " (bf16-operand MoE)" : "",
+    printf("positions %d, %s%s%s, %.3f tok/s, logits fnv64 %016llx: %s\n", positions,
+           card ? (dense ? "card MoE + dense" : "card MoE") : "CPU", m->moe_bf16 ? " (bf16-operand MoE)" : "",
+           m->dense_bf16 ? " (bf16-operand dense)" : "",
            positions / ((double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec)),
            (unsigned long long)h, failed ? "FAIL" : "ok");
 #ifdef USE_TT

@@ -9,9 +9,11 @@
  * Per visit: upload the normed FFN input (bf16), route, gate/up pairs (T13 + softcapped SwiGLU on the card),
  * the down input A = bf16(act x bf16(w T2)) staged on the host from the slot, the K-concat down, the bf16 sum
  * read back. Experts placed from the release FTTW (`.fttw`, plan 3.2), one combined w13 + w2 stack a layer.
- * @status New 2026-12-16 (plan 3.11 stage A). Decode only, one row.
+ * @status New 2026-12-16 (plan 3.11 stage A; stage B, the dense matmuls, with PN_IK_TT_DENSE). Decode only, one
+ *         row.
  * @issues The scale multiply and the down input cross the link (act down, A up): the card's pn_tt_mul over the
- *         scale strip removes it (later). Dense matmuls, attention and the small ops stay on the host (3.5-3.10).
+ *         scale strip removes it (later). Every dense matmul is a host round trip (pn_tt_matvec). Attention and
+ *         the small ops stay on the host (3.5-3.10).
  * @todo   None
  */
 #ifndef PN_INKLING2_TT_H
@@ -21,12 +23,18 @@
 
 typedef struct pn_ik_tt pn_ik_tt;
 
+/** pn_ik_tt_open flags. */
+#define PN_IK_TT_DENSE 1u /**< stage B: also upload the dense BF16 weights and run every dense matmul (attention,
+                           *   loop controllers, head) on the resident `rtriad_bf16` triad (plan 1.4) */
+
 /**
  * Open the card, place every layer's router (+ bias, T2, T13 side block) and expert stacks from the FTTW at
  * `fttw`, arm the MoE block and install it as `m`'s MoE backend. NULL on failure (stderr; nothing installed).
- * Members: PN_TT_MOE_CORE_LIST / PN_TT_MOE_CORES as pn_tt_moe_arm reads them.
+ * Members: PN_TT_MOE_CORE_LIST / PN_TT_MOE_CORES as pn_tt_moe_arm reads them. PN_IK_TT_DENSE: the dense load
+ * (pn_tt_device_place_artifact, the MoE block's entries deferred) and the dense matmul backend (pn_tt_matvec,
+ * the group's PN_TT_MATMUL_CORE_* members); the CPU runs any weight the artifact does not hold.
  */
-pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw);
+pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags);
 
 /** Uninstall the backend from its model, retire the block, close the card. NULL is a no-op. */
 void pn_ik_tt_close(pn_ik_tt *t);
