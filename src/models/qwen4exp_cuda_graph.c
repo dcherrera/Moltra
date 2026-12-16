@@ -24,8 +24,10 @@
  * sequence and whether it is past the indexer's dense edge. Each stage has its own current key:
  * the pipelined step runs one group on the last stage and another on the stages before it, so
  * an entry holds a group's graphs of every stage and each call replays the stage it runs.
- * Sequences being allocated or freed flush every graph. A segment whose capture fails
- * GR_MAX_FAIL times runs direct from then on.
+ * Sequences being allocated or freed flush every graph. A failed capture (at a full serve,
+ * cuGraphInstantiate out of memory) frees every graph no stage is using, so the next capture
+ * can fit; a segment whose capture fails GR_MAX_FAIL times runs direct from then on, and a key's
+ * stage with every segment direct is not active (the pipelined step then interleaves its groups).
  *
  * Off: PN_QWEN4_GRAPH=0, PN_QWEN4_STEP_LEDGER_GPU=1, taps, G3 dumps, a rank pair without a
  * device link (host gathers), a layer without the grouped expert kernels (its fallback reads
@@ -63,6 +65,7 @@ typedef struct {
     fc_graph *gr[PN_Q4C_MAX_STAGES][GR_SEGS];
     unsigned char warm[PN_Q4C_MAX_STAGES][GR_SEGS];   /* ran direct once under this key */
     unsigned char bad[PN_Q4C_MAX_STAGES][GR_SEGS];
+    unsigned char nseg[PN_Q4C_MAX_STAGES];              /* segments in the key's last pass */
 } gr_entry;
 
 struct pn_q4c_graphs {
@@ -174,6 +177,16 @@ static gr_entry *entry_of(struct pn_q4c_graphs *G, const gr_key *k) {
     return lru;
 }
 
+/* 1 when every segment of e's stage s runs direct (its captures failed GR_MAX_FAIL times). */
+static int stage_direct(const gr_entry *e, int s) {
+    if (!e->nseg[s])
+        return 0;
+    for (int k = 0; k < e->nseg[s] && k < GR_SEGS - 1; k++)
+        if (e->bad[s][k] < GR_MAX_FAIL)
+            return 0;
+    return 1;
+}
+
 void pn_q4c_gr_pass_begin(pn_q4c *g, const int *seqs, int n, int s0, int s1) {
     struct pn_q4c_graphs *G = g->graphs;
     if (!G)
@@ -200,14 +213,19 @@ void pn_q4c_gr_pass_begin(pn_q4c *g, const int *seqs, int n, int s0, int s1) {
     gr_entry *e = entry_of(G, &k);
     e->last = ++G->tick;
     for (int s = s0; s < s1; s++)
-        G->cur[s] = e;
+        if (!stage_direct(e, s))
+            G->cur[s] = e;
 }
 
 void pn_q4c_gr_pass_end(pn_q4c *g) {
-    if (g && g->graphs) {
-        g->graphs->open = 0;
-        memset(g->graphs->cur, 0, sizeof(g->graphs->cur));
-    }
+    struct pn_q4c_graphs *G = g ? g->graphs : NULL;
+    if (!G)
+        return;
+    for (int s = 0; s < PN_Q4C_MAX_STAGES; s++)   /* a whole pass: the stage's segment count */
+        if (G->cur[s])
+            G->cur[s]->nseg[s] = (unsigned char)G->seg[s];
+    G->open = 0;
+    memset(G->cur, 0, sizeof(G->cur));
 }
 
 /* Stage s's fence from rank `from` to rank `to`: to's stream waits for from's work so far. */
@@ -251,6 +269,14 @@ int pn_q4c_gr_break(pn_q4c *g, int s) {
     G->fails++;
     if (e->bad[s][k] < 255)
         e->bad[s][k]++;
+    int freed = 0;   /* graphs of keys no stage is using: their memory, for the next capture */
+    for (int i = 0; i < GR_ENTRIES; i++)
+        if (G->e[i].used && !entry_current(G, &G->e[i])) {
+            entry_free(&G->e[i]);
+            freed++;
+        }
+    fprintf(stderr, "qwen4exp cuda graphs: stage %d segment %d capture failed (%d rows, try %d); "
+            "%d cached keys freed\n", s, k, e->key.n, e->bad[s][k], freed);
     int rc = 0;
     for (int i = 0; i < G->n_log && rc == 0; i++)
         rc = G->log_fn[i](g, &G->log_arg[i]);
@@ -265,7 +291,8 @@ void pn_q4c_gr_abort(pn_q4c *g) {
         fence(g, G->open_stage, 1, 0);
         fc_graph_free(fc_graph_end_ctx(g->die[G->open_stage][0].ctx));
     }
-    pn_q4c_gr_pass_end(g);
+    G->open = 0;   /* as pn_q4c_gr_pass_end, without the segment counts of a part pass */
+    memset(G->cur, 0, sizeof(G->cur));
 }
 
 int pn_q4c_gr_active(const pn_q4c *g, int s) { return g->graphs && g->graphs->cur[s]; }
