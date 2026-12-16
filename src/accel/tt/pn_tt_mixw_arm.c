@@ -118,14 +118,21 @@ int pn_tt_refuse_source_bfp4(const ft_tt_fttw *artifact, const char *which)
 
 pn_tt_resident_program pn_tt_mixw_choose(const pn_tt_device *device, uint32_t *out_mask)
 {
-    const char *force = getenv(PN_TT_MIXW_FORCE_ENV);
+    const char *force = getenv(PN_TT_MIXW_FORCE_ENV), *bf16 = getenv(PN_TT_BF16_RESIDENT_ENV);
     uint32_t mask = pn_tt_artifact_dense_tile_mask(device, &device->artifact);
+    pn_tt_resident_program program;
 
     if (device->extra_open)
         mask |= pn_tt_artifact_dense_tile_mask(device, &device->extra_artifact);
     if (out_mask)
         *out_mask = mask;
-    return pn_tt_resident_program_for_mask(mask, force && atoi(force) == 1);
+    program = pn_tt_resident_program_for_mask(mask, force && atoi(force) == 1);
+    if (program == PN_TT_RESIDENT_BF16 && !(bf16 && atoi(bf16) == 1)) {
+        fprintf(stderr, "pn_tt: BF16 dense weights: %s is opt-in (%s=1); one-shot dispatch\n",
+                PN_TT_RESIDENT_BF16_PROGRAM, PN_TT_BF16_RESIDENT_ENV);
+        return PN_TT_RESIDENT_NONE;
+    }
+    return program;
 }
 
 int pn_tt_mixw_admit_extra(const pn_tt_device *device)

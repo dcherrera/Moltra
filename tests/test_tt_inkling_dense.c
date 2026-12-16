@@ -38,6 +38,7 @@ int main(void)
 #else
 
 #include "../src/accel/tt/pn_tt_device.h"
+#include "../src/accel/tt/pn_tt_mixw_arm.h"
 #include "../src/accel/tt/pn_tt_moe.h"
 #include "../src/models/inkling2.h"
 
@@ -104,6 +105,7 @@ int main(int argc, char **argv)
     }
     if (!(m = pn_ik_model_load(argv[1])))
         return 1;
+    setenv(PN_TT_BF16_RESIDENT_ENV, "1", 1); /* this test IS the rtriad_bf16 card proof */
     if (pn_tt_device_open(0, &device) != 0 || !device)
         return 1;
     pn_tt_moe_defer_weights(device, true);

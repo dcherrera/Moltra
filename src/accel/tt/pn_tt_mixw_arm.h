@@ -78,6 +78,9 @@ typedef struct pn_tt_device pn_tt_device;
 
 /** Dev knob: arm `rtriad_mixw` on a Bfp8-only artifact (the plan 3.4 card proof). */
 #define PN_TT_MIXW_FORCE_ENV "PN_TT_MIXW_FORCE"
+/** Opt-in for `rtriad_bf16` (=1): its first descriptor does not complete on the card yet, so a {2,048} dense mask
+ *  arms no residency (one-shot `matmul`) unless this is set. */
+#define PN_TT_BF16_RESIDENT_ENV "PN_TT_BF16_RESIDENT"
 
 /** Dense tile-size mask bits. */
 #define PN_TT_TILE_MASK_BFP8 (1u << 0)  /**< 1,088 B, Bfp8_b */

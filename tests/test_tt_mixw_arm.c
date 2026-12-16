@@ -131,6 +131,11 @@ static const fixture_entry TRUNK_MIXED[] = {
     { "blk.0.ffn_down.weight", FT_TT_FORMAT_BFP8_B, NMAJOR, FT_TT_ROLE_FFN_DOWN, 2u, 0u },
     { "output.weight", FT_TT_FORMAT_BFP8_B, NMAJOR, FT_TT_ROLE_LM_HEAD, 2u, 0u },
 };
+/* A BF16 trunk (Inkling's dense weights): {2048}. */
+static const fixture_entry TRUNK_BF16[] = {
+    { "blk.0.attn_q.weight", FT_TT_FORMAT_BF16, NMAJOR, FT_TT_ROLE_PROJECTION, 2u, 0u },
+    { "output.weight", FT_TT_FORMAT_BF16, NMAJOR, FT_TT_ROLE_LM_HEAD, 2u, 0u },
+};
 static const fixture_entry TRUNK_TOKEN_EMBD_BFP4[] = {
     { "token_embd.weight", FT_TT_FORMAT_BFP4_B, SOURCE, FT_TT_ROLE_EMBEDDING, 2u, 0u },
     { "output.weight", FT_TT_FORMAT_BFP8_B, NMAJOR, FT_TT_ROLE_LM_HEAD, 2u, 0u },
@@ -157,6 +162,7 @@ static void write_fixtures(void)
     g_fixtures_ok =
         write_fixture(FIXTURE_DIR "/trunk_bfp8.fttw", TRUNK_BFP8, COUNT(TRUNK_BFP8)) == 0 &&
         write_fixture(FIXTURE_DIR "/trunk_mixed.fttw", TRUNK_MIXED, COUNT(TRUNK_MIXED)) == 0 &&
+        write_fixture(FIXTURE_DIR "/trunk_bf16.fttw", TRUNK_BF16, COUNT(TRUNK_BF16)) == 0 &&
         write_fixture(FIXTURE_DIR "/trunk_embd_bfp4.fttw", TRUNK_TOKEN_EMBD_BFP4,
                       COUNT(TRUNK_TOKEN_EMBD_BFP4)) == 0 &&
         write_fixture(FIXTURE_DIR "/mtp_bfp4.fttw", MTP_BFP4, COUNT(MTP_BFP4)) == 0 &&
@@ -287,6 +293,23 @@ static void test_trunk_decisions(void)
         check(device->resident_program == PN_TT_RESIDENT_MIXW &&
                   strcmp(described, "{1088, 576}") == 0,
               "mixed trunk -> rtriad_mixw, mask {1088, 576}");
+        host_device_free(device);
+    }
+    device = host_device(FIXTURE_DIR "/trunk_bf16.fttw");
+    check(device != NULL, "trunk_bf16 opens");
+    if (device) {
+        unsetenv(PN_TT_BF16_RESIDENT_ENV);
+        decide(device);
+        check(device->resident_program == PN_TT_RESIDENT_NONE &&
+                  device->artifact_tile_mask == PN_TT_TILE_MASK_BF16,
+              "BF16 trunk, PN_TT_BF16_RESIDENT unset -> no residency (one-shot), mask {2048}");
+        setenv(PN_TT_BF16_RESIDENT_ENV, "0", 1);
+        decide(device);
+        check(device->resident_program == PN_TT_RESIDENT_NONE, "PN_TT_BF16_RESIDENT=0 -> no residency");
+        setenv(PN_TT_BF16_RESIDENT_ENV, "1", 1);
+        decide(device);
+        check(device->resident_program == PN_TT_RESIDENT_BF16, "PN_TT_BF16_RESIDENT=1 -> rtriad_bf16");
+        unsetenv(PN_TT_BF16_RESIDENT_ENV);
         host_device_free(device);
     }
 }

@@ -23,7 +23,8 @@ typedef struct pn_ik_tt pn_ik_tt;
 
 /** pn_ik_tt_open flags. */
 #define PN_IK_TT_DENSE 1u /**< also upload the dense BF16 weights and run every dense matmul (attention,
-                           *   loop controllers, head) on the resident `rtriad_bf16` triad */
+                           *   loop controllers, head) on the card: the resident `rtriad_bf16` triad with
+                           *   PN_TT_BF16_RESIDENT=1, else one-shot dispatch */
 
 /**
  * Open the card, place every layer's router (+ bias, T2, T13 side block) and expert stacks from the FTTW at
