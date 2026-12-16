@@ -30,7 +30,7 @@
  *        already polls between prefill chunks and every 8 decode tokens. The
  *        accept loop then waits for the in-flight count to reach zero before
  *        anything is retired. That is the "an abort must DRAIN, not return"
- *        rule (foundry/tt/DEV_NOTES.md §1) applied one level out, at the
+ *        rule applied one level out, at the
  *        process boundary.
  *
  *        ON TIMEOUT. If the drain does not quiesce, the teardown is ABANDONED,

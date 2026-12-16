@@ -10,7 +10,7 @@
  *      25,970.2 MiB), and with the scratch rows the
  *      card's "DRAM after weight upload" line: 25.377 GiB used, fullest bank 1 at 3.185 GiB.
  *      An explicit all-bfp8_b map changes no byte in any bank.
- *   2. A UNIFORM BFP4 MAP gives the spec §3.1 rows class by class and its 14.30 GiB total.
+ *   2. A UNIFORM BFP4 MAP gives the budget-table rows class by class and its 14.30 GiB total.
  *   3. THE OUTPUT-EXACT MTP SUBSET (MTP block + draft-vocabulary copy at Bfp4) frees 0.355 GiB
  *      and leaves every trunk byte where it was.
  *   4. REFUSALS: a map that splits a group (one placement named alone, or the draft copy
@@ -22,8 +22,8 @@
  *      0, 1, 62, 63 FFN kept Bfp8), with the prefill gate-block array, the DFlash2 variants and
  *      the largest bf16-KV context. M-LL + ckpt + k1 keeps >= 128 MiB in its fullest bank;
  *      no map at 262,144 is refused.
- *   6. THE TIER PROFILE IN THE TEST CATALOG (usable plan 5.1,
- *      `tests/local/fixtures/catalog_q38_tier.json`): ctx_max 262,144, K8V4, MTP k1; its
+ *   6. THE TIER PROFILE IN THE TEST CATALOG
+ *      (`tests/local/fixtures/catalog_q38_tier.json`): ctx_max 262,144, K8V4, MTP k1; its
  *      memory model at 262,144 is this budget's card total (gates FLAT) within 1 MiB a bank, its
  *      fixed bytes are the default's minus exactly the M-LL bytes, it fits a p150 with the load
  *      margin, and its files follow the card-artifact and MTP companion names. The default model
@@ -205,7 +205,7 @@ static void test_bfp8_census(pn_tt_mixw_fit *trunk8)
 }
 
 /* ================================================================
- * (2) Uniform Bfp4: the spec §3.1 rows
+ * (2) Uniform Bfp4: the budget-table rows
  * ================================================================ */
 
 typedef struct {
@@ -226,7 +226,7 @@ static bool ends_with(const char *name, const char *suffix)
     return a >= b && strcmp(name + a - b, suffix) == 0;
 }
 
-/** The spec §3.1 row a placement is counted in (ssm_alpha/beta are in none). */
+/** The budget-table row a placement is counted in (ssm_alpha/beta are in none). */
 static int spec_row_of(const pn_tt_mixw_placement *p)
 {
     static const struct { const char *suffix; int row; } trunk[] = {
@@ -292,10 +292,10 @@ static void test_uniform_bfp4(const pn_tt_mixw_fit *trunk8, pn_tt_mixw_fit *all8
         rows[r].bytes4 += pn_tt_mixw_placement_bytes(
             p, p->kind == PN_TT_MIXW_PLACE_HOST ? PN_TT_MIXW_TILE_BYTES_BFP4 : tiles[i]);
     }
-    printf("  %-22s %9s %9s   (spec §3.1)\n", "class", "Bfp8 GiB", "Bfp4 GiB");
+    printf("  %-22s %9s %9s   (budget table)\n", "class", "Bfp8 GiB", "Bfp4 GiB");
     for (int r = 0; r < ROW_COUNT; r++) {
         printf("  %-22s %9.3f %9.3f\n", rows[r].label, rows[r].bytes8 / GIB, rows[r].bytes4 / GIB);
-        snprintf(what, sizeof(what), "§3.1 row %s: %.3f / %.3f GiB", rows[r].label,
+        snprintf(what, sizeof(what), "budget row %s: %.3f / %.3f GiB", rows[r].label,
                  rows[r].bfp8_gib, rows[r].bfp4_gib);
         check(near_gib(rows[r].bytes8, rows[r].bfp8_gib, CENSUS_ROUNDING_GIB) &&
                   near_gib(rows[r].bytes4, rows[r].bfp4_gib, CENSUS_ROUNDING_GIB), what);
@@ -304,7 +304,7 @@ static void test_uniform_bfp4(const pn_tt_mixw_fit *trunk8, pn_tt_mixw_fit *all8
     }
     printf("  spec total (token_embd at Bfp4 on the host, no draft copy): %.3f GiB\n",
            total4 / GIB);
-    check(near_gib(total4, 14.30, 0.005), "§3.1 total matmul weights at Bfp4: 14.30 GiB");
+    check(near_gib(total4, 14.30, 0.005), "budget total matmul weights at Bfp4: 14.30 GiB");
     check(fit4.host_bytes == 1350860800ull,
           "token_embd stays 1,350,860,800 B on the host: a map cannot move it");
     check(all8->load_bytes == trunk8->load_bytes && all8->staged_bytes ==
@@ -369,7 +369,7 @@ static void test_mtp_subset(const pn_tt_mixw_fit *trunk8, const pn_tt_mixw_fit *
         frees_every_bank = frees_every_bank && subset.bank_bytes[b] - trunk8->bank_bytes[b] <
                                        all8->bank_bytes[b] - trunk8->bank_bytes[b];
     check(frees_every_bank, "the subset frees bytes in every bank");
-    check(near_gib(freed, 0.355, CENSUS_ROUNDING_GIB), "the subset frees 0.355 GiB (spec §3.1)");
+    check(near_gib(freed, 0.355, CENSUS_ROUNDING_GIB), "the subset frees 0.355 GiB");
     print_banks("MTP subset trunk + MTP", &subset);
     printf("  MTP subset: frees %.3f GiB (%.2f MiB a bank avg); MTP + copy per bank: Bfp8 ",
            freed / GIB, freed / MIB / Q38_CARD.bank_count);
@@ -549,7 +549,7 @@ static void print_groups(void)
  * at the LOW end of its rounding: "bank 4 ... 0.003 GiB free" -> 0.0025 GiB.
  * RoPE tables do not grow with context: pn_tt_attention.c builds one 32-row block at a time
  * (decode, chunk1, the verify's rows, 62 tall slots: 4 bf16 tiles = 8 KiB each, ~0.5 MiB in
- * all), inside the census's small arms. Spec §3's +8 MiB a bank at 262k assumed a whole-context
+ * all), inside the census's small arms. The earlier budget's +8 MiB a bank at 262k assumed a whole-context
  * table the code does not allocate. */
 #define ANCHOR_CTX 30720u
 #define ANCHOR_FULLEST_FREE 2684354ull /* 0.0025 GiB */
@@ -561,7 +561,7 @@ static void print_groups(void)
 #define GATE_ROWS_A_PASS (64u * 32u) /* PN_TT_PREFILL_TILE_ROWS 64 x 32 rows */
 /* pn_tt_gdngate.c gdngate_upload_constants: ssm_a[64] | ssm_dt[64] fp32 a layer, in bank 0. */
 #define GATE_CONSTANT_BYTES (48ull * 128u * 4u)
-/* DFlash2 drafter + head + taps at Bfp8 (spec §3, E), card-wide, even like the trunk. */
+/* DFlash2 drafter + head + taps at Bfp8, card-wide, even like the trunk. */
 #define DFLASH_DRAFTER_BYTES ((uint64_t)(2.43 * GIB))
 #define DFLASH_VERIFY_ROWS 8u
 
@@ -901,7 +901,7 @@ static uint32_t tier_max_ctx(const tier_variant *base, const pn_qwen35_tt_bank_l
     return best;
 }
 
-/** Card-wide classes (spec §3's table, from the shapes), anchor and the tier. */
+/** Card-wide classes (the budget table, from the shapes), anchor and the tier. */
 static void print_class_table(const tier_classes *a, const tier_classes *t, const char *label)
 {
     const struct { const char *name; uint64_t av, tv; } rows[] = {
@@ -931,7 +931,7 @@ static void print_class_table(const tier_classes *a, const tier_classes *t, cons
 }
 
 /* ================================================================
- * (6) The tier profile in the test catalog (plan 5.1)
+ * (6) The tier profile in the test catalog
  * ================================================================ */
 
 #define TIER_CATALOG "tests/local/fixtures/catalog_q38_tier.json"
@@ -1039,7 +1039,7 @@ static void test_tier_profile(uint64_t priced_total, uint64_t priced_kv, uint64_
     /* Its memory model at 262,144 against the budget (1 MiB a bank = 8 MiB card-wide). */
     need = pn_load_option_need(&tp->options, (int)TIER_CTX, 1);
     diff_mib = ((double)need - (double)priced_total) / MIB;
-    snprintf(what, sizeof(what), "FIT LINE: catalog need at 262,144 %.3f GiB vs plan 1.1's card "
+    snprintf(what, sizeof(what), "FIT LINE: catalog need at 262,144 %.3f GiB vs the budget's card "
              "total (gates FLAT) %.3f GiB: %+.2f MiB, within 1 MiB a bank", need / GIB,
              priced_total / GIB, diff_mib);
     check(diff_mib >= -8.0 && diff_mib <= 8.0, what);
@@ -1055,8 +1055,8 @@ static void test_tier_profile(uint64_t priced_total, uint64_t priced_kv, uint64_
     for (int i = 0; i < n_opts; i++)
         grid_has_tier |= opts[i].ctx_cap == (int)TIER_CTX && opts[i].need_per_unit == need;
     check(grid_has_tier, "the load picker offers 262,144 at that need");
-    printf("  tier profile %s: need at 262,144 %.3f GiB (fixed %.3f + KV %.3f), plan 1.1 %.3f "
-           "GiB (%+.2f MiB); card %.3f GiB; 1.1 lower bound %.1f MiB in every bank\n",
+    printf("  tier profile %s: need at 262,144 %.3f GiB (fixed %.3f + KV %.3f), budget %.3f "
+           "GiB (%+.2f MiB); card %.3f GiB; budget lower bound %.1f MiB in every bank\n",
            TIER_PROFILE, need / GIB, tp->options.mem_fixed / GIB, priced_kv / GIB,
            priced_total / GIB, diff_mib, card / GIB, flat->binding_free / MIB);
 
@@ -1072,7 +1072,7 @@ static void test_tier_profile(uint64_t priced_total, uint64_t priced_kv, uint64_
               strcmp(mtp->sha256, dmtp->sha256) == 0 && mtp->size == dmtp->size,
           "tier files: the default's metadata GGUF and MTP head bytes");
     check(strcmp(trunk->sha256, TIER_ARTIFACT_SHA) == 0 && trunk->size == TIER_ARTIFACT_BYTES,
-          "tier trunk: the plan 1.6 GPTQ artifact (sha256 e537e151..., 20,045,796,760 B)");
+          "tier trunk: the GPTQ artifact (sha256 e537e151..., 20,045,796,760 B)");
     snprintf(stem, sizeof(stem), "%.*s", (int)(strlen(weights->filename) - 5u),
              weights->filename);
     for (int i = 0; i < tm->n_files; i++)
@@ -1111,7 +1111,7 @@ static void test_tier(const pn_tt_mixw_fit *all8)
     check(pn_qwen35_tt_fit_kv_bank_bytes(&s30, 17u, 8u, true) +
               pn_qwen35_tt_fit_kv_bank_bytes(&s30, 17u, 8u, false) ==
               28288ull * ANCHOR_CTX / 4u,
-          "KV over the banks: 4 of each role = 28,288 B a token (spec §3)");
+          "KV over the banks: 4 of each role = 28,288 B a token");
 
     test_anchor_census(all8, &ca);
 
@@ -1216,7 +1216,7 @@ static void test_tier(const pn_tt_mixw_fit *all8)
         check(k8v4_gate == TIER_CTX, "K8V4 reaches 262,144 on the tier");
     }
 
-    /* Spec §3's card-wide table from the classes (the tier keeps the anchor's small arms). */
+    /* The card-wide budget table from the classes (the tier keeps the anchor's small arms). */
     tier_price_classes(&v[3].load.shape, &mll, 0u, Q38_KV_LAYERS, slot, gate, &ct);
     memcpy(ct.small, ca.small, sizeof(ct.small));
     print_class_table(&ca, &ct, "M-LL 262,144 + gate array");

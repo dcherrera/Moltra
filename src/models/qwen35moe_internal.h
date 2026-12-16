@@ -97,7 +97,7 @@ typedef struct {
     int ssm_gate_sigmoid;        /* GDN output gate: 0 = silu(z) (Qwen3.5/3.6), 1 = sigmoid(z) (Qwen4) */
     int n_vocab;                 /* from token_embd shape */
     int n_ctx;                   /* context_length */
-    int ctx_cap;                 /* KV Phase 1: per-model per-session context cap
+    int ctx_cap;                 /* Per-model per-session context cap
                                   * in tokens (KV ring window). 0 = unset → fall
                                   * back to QWEN35_MAX_SEQ / PN_QWEN35MOE_MAX_SEQ.
                                   * Mirrors engine pn_config.ctx_cap; lets ornith
@@ -224,7 +224,7 @@ typedef struct {
      * 0 = host mirror current (post-prefill, post-evict-sync, or no GPU path).
      * 1 = GPU ring has new rows not yet in the host mirror. */
     int kv_mirror_stale;
-    /* Phase 10b — content identity generation. GPU ring watermarks
+    /* Content identity generation. GPU ring watermarks
      * (kv_host_id / kv_slot_host_id) key on this struct's buffer POINTER,
      * which survives pn_state_reset and snapshot-restore on a reused serve
      * slot: same pointer, different rows. In lazy-mirror mode the bind path
@@ -243,7 +243,7 @@ typedef struct {
  * Cached on first read. Defined in qwen35moe_forward.c. */
 int pn_qwen35moe_kv_q4_on(void);
 
-/* Phase 10b: next value of the global kv content-generation counter (see
+/* Next value of the global kv content-generation counter (see
  * pn_qwen35moe_kv.content_gen). Defined in qwen35moe_forward.c. */
 unsigned pn_qwen35moe_kv_next_content_gen(void);
 
@@ -767,7 +767,7 @@ void pn_qwen35moe_for_each_weight(pn_qwen35moe_model *m,
 void *pn_qwen35moe_model_gpu(const pn_qwen35moe_model *m);
 void  pn_qwen35moe_model_set_gpu(pn_qwen35moe_model *m, void *gpu);
 
-/* Explicit die placement from pn_load_on (Phase 7): stored on the model before
+/* Explicit die placement from pn_load_on: stored on the model before
  * the GPU upload; gpu_die_ids()/gpu_split_layer() prefer it over the
  * QWEN35_GPU_DIE_A/B env knobs. n == 0 clears (env/defaults apply). */
 void pn_qwen35moe_model_set_dies(pn_qwen35moe_model *m, const int *dies, int n);
@@ -822,7 +822,7 @@ float *pn_qwen35moe_forward_token_cuda(pn_qwen35moe_model *model, uint32_t token
  *
  * Same seam as the CUDA path above: a token-level entry the pn_forward_fn
  * adapter (pn_qwen35moe_forward_metal, declared in qwen35moe.h) wraps. Unlike
- * the CUDA one it returns a STATUS, because in Phase 0 "I did not run" is a
+ * the CUDA one it returns a STATUS, because in the scaffold "I did not run" is a
  * distinct outcome from "I ran and failed" — the adapter turns the former into
  * a CPU token and the latter into an error.
  * ============================================================ */
@@ -836,7 +836,7 @@ enum {
 /**
  * Run one token through the Metal forward.
  *
- * PHASE 0: unimplemented on purpose. Returns PN_QWEN35MOE_METAL_ENOTIMPL
+ * SCAFFOLD: unimplemented on purpose. Returns PN_QWEN35MOE_METAL_ENOTIMPL
  * without touching model or state, so no half-built GPU path can corrupt the
  * dual state or produce plausible-looking wrong logits. Phases 1-5 fill it in.
  *

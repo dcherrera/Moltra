@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   downloader.h
- * @brief  Download + verify one catalog file into the model store (spec §6):
+ * @brief  Download + verify one catalog file into the model store:
  *         curl into `<final>.part` (resumed from its size), check the size, hash
  *         it, and only then rename to the final name. A sha256 mismatch deletes
  *         the part file and refuses. The URL is built only from manifest fields

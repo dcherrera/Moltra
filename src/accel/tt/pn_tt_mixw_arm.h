@@ -36,7 +36,7 @@
  *
  * Staged copies (`pn_tt_device_stage_weight_columns`, `_stage_extra_columns`) are column
  * subsets AT THEIR SOURCE ENTRY'S FORMAT, so their tile size is already in the mask of the
- * artifact they come from. A copy repacked to another format at staging (plan 4.1) must add
+ * artifact they come from. A copy repacked to another format at staging must add
  * its size here before the decision; the pre-send check refuses it if it does not.
  *
  * ---------------------------------------------------------------------------
@@ -52,9 +52,9 @@
  * residency whose image lacks the fused code.
  *
  * `PN_TT_MIXW_FORCE=1` (dev knob, default off) arms `rtriad_mixw` on a Bfp8-only artifact:
- * the card proof (plan 3.4) compares its greedy hash and logits with `rtriad_bfp8`'s.
+ * the card proof compares its greedy hash and logits with `rtriad_bfp8`'s.
  *
- * @status Host-tested (tests/test_tt_mixw_arm.c). Card proof pending (plan 3.4).
+ * @status Host-tested (tests/test_tt_mixw_arm.c). Card proof pending.
  * @issues None
  * @todo   None
  */
@@ -75,7 +75,7 @@ extern "C" {
 
 typedef struct pn_tt_device pn_tt_device;
 
-/** Dev knob: arm `rtriad_mixw` on a Bfp8-only artifact (the plan 3.4 card proof). */
+/** Dev knob: arm `rtriad_mixw` on a Bfp8-only artifact (the card proof). */
 #define PN_TT_MIXW_FORCE_ENV "PN_TT_MIXW_FORCE"
 
 /** Dense tile-size mask bits. */

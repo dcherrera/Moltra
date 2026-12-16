@@ -4,7 +4,7 @@
  * @file   inkling2_release_tiny.c
  * @brief  The tiny model in the release's own format (inkling2_release_tiny.h): a template GGUF
  *         (inkling2_tiny.c, release shape) and a release-named safetensors built from the same values.
- * @status New 2026-12-15 (Inkling 2 Mini on p150, plan 3.3).
+ * @status New 2026-12-15 (Inkling 2 Mini on p150).
  * @issues None
  * @todo   None
  */

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_tt_timeline.c — the P7.2 card timeline's host half with NO CARD and NO USE_TT.
+ * test_tt_timeline.c — the card timeline's host half with NO CARD and NO USE_TT.
  *
  *   1. THE WIRE AGREES: every kTl* constant in foundry's resident_queue_protocol.h is parsed
  *      and compared with pn_tt_timeline_wire.h; the rings fit the free block and do not

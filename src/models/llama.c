@@ -149,7 +149,7 @@ static tm_tensor* gguf_to_tensor(pn_gguf_file *gguf, const char *name) {
 }
 
 /* ============================================================
- * Quantized weight loading from GGUF (Phase 2)
+ * Quantized weight loading from GGUF
  * ============================================================ */
 
 /* Check if a quant type is supported for direct qmv */
@@ -431,7 +431,7 @@ pn_llama_qweights* pn_llama_load_gguf_quantized(pn_gguf_file *gguf, pn_config *c
 }
 
 /* ============================================================
- * F32 weight loading from GGUF (Phase 1 legacy)
+ * F32 weight loading from GGUF (legacy)
  * ============================================================ */
 
 pn_llama_weights* pn_llama_load_gguf(pn_gguf_file *gguf, pn_config *config) {
@@ -1594,7 +1594,7 @@ static void prefill_flash_range(int start, int end, void *arg) {
 }
 
 /* ============================================================
- * Forward pass — quantized weights + arena (Phase 2)
+ * Forward pass — quantized weights + arena
  *
  * Uses raw float* buffers from arena instead of tm_tensor.
  * Only the final logits output is a tm_tensor (returned to caller).
@@ -1870,7 +1870,7 @@ tm_tensor* pn_llama_forward(pn_model *model, uint32_t token, pn_state *state) {
 }
 
 /* ============================================================
- * Batched multi-token prefill (Phase 3)
+ * Batched multi-token prefill
  *
  * Processes P tokens through each layer with GEMM projections. Each quantized
  * weight is dequantized once per layer in L2-resident panels (via pn_qmm_prefill)
@@ -2921,7 +2921,7 @@ int pn_llama_verify_batch(pn_model *model, const uint32_t *tokens,
 }
 
 /* ============================================================
- * Forward pass — F32 weights (Phase 1 legacy)
+ * Forward pass — F32 weights (legacy)
  * ============================================================ */
 
 static void apply_rope(tm_tensor *t, int pos, int head_dim, int rope_dim, float theta_base) {

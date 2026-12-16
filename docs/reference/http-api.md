@@ -570,7 +570,7 @@ Source: `openai_embeddings.c`, `embeddings_request.c`, `src/core/embed.c`.
 
 ## POST /admin/models/load
 
-Operator-only. Load a model at runtime (Phase 7). Serialized against other
+Operator-only. Load a model at runtime. Serialized against other
 uploads via `reg->upload_lock` (one GPU upload in flight at a time).
 
 ### Request body

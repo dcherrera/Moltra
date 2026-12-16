@@ -15,7 +15,7 @@
 # store no batched generation ever reads.  /session/release cleared only the
 # prefix cache too, leaving a departed session's context bound to its slot.
 #
-# Since the host KV mirror was removed (Phase 10b / INV3), export is the ONLY
+# Since the host KV mirror was removed, export is the ONLY
 # way a session's state can leave the GPU: a serve restart loses all warm
 # context and the client never receives the blob the design says it owns.
 #

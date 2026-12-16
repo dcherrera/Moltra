@@ -11,14 +11,14 @@
  * member, awaited per round, then the next band. The deep path appends every band's K/V first,
  * then queues every (band, head) unit of the layer-pass over the members without a barrier,
  * and settles once. Each unit's descriptor is byte for byte the shipped one; only the core and
- * the time it runs change, so the output is the same bytes (spec §7: later bands' K/V rows
+ * the time it runs change, so the output is the same bytes (later bands' K/V rows
  * sit past each band's live length and take the dead mask, as the stale rows they replace did).
  *
  * THE ORDER: band-major, head-minor, unit u on member `u % members` — every member gets
  * `units / members` units or one more, and no member count has to divide the heads (the grid
- * cores of plan 3.2 make it 60).
+ * cores make it 60).
  *
- * @status Off by default (`PN_TT_ATTN_DEEP=1` on) until its card gate (plan 1.2).
+ * @status Off by default (`PN_TT_ATTN_DEEP=1` on) until its card gate.
  * @issues None
  * @todo None
  */

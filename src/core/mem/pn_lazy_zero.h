@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /* pn_lazy_zero — mmap-backed, lazily-committed, zero-filled host buffers.
  *
- * Why this exists (Phase 10b / INV3): the per-session host KV mirrors and SSM
+ * Why this exists: the per-session host KV mirrors and SSM
  * states were calloc'd at full ctx_cap size and then fully COMMITTED by the
  * first pn_state_reset (a full-buffer memset) — ~789 MiB/slot for saber-orch
  * at ctx_cap 131072, ~245 MiB/slot for nex-n2-mini at 32000 — even for a

@@ -95,8 +95,8 @@ ifdef USE_METAL
   CFLAGS += -DUSE_METAL
   LDFLAGS_METAL = -framework Metal -framework MetalPerformanceShaders -framework Foundation
   # fm_metal is a device/queue/pipeline core plus one unit per kernel family
-  # (foundry P1.0, cfa6727).  Globbed, never hand-listed: the family units are
-  # added one per kernel through Phase 1, and a hand-listed link line fails as
+  # (foundry cfa6727).  Globbed, never hand-listed: the family units are
+  # added one per kernel, and a hand-listed link line fails as
   # an undefined symbol at the END of a 40-source compile.
   METAL_SRC = $(FOUNDRY)/metal/fm_metal.m $(wildcard $(FOUNDRY)/metal/kernels/*.m)
   OBJCFLAGS = -Wall -Wextra -O3 -ffast-math -fobjc-arc -DUSE_METAL -I$(FOUNDRY) -I.
@@ -160,7 +160,7 @@ endif
 # Linking them is not using them: the default transport is still tt-kmd and
 # ft_tt_runtime_open() is the only thing that ever chooses. What linking buys is
 # that ONE binary runs on a board with tt-kmd and on the board that will not
-# have it, which is the whole point of Phase 12 — the alternative is a second
+# have it, which is the whole point — the alternative is a second
 # build configuration nobody tests until the card has already moved.
 ifdef USE_TT
   # tt/convert/ sources include tt/ headers by bare name (ft_tt_op_l1_layout.h), which
@@ -793,9 +793,9 @@ LOCAL_TESTS = tests/test_sampling_defaults tests/test_local_unit_place tests/tes
 	tests/test_local_store_cleanup tests/test_local_people_store tests/test_local_key_migration \
 	tests/test_local_route_classes tests/test_local_session_registry tests/test_local_hosts_hub \
 	tests/test_local_attach_ticket tests/test_local_hub_relays $(LOCAL_TESTS_FULL)
-# Ingot Phase 1b: .ingot catalog downloads.
+# .ingot catalog downloads.
 LOCAL_TESTS += tests/test_local_ingot
-# TensorSwarm Phase 7: P2P downloads + seeding (fake tswarm), two boxes over the LAN (real tswarm).
+# P2P downloads + seeding (fake tswarm), two boxes over the LAN (real tswarm).
 LOCAL_TESTS += tests/test_local_p2p_unit
 LOCAL_TESTS_FULL += tests/test_local_p2p
 # Box identity key + signed challenge.
@@ -1114,7 +1114,7 @@ tests/test_json_value_grammar: tests/test_json_value_grammar.c src/serve/json_va
 	$(CC) $(CFLAGS) -o $@ tests/test_json_value_grammar.c src/serve/json_value_grammar.c \
 		-lm $(LDFLAGS)
 
-# Grammar-constrained tool decoding FSM (Phase 5). Pure C string/DOM parsing
+# Grammar-constrained tool decoding FSM. Pure C string/DOM parsing
 # over the tools schema; links only the grammar module + the JSON reader — no
 # engine/model/CUDA deps, fully local.
 tests/test_tool_grammar: tests/test_tool_grammar.c src/serve/tool_grammar.c src/serve/tool_calling.c src/serve/request_id.c src/serve/json_value_grammar.c src/serve/tool_param_empty_value_rule.c src/serve/field_pattern.c src/serve/json_reader.c src/serve/json_writer.c $(ALL_HDR)
@@ -1197,7 +1197,7 @@ tests/test_sampling_modifiers: tests/test_sampling_modifiers.c src/core/sampling
 	$(CC) $(CFLAGS) -o $@ tests/test_sampling_modifiers.c src/core/sampling_modifiers.c \
 		-lm $(LDFLAGS)
 
-# parse_chat_request tool_choice handling + forced_name lifetime (Phase 5 BUG 2).
+# parse_chat_request tool_choice handling + forced_name lifetime.
 # #includes openai_chat.c directly to reach its static parse fn; the request-parse
 # path only touches the JSON reader + tool_calling renderer (linked), and tiny
 # link stubs in the test satisfy the engine-side handlers it never calls. No
@@ -1211,7 +1211,7 @@ tests/test_chat_request: tests/test_chat_request.c src/serve/tool_calling.c src/
 	$(CC) $(CFLAGS) -o $@ tests/test_chat_request.c src/serve/sampling_defaults.c src/serve/tool_calling.c src/serve/request_id.c src/serve/gateway_mode.c src/serve/gateway_auth.c src/serve/usage_record.c src/serve/usage_timings.c src/serve/json_value_grammar.c src/serve/json_reader.c src/serve/json_writer.c src/serve/request_profile.c src/serve/serve_shutdown.c src/serve/tool_call_stream.c src/serve/json_canonical_stream.c src/serve/serve_emitter.c src/serve/field_pattern.c src/serve/field_patterns_request.c src/accel/backend_identity.c \
 		-lm $(LDFLAGS)
 
-# Stream tool-call detection (serve_generation.c emitter, Phase 2). The emitter
+# Stream tool-call detection (serve_generation.c emitter). The emitter
 # lives in serve_emitter.c and depends only on libc, so this links just that one
 # module — no engine/model/CUDA deps.
 # Where the multi-turn prefill checkpoint sits (a band boundary, at or below the history the
@@ -1359,7 +1359,7 @@ tests/test_think_history_drop_last: tests/test_think_history_drop_last.c \
 	$(CC) $(CFLAGS) -o $@ tests/test_think_history_drop_last.c $(THINK_HISTORY_LADDER_SRC) \
 		$(HOST_ADMIT_SRC) -lm $(LDFLAGS)
 
-# Liveness-based session release (§C.4). Links the watch manager + prefix cache
+# Liveness-based session release. Links the watch manager + prefix cache
 # + snapshot machinery + http_server (hs_client_alive); mr_acquire/mr_release +
 # pn_state_* are test stubs. Host-side, deterministic (manual manager + sweep
 # hooks), no engine/model/CUDA.
@@ -1477,8 +1477,8 @@ tests/test_tt_mixw_arm: tests/test_tt_mixw_arm.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_
 	$(CC) $(CFLAGS) -o $@ tests/test_tt_mixw_arm.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
-# Inkling p150 plan 1.7: pn_tt_moe in NVFP4 + sigmoid mode on 1 / 8 / 48 / 64 expert members (route ==
-# the host's bit for bit, member split byte-identical, fp64 sanity, reds); plan 1.3: an MXFP8 layer on the
+# Inkling p150: pn_tt_moe in NVFP4 + sigmoid mode on 1 / 8 / 48 / 64 expert members (route ==
+# the host's bit for bit, member split byte-identical, fp64 sanity, reds); then an MXFP8 layer on the
 # same members. Needs USE_TT=1 and a card; tests/run_tt_inkling_moe.sh builds the programs and runs it. No
 # model: one random NVFP4 + one MXFP8 layer (~1.7 GB host).
 tests/test_tt_inkling_moe: tests/test_tt_inkling_moe.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
@@ -1559,7 +1559,7 @@ tests/test_tt_prefill_parity: tests/test_tt_prefill_parity.c $(PN_SRC) $(FOUNDRY
 	$(CC) $(CFLAGS) -o $@ tests/test_tt_prefill_parity.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
-# THE THREE MEASUREMENTS PHASE 4 IS GATED ON, on Ornith's own strips: what a whole-tile
+# THE THREE MEASUREMENTS THE ON-CARD GATHER WORK IS GATED ON, on Ornith's own strips: what a whole-tile
 # transfer costs against the row-0 one (there is no on-card row gather, so a batched pass
 # reaches row r through the link or not at all), whether the 32-row tile quantum survives 32
 # LIVE rows rather than 31 zeros, and what the two mixers cost alone — they are the terms a
@@ -1763,7 +1763,7 @@ tests/test_pd_overlap_engine_qwen35: tests/test_pd_overlap_engine_qwen35.c $(PN_
 	$(CC) $(CFLAGS) -o $@ tests/test_pd_overlap_engine_qwen35.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
-# Phase 9.1 speculative-decoding GATE bench: cost of a D-row batched verify vs
+# Speculative-decoding GATE bench: cost of a D-row batched verify vs
 # D sequential single-token forwards, plus the batched-slots row-cost curve.
 # Pure measurement, changes no engine behaviour. Build with USE_CUDA=1 on a
 # CUDA host; run under QWEN35_FUSE=0x37 to match the serve's kernel selection.
@@ -1791,7 +1791,7 @@ tests/test_cuda_dense_slots: tests/test_cuda_dense_slots.c $(PN_SRC) $(FOUNDRY_S
 	$(CC) $(CFLAGS) -o $@ tests/test_cuda_dense_slots.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
-# Phase 2F end-to-end: MTP speculative decode (adaptive depth) vs plain decode, token-exact.
+# End-to-end: MTP speculative decode (adaptive depth) vs plain decode, token-exact.
 tests/bench_mtp_e2e: tests/bench_mtp_e2e.c src/serve/serve_spec_lookup.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/bench_mtp_e2e.c src/serve/serve_spec_lookup.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
@@ -1812,7 +1812,7 @@ tests/test_spec_draft_aim: tests/test_spec_draft_aim.c $(PN_SRC) $(FOUNDRY_SRC) 
 tests/test_load_env_scope: tests/test_load_env_scope.c src/serve/load_env_scope.c src/serve/load_env_scope.h
 	$(CC) $(CFLAGS) -o $@ tests/test_load_env_scope.c src/serve/load_env_scope.c
 
-# Phase 9.2 ACCEPTANCE bench: what fraction of prompt-lookup drafts the verify
+# Speculative-decoding ACCEPTANCE bench: what fraction of prompt-lookup drafts the verify
 # actually accepts, on real code-edit prompts, counted separately for the
 # reasoning and answer segments — the measurement 9.1's break-even has to be
 # tested against. Re-runs the exactness gate too (spec stream == plain greedy).
@@ -1931,7 +1931,7 @@ tests/test_qwen35moe: tests/test_qwen35moe.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen35moe.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
-# Qwen4 HF BF16 checkpoint -> GGUF converter (plan 0.3). Standalone: the converter, the GGUF
+# Qwen4 HF BF16 checkpoint -> GGUF converter. Standalone: the converter, the GGUF
 # writers / dequant, the JSON reader and foundry's safetensors reader + sha256.
 QWEN4EXP_CONVERT_SRC = $(wildcard src/convert/*.c) src/formats/gguf_stream_write.c \
 	src/formats/gguf_kv_write.c src/formats/gguf_encode.c src/formats/gguf.c src/formats/gguf_dequant.c \
@@ -1954,7 +1954,7 @@ tests/qwen4_tiny_hf: tests/qwen4_tiny_hf.c $(FOUNDRY)/safetensors/safetensors.c
 tests/qwen4exp_load_check: tests/qwen4exp_load_check.c $(QWEN4EXP_LOAD_TEST_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_load_check.c $(QWEN4EXP_LOAD_TEST_SRC) -lm
 
-# Qwen4 (qwen4exp) phase 1: hparams, name map in both layouts, engram shard. The tiny model is
+# Hparams, name map in both layouts, engram shard. The tiny model is
 # written by tests/qwen4exp_tiny*.c under build/test_qwen4exp/.
 QWEN4EXP_TINY_SRC = tests/qwen4exp_tiny.c tests/qwen4exp_tiny_meta.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
 QWEN4EXP_LOAD_TEST_SRC = $(QWEN4EXP_TINY_SRC) src/models/qwen4exp_load.c src/formats/gguf.c \
@@ -1973,7 +1973,7 @@ INKLING2_SRC = src/models/inkling2_load.c src/models/inkling2_ops.c src/models/i
 tests/inkling2_tiny_gate: tests/inkling2_tiny_gate.c $(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/inkling2_tiny_gate.c $(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(LDFLAGS)
 
-# Plan 3.3 (Inkling 2 Mini on p150): the CPU forward over the release GGUF == over metadata GGUF + FTTW artifact.
+# The CPU forward over the release GGUF == over metadata GGUF + FTTW artifact.
 # Tiny: `make test-inkling2-release` (the gate, then its decode red). Real model: the same binary with paths.
 INKLING2_RELEASE_FOUNDRY = $(FOUNDRY)/tt/convert/ft_tt_release_convert.c $(FOUNDRY)/tt/convert/ft_tt_release_names.c \
 	$(FOUNDRY)/tt/convert/ft_tt_release_gguf.c $(FOUNDRY)/tt/convert/ft_nvfp4.c $(FOUNDRY)/tt/convert/ft_mxfp8.c \
@@ -1985,7 +1985,7 @@ tests/inkling2_release_gate: tests/inkling2_release_gate.c $(INKLING2_RELEASE_SR
 		$(FOUNDRY_SRC) $(ALL_HDR) tests/inkling2_release_tiny.h tests/inkling2_tiny.h
 	$(CC) $(CFLAGS) -I$(FOUNDRY)/tt -o $@ tests/inkling2_release_gate.c $(INKLING2_RELEASE_SRC) $(INKLING2_SRC) $(PN_SRC) \
 		$(FOUNDRY_SRC) $(LDFLAGS) -lm
-# Plan 2.1: the routing census dump (CPU forward over a token file; every visit's top-k).
+# The routing census dump (CPU forward over a token file; every visit's top-k).
 tests/inkling2_route_dump: tests/inkling2_route_dump.c $(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/inkling2_route_dump.c $(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(LDFLAGS) -lm
 test-inkling2-release: tests/inkling2_release_gate
@@ -2013,7 +2013,7 @@ tests/qwen4exp_mtp_gate: tests/qwen4exp_mtp_gate.c tests/qwen4exp_dump.h $(PN_SR
 	$(CC) $(ORACLE_LINK_CFLAGS) -o $@ tests/qwen4exp_mtp_gate.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
-# Plan 4.1 (G1 / G1s on the real Q8_0, run on the G5 against llama.cpp's jobs).
+# Qwen4 gate G1 / G1s on the real Q8_0 (a CPU host, against llama.cpp's ids).
 tests/qwen4exp_g1: tests/qwen4exp_g1.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(ORACLE_LINK_CFLAGS) -o $@ tests/qwen4exp_g1.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
@@ -2029,19 +2029,19 @@ tests/test_qwen4exp_ple: tests/test_qwen4exp_ple.c $(QWEN4EXP_TINY_SRC) $(PN_SRC
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_ple.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
-# Gate G2 (plan 5b): foundry's PLE / engram kernels vs the CPU reference on the tiny model.
+# Gate G2: foundry's PLE / engram kernels vs the CPU reference on the tiny model.
 # Needs USE_CUDA=1 and one K80 die; not part of `make test`.
 tests/test_qwen4exp_ple_cuda: tests/test_qwen4exp_ple_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_ple_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
-# Qwen4 plan 5a, gate G2: the foundry hyper-connection kernels vs the CPU reference on the
+# Qwen4, gate G2: the foundry hyper-connection kernels vs the CPU reference on the
 # tiny model. ONE K80 die and USE_CUDA=1, so not in `test`.
 tests/test_qwen4exp_hc_cuda: tests/test_qwen4exp_hc_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_hc_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
-# Qwen4 plan 6.1, gate G3 on the tiny model: the single-stage K80 forward vs the CPU
+# Qwen4, gate G3 on the tiny model: the single-stage K80 forward vs the CPU
 # reference (fp32). ONE K80 die and USE_CUDA=1, so not in `test`. Red proof:
 # tests/host/qwen4exp_forward_cuda_red.sh.
 tests/test_qwen4exp_forward_cuda: tests/test_qwen4exp_forward_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
@@ -2054,7 +2054,7 @@ tests/test_qwen4exp_idx_f16: tests/test_qwen4exp_idx_f16.c $(QWEN4EXP_TINY_SRC) 
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_idx_f16.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
-# G3 amended rule (port spec §6.9): the replay hooks on the tiny model (dump / replay / forced difference) and the
+# G3 amended rule: the replay hooks on the tiny model (dump / replay / forced difference) and the
 # near-tie compare tools on synthetic dumps, red cases included. The tools are built first (the test runs them).
 tests/qwen4exp_idx_dump_compare: tests/qwen4exp_idx_dump_compare.c
 	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_idx_dump_compare.c -lm
@@ -2109,7 +2109,7 @@ tests/test_qwen4exp_mtp_cuda: tests/test_qwen4exp_mtp_cuda.c $(QWEN4EXP_TINY_SRC
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Qwen4 MTP on the K80, real model: greedy decode by draft + verify vs plain (LOSSLESS), accepted
-# length, aggregate tok/s at N seats and draft depth d. A bank job (Nex-n2 qwen4/mtp/jobs).
+# length, aggregate tok/s at N seats and draft depth d. Runs on a K80 bank.
 tests/qwen4exp_mtp_k80: tests/qwen4exp_mtp_k80.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_mtp_k80.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
@@ -2148,7 +2148,7 @@ tests/test_qwen4exp_layouts: tests/test_qwen4exp_layouts.c $(QWEN4EXP_TINY_SRC) 
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_layouts.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
-# Qwen4 plan 6.1, gate G3 on the real model: the K80 forward (any layout) vs llama.cpp's greedy
+# Qwen4, gate G3 on the real model: the K80 forward (any layout) vs llama.cpp's greedy
 # ids or the CPU reference, and decode tok/s. USE_CUDA=1; a bank job.
 # G3 on the real model: K80 logprobs vs the fp32 CPU table (no model needed; host-side).
 tests/qwen4exp_g3_compare: tests/qwen4exp_g3_compare.c
@@ -2184,7 +2184,7 @@ tests/test_qwen4exp_sigmoid: tests/test_qwen4exp_sigmoid.c src/models/qwen4exp.h
 tests/test_qwen4exp_sigmoid_old: tests/test_qwen4exp_sigmoid.c src/models/qwen4exp.h tests/qwen4exp_finite.h
 	$(CC) $(CFLAGS) -DOLD_SIGMOID -o $@ tests/test_qwen4exp_sigmoid.c -lm
 
-# Plan 6.1: why the K80 differs from llama.cpp on the real model (a CPU job on the G5). The oracle
+# Why the K80 differs from llama.cpp on the real model (a CPU job on the G5). The oracle
 # build has no fast-math (the ggml session refuses a flushing process); the _fm build is the fp32
 # session as G3's CPU reference is built (-F only).
 tests/qwen4exp_numdiff: tests/qwen4exp_numdiff.c tests/qwen4exp_finite.h $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
@@ -2285,7 +2285,7 @@ tests/test_spec_batch: tests/test_spec_batch.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HD
 	$(CC) $(CFLAGS) -o $@ tests/test_spec_batch.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
-# MemoryAware Phase 1 unit test (host signals + memwatch publish/read + level
+# MemoryAware unit test (host signals + memwatch publish/read + level
 # derivation + reserve policy). Self-contained: links only the mem module + the
 # host-signal reader + libm, so it builds and runs on the Mac (no model/GPU).
 MEM_SRC = src/core/mem/pn_host_signals.c src/core/mem/pn_memwatch.c \
@@ -2318,14 +2318,14 @@ tests/test_sampler_thread_scratch: tests/test_sampler_thread_scratch.c $(PN_SRC)
 	$(CC) $(CFLAGS) -o $@ tests/test_sampler_thread_scratch.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
-# Die-manager unit test (Phase 7 placement primitive). Self-contained: logical
+# Die-manager unit test (placement primitive). Self-contained: logical
 # dies only — links just the die-manager module, no model/GPU, so it builds
 # and runs on the Mac. The pn_dm_init_cuda probe is validated on the K80 test machine.
 tests/test_die_manager: tests/test_die_manager.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_die_manager.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
-# Model-registry unit test (Phase 7 multi-model serving). Bookkeeping asserts
+# Model-registry unit test (multi-model serving). Bookkeeping asserts
 # run everywhere; the model-backed part (two names resident, generation,
 # unload-drain) uses models/qwen3-0.6b-Q8_0.gguf and skips if it is absent
 # (override with PN_TEST_MODEL).
@@ -2474,7 +2474,7 @@ tests/test_embed_model: tests/test_embed_model.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_
 
 # The column-tile permutation that de-interleaves a joint Q+gate projection. Links ONLY the
 # module under test: it has no device, no artifact and no USE_TT, which is the point — the
-# de-interleave is the one Phase 5 item with no proven shape to inherit, so its arithmetic
+# de-interleave is the one on-card attention item with no proven shape to inherit, so its arithmetic
 # is settled with no card and on any host.
 tests/test_tt_column_runs: tests/test_tt_column_runs.c src/accel/tt/pn_tt_column_runs.c \
                            src/accel/tt/pn_tt_column_runs.h
@@ -2673,7 +2673,7 @@ tests/test_tt_descriptor_census: tests/test_tt_descriptor_census.c \
 	$(CC) $(CFLAGS) -o $@ tests/test_tt_descriptor_census.c \
 	  src/accel/tt/pn_tt_descriptor_census.c src/accel/tt/pn_tt_name_list.c -lm
 
-# P7.2 card timeline: the host mirror of the kernel's L1 layout (parsed from the foundry
+# card timeline: the host mirror of the kernel's L1 layout (parsed from the foundry
 # header), the ring decode, the join and its checks, the summary arithmetic and the negative
 # control, with REDs that must fail. Pure: no card, no USE_TT.
 tests/test_tt_timeline: tests/test_tt_timeline.c src/accel/tt/pn_tt_timeline_join.c \
@@ -2683,7 +2683,7 @@ tests/test_tt_timeline: tests/test_tt_timeline.c src/accel/tt/pn_tt_timeline_joi
 	$(CC) $(CFLAGS) -DPN_TEST_FOUNDRY_DIR='"$(FOUNDRY)"' -o $@ tests/test_tt_timeline.c \
 	  src/accel/tt/pn_tt_timeline_join.c src/accel/tt/pn_tt_timeline_report.c -lm
 
-# P7.2 card timeline, the device glue end to end against a fake card (USE_TT headers, stubs
+# card timeline, the device glue end to end against a fake card (USE_TT headers, stubs
 # for what the glue calls outside itself; no card). Three arms: knob off, on, red.
 tests/test_tt_timeline_e2e: tests/test_tt_timeline_e2e.c src/accel/tt/pn_tt_timeline.c \
 	src/accel/tt/pn_tt_timeline.h src/accel/tt/pn_tt_timeline_join.c \
@@ -2692,12 +2692,12 @@ tests/test_tt_timeline_e2e: tests/test_tt_timeline_e2e.c src/accel/tt/pn_tt_time
 	  tests/test_tt_timeline_e2e.c src/accel/tt/pn_tt_timeline.c \
 	  src/accel/tt/pn_tt_timeline_join.c src/accel/tt/pn_tt_timeline_report.c -lm
 
-# P7.2 IDLE CLOCK window: spanning waits, a family not running at the start, the clip.
+# IDLE CLOCK window: spanning waits, a family not running at the start, the clip.
 tests/test_tt_idle_window: tests/test_tt_idle_window.c src/accel/tt/pn_tt_idle_window.c \
 	src/accel/tt/pn_tt_idle_window.h
 	$(CC) $(CFLAGS) -o $@ tests/test_tt_idle_window.c src/accel/tt/pn_tt_idle_window.c
 
-# A per-tensor Bfp8/Bfp4 format map priced per DRAM bank for Qwen3.8 (mixw plan 1.3): the
+# A per-tensor Bfp8/Bfp4 format map priced per DRAM bank for Qwen3.8: the
 # modules alone, no card, no USE_TT. The catalog parser checks the 262,144 tier profile.
 TT_TIER_CATALOG_SRC = src/local/catalog_manifest.c src/local/load_options.c \
 	src/local/unit_place.c src/local/catalog_match.c src/serve/json_reader.c \
@@ -2860,11 +2860,11 @@ LOCAL_DOWNLOAD_TEST_SRC = src/local/downloader.c src/local/install_worker.c src/
 tests/test_local_download: tests/test_local_download.c tests/local_fixture_httpd.h $(LOCAL_DOWNLOAD_TEST_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_download.c $(LOCAL_DOWNLOAD_TEST_SRC) -lm $(LDFLAGS)
 
-# Ingot Phase 1b: .ingot catalog downloads decoded while they arrive (bounded memory,
+# .ingot catalog downloads decoded while they arrive (bounded memory,
 # resume after a cut, corrupt / delta base refusals).
 tests/test_local_ingot: tests/test_local_ingot.c tests/local_fixture_httpd.h $(LOCAL_DOWNLOAD_TEST_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_ingot.c $(LOCAL_DOWNLOAD_TEST_SRC) -lm $(LDFLAGS)
-# TensorSwarm Phase 7: P2P downloads and the seeder against tests/local/fake_tswarm.sh.
+# P2P downloads and the seeder against tests/local/fake_tswarm.sh.
 tests/test_local_p2p_unit: tests/test_local_p2p_unit.c tests/local_fixture_httpd.h src/local/tswarm_seeder.c \
 	$(LOCAL_DOWNLOAD_TEST_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_p2p_unit.c src/local/tswarm_seeder.c $(LOCAL_DOWNLOAD_TEST_SRC) -lm $(LDFLAGS)
@@ -2898,47 +2898,47 @@ tests/test_local_loaded_set: tests/test_local_loaded_set.c src/local/loaded_set.
 	$(CC) $(CFLAGS) -o $@ tests/test_local_loaded_set.c src/local/loaded_set.c \
 		src/local/local_file_io.c src/serve/json_reader.c src/serve/json_writer.c -lm $(LDFLAGS)
 
-# People registry P1.1: people.json and the admin tree.
+# People registry: people.json and the admin tree.
 LOCAL_PEOPLE_TEST_SRC = src/local/people_store.c src/local/local_file_io.c src/local/local_random.c \
 	src/local/sha256.c src/serve/json_reader.c src/serve/json_writer.c
 tests/test_local_people_store: tests/test_local_people_store.c $(LOCAL_PEOPLE_TEST_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_people_store.c $(LOCAL_PEOPLE_TEST_SRC) -lm $(LDFLAGS)
 
-# People registry P1.2: keys.json v2 and the v1 migration.
+# People registry: keys.json v2 and the v1 migration.
 LOCAL_KEYS_TEST_SRC = $(LOCAL_PEOPLE_TEST_SRC) src/local/key_store.c src/local/key_migration.c
 tests/test_local_key_migration: tests/test_local_key_migration.c $(LOCAL_KEYS_TEST_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_key_migration.c $(LOCAL_KEYS_TEST_SRC) -lm $(LDFLAGS)
 
-# People registry P1.3: route classes x callers through the real auth hook.
+# People registry: route classes x callers through the real auth hook.
 LOCAL_AUTH_TEST_SRC = $(LOCAL_KEYS_TEST_SRC) src/local/local_auth.c src/local/local_caller.c \
 	src/local/rate_limit.c src/serve/http_server.c
 tests/test_local_route_classes: tests/test_local_route_classes.c $(LOCAL_AUTH_TEST_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_route_classes.c $(LOCAL_AUTH_TEST_SRC) -lm $(LDFLAGS)
 
-# People registry P2.2: sessions.json and the registry rules (no sockets).
+# People registry: sessions.json and the registry rules (no sockets).
 LOCAL_REGISTRY_TEST_SRC = src/local/session_registry.c src/local/local_file_io.c \
 	src/serve/json_reader.c src/serve/json_writer.c $(MONOCYPHER_SRC)
 tests/test_local_session_registry: tests/test_local_session_registry.c $(LOCAL_REGISTRY_TEST_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_session_registry.c $(LOCAL_REGISTRY_TEST_SRC) -lm $(LDFLAGS)
 
-# People registry P2.3: the hub's held waits over socketpairs.
+# People registry: the hub's held waits over socketpairs.
 LOCAL_HUB_TEST_SRC = $(LOCAL_REGISTRY_TEST_SRC) src/local/hosts_hub.c src/local/hub_relays.c \
 	src/local/used_nonces.c src/local/local_random.c src/local/sha256.c src/serve/http_server.c
 tests/test_local_hosts_hub: tests/test_local_hosts_hub.c $(LOCAL_HUB_TEST_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_hosts_hub.c $(LOCAL_HUB_TEST_SRC) -lm $(LDFLAGS)
 
-# People registry P4.1: relay pairs in the hub over socketpairs.
+# People registry: relay pairs in the hub over socketpairs.
 tests/test_local_hub_relays: tests/test_local_hub_relays.c $(LOCAL_HUB_TEST_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_hub_relays.c $(LOCAL_HUB_TEST_SRC) -lm $(LDFLAGS)
 
-# People registry P3.1: HMAC-SHA256 and attach tickets.
+# People registry: HMAC-SHA256 and attach tickets.
 LOCAL_TICKET_TEST_SRC = src/local/attach_ticket.c src/local/sha256.c src/local/local_random.c \
 	src/serve/json_reader.c src/serve/json_writer.c $(MONOCYPHER_SRC)
 tests/test_local_attach_ticket: tests/test_local_attach_ticket.c $(LOCAL_TICKET_TEST_SRC) \
 	tests/local_fixture_replay.h $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_attach_ticket.c $(LOCAL_TICKET_TEST_SRC) -lm $(LDFLAGS)
 
-# People registry P1.4+: the contract fixtures are replayed against a forked box.
+# People registry: the contract fixtures are replayed against a forked box.
 tests/test_local_pairing_devices tests/test_local_people_routes tests/test_local_host_routes \
 	tests/test_local_session_routes tests/test_local_relay_routes: tests/local_fixture_replay.h tests/local_people_test_support.h \
 	tests/local_host_wait_support.h

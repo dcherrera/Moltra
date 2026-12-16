@@ -95,7 +95,7 @@ int pn_qwen4exp_cuda_max_cap(const pn_qwen4exp_cuda *g);
 void pn_qwen4exp_cuda_free(pn_qwen4exp_cuda *g);
 
 /**
- * Run one token at the next position (spec §2.3): the same math as pn_qwen4exp_session_step
+ * Run one token at the next position: the same math as pn_qwen4exp_session_step
  * on the K80 kernels.
  *
  * @param logits  out [n_vocab] or NULL

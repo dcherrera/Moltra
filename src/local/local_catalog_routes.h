@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   local_catalog_routes.h
- * @brief  Catalog routes (spec §5.5):
+ * @brief  Catalog routes:
  *           GET  /local/catalog          every profile, fitting ones first, the
  *                                        rest greyed out with the reason
  *           POST /local/catalog/refresh  fetch + verify the manifest now

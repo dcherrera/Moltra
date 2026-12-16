@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * G3 amended rule (spec §6.9), part (b): compare two QWEN4EXP_ROUTER_DUMP files (K80 and CPU) of the
+ * G3 amended rule, part (b): compare two QWEN4EXP_ROUTER_DUMP files (K80 and CPU) of the
  * same teacher-forced sequence. Per layer: routings compared, positions whose expert sets differ,
  * the first such position, the router-logit difference (max over experts per routing: max and
  * median), and for every swapped expert its distance to the reference's k-th / (k+1)-th boundary

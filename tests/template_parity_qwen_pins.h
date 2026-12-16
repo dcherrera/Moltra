@@ -5,7 +5,7 @@
  * @brief The pinned differences between Pantheon's prompt rendering and the
  *        Qwen chat templates, one row per (fixture, template mode).  Included
  *        into PARITY_CASES in tests/test_template_parity_qwen.c; see there for
- *        the signature format.  Update together with the spec (§2.2).
+ *        the signature format.  Update together with the spec.
  *
  *        Since card 1.8 (D3 merged tool results, D4 content |trim, D5 tojson
  *        argument values, D7 <tool_response> ids) every row holds only the

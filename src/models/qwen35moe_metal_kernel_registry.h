@@ -7,7 +7,7 @@
  *        running binary's symbol table, so the answer is linked evidence rather
  *        than a claim maintained by hand.
  *
- * @status Phase 1 of foundry/metal/qwen35moe_metal_plan.md. Q4_K and F32 have
+ * @status Q4_K and F32 have
  *         entry points today; Q3_K / Q5_K / Q6_K / Q8_0 do not.
  * @issues None
  * @todo None

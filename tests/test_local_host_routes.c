@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_local_host_routes.c — people registry P2.4: the host registry routes on a
- * forked `pantheon local` (spec §4.4), replaying the contract fixtures
+ * test_local_host_routes.c — people registry: the host registry routes on a
+ * forked `pantheon local`, replaying the contract fixtures
  * hosts_register / hosts_wait / hosts_delete. The box runs with short test
  * timings (wait 1.5 s, disconnect 2 s, sweep 0.2 s) from the environment:
  *   - register: owner from the caller, host_addr from the peer IP + host_port or

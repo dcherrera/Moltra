@@ -2,11 +2,11 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file qwen35moe_forward_metal.c
- * @brief Metal (Apple GPU) backend seam for the Qwen3.5-MoE forward. Phase 0
- *        scaffold: weight residency + the engine-selectable forward entry.
+ * @brief Metal (Apple GPU) backend seam for the Qwen3.5-MoE forward.
+ *        Scaffold: weight residency + the engine-selectable forward entry.
  *        No kernels yet — the forward reports NOT-IMPLEMENTED and the adapter
  *        routes the token to the CPU forward, so selecting this backend is
- *        output-neutral until Phase 1..5 fill the seam.
+ *        output-neutral until the Metal kernels fill the seam.
  *
  *        Structure mirrors qwen35moe_forward_cuda.c: an upload pass that makes
  *        every quantized weight GPU-addressable and attaches the handle to the
@@ -14,10 +14,10 @@
  *        src/core/engine.c. What it does NOT mirror is the CUDA path's
  *        machinery: unified memory means there is no device allocation, no
  *        H2D/D2H of weights or state, and deliberately no MTLResidencySet
- *        (foundry/metal/qwen35moe_metal_spec.md §2 — wiring the working set was
+ *        (wiring the working set was
  *        measured worth ~0.7% and costs the whole memory posture).
  *
- * @status Phase 0 scaffold. Upload + census implemented and measured; forward
+ * @status Scaffold. Upload + census implemented and measured; forward
  *         is a NOT-IMPLEMENTED seam that falls back to the CPU forward.
  *
  *         The upload and release walks now go through the model's own
@@ -47,7 +47,7 @@
  *         The fix is a backend design change, not a bug here: wrap ONE buffer
  *         over the page-aligned mmap region and bind per-tensor byte offsets.
  * @todo
- *   - [ ] Phase 1-5: fill pn_qwen35moe_forward_token_metal with the real
+ *   - [ ] Fill pn_qwen35moe_forward_token_metal with the real
  *         kernel sequence; drop the CPU fallback in the adapter once it lands.
  *   - [ ] Re-do the upload against a single whole-mmap buffer + per-tensor
  *         offsets once fm_metal exposes an offset-bearing buffer view.
@@ -338,7 +338,7 @@ int pn_qwen35moe_forward_token_metal(pn_qwen35moe_model *model, uint32_t token,
     }
 #endif
 
-    /* Phase 0: no kernels exist. Reporting NOT-IMPLEMENTED (rather than
+    /* No kernels exist. Reporting NOT-IMPLEMENTED (rather than
      * producing something) is what keeps the backend honest — the adapter
      * turns this into a CPU token, so selecting Metal today changes nothing
      * about the output. */
@@ -374,7 +374,7 @@ tm_tensor *pn_qwen35moe_forward_metal(pn_model *model, uint32_t token,
         if (!warned) {
             warned = 1;
             fprintf(stderr, "metal: qwen35moe forward not implemented yet "
-                            "(Phase 0 scaffold) — running the CPU forward\n");
+                            "(scaffold) — running the CPU forward\n");
         }
         return pn_qwen35moe_forward(model, token, state);
     }

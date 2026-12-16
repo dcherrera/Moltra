@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_tt_idle_window.c — the P7.2 IDLE CLOCK window arithmetic, NO CARD and NO USE_TT.
+ * test_tt_idle_window.c — the IDLE CLOCK window arithmetic, NO CARD and NO USE_TT.
  *
  * The negative family busies the clock printed (render -5.54, head-norm -4.26, gdn -11.33
  * ms/token) came from three edges the old arithmetic folded into one subtraction:
@@ -43,7 +43,7 @@ static pn_tt_idle_sample sample(uint32_t word, bool running, bool waiting)
     return s;
 }
 
-/** The arithmetic the clock used before P7.2. */
+/** The arithmetic the clock used before the idle window. */
 static double old_busy(uint32_t start, uint32_t end, double window, double tokens)
 {
     return (window - (double)(uint32_t)(end - start) * UNIT) / tokens;

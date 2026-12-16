@@ -145,7 +145,7 @@ tm_tensor *pn_qwen35moe_forward_batch_cuda(pn_model *model,
 int pn_qwen35moe_dense_batch_prefill_ok(const pn_model *model);
 
 /**
- * Phase 9b — prefill chunk pipelining (QWEN35_PREFILL_PIPELINE=1, default OFF).
+ * Prefill chunk pipelining (QWEN35_PREFILL_PIPELINE=1, default OFF).
  *
  * Under a 2-die layer split the dies run strictly sequentially per chunk: the
  * boundary hand-off syncs die A, the LM head syncs die B, so each idles for
@@ -174,7 +174,7 @@ int pn_qwen35moe_prefill_chunk_cuda(pn_model *model, const uint32_t *tokens,
 void pn_qwen35moe_prefill_drain_cuda(pn_model *model);
 
 /**
- * Phase 9c — WIDE prefill pipelining
+ * WIDE prefill pipelining
  * (QWEN35_PREFILL_PIPELINE_WIDE=1, default OFF).
  *
  * 9b above overlaps exactly two dies: chunk N+1's first against chunk N's last.
@@ -322,7 +322,7 @@ int pn_qwen35moe_short_row_red_fill(void);
 /** Entries a short row presents: PN_QWEN35MOE_SHORT_ROW_K, or 40 under PN_SHORT_ROW_RED=k40. */
 int pn_qwen35moe_short_row_presented(void);
 
-/* ---- MTP draft head on the CUDA path (QWEN35_MTP=1; Phase 2F) ----
+/* ---- MTP draft head on the CUDA path (QWEN35_MTP=1) ----
  * The head keeps its own KV over every committed position. After each trunk batch that
  * advanced `state` (a prefill chunk of <= 128 tokens, or a verify's accept), call
  * pn_qwen35moe_mtp_push_rows with that batch's input tokens and the count it advanced;
@@ -518,7 +518,7 @@ int pn_qwen35moe_gpu_state_to_host(pn_model *model, pn_state *state);
 
 
 /**
- * Phase 10b (INV3): SSM-only variant of gpu_state_to_host — captures the
+ * SSM-only variant of gpu_state_to_host — captures the
  * SHARED single-user SSM buffers into the host mirror but leaves the KV
  * mirror alone. The batch scheduler uses it at slot bind / turn finalize in
  * lazy-mirror mode, where the KV rows live in the GPU slot ring and are
@@ -529,7 +529,7 @@ int pn_qwen35moe_gpu_state_to_host(pn_model *model, pn_state *state);
 int pn_qwen35moe_gpu_state_ssm_to_host(pn_model *model, pn_state *state);
 
 /**
- * Phase 10b (INV3): QWEN35_HOST_KV_MIRROR gate. 1 = legacy EAGER host KV
+ * QWEN35_HOST_KV_MIRROR gate. 1 = legacy EAGER host KV
  * mirror (every decode token D2H-appended to host RAM); 0 (default) = LAZY —
  * the GPU slot ring is authoritative while a session is bound and the host
  * mirror is materialized on demand (export, sys-prefix capture, prefill
@@ -662,7 +662,7 @@ int pn_qwen35moe_gpu_attn_residency(const pn_qwen35moe_model *model,
  *
  * Deliberately does NOT create an MTLResidencySet: wiring the working set was
  * measured worth ~0.7% and costs the file-backed/evictable memory posture that
- * is the point of this backend (foundry/metal/qwen35moe_metal_spec.md §2).
+ * is the point of this backend.
  *
  * A weight whose pointer is not host-page aligned cannot take the zero-copy
  * path. Those are COUNTED AND LOGGED (census on stderr) and left un-uploaded
@@ -695,7 +695,7 @@ void pn_qwen35moe_metal_free(pn_qwen35moe_model *model);
  * qwen35moe_forward_metal.c). Selected by the engine when fm_available() and
  * pn_qwen35moe_metal_upload() succeeded.
  *
- * PHASE 0: no kernels exist yet. The token forward reports NOT-IMPLEMENTED and
+ * SCAFFOLD: no kernels exist yet. The token forward reports NOT-IMPLEMENTED and
  * this adapter delegates the token to pn_qwen35moe_forward (CPU), so the
  * emitted logits are bit-identical to a build without USE_METAL. It is a seam,
  * not a GPU forward — do not read a Metal selection in the log as GPU compute.
@@ -751,7 +751,7 @@ int pn_qwen35moe_owns_state(const pn_model *model);
 int pn_qwen35moe_dense_ffn(const pn_model *model);
 
 
-/* Explicit die placement (pn_load_on, Phase 7). Stored on the model BEFORE the
+/* Explicit die placement (pn_load_on). Stored on the model BEFORE the
  * GPU upload so its die selection prefers the placement over the
  * QWEN35_GPU_DIE_A/B env knobs. Unconditional (bookkeeping without CUDA);
  * declared here so the engine loader can call it. n == 0 clears. */
@@ -835,7 +835,7 @@ void pn_qwen35moe_state_snapshot_free(void *snap);
 /**
  * Serialize a snapshot (the scattered per-layer buffers produced by
  * pn_qwen35moe_state_snapshot) into ONE contiguous little-endian blob for the
- * session warm-tier (K80 serving-ops Phase 7): a fixed header
+ * session warm-tier: a fixed header
  * {magic, format_version, weights_version, pos, n_ssm, n_attn} followed by
  * every SSM layer's dims+conv+ssm bytes and every attention layer's
  * dims+KV-rows (+q4 sink/window shadows) in layer order. The blob is

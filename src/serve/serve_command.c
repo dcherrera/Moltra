@@ -29,7 +29,7 @@
  * drain that does not quiesce ABANDONS the teardown rather than running it
  * under a live thread.
  *
- * Multi-model (Phase 7): `--model` is repeatable; each may be followed by
+ * Multi-model: `--model` is repeatable; each may be followed by
  * `--name <id>` (served alias) and `--dies <a[,b,...]>` (explicit N-die placement on
  * the K80 test machine). With a die manager running (CUDA present) unnamed placements are
  * assigned automatically. `--served-name` remains the back-compat alias for
@@ -124,7 +124,7 @@ typedef struct {
  * model registry (which owns per-model locks/refcounts internally). */
 typedef struct {
     mr_registry          *reg;
-    pn_session_watch_mgr *watch;   /* liveness-based session release (§C.4);
+    pn_session_watch_mgr *watch;   /* liveness-based session release;
                                     * NULL if the watch manager failed to start
                                     * (serve still runs — watches are refused). */
 } serve_ctx;
@@ -311,7 +311,7 @@ static double query_param_num(const char *query, const char *key,
     return (end != buf && *end == '\0') ? v : fallback;
 }
 
-/* GET /session/watch?name=&session_id= — the liveness watch (§C.4). The client
+/* GET /session/watch?name=&session_id= — the liveness watch. The client
  * holds this connection open for the session's life; while it is held the
  * session is ALIVE (never reaped for inactivity), and only the connection
  * closing (client death/drop) frees the slot after a grace. On success the fd
@@ -1029,11 +1029,11 @@ int pn_serve_main(int argc, char **argv)
         return 1;
     }
 
-    /* MemoryAware Phase 1: start the host-signal poll loop BEFORE any load so
+    /* Start the host-signal poll loop BEFORE any load so
      * model-load admission sees live numbers. Non-fatal if it can't start. */
     pn_memwatch_start();
 
-    /* MemoryAware Phase 3 (§8): install crash/shutdown handlers early so any
+    /* Install crash/shutdown handlers early so any
      * exit — including a crash mid-load — closes the nvidia fd, the only step
      * that reclaims Kepler VRAM. SIGINT/SIGTERM are recorded here and answered
      * by serve_run_shutdown() below (clean CUDA teardown included);
@@ -1050,7 +1050,7 @@ int pn_serve_main(int argc, char **argv)
     pn_install_signal_handlers();
 
 #ifdef USE_CUDA
-    /* Die manager (Phase 7): probe the resident dies so the registry can
+    /* Die manager: probe the resident dies so the registry can
      * auto-place models and budget VRAM across them. Deliberately NO fc_init()
      * here — at this point no model has been placed, so creating the
      * process-default context would pin it to ordinal 0 whatever `--dies` says.
@@ -1120,7 +1120,7 @@ int pn_serve_main(int argc, char **argv)
                           .quantize = (bool)quantize };
     for (int i = 0; i < n_specs; i++) {
         char err[512];
-        /* Per-model context cap (KV Phase 1): the ring is sized to this at load,
+        /* Per-model context cap: the ring is sized to this at load,
          * so set it on the shared opts before each model's load. */
         opts.ctx_cap = specs[i].ctx_cap;
         opts.cpu_only = specs[i].cpu;
@@ -1139,7 +1139,7 @@ int pn_serve_main(int argc, char **argv)
         if (reg.entries[i].used && reg.entries[i].model && !reg.entries[i].sched)
             (void)pn_model_warm(reg.entries[i].model);
 
-    /* Liveness-based session release (§C.4): start the watch manager (single
+    /* Liveness-based session release: start the watch manager (single
      * poll/grace background thread). If it fails to start, serve still runs —
      * /session/watch is refused (503) and the long backstop is the floor. */
     pn_session_watch_mgr *watch = pn_session_watch_start(&reg);

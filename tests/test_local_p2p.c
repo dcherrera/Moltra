@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_local_p2p.c — TensorSwarm Phase 7 gate on one machine: two real `pantheon local`
+ * test_local_p2p.c — TensorSwarm gate on one machine: two real `pantheon local`
  * children with --p2p and a real `tswarm` (PN_TEST_TSWARM, else tswarm on PATH; skipped
  * when neither), a signed TEST ONLY catalog whose files carry a root
  * (tests/local/fixtures/catalog_p2p.json), local discovery on a test port, and the local

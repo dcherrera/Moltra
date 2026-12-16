@@ -44,12 +44,12 @@
 
 /* sg_run_completion return codes. 0 = success; -1 = generic error; the value
  * below is a distinct code the HTTP layer maps to a clean 503 (Retry-After)
- * instead of a 500 — the request was refused pre-flight to protect the host
- * (MemoryAware §6.2), nothing failed. */
+ * instead of a 500 — the request was refused pre-flight to protect the host,
+ * nothing failed. */
 #define SG_ADMIT_DENIED (-2)
 
 /* Returned when the prompt exceeds the model's per-session context budget (the
- * hard KV cap / die-or-host KV budget). KV Phase 1: the serve NEVER silently
+ * hard KV cap / die-or-host KV budget). The serve NEVER silently
  * drops the oldest tokens (which shattered the prefix cache and stalled the
  * client) — it refuses the turn and hands back a distinct, machine-readable
  * signal so the client can compact its history and retry. The HTTP layer maps
@@ -103,7 +103,7 @@ typedef struct {
     const char *reasoning;
 } sg_message;
 
-/* Resolved OpenAI `tool_choice` (n2 tool-calling Phase 5 — forced-call mode).
+/* Resolved OpenAI `tool_choice` (forced-call mode).
  *   AUTO      : default — the model decides; grammar only cleans up format once a
  *               call starts (the original Phase-5 behavior; FREE prose allowed).
  *   NONE      : never call a tool — no grammar is built (req->tools is NULLed).
@@ -173,7 +173,7 @@ typedef struct {
                            * post-route (chat_apply_tool_dialect).  Drives the
                            * stream emitter's opener set and the grammar setup:
                            * TC_DIALECT_ORNITH_JSON diverts the JSON block and
-                           * builds NO XML grammar (Phase 1).  Default 0 =
+                           * builds NO XML grammar.  Default 0 =
                            * TC_DIALECT_QWEN_XML → byte-identical XML behavior. */
     const void *tools;    /* borrowed request `tools` JSON (jr_value*), or NULL.
                            * Only consulted for Phase-5 grammar-constrained
@@ -361,9 +361,9 @@ typedef struct {
                                     * caches — a 10x inflation that reads as
                                     * progress. This is the divisor correction. */
     int         context_capped;    /* 1 if admission clamped the prompt window
-                                    * (MemoryAware §6.2 rung 3) — the client is
+                                    * (MemoryAware context clamp) — the client is
                                     * told its context was shortened. */
-    int         kv_used_tokens;    /* KV Phase 1: this session's KV occupancy in
+    int         kv_used_tokens;    /* This session's KV occupancy in
                                     * tokens after this turn (prompt + committed
                                     * generation), for the client's compaction
                                     * trigger. 0 = unknown / not reported. */
@@ -517,7 +517,7 @@ int sg_run_completion_batched(pn_model *model, pn_batch_sched *sched,
                               sg_result *result, const char *sid);
 
 /**
- * Measured prefill throughput in tokens/sec (K80 serving-ops Phase 7): an
+ * Measured prefill throughput in tokens/sec: an
  * exponential moving average over the real prefills this process has run
  * (fed from sg_run_completion). Returns 0.0 before the first measurable
  * prefill — callers fall back to a static constant (PN_PREFILL_TOK_PER_S) for

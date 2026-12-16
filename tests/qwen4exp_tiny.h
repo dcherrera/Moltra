@@ -4,7 +4,7 @@
  * @file   qwen4exp_tiny.h
  * @brief  Tiny synthetic `qwen4exp` GGUF writer (fixed seed) for the Qwen4 port's tests.
  *
- * Shape (port spec §8): hidden 64, 8 layers (GDN, GDN, GDN, QSA) x 2, 4 hyper-connection
+ * Shape: hidden 64, 8 layers (GDN, GDN, GDN, QSA) x 2, 4 hyper-connection
  * streams of rank 8, 8 experts top-2 of ff 32, indexer 2 heads x 32 with a budget of
  * 8 tokens (2 blocks of 4), PLE at layer 1 (n-gram 3, one head per order, rows 4096),
  * vocab 512 (256 bytes, 244 BPE merges, 12 specials), one MTP block.

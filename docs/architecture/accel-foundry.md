@@ -368,5 +368,4 @@ tiled **FTTW** artifact (bf16 / Bfp8_b / Bfp4_b) and the loader is a byte copy.
 - **On-card residencies are bounded** and exit on an idle spin limit — and a
   serve idles by definition. `pn_tt_oncard_rearm()` is what recovers them.
 
-Full detail: `foundry/tt/DEV_NOTES.md` (the authority on hazards),
-`foundry/tt/README.md`, `foundry/docs/tenstorrent.md`.
+Full detail: `foundry/tt/README.md`, `foundry/docs/tenstorrent.md`.

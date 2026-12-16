@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Qwen4 port plan 5b, gate G2 on the tiny model: foundry's PLE / engram kernels vs this
+ * Qwen4, gate G2 on the tiny model: foundry's PLE / engram kernels vs this
  * engine's CPU reference (fp32 path) on ONE K80 die. The tiny model's own weights and
  * engram table; row ids from pn_qwen4exp_ple_rows over a token sequence with an EOS in
  * the middle; the table split into 2 and 3 shards by pn_qwen4exp_engram_plan, every

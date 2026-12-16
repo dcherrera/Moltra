@@ -58,7 +58,7 @@ static void test_wrapped_single(void) {
 }
 
 /* ============================================================
- * Bare form (no <tool_call> wrapper) — the Phase 1 fix.
+ * Bare form (no <tool_call> wrapper) — the first parser fix.
  * ============================================================ */
 
 static void test_bare_single(void) {
@@ -667,7 +667,7 @@ static void test_forced_value_partial_not_unwrapped(void) {
 }
 
 /* ============================================================
- * Ornith JSON dialect (TC_DIALECT_ORNITH_JSON) — Phase 1.
+ * Ornith JSON dialect (TC_DIALECT_ORNITH_JSON).
  * The model emits a markdown-fenced or bare {"function"|"name":NAME,
  * "arguments":{…}} object instead of XML.
  * ============================================================ */

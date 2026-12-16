@@ -4,7 +4,7 @@
  * @file   pn_tt_grid_amc_policy.c
  * @brief  Implementation of pn_tt_grid_amc_policy.h.
  *
- * @status New (plan 3F.7 / U.3).
+ * @status New.
  * @issues None
  * @todo   None
  */

@@ -23,7 +23,7 @@
  *   4. The REFUSALS fire: a run past the end, two runs that overlap, a zero-width run, a
  *      field wider than its record.
  *
- * The de-interleave is the one item of Phase 5 with no existing shape to inherit, so it is
+ * The de-interleave is the one on-card attention item with no existing shape to inherit, so it is
  * the one whose arithmetic has to be settled before a model is ever loaded.
  */
 

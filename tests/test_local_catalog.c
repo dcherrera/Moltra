@@ -7,7 +7,7 @@
  * unsigned one; a build that trusts no key refuses everything; refresh over
  * curl (file://) works; manifest validation refuses bad fields; matching ranks
  * fitting profiles first and gives the reason for the rest; files[].unit_types
- * picks the files a unit type needs and refuses unknown types (spec §16); a
+ * picks the files a unit type needs and refuses unknown types; a
  * model may have one weights file per unit type (Qwen3.6: the K80 GGUF, the
  * p150 metadata GGUF), exactly one for each profile.
  */
@@ -410,7 +410,7 @@ static void test_tt_profile_fields(void)
     free(m);
 }
 
-/* files[].ingot (Ingot Phase 1b): an optional compressed download of a file, checked like the
+/* files[].ingot: an optional compressed download of a file, checked like the
  * file's own fields; repo and revision default to the file's; absent = no .ingot. */
 static void test_ingot_fields(void)
 {

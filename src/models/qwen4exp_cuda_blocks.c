@@ -29,7 +29,7 @@
 
 typedef struct pn_qwen4exp_cuda pn_q4c;
 
-/* Gated DeltaNet on m -> core_l (spec §2.4) over the rank's k- and v-heads; n tokens scan the
+/* Gated DeltaNet on m -> core_l over the rank's k- and v-heads; n tokens scan the
  * conv and recurrent state in order. */
 int pn_q4c_gdn_core(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
@@ -83,7 +83,7 @@ static int qsa_dump_selection(fc_cuda_ctx *c, const pn_q4c_scratch *s, int il, i
     return ok ? 0 : -1;
 }
 
-/* The block indexer (spec §2.6, whole on every rank): raw key, pooled key on a completed
+/* The block indexer (whole on every rank): raw key, pooled key on a completed
  * block, and outside the exact shortcut the scores and the top budget blocks. */
 static int qsa_indexer(pn_q4c *g, pn_q4c_die *dv, int p, int il, int pos) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
@@ -393,7 +393,7 @@ int pn_q4c_moe_down(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     return rc;
 }
 
-/* y = routed + sigmoid(gate . m) * shared, on the gathered rows (spec §2.5). */
+/* y = routed + sigmoid(gate . m) * shared, on the gathered rows. */
 int pn_q4c_moe_combine(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     const int e = g->m->hp.n_embd;
     pn_q4c_scratch *s = &dv->sc;

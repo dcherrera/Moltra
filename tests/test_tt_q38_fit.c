@@ -676,7 +676,7 @@ static uint64_t kv_bank_share(uint32_t k_tile, uint32_t v_tile, const uint64_t s
 }
 
 /**
- * The fit of each type at 30,720 + prefix checkpoint + MTP k1 (spec §3): the fullest bank's
+ * The fit of each type at 30,720 + prefix checkpoint + MTP k1: the fullest bank's
  * KV against Bfp4's, from the measured Bfp4 free space. `kv17[t]` is the fit floor's KV of
  * type t over the 17 layers (16 trunk + the MTP head's). Average model (KV spread evenly) and
  * the allocator's worst case (the fullest bank in the set that takes 9 of the 17 larger
@@ -703,7 +703,7 @@ static void check_kv_type_fit(const uint64_t kv17[KV_TYPE_COUNT])
             snprintf(what, sizeof(what), "K8V4 fits 30,720 + ckpt + k1: ~6 MiB spare on average "
                      "(%.1f), > 0 at the worst bank (%.1f)", spare_avg, spare_worst);
             check(spare_avg > 5.0 && spare_avg < 7.0 && spare_worst > 0.0, what);
-            check(fabs(avg - 103.6) < 0.1, "K8V4 KV per bank at 30,720 is 103.6 MiB (spec §3)");
+            check(fabs(avg - 103.6) < 0.1, "K8V4 KV per bank at 30,720 is 103.6 MiB");
             snprintf(what, sizeof(what), "K8V4 placed K-then-V on every layer would NOT fit "
                      "(worst bank %.1f MiB short): the allocator must alternate",
                      -(BFP4_K1_CKPT_FREE_MIB -

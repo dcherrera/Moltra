@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_local_unit_types.c — Pantheon Local: files[].unit_types (spec §16), end to
+ * test_local_unit_types.c — Pantheon Local: files[].unit_types, end to
  * end through a real `pantheon local` child on the Mac (CPU) with a signed TEST
  * ONLY catalog (tests/local/fixtures/catalog_unit_types.json): one model, a GGUF
  * every profile needs plus two `.fttw` extras tagged ["p150"].

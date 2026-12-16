@@ -7,14 +7,14 @@
  * model state and prefill ONLY the delta; with caching OFF we re-prefill the
  * whole context every turn. The two MUST generate identical replies.
  *
- * Phase 1 (single session, THE win): a ~4k-token base context, then several
+ * Step 1 (single session, THE win): a ~4k-token base context, then several
  * turns each appending a ~200-token delta and greedily generating a short
  * reply. Run twice — cached (pn_prefix_cache: delta-prefill only) vs uncached
  * (fresh pn_state, full re-prefill each turn) — over identical per-turn
  * contexts, comparing the generated tokens argmax-for-argmax and reporting the
  * per-turn prefill latency of each.
  *
- * Phase 2 (multi-session save/restore): two sessions interleaved through ONE
+ * Step 2 (multi-session save/restore): two sessions interleaved through ONE
  * cache (they share the GPU's SSM buffers, so each acquire snapshots the other
  * off-GPU and restores this one). Each session's interleaved generation must
  * match that session decoded alone (uncached).
@@ -162,7 +162,7 @@ int main(int argc, char **argv)
     fprintf(stderr, "prefix-cache gate: base=%d delta=%d turns=%d gen=%d\n",
             base, delta, turns, gen);
 
-    /* ================= Phase 1a: CACHED run ================= */
+    /* ================= Step 1a: CACHED run ================= */
     pn_prefix_cache *cache = pn_prefix_cache_new(model, 4);
     if (!cache) { fprintf(stderr, "cache new failed\n"); return 1; }
 
@@ -202,7 +202,7 @@ int main(int argc, char **argv)
     }
     pn_prefix_cache_free(cache);
 
-    /* ================= Phase 1b: UNCACHED reference ================= */
+    /* ================= Step 1b: UNCACHED reference ================= */
     for (int t = 0; t < turns; t++) {
         pn_state *st = pn_state_new(model);
         if (!st) { fprintf(stderr, "state failed t=%d\n", t); return 1; }
@@ -243,7 +243,7 @@ int main(int argc, char **argv)
                 gc[(size_t)fail_turn * gen + fail_pos],
                 gu[(size_t)fail_turn * gen + fail_pos]);
 
-    /* ================= Phase 2: multi-session interleave ================= */
+    /* ================= Step 2: multi-session interleave ================= */
     /* Two sessions, short contexts, advanced turn-by-turn through ONE cache in
      * interleaved order — each acquire snapshots the other session off the
      * shared GPU SSM buffers and restores this one. Each session's interleaved
@@ -301,7 +301,7 @@ int main(int argc, char **argv)
             pn_state_reset(st);
             tm_tensor *o = prefill_delta(model, st, sn[si], 0, snn[si]);
             uint32_t ref[512];
-            if (gen > 512) { fprintf(stderr, "gen too large for phase 2\n"); return 1; }
+            if (gen > 512) { fprintf(stderr, "gen too large for step 2\n"); return 1; }
             if (!o || generate(model, st, o, ref, gen, n_vocab) != 0) {
                 fprintf(stderr, "ref2 failed si=%d\n", si); return 1;
             }

@@ -4,7 +4,7 @@
  * Unit tests for the streaming reasoning/content/tool-call splitter
  * (src/serve/serve_emitter.c).
  *
- * Focus is Phase 2 wrapper-tolerant STREAM detection: a bare "<function=" opener
+ * Focus is wrapper-tolerant STREAM detection: a bare "<function=" opener
  * (no "<tool_call>" wrapper), which nex-n2-mini at Q3_K_M emits most of the time,
  * must be diverted into the raw `tool` channel (→ sg_result.tool_raw) instead of
  * being streamed out as content — including when the opener straddles two token

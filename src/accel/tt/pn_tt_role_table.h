@@ -17,7 +17,7 @@
  * Owners: the persistent norm role (decode) registers here; the prefill rework adds its
  * prefill core map and calls pn_tt_role_table_enter() at the prefill entry and exit.
  *
- * @status P0 (plan P0.3), first user the norm role.
+ * @status Built; first user the norm role.
  * @issues None
  * @todo None
  */

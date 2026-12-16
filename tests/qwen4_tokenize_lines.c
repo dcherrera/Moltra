@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Qwen4 port plan 1.5: encode each line of a text file on its own (message text: specials
+ * Qwen4: encode each line of a text file on its own (message text: specials
  * off) with the tokenizer a GGUF describes, one "[id, id, ...]" line per input line, the
  * format of llama-tokenize --ids. Pair: tests/host/qwen4_tok_gate.sh.
  * Usage: qwen4_tokenize_lines <vocab.gguf> <lines.txt>

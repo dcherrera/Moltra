@@ -179,7 +179,7 @@
 /**
  * Emulate ONE of the card's attention roundings inside the HOST arm, so the gate can price it.
  *
- * Phase 7.7 records that on-card attention fails the gate where the host arm passes, and that
+ * On-card attention was measured failing the gate where the host arm passes, and that
  * "which of the two on-card changes supplies that rounding is NOT separated" — separating them
  * on the card needs an fp32 KV program that does not exist. It does NOT need one HERE: the
  * host arm can be given each of the card's roundings one at a time, and the gate then prices
@@ -1555,7 +1555,7 @@ static int llama_tt_attention_card(pn_llama_tt *g, pn_model *model, pn_state *st
  * This is not a PCC check and deliberately not one: the failures this op can have are a
  * wrong KV position, a group's query reading another group's head, a mask tail off by one and
  * a face-order mistake — every one of which is a PERMUTATION or a localised wrong element,
- * and PCC is blind to the first and saturates on the second (foundry/tt/DEV_NOTES.md §3). So
+ * and PCC is blind to the first and saturates on the second. So
  * it reports max|Δ|, WHERE, and how many elements are past a threshold, which is the
  * resolution "one element of one head is wrong" needs.
  *
@@ -2323,7 +2323,7 @@ static bool llama_tt_prefill_enabled(void)
  * Same knob and same shape as `pn_tt_red` in the device layer, spelled here so the model
  * file does not have to reach into pn_tt_device_internal.h. Each mutation is HOST-SIDE
  * arithmetic only — no transfer changes length, so none of them can reach the zero-length
- * NoC hazard a shortening mutation would (DEV_NOTES.md §1).
+ * NoC hazard a shortening mutation would.
  *
  *   prefill_pos      every row rotates and appends at the FIRST position of the pass, so a
  *                    batch of 32 writes 32 K/V entries all built for base_pos. This is what

@@ -360,7 +360,7 @@ static int tb_push_generation_prefill(token_builder *tb, ft_tokenizer *tok,
          * newline is part of the trained prefill.  Prefilling bare <think>
          * leaves "\n\n</think>\n\n" (the template's NON-thinking serialization)
          * as the natural greedy continuation, so the model deterministically
-         * closes the think block empty (Phase 3b bug). */
+         * closes the think block empty (bug). */
         tb_push_special(tb, tok, "<think>");
         tb_push_text(tb, tok, "\n");
     }

@@ -3,7 +3,7 @@
 /**
  * @file tool_grammar_json.h
  * @brief Grammar / state-machine that constrains tool-call decoding to ornith's
- *        RL-learned JSON emission (per-model tool-call dialect, Phase 2).
+ *        RL-learned JSON emission (per-model tool-call dialect).
  *
  * The XML sibling (tool_grammar.h) constrains the Qwen/N2/MiniCPM XML skeleton.
  * Ornith-1.0-9B instead emits a markdown-fenced JSON object in the content
@@ -77,7 +77,7 @@
  * Pure C, libc-only — NO engine/CUDA deps — unit-tested in isolation
  * (tests/test_tool_grammar_json.c) without the forward path.
  *
- * @status Phase 2 module — armed per sg_tool_grammar_arms (tool_choice
+ * @status Module — armed per sg_tool_grammar_arms (tool_choice
  *         "required" by default, every tool request with PANTHEON_TOOL_GRAMMAR=1)
  *         and selected by dialect (TC_DIALECT_ORNITH_JSON) in sg_tg_setup.
  *         "required" uses the think-gated walk (tgj_state_new_required).

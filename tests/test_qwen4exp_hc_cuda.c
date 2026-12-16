@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Qwen4 port plan 5a, gate G2: the K80 hyper-connection kernels (foundry fc_hc_mix_ctx /
+ * Qwen4, gate G2: the K80 hyper-connection kernels (foundry fc_hc_mix_ctx /
  * fc_hc_combine_ctx) vs the CPU reference (pn_qwen4exp_hc_mix / _combine, fp32 path) on the
  * tiny model. Every layer's attn and ffn mixer and the head mixer, in both weight forms
  * (merged [D;J], split D + J), on the residuals the CPU forward produced over a prompt;

@@ -20,7 +20,7 @@
  * refusals is still not one to gate an arm on.
  *
  * It is also 3x the work it needs to be. The oracle pass is IDENTICAL for every arm scored
- * against it, and interleaved every arm pays for its own copy — the Phase 6 ladder was ~14 h
+ * against it, and interleaved every arm pays for its own copy — the first lever ladder was ~14 h
  * for what is one ~3 h oracle pass plus minutes of card passes.
  *
  * ---------------------------------------------------------------------------

@@ -210,13 +210,13 @@ For RWKV-X models, the engine uses its own pre-allocated workspace with ping-pon
 
 The engine supports two weight storage modes:
 
-### Quantized (Phase 2, default)
+### Quantized (default)
 
 Weights stay in their original GGUF quantized format, pointing directly into mmap'd memory. Dequantization happens per-block during matrix-vector multiply (`pn_qmv`). Only embeddings and layer norms are dequantized to F32 on load.
 
 Benefits: ~4x less RAM for Q4 models, zero-copy weight loading.
 
-### F32 Legacy (Phase 1 fallback)
+### F32 Legacy (fallback)
 
 All weights dequantized to F32 `tm_tensor` on load. Used as fallback for unsupported quant types. Higher memory usage but simpler code path.
 

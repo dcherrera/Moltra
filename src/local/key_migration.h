@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   key_migration.h
- * @brief  keys.json v1 → v2 at start (people registry spec §3.2): every v1 key
+ * @brief  keys.json v1 → v2 at start: every v1 key
  *         becomes a key of person 1, the box's oldest admin. When there are no
  *         people yet, person 1 `owner` / "Owner" (admin) is created and
  *         people.json saved FIRST; then the v1 file is kept as keys.json.v1 and

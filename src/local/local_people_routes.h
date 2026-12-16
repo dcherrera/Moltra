@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   local_people_routes.h
- * @brief  Me, device, people and invite routes (people registry spec §4.2-4.3):
+ * @brief  Me, device, people and invite routes:
  *           GET  /local/me              the caller's person and device
  *           POST /local/me/device       {device_id?, device_name?}: claim once, rename
  *           GET  /local/devices[?all=1] the caller's devices (every device for an admin)

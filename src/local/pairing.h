@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   pairing.h
- * @brief  The pairing code (spec §7, D3): 8 random digits, made at start, printed
+ * @brief  The pairing code: 8 random digits, made at start, printed
  *         once to the log when it is made, and written to <state-dir>/pair_code
  *         (0600) for `pantheon local pair-code`. It rotates after a successful
  *         pair, after `ttl` seconds, and after too many wrong tries. No network
@@ -44,7 +44,7 @@ void pn_pairing_stop(pn_pairing *p);
 /**
  * Try a code (spaces and dashes ignored). A match rotates the code; a miss
  * counts, and PN_PAIR_MAX_FAILURES misses rotate it too (the caller then voids
- * every live invite, people registry spec §3.3).
+ * every live invite).
  * @return 0 on a match, -2 on the miss that rotated the code, -1 on another miss
  *
  * Thread-safe: yes (internal lock)

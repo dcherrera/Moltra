@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Qwen4 port plan 1.1: every qwen4exp.* hyperparameter the published Q8_0 file carries
+ * Qwen4: every qwen4exp.* hyperparameter the published Q8_0 file carries
  * (the metadata of ggml-org's published Qwen4-35B-A3B-Q8_0.gguf) is read from the
  * tiny GGUF, with the values the generator wrote. Optional: PN_QWEN4_HEADER_GGUF = a
  * header-only copy of the real file's metadata, checked against the census values.

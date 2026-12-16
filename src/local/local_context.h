@@ -25,7 +25,7 @@
 extern "C" {
 #endif
 
-/* Default port of `pantheon local` (spec §4.1). Clear of the fleet's 8201-8210,
+/* Default port of `pantheon local`. Clear of the fleet's 8201-8210,
  * the TT dev serve's 8301, the gateway's 8080 and the registry's 8100. */
 #define PN_LOCAL_DEFAULT_PORT 8400
 #define PN_LOCAL_DEFAULT_HOST "0.0.0.0"
@@ -70,7 +70,7 @@ typedef struct {
     char               build[64];        /* Pantheon build commit */
     char               backend[16];
     mr_registry       *reg;              /* set when the serve is listening */
-    pn_people         *people;           /* people.json (people registry §3.1) */
+    pn_people         *people;           /* people.json */
     pn_key_store      *keys;
     pn_pairing        *pairing;
     pn_invites        *invites;          /* one-time invite codes (memory only) */
@@ -82,8 +82,8 @@ typedef struct {
     pn_install_worker *installer;
     pn_tswarm_seeder  *seeder;           /* seeds installed files; NULL = off */
     pn_loaded_set     *loaded;
-    pn_reg            *registry;         /* sessions.json (people registry §3.4) */
-    pn_hub            *hub;              /* held host waits (§6.3) */
+    pn_reg            *registry;         /* sessions.json */
+    pn_hub            *hub;              /* held host waits */
     int                host_beat_s;      /* longest held wait, in POST /local/hosts */
     int                host_disconnect_s;
 } pn_local_ctx;

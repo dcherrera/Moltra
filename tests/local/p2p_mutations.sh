@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David (Corey) Herrera
 #
-# tests/local/p2p_mutations.sh — proves test_local_p2p_unit can fail (TensorSwarm Phase 7):
+# tests/local/p2p_mutations.sh — proves test_local_p2p_unit can fail:
 # each mutation breaks one rule in a copy of the tree under build/mut/p2p and the test
 # must go red. Run from the repo root: sh tests/local/p2p_mutations.sh [FOUNDRY=<path>]
 # (a few minutes; the copy dodges make 3.81 skipping same-second edits).

@@ -10,11 +10,11 @@
  * What it is built to catch, and why each choice is the way it is:
  *
  *  - **Byte comparison, never a correlation score.** A layout change scored by
- *    PCC is not scored at all (DEV_NOTES §3): PCC is blind to a consistent
+ *    PCC is not scored at all: PCC is blind to a consistent
  *    permutation, and every failure this format can have — wrong stride, wrong
  *    layer, wrong head, a dropped row — is a permutation or a truncation.
  *  - **The fill carries low mantissa bits.** Small-integer test data makes two
- *    deliberately-different builds byte-exact (DEV_NOTES §3); an irrational
+ *    deliberately-different builds byte-exact; an irrational
  *    step does not.
  *  - **The per-cell seed is an OFFSET, not a modulus.** Seeding
  *    `(element + index * 7) % 16` made cores 1 and 17 byte-identical once. Here

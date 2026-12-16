@@ -3,7 +3,7 @@
 /**
  * @file   minisign_verify.h
  * @brief  Verify a minisign signature (Ed25519) over a buffer with one of a set
- *         of trusted public keys (spec §6, §11.2). Accepts the prehashed `ED`
+ *         of trusted public keys. Accepts the prehashed `ED`
  *         form (BLAKE2b-512, minisign's default) and the legacy `Ed` form, and
  *         checks the global signature over the trusted comment. Crypto is
  *         Monocypher (lib/monocypher).

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Qwen4 port 4.1, gate G1 / G1s: Pantheon's oracle-mode forward on the real Q8_0 against
+ * Qwen4, gate G1 / G1s: Pantheon's oracle-mode forward on the real Q8_0 against
  * llama.cpp 74e7f44 on the same box (the scheduler jobs g1_greedy.sh / real_dumps.sh). The
  * reference context (n_ctx, n_ubatch, threads) is read from each run's params.tsv: ggml's
  * flash attention picks its kernel per ubatch size and splits a one-token decode by threads.

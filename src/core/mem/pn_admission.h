@@ -2,20 +2,20 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file pn_admission.h
- * @brief Pre-flight admission control — the load-bearing MemoryAware fix
- *        (MemoryAware.md §6). Before Pantheon starts any memory-growing work it
+ * @brief Pre-flight admission control — the load-bearing MemoryAware fix.
+ *        Before Pantheon starts any memory-growing work it
  *        *computes* what that work will need and refuses / caps it if it won't
  *        fit within reserved host + per-die headroom, instead of attempting the
  *        allocation and OOM-rebooting the box (the 32k full-attention prefill)
  *        or cascading into `cuMemAlloc failed: 2` (the model-load path).
  *
- *        Engine-level by decision (§11 Q7): pn_admit_request lives next to
+ *        Engine-level by decision: pn_admit_request lives next to
  *        pn_load and is called from the serve layer AND is reachable by the
  *        eval path (eval_ppl) — which is exactly what crash-looped. The cost of
  *        an N-token prompt is estimated from a measured per-prompt-length LUT
- *        (§11 Q1) plus a linear per-token KV term; refine to a formula later.
+ *        plus a linear per-token KV term; refine to a formula later.
  *
- * @status Phase 2 — admission gates, now PATH-AWARE: a GPU-resident model
+ * @status Admission gates, now PATH-AWARE: a GPU-resident model
  *         admits the full context up to max_seq (per-request host cost is ~0,
  *         measured on a K80 host); the conservative LUT models the CPU-fallback path
  *         only. Model loads additionally budget the fixed GPU-upload host
@@ -63,7 +63,7 @@ typedef struct {
     const char      *reason;          /* short, client-safe explanation          */
 } pn_admit_result;
 
-/* --- Cost model (measured LUT + linear KV; MemoryAware.md §6.2, §11 Q1) --- */
+/* --- Cost model (measured LUT + linear KV) --- */
 
 /* Per-token host KV cost — a GENERIC FALLBACK ONLY. The correct number is
  * per-model, computed from the loaded model's real geometry by
@@ -173,9 +173,9 @@ uint64_t pn_admit_die_cost(int n_prompt, bool kv_q4, uint64_t kv_per_token);
  * default). Pure — safe to call anywhere. */
 uint64_t pn_load_spike_bytes(void);
 
-/* --- The two admission gates (MemoryAware.md §6.1, §6.2) --- */
+/* --- The two admission gates --- */
 
-/* Request admission (§6.2), PATH-AWARE. Given the prompt length and the live
+/* Request admission, PATH-AWARE. Given the prompt length and the live
  * memory state, decide fit / cap / reject.
  *
  * `gpu_resident` selects the cost model:
@@ -203,7 +203,7 @@ void pn_admit_request(int n_prompt, bool kv_q4, uint64_t kv_per_token,
                       bool gpu_resident, int die_id, int max_window,
                       const pn_mem_state *state, pn_admit_result *out);
 
-/* Model-load admission (§6.1). Before uploading weights to a die, check that
+/* Model-load admission. Before uploading weights to a die, check that
  * weights + projected KV @ max ctx + an activation reserve fit within the die's
  * free VRAM (from `die_free_bytes`) with the per-die reserve held back. Returns
  * true to proceed, false to refuse cleanly (caller logs + picks another die or
@@ -226,7 +226,7 @@ bool pn_admit_model_load(uint64_t weights_bytes, int max_ctx, bool kv_q4,
                          uint64_t kv_per_token, uint64_t die_free_bytes,
                          uint64_t *need_out);
 
-/* Per-die model-load admission for a GPU load (§6.1) — the split gate, and the
+/* Per-die model-load admission for a GPU load — the split gate, and the
  * single-die gate that mirrors it. Checks that ONE die can hold its share of
  * the weights (`weights_bytes`, this die's slice, not the whole model) + its
  * share of the projected KV (`kv_bytes`, this die's layers only) + the GPU-path
@@ -288,7 +288,7 @@ bool pn_admit_model_load_die_budgeted(uint64_t weights_bytes, uint64_t kv_bytes,
                                       uint64_t die_budget_free_bytes,
                                       uint64_t *need_out);
 
-/* Model-load HOST-spike admission (§6.1 refinement). The GPU upload transiently
+/* Model-load HOST-spike admission. The GPU upload transiently
  * costs ~PN_LOAD_SPIKE_BYTES of host anon RSS (see the constant above) — check
  * that MemAvailable can absorb that fixed spike on top of the host reserve
  * BEFORE the multi-minute upload starts, so a squeezed host refuses the load

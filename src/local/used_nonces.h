@@ -3,7 +3,7 @@
 /**
  * @file   used_nonces.h
  * @brief  A bounded set of used one-time nonces, each remembered until its own
- *         expiry. The relay (people registry spec §4.6) opens at most one relay
+ *         expiry. The relay opens at most one relay
  *         per attach-ticket nonce, so it keeps every nonce it has seen until
  *         the ticket can no longer be accepted (exp + skew). Expired entries
  *         are reused; a set whose entries are all live refuses new ones rather

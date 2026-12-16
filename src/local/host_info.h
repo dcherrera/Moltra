@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   host_info.h
- * @brief  Host facts for the hardware report (spec §4.2): CPU model and cores,
+ * @brief  Host facts for the hardware report: CPU model and cores,
  *         RAM total/free, disk free on the model store, ISA flags (no-AVX hosts
  *         exist), OS, Pantheon build and backend, uptime. Linux reads /proc;
  *         macOS uses sysctl. Detection only — nothing here executes AVX.

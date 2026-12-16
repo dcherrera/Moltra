@@ -112,7 +112,7 @@ void ma_handle_dies(int client_fd);
 
 /**
  * POST /admin/session/export {"name":"...","session_id":"...","release":false}
- * — session warm-tier export (K80 serving-ops Phase 7). Snapshot + serialize the
+ * — session warm-tier export. Snapshot + serialize the
  * named model's live session state for `session_id` into a portable blob and
  * return it base64 in JSON alongside its weights_version tag and the committed
  * token ids the blob covers, so the CLIENT can store it and later POST
@@ -128,7 +128,7 @@ void ma_handle_dies(int client_fd);
  *
  * Covers BOTH session models via the model_session.h facade — the batched
  * scheduler's warm decode slot as well as the single-user prefix cache. Since
- * the host KV mirror was removed (Phase 10b / INV3) this is the only path by
+ * the host KV mirror was removed this is the only path by
  * which a session's state can leave the GPU, so it materializes the KV rows
  * from the decode-slot ring on demand rather than reading any mirror.
  *

@@ -16,7 +16,7 @@
  *    stays on the base for the next one — the kernel refuses an AMC descriptor otherwise.
  * Anything else runs SOLO on that group for this projection, exactly as today.
  *
- * @status New (plan 3F.7 / U.3).
+ * @status New.
  * @issues None
  * @todo   None
  */

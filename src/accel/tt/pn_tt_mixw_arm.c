@@ -4,7 +4,7 @@
  * @file pn_tt_mixw_arm.c
  * @brief The resident matmul program decision (`rtriad_bfp8` / `rtriad_mixw`) and the
  *        per-descriptor weight-format flag. See pn_tt_mixw_arm.h.
- * @status Host-tested (tests/test_tt_mixw_arm.c). Card proof pending (plan 3.4).
+ * @status Host-tested (tests/test_tt_mixw_arm.c). Card proof pending.
  * @issues None
  * @todo   None
  */

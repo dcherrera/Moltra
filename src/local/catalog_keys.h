@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   catalog_keys.h
- * @brief  The catalog trust anchors compiled into the binary (spec §11.2): the
+ * @brief  The catalog trust anchors compiled into the binary: the
  *         minisign public keys allowed to sign the catalog (current + backup),
  *         and the Hugging Face orgs a catalog file may come from (compared case-insensitively).
  *
@@ -27,8 +27,8 @@
 #define PN_CATALOG_KEY_TEST ""
 #endif
 
-/* Catalog files may only come from these Hugging Face orgs (spec §1: "from
- * our Hugging Face org only"). */
+/* Catalog files may only come from these Hugging Face orgs
+ * (from our Hugging Face org only). */
 #define PN_CATALOG_HF_ORGS { "TeamIDE" }
 
 #endif /* PN_LOCAL_CATALOG_KEYS_H */

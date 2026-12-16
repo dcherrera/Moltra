@@ -59,7 +59,7 @@ int pn_qwen35moe_kv_q4_on(void)
     return v;
 }
 
-/* QWEN35_HOST_KV_MIRROR gate (Phase 10b / INV3). Default LAZY (0): the
+/* QWEN35_HOST_KV_MIRROR gate. Default LAZY (0): the
  * batched slots path stops maintaining the per-token host KV mirror — the
  * GPU slot ring is authoritative while a session is bound, rebinds are
  * seeded device-to-device, and the mirror is materialized on demand
@@ -76,7 +76,7 @@ int pn_qwen35moe_host_kv_mirror_eager(void)
     return v;
 }
 
-/* Phase 10b: global content-generation counter for pn_qwen35moe_kv (see
+/* Global content-generation counter for pn_qwen35moe_kv (see
  * content_gen in qwen35moe_internal.h). Seeding each kv from a process-wide
  * counter guarantees a recycled buffer address can never alias a stale GPU
  * ring watermark. */
@@ -125,7 +125,7 @@ static int qwen35moe_max_seq(void)
     return v;
 }
 
-/* KV Phase 1: the KV window this MODEL's ring is sized to. A per-model
+/* The KV window this MODEL's ring is sized to. A per-model
  * cfg->ctx_cap (set at load) wins so ornith can run 40K without the global
  * QWEN35_MAX_SEQ moving saber's window; 0 falls back to the global/default. */
 static int qwen35moe_max_seq_cfg(const pn_qwen35moe_config *cfg)
@@ -174,7 +174,7 @@ static void qwen35moe_dbg(const char *tag, int layer, const float *x, int n)
  * ============================================================ */
 
 /* ============================================================
- * Lazily-committed host-state buffers (Phase 10b / INV3)
+ * Lazily-committed host-state buffers
  *
  * The KV mirror ring and the SSM recurrent state are the two per-session
  * allocations that made host RAM scale with ctx_cap instead of usage: they
@@ -248,7 +248,7 @@ static int qwen35moe_kv_init(pn_qwen35moe_kv *kv, const pn_qwen35moe_config *cfg
     kv->max_seq = qwen35moe_max_seq_cfg(cfg);
     kv->q4 = pn_qwen35moe_model_kv_q4(m);
 
-    /* Rung 4a of the reactive ladder (MemoryAware.md §7): a default-format KV
+    /* Rung 4a of the reactive ladder: a default-format KV
      * cache allocated while the box is under memory pressure is switched to the
      * ~4-7x-smaller Q4 format — the cheapest VRAM win, engaged from WATCH up. A
      * format the load chose explicitly is never switched: an explicit fp32 cache
@@ -417,7 +417,7 @@ void pn_qwen35moe_state_reset(void *state)
     for (int i = 0; i < s->n_attn; i++) {
         pn_qwen35moe_kv *kv = &s->kv[i];
         size_t ring_bytes = qwen35moe_kv_ring_bytes(kv);
-        /* Phase 10b: lazy reset zeroes the mirror AND returns its committed
+        /* Lazy reset zeroes the mirror AND returns its committed
          * pages — a slot reused for a new request stops carrying the previous
          * session's ctx_cap-sized host high-water mark. */
         if (kv->q4) {
@@ -437,7 +437,7 @@ void pn_qwen35moe_state_reset(void *state)
         /* B2: host mirror is now zeroed (empty context) — mark current so
          * preserve_live doesn't D2H stale GPU ring content over it. */
         kv->kv_mirror_stale = 0;
-        /* Phase 10b: the buffer pointer survives the reset but its content
+        /* The buffer pointer survives the reset but its content
          * identity does not — invalidate every GPU ring watermark keyed on
          * (pointer, generation). */
         kv->content_gen = pn_qwen35moe_kv_next_content_gen();

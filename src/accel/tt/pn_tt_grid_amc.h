@@ -2,11 +2,11 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   pn_tt_grid_amc.h
- * @brief  The prefill grid's pipelined A-MULTICAST (plan 3F.7 / U.3; foundry `rtriad_grid_amc`,
+ * @brief  The prefill grid's pipelined A-MULTICAST (foundry `rtriad_grid_amc`,
  *         tt/kernels/resident_matmul_amc_protocol.h), behind `PN_TT_GRID_AMC`.
  *
  * Every grid core sweeps the WHOLE activation for its column piece, so 48 cores read the same
- * A from DRAM 48 times a projection; FFN down is read-bound on it (prefill spec §6b). With
+ * A from DRAM 48 times a projection; FFN down is read-bound on it. With
  * `PN_TT_GRID_AMC=G` the grid's cores form groups of at most G along their NoC rows
  * (foundry ft_tt_op_matmul_grid_amc.h); in each, one leader reads A and multicasts every block
  * and the others read only their own B. A projection goes AMC on a group only when the group

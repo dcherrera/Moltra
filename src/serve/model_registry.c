@@ -316,7 +316,7 @@ int mr_load_replica(mr_registry *reg, const char *path, const char *name,
     /* Resolve the per-model CONCURRENCY cap — a different ceiling from the
      * residency cap above, and the one the batch scheduler enforces. Residency
      * = how many named conversations may hold KV; concurrency = how many
-     * requests may decode in the same batched step. Before Phase 7 the
+     * requests may decode in the same batched step. Before multi-model serving the
      * scheduler was created with the compile-time BS_MAX_USERS regardless of
      * either, so a model configured for 2 users would happily admit 8 — which
      * is how a burst could drive saber-orch off the ctx_cap-131072 x K=4 ring
@@ -365,7 +365,7 @@ int mr_load_replica(mr_registry *reg, const char *path, const char *name,
         return -1;
     }
     uint64_t weights_bytes = (uint64_t)st.st_size;   /* GGUF mmaps ~1:1 */
-    /* Model-identity tag for the session warm-tier (Phase 7): FNV-1a over the
+    /* Model-identity tag for the session warm-tier: FNV-1a over the
      * path, then mixed with the file size and mtime. Two different files, or the
      * same path after a re-quantize/rebuild (size or mtime changes), get
      * distinct tags — so a stale session blob is cleanly rejected on restore. */
@@ -448,7 +448,7 @@ int mr_load_replica(mr_registry *reg, const char *path, const char *name,
 
     uint64_t vram_bytes = 0;
     if (n_placed > 0 && pn_dm_count() > 0) {
-        /* Admission per candidate die (MemoryAware §6.1): weights share + KV
+        /* Admission per candidate die: weights share + KV
          * projection must fit the die's remaining budget. B1: Q4 KV is now
          * the default; mirror pn_qwen35moe_kv_q4_on()'s logic (ON unless =0). */
         const char *kv_q4_env = getenv("QWEN35_KV_Q4");
@@ -493,7 +493,7 @@ int mr_load_replica(mr_registry *reg, const char *path, const char *name,
                                                    &n_layers_here, &n_layer);
             /* Pre-load placement guess: the model is not resident yet, so its
              * real KV geometry is unknown — use the conservative generic
-             * per-token constant (KV Phase 1 threads real geometry in only where
+             * per-token constant (threads real geometry in only where
              * the loaded model is in hand). Measured against the real thing on
              * the one model that matters here, the generic Q4 constant is close:
              * 5898 B/token vs the 6144 B/token Qwen3.6-35B-A3B actually reports

@@ -7,7 +7,7 @@
  *        level) written by pn_memwatch and read by admission / the degradation
  *        ladder. Transient runtime state only — never persisted (no-auto-save).
  *
- * @status Phase 1 — accounting + read-only signals. Publishes truth; no
+ * @status Accounting + read-only signals. Publishes truth; no
  *         behavior change. Host signals are Mac/Metal-portable (Linux-only
  *         fields read 0 off-Linux); per-die VRAM is fed in from the GPU side.
  * @issues None
@@ -29,8 +29,8 @@ extern "C" {
 #define PN_MEM_MAX_DIES 16
 
 /* Derived pressure level. Ordered: each higher level engages the next rung of
- * the degradation ladder (MemoryAware.md §7). Phase 1 only *computes* and logs
- * it; later phases react to it. */
+ * the degradation ladder. pn_memwatch *computes* and logs
+ * it; the ladder reacts to it. */
 typedef enum {
     PN_MEM_LEVEL_OK       = 0,  /* ample headroom — normal operation */
     PN_MEM_LEVEL_WATCH    = 1,  /* headroom shrinking — pre-emptive caution */

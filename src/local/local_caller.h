@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   local_caller.h
- * @brief  Who is calling (people registry spec §4.1, §6.1): the auth hook
+ * @brief  Who is calling: the auth hook
  *         resolves the bearer key to its person and keeps the result in a
  *         thread-local for the route. Each connection thread answers one
  *         request; the hook clears the slot at the start of every request (the

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_local_hook_adopt.c — people registry P2.1: the serve's local route hook
+ * test_local_hook_adopt.c — people registry: the serve's local route hook
  * may answer 2 (handled, fd adopted). A forked `serve --local` child runs with a
  * test hook: GET /test/adopt keeps its fd and signals the parent over a pipe;
  * GET /test/release answers that kept fd later. The parent checks the adopted

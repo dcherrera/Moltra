@@ -67,7 +67,7 @@ int pn_tt_norm_role_mode_from(const char *text);
 
 /**
  * `PN_TT_PERSIST_NORM_EXCHANGE` from `text` (NULL or empty = the default, whole; the card
- * measured faces 1.7x slower and stagger a wash, foundry spec §11.13):
+ * measured faces 1.7x slower and stagger a wash):
  * "whole" 0 (whole pages, table order), "faces" 1, "stagger" 2, "faces,stagger" 3.
  *
  * @return the mode bits, or -1 for anything else (the role refuses to arm)

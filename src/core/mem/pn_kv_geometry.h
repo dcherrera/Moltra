@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file pn_kv_geometry.h
- * @brief Per-model KV-cache geometry for admission (KV Phase 1).
+ * @brief Per-model KV-cache geometry for admission.
  *
  *        Admission must price a request against the model's REAL KV growth, not
  *        a one-size constant. A dense model grows KV on every layer; a hybrid
@@ -12,7 +12,7 @@
  *        (silent drop / OOM risk). This module derives the honest whole-model
  *        per-token KV byte cost from the loaded model's own geometry.
  *
- * @status Phase 1 — the correctness fix that makes every downstream KV budget
+ * @status The correctness fix that makes every downstream KV budget
  *         real (session cap, reject-backstop, KV-usage reporting).
  * @issues None
  * @todo None

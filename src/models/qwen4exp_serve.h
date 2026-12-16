@@ -21,11 +21,11 @@
  * a checkpoint (the prefix cache's turn / system tiers, the scheduler's turn checkpoints) and
  * export / restore a session (FULL image, session_snapshot.h).
  *
- * Layouts (spec §6.2, D1): with CUDA and six dies, 2 trunk stages of a rank pair (TP2, one
+ * Layouts: with CUDA and six dies, 2 trunk stages of a rank pair (TP2, one
  * board each) + 2 engram-only dies; die i of the list is stage i / 2 rank i % 2, the last two
  * are the engram dies. No dies (or no CUDA build) = the fp32 CPU reference.
  *
- * @status Phase 6.4: engine load + forward adapter, tiny model on the CPU path tested; several
+ * @status Engine load + forward adapter, tiny model on the CPU path tested; several
  *         sequences + batched decode (tiny model on the CPU path; the K80 batched step by its
  *         bank gate).
  * @issues None
