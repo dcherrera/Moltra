@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "version": 13,
-  "published": "2026-12-12",
+  "version": 14,
+  "published": "2026-12-16",
   "models": [
     {
       "id": "qwen3.6-35b-a3b-q3km",
@@ -787,7 +787,7 @@
             "min_host_ram": 7000000000
           },
           "load": {
-            "ctx_cap": 147456,
+            "ctx_cap": 131072,
             "max_sessions": 4,
             "max_concurrent": 0,
             "reasoning_budget": 0,
@@ -795,8 +795,8 @@
           },
           "options": {
             "kv_type": "f16",
-            "ctx_min": 147456,
-            "ctx_max": 147456,
+            "ctx_min": 131072,
+            "ctx_max": 131072,
             "sessions_max": 4,
             "mem": {
               "fixed": 9479127040,
@@ -823,7 +823,7 @@
               "prompt_tokens": 10423,
               "seconds": 139.0
             },
-            "context_window": 147456
+            "context_window": 131072
           }
         },
         {

@@ -4,7 +4,7 @@
 #
 # @file seat_bench_k80.sh
 # @brief Multi-seat speed of a batched K80 profile, the way agents use it: a real `pantheon serve`
-#        (k80-three-boards settings by default: f16 KV, 147456 x 4 seats) driven by Argus
+#        (k80-three-boards settings by default: f16 KV, 131072 x 4 seats) driven by Argus
 #        bench_stream (the product's SSE client, temperature 0.6; no tools by default, since a tool
 #        call ends a seat early and shortens the window; BENCH_TOOLS=1 sends them). Three phases,
 #        every number from the client's token logs:
@@ -20,13 +20,13 @@
 #   e.g. ... <dir>/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf 0,1,2,3,4,5 build/seat/new
 #   (a split Qwen4 GGUF: the engine opens the -00002-of-00002 engram shard beside it)
 # The ENV=VALUE pairs go to the serve only (an arm: PN_QWEN4_PREFILL_SUB=0, ...).
-# Optional: PORT (8415), CTX (147456), SESSIONS (4), KV (f16), SMI_IDS (nvidia-smi ids to sample),
+# Optional: PORT (8415), CTX (131072), SESSIONS (4), KV (f16), SMI_IDS (nvidia-smi ids to sample),
 # BENCH_TOOLS (0; 1 sends read_file / write_file / bash).
 set -u
 cd "$(dirname "$0")/../.." || exit 1
 model=${1:?model}; dies=${2:?dies}; out=${3:?out dir}; shift 3
 bench=${ARGUS_BENCH:?ARGUS_BENCH=<path to Argus bench_stream>}
-PORT=${PORT:-8415}; CTX=${CTX:-147456}; SESSIONS=${SESSIONS:-4}; KV=${KV:-f16}
+PORT=${PORT:-8415}; CTX=${CTX:-131072}; SESSIONS=${SESSIONS:-4}; KV=${KV:-f16}
 mkdir -p "$out" build || exit 2
 cc -std=c11 -O2 -o build/seat_rates tests/local/seat_rates.c || exit 2
 
