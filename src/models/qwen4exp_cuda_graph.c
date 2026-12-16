@@ -4,6 +4,10 @@
  * @file   qwen4exp_cuda_graph.c
  * @brief  Qwen4 K80 decode: each stage's issue as captured CUDA graphs, one per stage segment.
  *
+ * @status Lever (K80 decode).
+ * @issues One pass at a time per handle (the serve's model turn).
+ * @todo   None
+ *
  * WHY. A decode step issues ~30 kernels per layer per die from one host thread; a graph
  * replays a recorded run of launches with one call, bit for bit (the same kernels, grids and
  * arguments), so the host issue and the dies' gaps between launches go.
@@ -35,10 +39,6 @@
  * Off: PN_QWEN4_GRAPH=0, PN_QWEN4_STEP_LEDGER_GPU=1, taps, G3 dumps, a rank pair without a
  * device link (host gathers), a layer without the grouped expert kernels (its fallback reads
  * the routing back), host-position QSA (no device-position kernels: Q4 KV, an older PTX), prefill.
- *
- * @status Lever (K80 decode).
- * @issues One pass at a time per handle (the serve's model turn).
- * @todo   None
  */
 #ifdef USE_CUDA
 
