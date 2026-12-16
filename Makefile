@@ -1994,6 +1994,9 @@ tests/inkling2_g5_dump: tests/inkling2_g5_dump.c tests/inkling2_tokens.h src/mod
 		$(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -Wno-attributes -o $@ tests/inkling2_g5_dump.c \
 		src/models/inkling2_tt.c $(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# Plan 3.11 gate G5: a candidate (card / floor) vs the oracle over several docs under registered bars.
+tests/inkling2_g5_gate: tests/inkling2_g5_gate.c
+	$(CC) $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -o $@ tests/inkling2_g5_gate.c -lm
 test-inkling2-release: tests/inkling2_release_gate
 	./tests/inkling2_release_gate
 	! PN_TILED_RED=1 ./tests/inkling2_release_gate

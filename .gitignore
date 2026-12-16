@@ -267,3 +267,4 @@ tests/inkling2_logits_diff
 tests/inkling2_release_gate
 tests/inkling2_route_dump
 tests/inkling2_g5_dump
+tests/inkling2_g5_gate
