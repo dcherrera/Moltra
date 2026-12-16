@@ -75,7 +75,7 @@ typedef struct {
     int n_owned, cap_owned;
     pn_ik_moe_fn moe_fn; /* non-NULL: every visit's router + experts run there, not on the CPU */
     void *moe_user;
-    /* CPU only, the G5 bf16-operand floor (p150 plan 3.11): round the MoE's operands where the card does: the
+    /* CPU only, the bf16-operand floor (the card's bars): round the MoE's operands where the card does: the
      * router and gate/up input, the SwiGLU output, the down input bf16(act x bf16(w T2)) (T2 folded into the
      * weight) and the down output. */
     int moe_bf16;

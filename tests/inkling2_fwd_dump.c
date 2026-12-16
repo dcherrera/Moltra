@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Inkling 2 Mini on p150, gate G5 (Nex-n2 inkling2_p150 plan 3.11): a teacher-forced forward over a prompt that
+ * Inkling 2 Mini on p150: a teacher-forced forward over a prompt that
  * writes tools/oracle/qwen36_oracle_compare's three files, so the card and the CPU oracle compare position by
  * position:
  *   OUT.pos.bin     one record a position: position, input token, target (the next prompt token, -1 at the end),
@@ -10,13 +10,13 @@
  *   OUT.routing.bin one record a visit (48 a token): the k expert ids (int32, rank order), the k selection keys and
  *                   the best unchosen key (fp32; 0 on the card, which does not report them).
  *
- *   inkling2_g5_dump MODEL.gguf TOKENS OUT POSITIONS [--threads N] [--bf16-moe] [--bf16-dense] [--card] [--dense]
+ *   inkling2_fwd_dump MODEL.gguf TOKENS OUT POSITIONS [--threads N] [--bf16-moe] [--bf16-dense] [--card] [--dense]
  *
- * MODEL: the metadata GGUF with PN_FTTW_ORACLE=<release .fttw> (plan 3.3). TOKENS: ids or a ".txt" prompt
+ * MODEL: the metadata GGUF with PN_FTTW_ORACLE=<release .fttw>. TOKENS: ids or a ".txt" prompt
  * (inkling2_tokens.h). --bf16-moe: the CPU forward rounds the MoE operands as the card does (the bf16-operand
  * floor). --bf16-dense: the dense matmuls' inputs and outputs too (the stage-B floor). --card: the MoE of every
  * visit runs on the p150 (inkling2_tt.h; USE_TT builds), over the same FTTW; --dense with it: the dense matmuls
- * too (stage B, PN_IK_TT_DENSE).
+ * too (PN_IK_TT_DENSE).
  * Prints tokens/s and the logits fnv64 (two runs over the same tokens must print the same).
  */
 #include <math.h>

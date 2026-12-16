@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Inkling 2 Mini test tools: the token ids of a prompt file (inkling2_route_dump, inkling2_g5_dump). A path ending
+ * Inkling 2 Mini test tools: the token ids of a prompt file (inkling2_route_dump, inkling2_fwd_dump). A path ending
  * in ".txt" is text, tokenized with the model GGUF's own vocab and merges (pn_bpe_encode) and the ids written to
  * <path>.ids; anything else holds token ids as decimal numbers separated by anything else.
  */

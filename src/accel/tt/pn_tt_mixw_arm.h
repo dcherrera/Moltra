@@ -14,7 +14,7 @@
  *
  *   {1,088}                 -> `rtriad_bfp8`, today's code path and log line, untouched
  *   {1,088, 576} or {576}   -> `rtriad_mixw`
- *   {2,048}                 -> `rtriad_bf16` (BF16 weight pages; Inkling p150 plan 1.4)
+ *   {2,048}                 -> `rtriad_bf16` (BF16 weight pages)
  *   anything else, or empty -> no resident program serves it (today's refusal)
  *
  * `rtriad_mixw` keeps cb1 at 1,088 B pages for the whole residency, so the residency's
@@ -93,7 +93,7 @@ typedef enum pn_tt_resident_program {
     PN_TT_RESIDENT_NONE = 0, /**< no resident program serves the mask */
     PN_TT_RESIDENT_BFP8,     /**< `rtriad_bfp8` */
     PN_TT_RESIDENT_MIXW,     /**< `rtriad_mixw` */
-    PN_TT_RESIDENT_BF16      /**< `rtriad_bf16`: BF16 weight pages, no fused code (Inkling p150 plan 1.4) */
+    PN_TT_RESIDENT_BF16      /**< `rtriad_bf16`: BF16 weight pages, no fused code */
 } pn_tt_resident_program;
 
 /** The mask bit of one weight tile size. */

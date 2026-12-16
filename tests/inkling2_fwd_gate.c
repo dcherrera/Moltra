@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Inkling 2 Mini on p150, gate G5 (Nex-n2 inkling2_p150 plan 3.11): a candidate forward against the CPU oracle over
- * several docs, from inkling2_g5_dump's files (OUT.pos.bin, OUT.logits.f32, OUT.routing.bin), under bars given on
- * the command line (registered before the candidate is measured, results/inkling2_p150/g5_bars.md).
+ * Inkling 2 Mini on p150: a candidate forward against the CPU oracle over
+ * several docs, from inkling2_fwd_dump's files (OUT.pos.bin, OUT.logits.f32, OUT.routing.bin), under bars given on
+ * the command line (fixed before the candidate is measured).
  *
- *   inkling2_g5_gate [bars] [--noise SIGMA] ORACLE:CANDIDATE ...
+ *   inkling2_fwd_gate [bars] [--noise SIGMA] ORACLE:CANDIDATE ...
  *
  * Every metric is computed from the whole-vocabulary logits (the candidate's after the noise, if any):
  *   argmax    teacher-forced argmax agreement, pooled over every doc's positions;
@@ -20,7 +20,7 @@
  *   --min-route F --min-route-v0 F --min-near F. Non-finite must be 0 always.
  * --noise SIGMA adds N(0, SIGMA) to every candidate logit (fixed seed): the sigma-noise control, which must FAIL.
  * --visits N: MoE visits a token (48; the tiny model 16).
- * Exit 0 when every bar holds ("G5 PASS"), 1 when one fails ("G5 FAIL"), 2 on bad input.
+ * Exit 0 when every bar holds ("GATE PASS"), 1 when one fails ("GATE FAIL"), 2 on bad input.
  */
 #include <math.h>
 #include <stdint.h>
@@ -273,7 +273,7 @@ int main(int argc, char **argv) {
         if (min_route_v0 >= 0) BAR(v0 >= min_route_v0, "routing at visit 0");
         if (min_near >= 0) BAR(near >= min_near, "near-tie share of flips");
     }
-    printf("%s\n", fails ? "G5 FAIL" : "G5 PASS");
+    printf("%s\n", fails ? "GATE FAIL" : "GATE PASS");
     free(kls);
     free(dnll);
     return fails ? 1 : 0;

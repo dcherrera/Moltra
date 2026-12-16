@@ -236,7 +236,7 @@ struct pn_tt_device {
     ft_tt_runtime_images program_bfp4;
     bool have_bfp4;
     /** `matmul`, the one-shot triad over BF16 weight tiles (2,048 B): the place-time check and
-     *  the fallback for a BF16 artifact (Inkling p150 plan 1.4). Optional, like Bfp4_b. */
+     *  the fallback for a BF16 artifact. Optional, like Bfp4_b. */
     ft_tt_runtime_images program_bf16_oneshot;
     bool have_bf16_oneshot;
 
@@ -1013,7 +1013,7 @@ int pn_tt_matvec_dispatch(pn_tt_device *device, const pn_tt_weight *weight,
  *  -DFT_RTRIAD_MIXW=1, Bfp8_b or Bfp4_b weights per descriptor (word 13 bit 30) in the same
  *  1,088 B cb1 pages. Armed only when pn_tt_mixw_arm.h's decision says so. */
 #define PN_TT_RESIDENT_MIXW_PROGRAM "rtriad_mixw"
-/** The BF16 resident triad (Inkling p150 plan 1.4): `rtriad_bfp8`'s build with 2,048 B Float16_b
+/** The BF16 resident triad: `rtriad_bfp8`'s build with 2,048 B Float16_b
  *  weight pages (matmul_float16b.cbtable, HiFi4), no fused code. Armed for a {2,048} dense mask. */
 #define PN_TT_RESIDENT_BF16_PROGRAM "rtriad_bf16"
 /** The prefill grid's pipelined A-multicast build of the fused program (pn_tt_grid_amc.h). */

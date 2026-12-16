@@ -266,6 +266,6 @@ tests/inkling2_tiny_gate
 tests/inkling2_logits_diff
 tests/inkling2_release_gate
 tests/inkling2_route_dump
-tests/inkling2_g5_dump
-tests/inkling2_g5_gate
+tests/inkling2_fwd_dump
+tests/inkling2_fwd_gate
 tests/test_tt_inkling_dense

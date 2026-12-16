@@ -3,7 +3,7 @@
 /**
  * @file   inkling2_tt.c
  * @brief  Inkling 2 Mini on one p150: the MoE backend on the card (see inkling2_tt.h).
- * @status New 2026-12-16 (Nex-n2 inkling2_p150 plan 3.11 stage A).
+ * @status New 2026-12-16: the MoE on the card; the dense matmuls with PN_IK_TT_DENSE.
  * @issues See inkling2_tt.h.
  * @todo   None
  */
@@ -39,7 +39,7 @@ struct pn_ik_tt {
     float *act_host, *scaled_host, *ones;
     uint64_t visits;
     double link_s, card_s; /* host wall: transfers + host staging, and the awaited card descriptors */
-    ik_tt_dense *dense;    /* stage B */
+    ik_tt_dense *dense;    /* PN_IK_TT_DENSE */
     int n_dense;
     float *dense_out;      /* the padded output row */
     uint64_t dense_calls;
@@ -109,7 +109,7 @@ fail:
     return -1;
 }
 
-/* Stage B: y = W x on the card for a dense weight the artifact holds; 1 for any other (the CPU runs it). */
+/* PN_IK_TT_DENSE: y = W x on the card for a dense weight the artifact holds; 1 for any other (the CPU runs it). */
 static int ik_tt_mv(void *user, const pn_qweight *w, const float *x, float *y) {
     pn_ik_tt *t = user;
     const double t0 = ik_now();

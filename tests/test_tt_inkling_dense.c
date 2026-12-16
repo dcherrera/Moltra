@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file test_tt_inkling_dense.c
- * @brief Inkling-2-Mini on p150, plan 1.4 on the card: the resident `rtriad_bf16` triad over the release FTTW's
+ * @brief Inkling-2-Mini on p150, on the card: the resident `rtriad_bf16` triad over the release FTTW's
  *   BF16 dense weights (pn_tt_device_place_artifact, the MoE block's entries deferred; pn_tt_matvec).
  *
  * Weights, one of each shape class: blk.0.attn_q (2304 -> 3072), blk.5.attn_k_conv_proj (2304 -> 32, N padded),
@@ -17,7 +17,7 @@
  *     or, with `--expect-differ`, NOT identical and past the CPU bar somewhere (a red: exit 0 only then).
  * Usage (USE_TT=1, a card): PN_FTTW_ORACLE=<fttw> test_tt_inkling_dense META.gguf --save A.bin
  *                           ... --compare A.bin [--expect-differ]
- * @status New 2026-12-16 (Inkling p150 plan 1.4).
+ * @status New 2026-12-16.
  * @issues None
  * @todo None
  */
