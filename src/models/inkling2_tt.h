@@ -2,18 +2,16 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   inkling2_tt.h
- * @brief  Inkling 2 Mini on one p150, the MoE backend: every visit's
- *         router and experts run on the card (pn_tt_moe: NVFP4 L0-19 and MXFP8 L20-23 decoded on the core,
- *         sigmoid router); the rest of the graph is the CPU reference's own code (inkling2_forward.c), through
- *         the model's MoE backend hook. One graph for the oracle and the card by construction.
- * Per visit: upload the normed FFN input (bf16), route, gate/up pairs (T13 + softcapped SwiGLU on the card),
- * the down input A = bf16(act x bf16(w T2)) staged on the host from the slot, the K-concat down, the bf16 sum
- * read back. Experts placed from the release FTTW (`.fttw`), one combined w13 + w2 stack a layer.
- * @status New 2026-12-16 (the MoE; the dense matmuls with PN_IK_TT_DENSE). Decode only, one
- *         row.
- * @issues The scale multiply and the down input cross the link (act down, A up): the card's pn_tt_mul over the
- *         scale strip removes it (later). Every dense matmul is a host round trip (pn_tt_matvec). Attention and
- *         the small ops stay on the host (3.5-3.10).
+ * @brief  Inkling 2 Mini on one p150, the MoE backend: every visit's router and experts run on the card
+ *         (pn_tt_moe: NVFP4 L0-19 and MXFP8 L20-23 decoded on the core, sigmoid router); the rest of the graph
+ *         is the CPU reference's own code (inkling2_forward.c) through the MoE backend hook: one graph for the
+ *         oracle and the card. Per visit: upload the normed FFN input (bf16), route, gate/up pairs (T13 +
+ *         softcapped SwiGLU on the card), the down input A = bf16(act x bf16(w T2)) staged on the host from
+ *         the slot, the K-concat down, the bf16 sum read back. Experts from the release FTTW, one w13 + w2
+ *         stack a layer.
+ * @status New 2026-12-16 (the MoE; the dense matmuls with PN_IK_TT_DENSE). Decode only, one row.
+ * @issues The scale multiply and the down input cross the link (act down, A up). Every dense matmul is a host
+ *         round trip (pn_tt_matvec). Attention and the small ops stay on the host.
  * @todo   None
  */
 #ifndef PN_INKLING2_TT_H
