@@ -33,7 +33,7 @@ uint32_t pn_tt_tile_mask_bit(uint32_t tile_bytes)
     return PN_TT_TILE_MASK_OTHER;
 }
 
-uint32_t pn_tt_artifact_dense_tile_mask(const ft_tt_fttw *artifact)
+uint32_t pn_tt_artifact_dense_tile_mask(const pn_tt_device *device, const ft_tt_fttw *artifact)
 {
     uint32_t mask = 0u;
 
@@ -43,7 +43,8 @@ uint32_t pn_tt_artifact_dense_tile_mask(const ft_tt_fttw *artifact)
         /* Routed-expert stacks and the fp32 router are the MoE block's own program's
          * (`rtriad_bfp6`, its router program): their 832 B / 4,096 B tiles never reach the
          * dense residency. Same rule as pn_tt_scan_extents(). */
-        if (entry->layout != FT_TT_LAYOUT_MATMUL_NMAJOR || pn_tt_entry_is_moe_block(entry))
+        if (entry->layout != FT_TT_LAYOUT_MATMUL_NMAJOR || pn_tt_entry_is_moe_block(entry) ||
+            pn_tt_entry_held_on_host(device, entry))
             continue;
         mask |= pn_tt_tile_mask_bit(ft_tt_fttw_tile_bytes(entry->format));
     }
@@ -118,10 +119,10 @@ int pn_tt_refuse_source_bfp4(const ft_tt_fttw *artifact, const char *which)
 pn_tt_resident_program pn_tt_mixw_choose(const pn_tt_device *device, uint32_t *out_mask)
 {
     const char *force = getenv(PN_TT_MIXW_FORCE_ENV);
-    uint32_t mask = pn_tt_artifact_dense_tile_mask(&device->artifact);
+    uint32_t mask = pn_tt_artifact_dense_tile_mask(device, &device->artifact);
 
     if (device->extra_open)
-        mask |= pn_tt_artifact_dense_tile_mask(&device->extra_artifact);
+        mask |= pn_tt_artifact_dense_tile_mask(device, &device->extra_artifact);
     if (out_mask)
         *out_mask = mask;
     return pn_tt_resident_program_for_mask(mask, force && atoi(force) == 1);
@@ -129,7 +130,7 @@ pn_tt_resident_program pn_tt_mixw_choose(const pn_tt_device *device, uint32_t *o
 
 int pn_tt_mixw_admit_extra(const pn_tt_device *device)
 {
-    const uint32_t extra = pn_tt_artifact_dense_tile_mask(&device->extra_artifact);
+    const uint32_t extra = pn_tt_artifact_dense_tile_mask(device, &device->extra_artifact);
     char described[48];
 
     /* Only a decided `rtriad_bfp8` residency is at risk: `rtriad_mixw` serves both sizes, and

@@ -21,6 +21,9 @@
 
 #define IK_TT_TILE 32
 #define IK_TT_MAX_DENSE 1024
+/* Dense weights with fewer K tiles stay on the host: the loop controllers' gain / forget (Kt 2) would set the
+ * residency's one prefetch depth to 2 (the Kt gcd); with them off the card it is 8 (gcd 24). */
+#define IK_TT_DENSE_MIN_KT 8u
 
 typedef struct {
     const void *data; /* the model's pn_qweight data: the key */
@@ -225,7 +228,13 @@ pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags) {
         goto fail;
     for (int e = 0; e < hp->n_expert; e++)
         t->ones[e] = 1.0f;
-    if (pn_tt_device_open(0, &t->device) != 0 || !t->device || pn_tt_device_open_artifact(t->device, fttw) != 0) {
+    if (pn_tt_device_open(0, &t->device) != 0 || !t->device) {
+        fprintf(stderr, "inkling2_tt: cannot open the card\n");
+        goto fail;
+    }
+    if (flags & PN_IK_TT_DENSE)
+        pn_tt_device_set_dense_min_kt(t->device, IK_TT_DENSE_MIN_KT);
+    if (pn_tt_device_open_artifact(t->device, fttw) != 0) {
         fprintf(stderr, "inkling2_tt: cannot open the card or the artifact %s\n", fttw);
         goto fail;
     }

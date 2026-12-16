@@ -99,8 +99,9 @@ typedef enum pn_tt_resident_program {
 /** The mask bit of one weight tile size. */
 uint32_t pn_tt_tile_mask_bit(uint32_t tile_bytes);
 
-/** The dense matmul tile mask of one artifact directory (MoE-block entries skipped). */
-uint32_t pn_tt_artifact_dense_tile_mask(const ft_tt_fttw *artifact);
+/** The dense matmul tile mask of one artifact directory (MoE-block entries and the device's
+ *  host-held entries skipped). */
+uint32_t pn_tt_artifact_dense_tile_mask(const pn_tt_device *device, const ft_tt_fttw *artifact);
 
 /**
  * The program a mask arms.

@@ -795,6 +795,18 @@ static uint32_t pn_tt_gcd(uint32_t a, uint32_t b)
  * per-expert placement) and an fp32 router (`ffn_gate_inp`, spec §11 D4: 4096 B tiles, its
  * own program in qwen36 plan Phase 5.3). Neither decides the dense triad's tile size.
  */
+void pn_tt_device_set_dense_min_kt(pn_tt_device *device, uint32_t tile_rows)
+{
+    if (device)
+        device->dense_min_kt = tile_rows;
+}
+
+bool pn_tt_entry_held_on_host(const pn_tt_device *device, const ft_tt_artifact_entry *entry)
+{
+    return entry->layout == FT_TT_LAYOUT_MATMUL_NMAJOR && !pn_tt_entry_is_moe_block(entry) &&
+           entry->tile_rows < device->dense_min_kt;
+}
+
 bool pn_tt_entry_is_moe_block(const ft_tt_artifact_entry *entry)
 {
     if (ft_tt_fttw_expert_count(entry) > 1u)
@@ -813,7 +825,8 @@ static void pn_tt_scan_extents(pn_tt_device *device)
 
         /* Routed-expert stacks and the fp32 router are the MoE block's, never the dense
          * triad's: their tile sizes (832 B, 4096 B) do not decide the dense program. */
-        if (entry->layout != FT_TT_LAYOUT_MATMUL_NMAJOR || pn_tt_entry_is_moe_block(entry))
+        if (entry->layout != FT_TT_LAYOUT_MATMUL_NMAJOR || pn_tt_entry_is_moe_block(entry) ||
+            pn_tt_entry_held_on_host(device, entry))
             continue;
         if (entry->tile_rows > device->max_tile_rows)
             device->max_tile_rows = entry->tile_rows;
@@ -1209,6 +1222,7 @@ int pn_tt_device_place_artifact(pn_tt_device *device)
     uint32_t expert_stacks = 0;
     uint32_t fp32_routers = 0;
     uint32_t deferred_moe = 0;
+    uint32_t held_on_host = 0;
     uint32_t index;
     double started;
 
@@ -1228,6 +1242,10 @@ int pn_tt_device_place_artifact(pn_tt_device *device)
          * this format (pn_tt_device.h). Uploading either would be dead weight in DRAM. */
         if (entry->layout != FT_TT_LAYOUT_MATMUL_NMAJOR)
             continue;
+        if (pn_tt_entry_held_on_host(device, entry)) {
+            held_on_host++;
+            continue;
+        }
         /* A routed-expert stack or an fp32 router is not a matmul weight of the dense
          * families: it needs the MoE block's placement and programs. Reserved on the census
          * arm; refused otherwise. */
@@ -1266,6 +1284,9 @@ int pn_tt_device_place_artifact(pn_tt_device *device)
     if (deferred_moe)
         fprintf(stderr, "pn_tt: %u MoE-block weights (expert stacks, fp32 routers) left to the "
                         "MoE block's own placement\n", deferred_moe);
+    if (held_on_host)
+        fprintf(stderr, "pn_tt: %u dense weights with Kt < %u kept on the host\n", held_on_host,
+                device->dense_min_kt);
     if (expert_stacks || fp32_routers)
         fprintf(stderr, "pn_tt: CENSUS — %u routed-expert stacks and %u fp32 routers RESERVED in "
                         "DRAM, not uploaded (counted as weights above)\n", expert_stacks, fp32_routers);

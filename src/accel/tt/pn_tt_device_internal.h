@@ -274,6 +274,7 @@ struct pn_tt_device {
     uint32_t resident_tile_bytes; /**< the ONE weight tile size the residency serves */
     uint32_t resident_depth;      /**< the ONE prefetch depth every descriptor carries */
     uint32_t artifact_tile_mask;  /**< PN_TT_TILE_MASK_* of the dense matmul weights (+ extra) */
+    uint32_t dense_min_kt;        /**< dense weights with fewer K tiles stay on the host (0: none) */
     uint32_t artifact_kt_gcd;     /**< every matmul Kt divides by this */
     uint64_t red_bad_descriptor;  /**< RED PROOF: malform this matvec's parameters, 0 = never */
     /** RED PROOF `PN_TT_RED=fast_check`: ask the one-line completion check about one
@@ -938,6 +939,9 @@ uint32_t pn_tt_env_u32(const char *name, uint32_t fallback);
 /** A routed-expert stack or the fp32 router: the MoE block's weights, which no dense family
  *  reads and whose tile sizes never decide the dense program. */
 bool pn_tt_entry_is_moe_block(const ft_tt_artifact_entry *entry);
+
+/** A dense matmul weight the device keeps on the host: Kt below `pn_tt_device_set_dense_min_kt`. */
+bool pn_tt_entry_held_on_host(const pn_tt_device *device, const ft_tt_artifact_entry *entry);
 
 /**
  * Open `rtriad_mixw` into `program_mixw` (embedded blob, or `PN_TT_PROGRAM_DIR`): its firmware

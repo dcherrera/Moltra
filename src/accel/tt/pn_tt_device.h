@@ -279,6 +279,14 @@ int pn_tt_device_load_artifact(pn_tt_device *device, const char *path);
  * @return 0, or -1 with the reason on stderr
  */
 int pn_tt_device_open_artifact(pn_tt_device *device, const char *path);
+
+/**
+ * Keep every dense matmul weight with fewer than `tile_rows` K tiles OFF the card (call before
+ * the artifact is opened): it is neither placed nor counted in the Kt gcd, so it cannot drag
+ * the residency's one prefetch depth down (Inkling's loop controllers, Kt 2, would make it 2).
+ * The caller runs those weights on the host; pn_tt_device_find_weight does not find them.
+ */
+void pn_tt_device_set_dense_min_kt(pn_tt_device *device, uint32_t tile_rows);
 int pn_tt_device_place_artifact(pn_tt_device *device);
 
 /**

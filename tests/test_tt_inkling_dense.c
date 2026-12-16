@@ -7,7 +7,8 @@
  *
  * Weights, one of each shape class: blk.0.attn_q (2304 -> 3072), blk.5.attn_k_conv_proj (2304 -> 32, N padded),
  * blk.6.loop_q_ctrl_down (4608 -> 64), blk.6.loop_q_ctrl_gain (64 -> 2304, Kt 2), blk.23.attn_output
- * (3072 -> 2304) and output.weight (2304 -> 201,024). 3 rounds of seeded x in [-1, 1].
+ * (3072 -> 2304) and output.weight (2304 -> 201,024). 3 rounds of seeded x in [-1, 1]. Dense weights with Kt < 8
+ * stay on the host (pn_tt_device_set_dense_min_kt, as inkling2_tt.c): ctrl_gain must NOT be resident.
  * GATES
  *   - vs the CPU over the same bf16(x) (pn_qmv on the FTTW's own tiles, fp32): every output within one bf16 ulp
  *     of the CPU value plus 1e-6 of the row's max |y| (the card rounds its fp32 sum to bf16 once; the bar is set
@@ -106,6 +107,7 @@ int main(int argc, char **argv)
     if (pn_tt_device_open(0, &device) != 0 || !device)
         return 1;
     pn_tt_moe_defer_weights(device, true);
+    pn_tt_device_set_dense_min_kt(device, 8u);
     if (pn_tt_device_load_artifact(device, fttw) != 0) {
         printf("FAIL dense load (no rtriad_bf16 residency?)\n");
         goto done;
@@ -132,6 +134,14 @@ int main(int argc, char **argv)
             q = &L->ctrl_gain[0];
         else
             q = &L->wo;
+        if (q->cols / 32 < 8) { /* held on the host: resident would be the defect */
+            const int resident = pn_tt_device_find_weight(device, k_weights[i].name, &w) == 0;
+
+            printf("%s %s: Kt %d %s\n", resident ? "FAIL" : "ok  ", k_weights[i].name, q->cols / 32,
+                   resident ? "is resident (min Kt 8 not applied)" : "kept on the host");
+            bad |= resident;
+            continue;
+        }
         if (pn_tt_device_find_weight(device, k_weights[i].name, &w) != 0 || (int)w.in_features != q->cols) {
             printf("FAIL %s not resident with the model's shape\n", k_weights[i].name);
             bad = 1;
@@ -152,6 +162,7 @@ int main(int argc, char **argv)
             if (pn_tt_matvec(device, &w, x, y) != 0) {
                 printf("FAIL %s round %d: the card matvec failed\n", k_weights[i].name, r);
                 bad = 1;
+                miss = -1;
                 break;
             }
             pn_qmv(q, xb, yref);
@@ -175,6 +186,10 @@ int main(int argc, char **argv)
                     differ += memcmp(&y[o], &yold[o], sizeof(float)) != 0;
             }
             values += q->rows;
+        }
+        if (miss < 0) { /* the card failed: stop before a second descriptor meets a stuck core */
+            free(x), free(xb), free(y), free(yref), free(yold);
+            break;
         }
         printf("%s %s: [%d x %d], %d rounds, %ld outputs past the bar (worst %.3f of it)\n", miss ? "FAIL" : "ok  ",
                k_weights[i].name, q->rows, q->cols, ROUNDS, miss, worst);

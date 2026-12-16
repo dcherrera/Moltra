@@ -207,11 +207,23 @@ static void decide(pn_tt_device *device)
 static void test_mask_to_program(void)
 {
     const uint32_t b8 = PN_TT_TILE_MASK_BFP8, b4 = PN_TT_TILE_MASK_BFP4,
-                   other = PN_TT_TILE_MASK_OTHER;
+                   other = PN_TT_TILE_MASK_OTHER, b16 = PN_TT_TILE_MASK_BF16;
+    char described[48];
 
     check(pn_tt_tile_mask_bit(BFP8) == b8 && pn_tt_tile_mask_bit(BFP4) == b4 &&
-              pn_tt_tile_mask_bit(832u) == other && pn_tt_tile_mask_bit(2048u) == other,
-          "mask bit: 1088 / 576 / anything else");
+              pn_tt_tile_mask_bit(832u) == other && pn_tt_tile_mask_bit(2048u) == b16,
+          "mask bit: 1088 / 576 / 2048 / anything else");
+    check(pn_tt_resident_program_for_mask(b16, false) == PN_TT_RESIDENT_BF16 &&
+              pn_tt_resident_program_for_mask(b16, true) == PN_TT_RESIDENT_BF16,
+          "program: {2048} -> rtriad_bf16 (FORCE does not touch it)");
+    check(pn_tt_resident_program_for_mask(b16 | b8, false) == PN_TT_RESIDENT_NONE &&
+              pn_tt_resident_program_for_mask(b16 | b4, false) == PN_TT_RESIDENT_NONE &&
+              pn_tt_resident_program_for_mask(b16 | other, false) == PN_TT_RESIDENT_NONE,
+          "program: 2048 with any other size -> none");
+    pn_tt_tile_mask_describe(b8 | b4 | b16, described, sizeof(described));
+    check(strcmp(described, "{1088, 576, 2048}") == 0, "describe: {1088, 576, 2048}");
+    pn_tt_tile_mask_describe(b8 | other, described, sizeof(described));
+    check(strcmp(described, "{1088, other}") == 0, "describe: {1088, other} (unchanged)");
     check(pn_tt_resident_program_for_mask(b8, false) == PN_TT_RESIDENT_BFP8,
           "program: {1088} -> rtriad_bfp8");
     check(pn_tt_resident_program_for_mask(b8 | b4, false) == PN_TT_RESIDENT_MIXW,
@@ -252,7 +264,7 @@ static void test_trunk_decisions(void)
     check(device != NULL, "trunk_bfp8 opens");
     if (device) {
         unsetenv(PN_TT_MIXW_FORCE_ENV);
-        check(pn_tt_artifact_dense_tile_mask(&device->artifact) == PN_TT_TILE_MASK_BFP8,
+        check(pn_tt_artifact_dense_tile_mask(device, &device->artifact) == PN_TT_TILE_MASK_BFP8,
               "dense mask: SOURCE, expert stack and fp32 router skipped -> {1088}");
         decide(device);
         check(device->resident_program == PN_TT_RESIDENT_BFP8,
@@ -425,17 +437,17 @@ static void test_mixw_program(void)
     check(device != NULL, "host device for the program");
     if (!device)
         return;
-    unsetenv(PN_TT_PROGRAM_ROOT_ENV);
+    unsetenv(PN_TT_PROGRAM_DIR_ENV);
     device->group.dst_section_tiles = 8u;
     check(pn_tt_device_open_mixw_program(device) == 0 && device->have_mixw,
           "rtriad_mixw opens from the embedded blob (rtriad_bfp8 firmware, SyncFull recorded)");
     ft_tt_runtime_images_release(&device->program_mixw);
     device->have_mixw = false;
 
-    setenv(PN_TT_PROGRAM_ROOT_ENV, FIXTURE_DIR "/no_programs", 1);
+    setenv(PN_TT_PROGRAM_DIR_ENV, FIXTURE_DIR "/no_programs", 1);
     check(pn_tt_device_open_mixw_program(device) == -1 && !device->have_mixw,
           "a program root without rtriad_mixw is refused (no silent one-shot)");
-    unsetenv(PN_TT_PROGRAM_ROOT_ENV);
+    unsetenv(PN_TT_PROGRAM_DIR_ENV);
     host_device_free(device);
 }
 
