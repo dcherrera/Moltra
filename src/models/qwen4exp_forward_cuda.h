@@ -210,6 +210,8 @@ int pn_qwen4exp_cuda_seqs(pn_qwen4exp_cuda *g, int n);
 int pn_qwen4exp_cuda_set_graphs(pn_qwen4exp_cuda *g, int on);
 void pn_qwen4exp_cuda_graph_stats(const pn_qwen4exp_cuda *g, unsigned long long *captures,
                                   unsigned long long *replays, unsigned long long *fails);
+/** The largest one capture's device bytes on one die (free memory before minus after). */
+size_t pn_qwen4exp_cuda_graph_cost(const pn_qwen4exp_cuda *g);
 
 /** Sequences the handle holds. */
 int pn_qwen4exp_cuda_n_seq(const pn_qwen4exp_cuda *g);

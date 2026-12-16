@@ -82,7 +82,7 @@ arm pgreen pgraph "" "" PASS || fail=1
 arm key_no_seq graph $gr 's{return memcmp\(a->seq, b->seq, \(size_t\)a->n \* sizeof\(int\)\) == 0;}{return 1;}' FAIL || fail=1
 arm key_no_sparse graph $gr 's{a->n != b->n \|\| a->sparse != b->sparse\)}{a->n != b->n)}' FAIL || fail=1
 arm pos_in_graph graph $blk 's{    if \(!g->dpos\)\n        return fc_attn_qknorm_rope_ctx}{    if (1)\n        return fc_attn_qknorm_rope_ctx}' FAIL || fail=1
-arm stage_key pgraph $gr 's{    for \(int s = s0; s < s1; s\+\+\)\n        G->cur\[s\] = e;}{    for (int s = 0; s < PN_Q4C_MAX_STAGES; s++)\n        G->cur[s] = e;}' FAIL || fail=1
+arm stage_key pgraph $gr 's{    for \(int s = s0; s < s1; s\+\+\)\n        if \(!stage_direct\(e, s\)\)\n            G->cur\[s\] = e;}{    for (int s = 0; s < PN_Q4C_MAX_STAGES; s++)\n        if (!stage_direct(e, s))\n            G->cur[s] = e;}' FAIL || fail=1
 arm pipe_interleave pgraph $slt 's{const int whole = pn_q4c_gr_active\(g, last\) \|\| \(n > 0 && pn_q4c_gr_active\(g, 0\)\);}{const int whole = 0;}' FAIL || fail=1
 echo "qwen4exp_graph_red: $([ $fail -eq 0 ] && echo PASS || echo FAIL)"
 exit $fail

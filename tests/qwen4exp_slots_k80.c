@@ -585,8 +585,8 @@ static int run_graph(run_ctx *r, const int *lens, int most) {
         printf("GRAPH rows=%d diff_capture=%d diff_replay=%d captures=%llu replays=%llu fails=%llu "
                "replay_arm_captures=%llu replay_arm_fails=%llu\n", n_rows[0], diff[1], diff[2], cap2,
                rep2, fail2, cap2 - cap, fail2 - fail);
-        printf("@assay result graph_diff=%d graph_replays=%llu graph_fails=%llu\n", diff[1] + diff[2],
-               rep2 - rep, fail2);
+        printf("@assay result graph_diff=%d graph_replays=%llu graph_fails=%llu graph_cost_mib=%.1f\n",
+               diff[1] + diff[2], rep2 - rep, fail2, pn_qwen4exp_cuda_graph_cost(r->g) / 1048576.0);
     }
     const int pass = ok && n_rows[1] == n_rows[0] && n_rows[2] == n_rows[0] && !diff[1] && !diff[2] &&
                      rep2 > rep && cap2 == cap && fail2 == 0;
@@ -646,8 +646,8 @@ static int pgraph_one(run_ctx *r, int N, int L, uint32_t *ids, float *rows, uint
             printf("PGRAPH N=%d arm=%s agg_tok/s=%.2f ms/token=%.2f\n", N, name[a], N * K / t[a],
                    1e3 * t[a] / K);
         printf("PGRAPH N=%d diff=%d pipe_speedup=%.3f slots_speedup=%.3f replay_arm_captures=%llu "
-               "replay_arm_replays=%llu fails=%llu\n", N, d, t[0] / t[2], t[3] / t[4], rep_cap,
-               rep_rep, fails);
+               "replay_arm_replays=%llu fails=%llu cost_mib=%.1f\n", N, d, t[0] / t[2], t[3] / t[4],
+               rep_cap, rep_rep, fails, pn_qwen4exp_cuda_graph_cost(r->g) / 1048576.0);
         printf("@assay metric step=%d pipe_off_tps=%.3f pipe_on_tps=%.3f slots_off_tps=%.3f "
                "slots_on_tps=%.3f\n", N, N * K / t[0], N * K / t[2], N * K / t[3], N * K / t[4]);
     }
