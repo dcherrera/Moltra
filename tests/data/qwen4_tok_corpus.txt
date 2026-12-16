@@ -1,0 +1,2000 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+ * Everything here is decided by the preprocessor and returned as a string
+ * The combination arms (CUDA+TT etc.) exist because the Makefile permits
+ */
+/* One enumeration, two spellings. Written out per combination instead of
+#    define PN_BACKEND_NAME_STR  "CUDA+METAL"
+#  if defined(USE_METAL)
+#elif defined(USE_METAL)
+const char *pn_backend_name(void)
+}
+#if defined(USE_CUDA) || defined(USE_TT) || defined(USE_METAL)
+{
+    return false;
+ * @brief What accelerator backend THIS binary was compiled with, as a value the
+ *        deployed path served a 35B MoE on a 2-core host with all 8 K80 dies
+ *        pn_backend_name() is the human string ("CUDA"), pn_backend_token() the
+ * @issues None
+extern "C" {
+ *
+ * Machine-readable form of the same value, lowercase and shell-comparable:
+ * Reentrant: yes
+ * git available. Stamped in by the Makefile as -DPN_BUILD_COMMIT.
+ */
+ */
+ *
+#ifdef __cplusplus
+ * @file die_layer_split.c
+#include "die_layer_split.h"
+ * a silently-wrong split rather than a crash. */
+{
+ * increasing boundaries inside (0, n_layer); anything else is ignored with a
+        return 0;
+        if (end == p || v <= b[n] || v >= n_layer)
+    if (n != n_die - 1 || *p) {
+    return 1;
+    int eb[PN_DIE_LAYER_SPLIT_MAX_DIES + 1];
+        return 0;
+    /* A single boundary describes a 2-die split completely and nothing wider,
+        out->layer_hi[0] = b;
+                       int *hi_out)
+            *lo_out = eb[idx];
+    if (hi_out)
+/**
+ * `n_layer*idx/n_placed` per die while qwen35moe_forward_cuda.c split at
+ * Quant-agnostic by construction: this module partitions LAYER INDICES. It
+ * @todo None
+ * is deliberately the same number, so "the placement fit" and "the split fit"
+ * rather than a field: nothing here can enforce what the uploader does with
+/**
+ * hardcoded pair it replaces, for even and odd layer counts alike. Any
+ *
+ *                           to [1, n_layer-1] so it can never empty a die.
+ *
+ * The layer range for ONE die of an N-way split, without materializing the
+ * @param idx      Which die (0 .. n_die-1)
+ * Reentrant: yes
+/**
+ * @status Logical path tested on the Mac; CUDA and TT probes gated on GPU hardware.
+#include <string.h>
+#include "tt/ft_tt_device.h"
+    bool     used;
+typedef struct {
+    bool            running;
+/* --- init / shutdown --------------------------------------------------- */
+        pthread_mutex_unlock(&g_dm.lock);
+        g_dm.die[i].present = true;
+}
+     * model has a placement, so it must not be the thing that forces a
+        pthread_mutex_unlock(&g_dm.lock);
+    for (int i = 0; i < n_dies; i++) {
+            break;                      /* ordinals are contiguous — stop */
+        uint64_t external = (die_total - die_free) > reserve
+        found++;
+    g_dm.hardware = true;
+#endif /* USE_CUDA */
+     * for a transport and did not get one, which must not read as "no card". */
+ * The probe leaves no trace: it opens the device, reads the grid and closes
+ * chardev here would have refused a machine with no vendor module before the
+ * nominal eight banks as if it had measured them, so a telemetry failure ends
+        return 0;
+}
+        int n = g_dm.n_dies;
+    uint64_t reserve = pn_die_reserve_bytes();
+        /* No external-occupancy term, unlike the CUDA probe: the card exposes
+        found++;
+    g_dm.hardware = true;
+#endif /* USE_TT */
+    memset(g_dm.die, 0, sizeof(g_dm.die));
+    pthread_mutex_lock(&g_dm.lock);
+    pthread_mutex_lock(&g_dm.lock);
+{
+static uint64_t die_bound_bytes(int id)
+}
+        !g_dm.die[die_id].present) {
+    out->vram_used = g_dm.die[die_id].vram_used;
+                    PN_DM_NAME_MAX - 1);
+}
+        return -1;
+    return 0;
+    return d->vram_budget > d->vram_used ? d->vram_budget - d->vram_used : 0;
+ * the mate is outside the tracked range. */
+{
+    }
+        bool best_free = false;
+                continue;
+                best_room = room;
+        }
+        uint64_t best_room = 0;
+            if (best < 0 || (packed && !best_packed) ||
+        if (best >= 0) {
+}
+int pn_dm_bind_ref(const int *dies, int n, const char *model_name,
+    pthread_mutex_lock(&g_dm.lock);
+     * placement gets its own binding, so a name does not say WHICH one: the
+        goto refuse;                             /* binding table full */
+    }
+    for (int i = 0; i < n; i++) {
+    }
+int pn_dm_release(const char *model_name)
+    for (int j = 0; j < b->n_dies; j++) {
+int pn_dm_release_on(const char *model_name, int first_die)
+        if (!b->used || strncmp(b->name, model_name, PN_DM_NAME_MAX) != 0)
+    }
+    if (!ref)
+            rc = 0;
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+ *        to die-sets, topology-aware: a K80 card is the die pair (2i, 2i+1)
+ *        placement bookkeeping needs no GPU), pn_dm_init_cuda() (hardware) probes
+ *
+ *         is inert (one die per device) rather than wrong.
+#include <stdint.h>
+#define PN_DM_MAX_BINDINGS  16
+    int      n_models;                   /* bindings touching this die      */
+ * while running (returns 0 without re-init). Returns 0 on success, -1 on a
+ * via fc_cuda_init_device + fc_mem_info_ctx, budget = total −
+#ifdef USE_TT
+ *
+ * refuse a model that fits the card), and would assert an independence the
+ * and there is no analogue here. At one die per device it degenerates to the
+ * memory die — memory and compute are separate resources on this part, which
+ * Thread-safe: yes */
+ * only one of them is benign. On a machine with no card a failed pn_dm_init_tt
+ *
+ * Thread-safe: yes */
+int pn_dm_get(int die_id, pn_dm_die *out);
+ * Thread-safe: yes */
+ * -1 when nothing fits (or the manager is not running). Does NOT reserve —
+ * unknown die, or a set that no longer fits. Returns 0 on success, -1 on
+ * share it, and a by-name release frees whichever binding comes first. */
+ * pn_dm_release_ref. *out is PN_DM_BINDING_NONE on refusal.
+ * live binding (never bound, already released, or the manager restarted) — in
+ * took by its ref. Returns 0, or -1 if the name is unknown. */
+int pn_dm_release_on(const char *model_name, int first_die);
+/**
+ * Release builds use -ffast-math, so output bits depend on the shape of this source (which
+ *         - NEON Q4_0 scales per element, scalar Q4_0 gets d hoisted by the compiler, Q8_0
+ *         - The shipping x86 target (the bank, no AVX/FMA) never compiles the AVX2 path.
+#define PN_SIMD_PATH_NEON 1
+/* Low half + high half, then two horizontal pair-adds; lane 0 holds the total. */
+    return _mm_cvtss_f32(low);
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+        acc0 = vfmaq_f32(acc0, a0, b0);
+    __m256 acc1 = _mm256_setzero_ps();
+        acc1 = _mm256_fmadd_ps(a_hi, b_hi, acc1);
+    for (; i < n; i++)
+    for (; i + 3 < n; i += 4) {
+        __m256 va = _mm256_loadu_ps(a + i);
+}
+        vst1q_f32(out + i, vmulq_f32(va, vb));
+    }
+#if defined(PN_SIMD_PATH_NEON)
+    __m256 vscale = _mm256_set1_ps(scale);
+        out[i] = a[i] * scale;
+    for (; i + 3 < n; i += 4)
+    sum = avx2_horizontal_sum(acc);
+}
+         * vectorised expf then returns NaN (Qwen3's last-layer gates reach -100): NaN
+    /* Double accumulation: callers rely on its precision over long rows. */
+    float32x4_t vr = vdupq_n_f32(r);
+    __m256 vr = _mm256_set1_ps(r);
+    for (; i < n; i++)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+        for (int k = 0; k < 4; k++) {
+        acc1 = vfmaq_f32(acc1, vhi, vld1q_f32(vec + j + 16));
+        int hi = blk->qs[j] >> 4;
+float pn_dot_q8_0_f32(const void *block, const float *vec) {
+        int16x8_t q16 = vmovl_s8(vld1_s8(blk->qs + j));
+#else
+}
+ * Written from a behaviour specification (cleanroom_r2_simd_spec.md, recorded in docs/cleanroom/README.md); no ggml or
+ * reductions return +0.0f. Pointers need only float (4-byte) alignment. In-place calls are
+ */
+ * @param a  First vector, n floats
+ * Signal-safe: yes
+ * @param b    Second input, n floats
+ */
+ * @param out  Output, n floats (may equal a or b)
+void pn_vmul_f32(const float *a, const float *b, float *out, int n);
+ * @param n     Element count
+/**
+ * @param eps  Added to the mean square before the square root; not clamped
+/**
+ * Thread-safe: yes (pure)
+ *
+ * Signal-safe: yes
+ * @param scale  Multiplier
+ */
+ * @return   Sum of a[i]; +0.0f when n <= 0
+#endif /* PN_SIMD_H */
+ * Pure functions of the env string so the defaults are testable without a GPU.
+#ifndef PN_TP_HEAD_SPLIT_FLAGS_H
+    return !(env && env[0] == '0');
+}
+ *        flash-decode attention — on three more resident cores, with the KV cache itself
+ * ---------------------------------------------------------------------------
+ * at 128 B a tile (the 64-byte card->host read alignment makes row 0 cost 2 x 64 B, of which
+ * Moving any ONE of the three removes nothing, because whichever is left still needs them
+ * table is built for positions `first_position + 32*b + r`. The contract those ops were
+ * serve one. The alternative is arithmetically identical and costs one small write:
+ *   driver's own `ft_tt_op_rope_table_offset()` must not add a second offset on top.
+ * pn_tt_oncard.c states, preserved rather than assumed.
+ * moves to the card and export pays at export time.
+ *         harmless — every position a sequence reads is one it wrote); two sequences
+#include "pn_tt_attention_lanes.h"
+#include "pn_tt_kv_banks.h"
+#include <string.h>
+#include "tt/ft_tt_tilize.h"
+#define PN_TT_ATTENTION_PROGRAM pn_tt_attention_program_name(device)
+ * Booting a second program's firmware onto a core that already holds a resident triad is a
+#define PN_TT_CORE_ATTENTION_ENV     "PN_TT_CORE_ATTENTION"
+ *  The count shrinks until it divides the Q heads. */
+#define PN_TT_ATTN_MEMBER_CORE_FIRST_ENV  "PN_TT_ATTN_MEMBER_CORE_FIRST"
+#define PN_TT_ATTN_MEMBER_CORE_LIST_ENV   "PN_TT_ATTN_MEMBER_CORE_LIST"
+#define PN_TT_ATTN_BLOCK_TILES_ENV     "PN_TT_ATTN_BLOCK_TILES"
+/** The rotary width this model rotates, resolved exactly as the CPU oracle resolves it. */
+{
+ * past the live sequence by up to `2*block_tiles - 1` position tiles, and those tiles are fed
+    ft_tt_buffer buffer;
+    }
+static bool pn_tt_upload_attention_constants(pn_tt_device *device)
+    if (ft_tt_op_attention_build_constants(device->attn_head_dim, PN_TT_TILE_BF16, constants,
+         pn_tt_write_dram(device, device->attn_const_bank, device->attn_const_address,
+ *  serves the whole forward. */
+    request.heads = device->attn_q_heads;
+    request.output.tile_bytes = PN_TT_TILE_BF16;
+                              PN_TT_ONCARD_TRIAD_MASK))
+        pn_tt_residency_release(&device->rope);
+static bool pn_tt_memory_place_and_start(pn_tt_device *device, pn_tt_residency *residency)
+    if (ft_tt_op_memory_place_cbs(device->attn_embed_tiles, device->attn_dim_tiles,
+        return false;
+    if (!pn_tt_prepare_family(device, &device->memory, PN_TT_MEMORY_PROGRAM, "memory",
+{
+ *  REFUSES a descriptor that disagrees with the buffers it was staged with. */
+    residency.dim_tiles = device->attn_dim_tiles;
+    if (ft_tt_op_attention_place_cbs_mixed_kv(&residency, device->kv_layout.tile_bytes,
+                ft_tt_op_attention_l1_bytes_mixed_kv(&residency, device->kv_layout.tile_bytes,
+/** Arm ONE head-split member (or split-K extra) on `core`, with the flash-decode residency's
+    residency.q_rows = device->attn_q_rows;
+        return false;
+    }
+    const uint32_t spill = pn_tt_eltwise_wide_core_first() + pn_tt_eltwise_wide_core_count();
+{
+ *  `PN_TT_ATTN_MEMBER_CORE_FIRST` is set or the member is one of the first 7; else the
+    char *end;
+    }
+        list = *end == ',' ? end + 1 : end;
+ * the count then shrinks further until it divides the Q heads, so every member owns the same
+                                         PN_TT_ATTN_MEMBER_CORE_DEFAULT);
+    for (index = 1u; index < want; index++) {
+    while (armed > 1u && (device->attn_q_heads % armed) != 0u)
+                        "heads each, on core %u then", asked, armed,
+}
+                    "and arming a fresh one on core %u\n", index, core);
+        return false;
+{
+        chosen = fits_l1;
+ *
+ * @return true when all three are free; false with the clash named on stderr
+                                         PN_TT_CORE_ATTENTION_DEFAULT) };
+        taken[taken_count++] = device->group.member[member].core_index;
+    for (index = 0; index < 3u; index++) {
+                    wanted[index]);
+                            "core %u\n", k_name[other], k_name[index], wanted[index]);
+{
+{
+    uint32_t requested_block_tiles;
+    device->kv_type = pn_tt_device_kv_type(device);
+        !pn_tt_program_is_present(PN_TT_MEMORY_PROGRAM) ||
+    if (!pn_tt_attention_cores_are_free(device))
+    device->attn_q_rows = q_heads / kv_heads;
+                                   &device->kv_layout) != FT_TT_OK ||
+    }
+        return -1;
+        pn_tt_dram_alloc_zeroed(device, (size_t)pn_tt_rope_table_tiles(device) * PN_TT_TILE_BF16,
+    }
+        pn_tt_attention_splitk_arm(device);
+    /* K4H: H rides the matmul residency, which is up by now (the artifact placed it). */
+            device->kv_layout.capacity_positions, layer_count,
+ * Binding the ONE region set to a sequence
+    if (device->kv_key == sequence_key)
+         * a plausible wrong answer with no error anywhere. */
+            device->kv_displaced[device->kv_displaced_count++] = device->kv_key;
+    }
+/** Retire a stranded attention-family residency by ASKING and arm a fresh one on the same
+            residency->core_index);
+        return pn_tt_arm_memory(device);
+ *
+                                  uint32_t opcode, const uint32_t *words)
+    }
+    return pn_tt_attention_rearm(device, &device->attention);
+ *  `PN_TT_ATTN_DECODE_LANES` asks (pn_tt_attention_lanes.h), else in series on core 84. */
+        return pn_tt_attention_issue_lanes(device, words, groups);
+/** RED `attn_lanes_kv_shift` (lanes only): group g attends to KV head g + 1 — every output
+}
+ * Per row block the layout is `rot_tiles` cos tiles then `rot_tiles` SIGNED-sin tiles: the
+ */
+    uint32_t column;
+     * different reason than the one written down is one nobody can rely on next time. */
+    row = calloc((size_t)tiles * PN_TT_TILE_DIM, sizeof(*row));
+        uint32_t angle_position = pn_tt_red("rope_position") ? 0u : position;
+        uint32_t angle_column = pn_tt_red("rope_freq_reflect")
+        row[rot + column] = ft_bf16_from_float((float)(column < half ? -sine : sine));
+    if (rc != FT_TT_OK)
+ * Rebuild the WHOLE 32-row rotary block for positions `first .. first+31`.
+ * angle arithmetic beside the row-0 one.
+static int pn_tt_rope_table_build_chunk1(pn_tt_device *device, uint32_t first);
+    /* ODD CHUNKS USE THE CHUNK-ONLY TABLE. With two bands a pass rotates positions p and p+32
+         * shipped slots, so a 2-band prefill and decode are untouched. */
+                                            pn_tt_rotary_width(device) / PN_TT_TILE_DIM,
+            if (device->rope_many_first[slot] == first + 1u && !pn_tt_red("rope_nocache"))
+                rc = block && ft_tt_op_rope_build_table(first, PN_TT_TILE_DIM,
+                free(block);
+        }
+        rc = pn_tt_rope_table_build_chunk1(device, first);
+    *out_address = device->rope_table_address;
+     * pass 0's angles — must DIFFER, the proof the key is load-bearing. */
+        device->rope_table_chunk_first = first;
+    const uint32_t rot_tiles = pn_tt_rotary_width(device) / PN_TT_TILE_DIM;
+    block = malloc(bytes);
+        fprintf(stderr, "pn_tt: no rotary block for positions %u..%u\n", first,
+    if (rc != 0)
+    return 0;
+        ft_tt_op_rope_table_bytes(PN_TT_TILE_DIM, rot_tiles, PN_TT_TILE_BF16);
+                                   bytes) == FT_TT_OK
+int pn_tt_rope_chunk(pn_tt_device *device, const pn_tt_activation *input,
+        return -1;
+        return -1;
+    request.head_dim = device->attn_head_dim;
+    request.input = pn_tt_operand(device, input);
+        return -1;
+    const size_t bytes = ft_tt_op_rope_table_bytes(
+        if (device->rope_many_address[slot] != 0u)
+    }
+}
+    if (!device || !device->rope.running)
+    ft_tt_op_rope_request request;
+    if (input->tile_count < heads * device->attn_dim_tiles ||
+    request.heads = heads;
+    request.prefetch_tiles = device->attn_dim_tiles;
+    if (ft_tt_op_rope_parameters(&request, words) != FT_TT_OK)
+/** Every bank group's append descriptor (pn_tt_kv_banks.h), in group order. */
+        return -1;
+int pn_tt_kv_append(pn_tt_device *device, uint32_t layer, bool values,
+    if (pn_tt_matvec_flush(device) != 0)
+     * (foundry/tt/DEV_NOTES.md §1). */
+     * the position's row phase through the activations (see the file note). */
+        fprintf(stderr, "pn_tt: the KV append at position %u of layer %u is not encodable\n",
+ * STEP 4 S2c: the verify's rows, unaligned
+    const uint32_t half = rot / 2u;
+    int rc;
+        output->tile_count < heads * device->attn_dim_tiles)
+     * table is what a single-position forward rotates with), rows past `rows` zero. Built
+        free(flat);
+            double angle = ft_tt_op_rope_angle(first_position + r, column, rot,
+    rc = ft_tt_tilize_strip(flat, sizeof(*flat), rows, tiles * PN_TT_TILE_DIM,
+    if (rc != 0)
+    request.heads = heads;
+    request.table.y = (uint16_t)device->dram[device->rope_rows_bank].y;
+}
+    const size_t tile = PN_TT_TILE_BF16;
+    if (!device->attn_constants_host) {
+    }
+        device->attn_rows_mask_address = (uint32_t)buffer.address;
+                                  PN_TT_TILE_DIM + 1u; /* in the last tile */
+            const uint32_t r = p * device->attn_q_rows + h;
+        return -1;
+                                      const pn_tt_activation *query,
+    ft_tt_op_attention_request requests[PN_TT_ATTN_LANE_MAX_GROUPS];
+        const uint32_t kv_head = pn_tt_attention_lane_kv_head(device, group);
+        request.dim_tiles = device->attn_dim_tiles;
+        request.rows_mask_address = device->attn_rows_mask_address +
+        request.constants.tile_bytes = PN_TT_TILE_BF16;
+    /* SPLIT-K past the switch-over (pn_tt_attention_splitk.h); 1 = not split, the lanes. The
+}
+    if (!device || !query || !output || !device->attention.running || rows == 0u ||
+    per = PN_TT_TILE_DIM / device->attn_q_rows;
+        output->tile_count < device->attn_kv_heads * group_tiles)
+    }
+    if (!device || !source || !device->memory.running || layer >= device->kv_layer_count ||
+    request.position = position;
+    if (source->tile_count < request.source_tiles)
+{
+    if (pn_tt_kv_rows_plan(first_position, source_row0, rows, pieces, PN_TT_KV_ROWS_MAX_PIECES,
+        memset(&request, 0, sizeof(request));
+        request.region.tile_bytes = request.cache->tile_bytes; /* set per bank group */
+int pn_tt_kv_append_chunk_request(pn_tt_device *device, uint32_t layer, bool values,
+    if (rows == 0u || rows > PN_TT_TILE_DIM || (first_position % PN_TT_TILE_DIM) != 0u)
+    /* RED PROOF: the whole chunk lands one position late, so every row is a K row that
+    /* Row t of the strip IS position `first_position + t`, and the cache wants position p at
+        return -1;
+{
+                        "encodable\n", rows, first_position, layer);
+ * ================================================================ */
+    uint32_t group;
+    if (layer >= device->kv_layer_count || kv_positions == 0u ||
+     * the eight Q heads sharing a KV head are the eight ROWS of one tile, so the cache is
+         * metric cannot see. */
+        request.q_rows = device->attn_q_rows;
+        request.query.address += group * group_tiles * PN_TT_TILE_BF16;
+        if (ft_tt_op_attention_parameters(&request, words[group]) != FT_TT_OK) {
+    }
+/** Encode the chunk descriptor for Q head `head`. All words are DRAM addresses. */
+    const uint32_t head_tiles = device->attn_dim_tiles;
+     * carries, and the class of mistake no correlation metric can see. */
+    request.q_rows = rows;
+    request.query = pn_tt_operand(device, query);
+    request.output.address += head * head_tiles * PN_TT_TILE_BF16;
+    }
+ * descriptor's parameters at a time. A member that fails is re-armed and its head submitted
+    const uint32_t members = device->attention_members;
+        set[m] = m == 0u ? &device->attention : &device->attention_member[m - 1u];
+                                           m * per + round, words[m]) != 0)
+            const double at = pn_tt_now_seconds();
+        }
+                    pn_tt_residency_submit(set[m], FT_TT_QUEUE_OP_ATTENTION, words[m],
+    }
+    const pn_tt_activation *query;
+ *  its own core and sent the same words once more — they address DRAM only. A borrowed grid
+    uint32_t words[FT_TT_OP_ATTENTION_WORDS];
+        device->oncard_ops++;
+        return -1;
+/** A REAL wait for everything issued to member `m` — never the bookkeeping-dependent settle. */
+/**
+ */
+    pn_tt_attn_deep_io io;
+        output->tile_count < device->attn_q_heads * head_tiles)
+                                   ? capacity : PN_TT_RESIDENCY_DEFER_SLOTS;
+    call.layer = layer;
+    io.settle = attention_deep_settle;
+    attention_deep_call call;
+    io.context = &call;
+    pn_tt_attention_defer(device, false);
+        device->memory.defer_await = on;
+static uint32_t g_attn_overlap_preferred;
+{
+    device->attention.defer_await = on;
+int pn_tt_attention_settle(pn_tt_device *device)
+    for (uint32_t m = 1u; m < device->attention_members; m++)
+}
+    if (!device || !query || !output || !device->attention.running)
+        return -1;
+     * The trade is measured rather than argued: `q_heads` descriptors replace
+        if (attention_chunk_head_words(device, layer, query, output, first_position, rows,
+    return 0;
+                             uint32_t tiles, uint64_t *out_offset, uint32_t *out_bytes)
+int pn_tt_kv_download(pn_tt_device *device, uint32_t layer, bool values,
+    uint8_t *packed;
+    /* Chained projections are awaited HERE — pn_tt_device.h, pn_tt_matvec_enqueue. */
+    packed = format != PN_TT_KV_FORMAT_BF16
+        return -1;
+        uint32_t bytes = 0, position;
+        }
+        for (position = 0; position < position_count; position++) {
+                                                      (PN_TT_TILE_BF16 / 2u);
+         * shares, so a k4h state file loads into any type and any type's into k4h. */
+        }
+int pn_tt_kv_upload(pn_tt_device *device, uint32_t layer, bool values,
+    uint8_t *packed;
+        return -1;
+    staged = calloc((size_t)tiles * dim_tiles, PN_TT_TILE_BF16);
+        (!values && device->kv_type.rotate && !rotated)) {
+    for (head = 0; head < device->attn_kv_heads; head++) {
+            uint16_t *tile_row = staged + (size_t)(position / PN_TT_TILE_DIM) * dim_tiles *
+                if (!pn_tt_red("kv_import_unrotated") &&
+                source = rotated;
+                    ft_bf16_from_float(source[element]);
+        if (pn_tt_kv_head_run(device, values, head, tiles, &offset, &bytes) != 0 ||
+        }
+}
+ *
+#include <stdio.h>
+bool pn_tt_attention_grid_cycle_wanted(void)
+    uint32_t pending = PN_TT_ONCARD_TRIAD_MASK;
+        return false;
+    }
+    pn_tt_residency *members;
+    if (!members)
+            break;
+        if (!attention_grid_park_one(device, &members[index]))
+{
+            return 0u;
+        if (!pn_tt_arm_attention_member(device, member, cores[index])) {
+    }
+    if (stuck_count)
+        if (attention_grid_park_one(device, &device->attention_grid[index]))
+    return rc;
+{
+#endif /* USE_TT */
+ *        them means parking the grid, arming the attention program on its cores, retiring it,
+ *
+#define PN_TT_ATTENTION_GRID_H
+/** Seconds spent in each half of one attention swap over the grid's cores. */
+/**
+ */
+ * @return members armed by this call (it stops at the first core that refuses; those armed
+ *  @return 0, or -1 when a member did not exit (its core is named and must not be booted) */
+#endif /* USE_TT */
+ *        pn_tt_attention_lanes.h.
+#include <stdio.h>
+uint32_t pn_tt_attention_decode_lanes(const pn_tt_device *device)
+    if (!device || asked <= 1)
+    return lanes < 1u ? 1u : lanes;
+{
+{
+                                   pn_tt_residency **set)
+                                   set, device->attention_members, count, "attention");
+{
+    if (attention_lanes_pulled(device, count, set)) {
+                                        words[first + lane], 1u) != 0)
+        }
+                                   words[first + lane], PN_TT_OP_TIMEOUT_MS) != 0)
+int pn_tt_attention_issue_lanes(pn_tt_device *device,
+    for (first = 0; first < groups; first += lanes) {
+#endif /* USE_TT */
+ *        head-split members (cores 84 + 75..), instead of running in series on core 84.
+ *
+ *         default 16) and by the KV groups.
+#include <stdbool.h>
+uint32_t pn_tt_attention_decode_lanes(const pn_tt_device *device);
+ */
+#endif /* PN_TT_ATTENTION_LANES_H */
+ * @status On by default (`PN_TT_ATTN_SPLITK=0` restores lanes). Card gate plan 3.3 passed
+#include <stdio.h>
+#include "tt/ft_tt_buffer.h"
+ *  (the kv-append split holds the rest; plan 3.3 measured split-K on these 12 + 2). */
+{
+                                           &config) != 0)
+}
+}
+    device->attn_fast_program = NULL;
+        return;
+    const char *base = pn_tt_kv_type_attention_program(device->kv_type);
+        if (knob && *knob)
+        fprintf(stderr, "pn_tt: split-K asked for, but `%s` is not in the program root — "
+static void splitk_arm_extras(pn_tt_device *device)
+    while (list && *list && device->attention_splitk_extras < PN_TT_ATTN_SPLITK_MAX_EXTRA) {
+        else
+static bool splitk_alloc(pn_tt_device *device)
+        return false;
+    return pn_tt_zero_dram(device, device->attn_const_bank, device->attn_zero_mask_address,
+    splitk_arm_extras(device);
+    fprintf(stderr, "pn_tt: split-K decode attention ARMED — %u core(s) (%u member(s) + %u "
+{
+    if (!device->attn_splitk || device->attn_partial_address == 0u)
+        return &device->attention;
+    pn_tt_residency *extra;
+    index = extra->core_index;
+ *  refusal alone after every other core was awaited (the lanes round, wider). */
+    memset(bad, 0, sizeof(bad));
+            failed = bad[k] = 1;
+    device->oncard_ops += count;
+    operand.y = (uint16_t)device->dram[device->attn_partial_bank].y;
+/** PARTIAL `slot`: the group's lanes request over one chunk. */
+    const uint32_t tiles = slot->first_tile * request.dim_tiles;
+        request.rows_mask_address = device->attn_zero_mask_address;
+                              uint32_t first_slot, uint32_t chunks,
+    request.block_tiles = lanes->block_tiles;
+    request.output = lanes->output;
+{
+                               uint32_t groups, uint32_t block_tiles, uint32_t capacity_tiles,
+    geometry->cores = pn_tt_attention_splitk_cores(device);
+{
+                       device->attn_block_tiles, device->kv_layout.capacity_tiles, runs,
+                                 uint32_t groups, uint32_t shortest_live)
+    if (!device || !requests || groups == 0u)
+        return -1;
+        return -1;
+            if (pn_tt_attn_splitk_slot_of(&geometry, &plan, d, &slot) != 0 ||
+    for (uint32_t first = 0; first < groups; first += geometry.cores) {
+            return -1;
+/**
+ * host-tested. This file arms the cores and issues it:
+ *      chunks' contiguous slots and writing the ordinary output — layout, and so the sigmoid
+ * CHUNK descriptors are the shipped kernel's source (the split code is all under
+ * @status On by default; K8V4 caches only (`attention_k8v4_split`). Card gate plan 3.3
+#define PN_TT_ATTENTION_SPLITK_H
+#include "tt/ft_tt_op_attention.h"
+ * otherwise arm (pn_tt_attn_fast.h). Unset / 0 leaves it NULL (the shipped program). A
+void pn_tt_attention_splitk_choose(pn_tt_device *device);
+/** Release the extras. */
+ * @param requests       the lanes path's per-group requests (decode or ROWS), unencoded
+                                 uint32_t groups, uint32_t shortest_live);
+uint64_t pn_tt_attention_splitk_shape_key(const pn_tt_device *device, uint32_t live_positions);
+/* Copyright (C) 2026 David (Corey) Herrera */
+ * @todo None
+{
+    if (!out || bands == 0u || heads == 0u || members == 0u || bands > max / heads)
+                continue;
+    return count;
+    unsigned char *seen;
+    seen = calloc((size_t)bands * heads, 1u);
+        else if (unit->member >= members)
+            load[unit->member]++;
+    }
+{
+}
+    for (head = 0; head < heads; head++) {
+         * and refill the next wave whole. */
+                    return -1;
+        flow->outstanding[member]++;
+    uint32_t member;
+        if (io->settle(io->context, member) != 0)
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+ *        pn_tt_attention_chunk_queue().
+ * sit past each band's live length and take the dead mask, as the stale rows they replace did).
+ * @issues None
+extern "C" {
+    uint32_t head;
+ *
+ * every member below `members`, and member loads within one of each other?
+ * THE FLOW CONTROL. A member's ring has none of its own (ft_tt_queue_stage() does not check
+typedef struct pn_tt_attn_deep_io {
+/** One layer-pass's issue state: the next unit's index and each member's outstanding count. */
+/** Start a layer-pass over `members` (1..PN_TT_ATTN_DEEP_MAX_MEMBERS), at most `depth` (>= 1)
+                               const pn_tt_attn_deep_io *io);
+#endif /* PN_TT_ATTN_DEEP_H */
+ * @issues None
+typedef struct attn_fast_family {
+    { "attention_k8v4", { "attention_k8v4_lofi", "attention_k8v4_lofi", "attention_k8v4_fast" } },
+int pn_tt_attn_fast_parse(const char *value, pn_tt_attn_fast_mode *mode)
+    else if (strcmp(value, "lofi") == 0)
+        return -1;
+{
+    if (!base)
+        if (strcmp(k_families[i].base, base) == 0)
+{
+            snprintf(why, why_size, "%s=%s is not 0, exp, lofi or both -- the shipped `%s` "
+    if (!variant) {
+    if (!present || !present(variant)) {
+    return variant;
+ *        runs when a fast-math build is asked for. Pure name selection, no device: the arm
+ *     PN_TT_ATTN_FAST   switch(es)                       attention_k8v4      attention_k8v4_split
+ * `_split` build when split-K is armed: pn_tt_attention_program_name), so the knob composes
+ * variant missing from the program root each leave the shipped program armed and say so on
+ */
+#endif
+    PN_TT_ATTN_FAST_BOTH = 3  /**< both */
+ *
+ * The variant of program `base` for `mode`: `base` itself for OFF, NULL when `base` has no
+ * The whole choice: the program to arm for knob value `value` over the shipped program
+const char *pn_tt_attn_fast_choose_program(const char *value, const char *shipped,
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+ * @todo None
+{
+/** "N" as a u32; NULL / empty keeps `fallback`. */
+        return 0;
+int pn_tt_attn_splitk_config_parse(const char *enabled, const char *min_positions,
+    out->min_positions = PN_TT_ATTN_SPLITK_MIN_POSITIONS_DEFAULT;
+        out->min_chunk_positions == 0u) {
+    return 0;
+           geometry->capacity_tiles != 0u && geometry->runs != NULL &&
+    for (uint32_t r = 0; r < geometry->run_count; r++) {
+    return next >= geometry->live_positions;
+    uint32_t count = 0u;
+            if (count == PN_TT_ATTN_SPLITK_MAX_PARTIALS)
+            if (count > 0u) {
+    }
+    const uint32_t align = geometry ? 2u * geometry->block_tiles : 0u;
+    if (!config->enabled || geometry->live_positions < config->min_positions ||
+        wanted = PN_TT_ATTN_SPLITK_MAX_PARTIALS / geometry->kv_heads;
+    /* Run edges can add chunks; widen until every group's chunks fit the partial slots. */
+        count * geometry->kv_heads > PN_TT_ATTN_SPLITK_MAX_PARTIALS) {
+    return 0;
+            tile * SPLITK_TILE_POSITIONS < geometry->runs[r].end_position)
+{
+    const pn_tt_attn_splitk_chunk *chunk = &plan->chunk[c];
+        return "a gap between chunks";
+            run_of(geometry, chunk->first_tile))
+    return NULL;
+    if (!config || !geometry || !plan || !geometry_is_valid(geometry))
+        const char *broken = chunk_check(config, geometry, plan, c, next);
+    if (plan->chunk[plan->chunk_count - 1u].first_tile >
+        return "rounds that do not cover the partials";
+    const pn_tt_attn_splitk_chunk *chunk;
+    out->chunk = index % plan->chunk_count;
+    out->kv_positions = (geometry->live_positions < end ? geometry->live_positions : end) -
+static uint64_t key_mix(uint64_t hash, uint32_t word)
+}
+#ifndef PN_TT_ATTN_SPLITK_KEY_RED
+    }
+ * @file pn_tt_attn_splitk.h
+ * KV: 34 ms of attention a token at 28k, linear in depth. Split-K cuts each group's
+ * chunk but the last is a whole number of DOUBLE BLOCKS (2 * block_tiles position tiles,
+ *
+ *         (default 8,192 switch-over), `PN_TT_ATTN_SPLITK_MIN_CHUNK` (default 1,024 positions).
+#include <stdint.h>
+#define PN_TT_ATTN_SPLITK_MAX_RUNS 8u
+    uint32_t min_chunk_positions; /**< no chunk but the last is shorter */
+/** What one attention call looks like to the planner. */
+    uint32_t capacity_tiles;     /**< position tiles the K / V region holds */
+    uint32_t tile_count;
+    uint32_t rounds;                                        /**< ceil(partials / cores) */
+    uint32_t round;           /**< rounds run in order, each awaited */
+/**
+                                   const char *min_chunk, pn_tt_attn_splitk_config *out);
+ */
+ * aligned and at least min_chunk_positions long, none crossing a bank run, the last holding
+const char *pn_tt_attn_splitk_plan_check(const pn_tt_attn_splitk_config *config,
+ * Thread-safe: yes    Reentrant: yes    Signal-safe: yes
+ * else a non-zero hash of the chunk count and every chunk's first tile and, but for the
+ * Thread-safe: yes    Reentrant: yes    Signal-safe: yes
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+ *        No device, no allocation, no I/O — deliberately, so it is provable with no card.
+uint32_t pn_tt_column_runs_total(const pn_tt_column_run *runs, uint32_t run_count)
+        if (runs[index].count == 0u)
+    }
+    if (pn_tt_column_runs_total(runs, run_count) == 0u || source_columns == 0u)
+        /* Pairwise rather than a bitmap: `run_count` is at most 128, so this is at worst
+                return false;
+                           uint32_t *out_contiguous)
+    for (index = 0; index < run_count; index++) {
+        walked += runs[index].count;
+    uint32_t index;
+        return 0u;
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+ * ---------------------------------------------------------------------------
+ *
+ *
+ *   2. a stride word in `resident_attention_reader.c` AND one in `resident_reduce_reader.c` —
+ * contiguous `tile_rows * tile_bytes` run, so a column permutation is a permutation of
+ *
+#include <stdbool.h>
+    uint32_t first; /**< first source column tile */
+ *
+ *
+ *
+ * after it are contiguous in the SOURCE too.
+ * @return                   false when `destination_column` is past the end
+/**
+ * @param out_runs  receives `groups` runs
+                                 uint32_t width, pn_tt_column_run *out_runs,
+ * @brief Implementation of the pre-boot readiness gate (see pn_tt_core_boot_guard.h).
+#include "pn_tt_core_boot_guard.h"
+#include "tt/ft_tt_memmap.h"
+ * EARLIER PROCESS left, and a residency abandoned by a process that DIED sits in
+ * has already said a processor is executing.
+ *  thing it waits for takes seconds — so polling it at 1 ms would spend a third of the wait
+};
+        return;
+                           PN_TT_BOOT_GUARD_PROCESSOR_NAME[processor]);
+}
+ * like one more warning would reproduce exactly that. Every line here answers a question the
+    char ticking[64];
+            "pn_tt:   resident queue %s · control heartbeat %s · executing: %s\n",
+            readiness->status.queue_heartbeat_ticking ? "ticking" : "frozen", ticking);
+                "pn_tt:   bound, and that thread outlives the process that started it. It\n"
+                "pn_tt:     sudo -n env FT_TT_DRIVER=udrv ./tt/tools/build/ft_tt_core \\\n"
+            "pn_tt:   NOTHING WAS WRITTEN TO THIS CORE. Booting firmware onto it is the\n"
+                core_env);
+static void nap_ms(unsigned count)
+bool pn_tt_core_boot_is_permitted(ft_tt_runtime *runtime, uint32_t core_index, const char *who,
+    /* A READ THAT FAILS IS NOT A REFUSAL.
+     * core that genuinely cannot be reached. */
+     * 0x66 core, a stalled kernel and a stuck boot do not, and PN_TT_BOOT_GUARD_WAIT_MS
+        while (waited_ms < (unsigned)PN_TT_BOOT_GUARD_WAIT_MS) {
+                fprintf(stderr, "pn_tt: Tensix %u came free after %u ms — %s arms normally\n",
+            if (!readiness.waiting_can_help)
+#endif /* USE_TT */
+ *
+ * process that CAUSED the spin will not re-arm onto it — those guards landed and they fire.
+ * memory can see this, so the CARD is asked. `ft_tt_core_readiness.h` is that reading, and it
+ * name. This is the other half — the core the CARD says is busy — and it has to cover every
+ *   - `pn_tt_device_open()`'s own core, which is matmul member 0 and the FIRST boot a serve
+ * WAITED for, on the same grace `pn_tt_residency_stop()` uses because it is the same spin. A
+ * CARD — which is an operator's decision, not an arming path's.
+ * forward` — which burned 11 minutes of a run before anyone noticed, because the numbers that
+ *
+#define PN_TT_CORE_BOOT_GUARD_H
+/**
+ *
+ *                    or NULL when there is not one
+ */
+/**
+ */
+    char *end;
+/** Whether `core` is already among the first `count` of `cores`. */
+}
+        return 0;
+            at++;
+            if (count == capacity || core_list_holds(cores, count, (uint32_t)core))
+            return -1;
+ * @file pn_tt_core_list.h
+ * @todo   None
+#endif
+ * @param cores      output, `capacity` entries
+int pn_tt_core_list_parse(const char *text, uint32_t *cores, uint32_t capacity,
+/* Copyright (C) 2026 David (Corey) Herrera */
+ *        No device, no allocation, no I/O — deliberately, so it is provable with no card.
+#include <string.h>
+ *
+ *
+static int census_double_is_finite(double value)
+}
+        return;
+}
+    if (row->tile_count != tile_count)
+/**
+                              const char *function, uint32_t tile_count, double seconds,
+        census->refused++;
+        }
+        return -1;
+    *out_row = &census->rows[index];
+    if (!census ||
+int pn_tt_descriptor_census_record_recovered(pn_tt_descriptor_census *census,
+        return -1;
+    if (census_row_for_key(census, family, function, tile_count, seconds, &row) != 0)
+bool pn_tt_descriptor_census_row_at(const pn_tt_descriptor_census *census, uint32_t index,
+    return true;
+        return true;
+ * Clean because this is the fit's shape guard: a row that only ever refused contributes no
+    uint32_t distinct = 0;
+        for (earlier = 0; earlier < index && !seen; earlier++)
+    return distinct;
+    double seconds = 0.0;
+            continue;
+    if (out_ops)
+}
+    double recovered_seconds = 0.0;
+        if (!census_row_in_family(&census->rows[index], family))
+    /* Only "the family never ran" refuses. A family that ran and never refused answers zeros,
+        *out_recovered_seconds = recovered_seconds;
+                                uint32_t *out_shapes)
+    if (!census)
+        return -1;
+        x = (double)row->tile_count;
+    }
+        return -1;
+    if (out_shapes)
+ * @file pn_tt_descriptor_census.h
+ * `qwen35_tt_report_residencies()` was written because "162 descriptors a token, 247 us
+ *     FFN width, the attention gate's width);
+ * So the on-card term's largest non-matmul family has never been decomposed, and the second
+ * fixed cost, from one ordinary run, with no extra card arm:
+ * the one that three levers here have already been scoped wrong from (two of which measured
+ * `pn_tt_residency_submit_repeat()`, which is a different instrument and a card arm.
+ *   - a table overflow does NOT fold into an "other" bucket — it increments `dropped`, and
+ *     both kept, and that redundancy is stated here rather than left as a check nobody can
+ * ---------------------------------------------------------------------------
+ * a degenerate stream" has the same shape and no surviving harness.
+ *     op rather than the recovery;
+ *
+#include <stdbool.h>
+/** One key and everything measured against it. */
+    /** Descriptors the residency REFUSED and the host replayed after a re-arm, and the whole
+    uint64_t rearms;
+     *  into a row: an "other" bucket makes a truncated census look complete. */
+/**
+ * @param seconds     measured submit wall time; non-finite or negative is refused
+/**
+ * @param census      the table; NULL is refused
+ * @return            0, or -1 with `refused` or `dropped` incremented
+                                             uint64_t rearms);
+                                    const pn_tt_descriptor_census_row **out_row);
+ */
+ * A reader that prints a per-descriptor figure has to print `out_rearms` beside it. It is
+ * @param out_rearms          re-arms performed inside them
+/**
+ *
+ * @param out_shapes          distinct tile counts the fit used; NULL to ignore
+#endif /* PN_TT_DESCRIPTOR_CENSUS_H */
+ * @status Phase 7. The card, the artifact residency and the matmul live here; the reduce,
+ */
+#include "pn_tt_reader.h"
+#include "pn_tt_render.h"
+#include <stdio.h>
+#include "tt/ft_tt_kmd.h"
+ *  directory they were built in is a property of one machine and is gone from this file. */
+ *  binary running the same kernels on the same weights, so an A/B across this knob measures
+ *
+/** Which enabled Tensix to drive. 71 is in the set the bring-up log records as verified
+    ((1u << FT_TT_PROC_DM0) | (1u << FT_TT_PROC_DM1) | (1u << FT_TT_PROC_MATH0) |         \
+ *  is the ONE number that moves the cooperative matmul's cost: the multicast rendezvous is
+/* ================================================================
+        return 0.0;
+    char *end = NULL;
+    return (uint32_t)parsed;
+ */
+    } cache[PN_TT_ENV_CACHE];
+    cache[used].name = name;
+                                                     uint32_t tile_bytes)
+}
+{
+ * program's firmware and then loading another program's kernels is not a configuration,
+ */
+        return 0;
+            memcmp(a.elf_data[processor], b.elf_data[processor], a.elf_size[processor]) != 0) {
+    return same;
+    /* Same firmware as `rtriad_bfp8` or it is not loaded at all: a kernel's text is linked at
+                        "different firmware than %s). Build it (foundry "
+    /* The DST section was sized from `rtriad_bfp8`'s build record at configure; the armed
+    device->have_mixw = true;
+        return 0;
+        return -1;
+    return 0;
+{
+     * refused, because the bank count is a property of the part and a run that asked for
+    rc = ft_tt_coord_tensix_by_index(&device->runtime.grid, device->core_index,
+    device->core_y = (uint16_t)core.y;
+    /* Say WHERE the programs came from, once, before anything runs on them. The whole point
+        fprintf(stderr, "pn_tt: no Bfp8_b matmul program in %s\n", pn_tt_program_where(root));
+                        ft_tt_program_open_kernels(PN_TT_MATMUL_BFP4_PROGRAM, root,
+    /* The resident triad is NOT optional, and the previous "serve one-shot rather than
+     * configuration this backend cannot honour is a refusal; the slow path stays reachable,
+    device->resident_requested = !(dispatch && strcmp(dispatch, "oneshot") == 0);
+                    "pn_tt: REFUSED — no usable %s program in %s (missing, or "
+                    "regenerate the embedded blob (cd foundry/tt/tools && make regen-programs "
+        device->have_resident = true;
+    if (!pn_tt_core_boot_is_permitted(&device->runtime, device->core_index, "matmul member 0",
+                core.x, core.y, ft_tt_error_string(rc));
+/* The devices this process has open, so the hardware report can read each card's DRAM
+    int index;
+            g_open[i].device = device;
+static void pn_tt_open_forget(const pn_tt_device *device)
+}
+        uint64_t u = 0u, t = 0u;
+    }
+        *total_out = total;
+    const char *root = pn_tt_program_override_root();
+    device = calloc(1, sizeof(*device));
+     * FAMILY rather than global — `pn_tt_device_oncard_default()` is how a backend that has
+    if (rc != FT_TT_OK) {
+    {
+    if (pn_tt_bring_up_core(device, root) != 0)
+                                  &device->dram[bank]) != FT_TT_OK)
+     * the part. More mirrors than banks would have to put two of them in one bank, which is
+    }
+    /* AFTER the banks, because the group's activation door table is one assignment per
+fail:
+ * The one-shot path re-uploads five kernel images per op — 36.2 µs/kB, ~0.22 ms before
+ * ALL OF IT — including the one-member case — now lives in pn_tt_matmul_group.c, because a
+{
+    if (!enabled || !device || !pn_tt_dispatch_quiet() || device->gdn_pending_members != 0u)
+    if (sent != 0)
+        return -1;
+    pn_tt_open_forget(device);
+    /* Clear the death-stop BEFORE retiring, so the driver's write cannot fire on a clean
+            (void)ft_tt_kmd_clear_noc_cleanup(kmd);
+    device->norm_role = NULL;
+    {
+    /* THE ELEMENTWISE SPLIT'S EXTRA MEMBERS GO FIRST, because the release below is what makes
+    pn_tt_residency_release(&device->sample);
+    pn_tt_residency_release(&device->rope);
+    device->attention_members = 0u;
+     * shortens the run below the threshold and the instrument that would have scored the arm
+    pn_tt_residency_release(&device->gdn);
+    {
+     * NAMED FIELD released above; these are a SET whose size is discovered at arm time, and
+     * core boots a second program's firmware onto a core that already holds one, which is a
+            for (uint32_t m = 1u; m < device->head_norm[slot].members; m++)
+     * residency this function forgets WEDGES THE NEXT PROCESS — the head-norm slots were leaked
+     * like every other residency here, never left running for the next process. */
+    device->gdn_region = NULL;
+    free(device->attn_constants_host);
+    ft_tt_runtime_images_release(&device->firmware);
+    free(device->gdn_stage);
+ * ================================================================ */
+    }
+ * `kt_gcd` is what the one prefetch depth has to divide, because a depth that does not
+ * The MoE block's own weights, which no dense family reads: a routed-expert stack (Bfp6_b,
+        return true;
+    uint32_t kt_gcd = 0u;
+        if (entry->tile_rows > device->max_tile_rows)
+    device->max_out_features = device->max_tile_cols * PN_TT_TILE_DIM;
+ * where not arming means the whole run is 1.9x slower and must refuse (that check is at the
+{
+        char described[48];
+        return;
+    }
+     * the front of the same pages, so the CB table and the residency's tile size agree. */
+        char described[48];
+        fprintf(stderr, "pn_tt: resident triad up on %u core(s), weight tile %u B, depth %u "
+/**
+{
+    if (device->resident_requested && device->resident_program != PN_TT_RESIDENT_NONE &&
+                    : PN_TT_RESIDENT_PROGRAM_PLAIN,
+                PN_TT_MIXW_FORCE_ENV, PN_TT_RESIDENT_MIXW_PROGRAM, PN_TT_RESIDENT_PROGRAM);
+ * ---------------------------------------------------------------------------
+ *
+ *    same index before the group does), so it is the core that loses the boot race, and
+ * and a backend that runs without the safety net is strictly what we had yesterday.
+    if (address == 0u)
+         * than silently skipped, because "the death-stop is armed" is a claim
+                ft_tt_runtime_driver_string(device->runtime.driver), device->core_index);
+                        "core %u resident until its idle spin limit\n",
+            device->core_index, device->core_x, device->core_y, address,
+    size_t act_bytes = (size_t)device->max_tile_rows * PN_TT_TILE_BF16;
+    if (ft_tt_buffer_alloc(&device->allocator, FT_TT_MEM_SPACE_DRAM, 0, act_bytes,
+    /* BOTH rows are sized to the widest of the two directions. They stage activation
+    device->row_in = calloc(device->max_row_features, sizeof(*device->row_in));
+ * Zero the whole activation strip on the card, ONCE.
+ */
+    if (!zeros)
+        return -1;
+ * expert placement exists before the MoE block does.
+    for (uint32_t bank = 0; bank < banks; bank++) {
+    }
+{
+            pn_tt_weight_split_applies(&device->weight_split, entry->name, entry->tile_cols))
+ *
+                                      uint32_t tile_bytes)
+    if (count == 0u) {
+        const bool whole = parts[i].part < 0;
+        slot->weight.out_features = parts[i].tile_cols * PN_TT_TILE_DIM;
+        device->resident_bytes += parts[i].bytes;
+    if (!device || !path || device->artifact_open)
+    if (pn_tt_refuse_source_bfp4(&device->artifact, "artifact") != 0)
+    if (pn_tt_stage_activation_zeros(device) != 0) {
+                                       uint64_t *total, uint64_t *suffix_total)
+        const ft_tt_artifact_entry *entry = &device->artifact.directory[index];
+            *suffix_total += entry->byte_count;
+                                                         : -1;
+    uint32_t deferred_moe = 0;
+        return -1;
+         * this format (pn_tt_device.h). Uploading either would be dead weight in DRAM. */
+            /* The MoE block places these itself (pn_tt_moe.c), after the dense load. */
+                                "MoE block is built (PN_TT_Q36_CENSUS=1 reserves its DRAM for the "
+                expert_stacks++;
+            fprintf(stderr, "pn_tt: no matmul program for %s (tile %u bytes)\n", entry->name,
+    fprintf(stderr, "pn_tt: %u matmul weights resident, %.1f MiB, %.1f s\n",
+        fprintf(stderr, "pn_tt: CENSUS — %u routed-expert stacks and %u fp32 routers RESERVED in "
+    /* IF YOU DID NOT ASK FOR ONE-SHOT, YOU DO NOT GET ONE-SHOT. Every reason the residency
+                PN_TT_DISPATCH_ENV);
+{
+            return 0;
+{
+            return 0;
+                                       uint32_t part_tiles)
+                suffix ? suffix : "(null)", part_tiles, fields, field_tiles);
+                                      const pn_tt_column_run *runs, uint32_t run_count,
+        return -1;
+            break;
+    }
+    if (out_weight->tile_bytes == 0u || pn_tt_program_for(device, out_weight->tile_bytes) ==
+     * one tensor out of the middle of the rotation. A tensor that is only ever read as its
+                                     const pn_tt_column_run *runs, uint32_t run_count,
+                                    out_weight);
+    if (!device || !path || device->extra_open)
+    /* Its dense tile sizes are part of the resident program decision (pn_tt_mixw_arm.h).
+    }
+/* The placement paths read `device->artifact`; for the extra one they run with the two
+}
+        const ft_tt_artifact_entry *entry = &device->extra_artifact.directory[i];
+    fprintf(stderr, "pn_tt: CENSUS — %u MoE-block weights (expert stacks, fp32 router) of the extra "
+    if (!device || !out || device->dram_bank_count == 0u)
+        uint32_t best = device->dram_bank_count;
+                best_free = free_bytes;
+            FT_TT_OK) {
+}
+    for (uint32_t b = 0; b < device->dram_bank_count; b++)
+}
+        return -1;
+                   FT_TT_OK
+    if (!device || !name || !device->extra_open)
+                                       uint32_t *tile_bytes)
+        return -1;
+{
+    return rc;
+        return -1;
+                                    pn_tt_weight *out_weight)
+    entry = ft_tt_fttw_find(&device->extra_artifact, name);
+        fprintf(stderr, "pn_tt: no matmul program for %s (tile %u bytes)\n", name, tile_bytes);
+    out_weight->in_features = entry->tile_rows * PN_TT_TILE_DIM;
+int pn_tt_device_stage_extra_columns(pn_tt_device *device, const char *source_name,
+    pn_tt_extra_swap(device);
+    const ft_tt_artifact_entry *entry;
+        return NULL;
+}
+{
+            total += bank_used +
+        *total_out = total;
+    pn_tt_device_dram_usage(device, &used, &total);
+            fullest_used = bank_used;
+                    "free; weights %.3f GiB, non-weight %.3f GiB; fullest bank %u %.3f GiB "
+}
+{
+        return 0;
+    return (device->artifact.header.flags & FT_TT_ARTIFACT_FLAG_ROPE_PAIRS_REVERSED) != 0u;
+ *
+/**
+static void pn_tt_resident_idle_refresh(pn_tt_device *device)
+                    "half-exited triad\n",
+        pn_tt_arm_residency(device);
+    ft_tt_op_matmul_request request;
+        return -1;
+            fprintf(stderr, "pn_tt: resident matmul Mt=1 Kt=%u Nt=%u refused — retiring the "
+             * block and issues a new nonce, so the refused descriptor is not still in the
+            /* Retry ONCE on the re-armed residency. Falling through to one-shot rather than
+                pn_tt_matmul_group_retire(device);
+     * the bandwidth, and it says so here instead of computing from one bank and returning a
+    }
+                                              device->prefetch_tiles_preferred
+        request.activation.y = (uint16_t)device->dram[input->bank].y;
+        request.output.x = (uint16_t)device->dram[output->bank].x;
+            fprintf(stderr, "pn_tt: matmul Mt=1 Kt=%u Nt=%u failed: %s\n", weight->tile_rows,
+    return 0;
+    if (input->tile_count < weight->tile_rows || output->tile_count < weight->tile_cols) {
+     * strip spanning fewer BANDS than the input is a write into whatever the allocator put
+                        "strip\n", input->active_rows, output->active_rows);
+{
+    /* A WAITING projection is one of the operations that flushes first — see
+    device->matvec_seconds += pn_tt_now_seconds() - started;
+    if (parsed <= 0)
+                         const pn_tt_activation *input, const pn_tt_activation *output)
+        return -1;
+    if (device->pending_count >= pn_tt_matvec_chain_limit() &&
+    started = pn_tt_now_seconds() - started;
+    device->dispatch_issue_seconds += started;
+    }
+    device->matvec_count++;
+    double started;
+        return 1;
+    started = pn_tt_now_seconds();
+    /* REFUSED BEFORE ANYTHING WAS WRITTEN: the caller runs gate, up and silu_mul unfused. */
+    device->pending[device->pending_count].output = *output;
+/** Replay one FUSED projection on a re-armed residency, issued and awaited (the arm re-planted
+    if (pn_tt_matmul_group_flush(device) != FT_TT_OK ||
+    device->matvec_count += 2u;
+    double started;
+    /* THE WAITING FORM FLUSHES FIRST, as pn_tt_matvec_resident(): chained work may write the
+    started = pn_tt_now_seconds();
+    /* REFUSED BEFORE ANYTHING WAS WRITTEN: the caller runs the projection and the add. */
+    device->pending[device->pending_count].output = *output;
+}
+                                      const pn_tt_activation *output)
+        return -1;
+    double started;
+    started = pn_tt_now_seconds();
+     * an upper bound on what Phase 3 can take out of a wait and the rest is the card. */
+    /* A HOST-SIDE REFUSAL IS NOT A CARD FAULT, and must not be treated as one. Retiring and
+        fprintf(stderr, "pn_tt: the completion read was REFUSED before it reached the card "
+                        "residency by ASKING, re-arming, and replaying %u projection(s)\n",
+        for (index = 0; index < pending; index++) {
+                continue;
+                    return -1;
+        }
+    pn_tt_activation input, output;
+    if (weight->in_features > device->max_in_features ||
+     * was 71.1% of a 28 s token. */
+    output.tile_count = device->max_tile_cols;
+     * of the activation were staged zero once, at load (pn_tt_stage_activation_zeros). */
+        return -1;
+     * REFUSED — Blackhole's card->host alignment is 64 B — so half of each chunk is read
+    device->bytes_read += out_bytes;
+{
+void pn_tt_device_phase_seconds(const pn_tt_device *device, double *out_upload,
+    if (out_readback)
+        *out_seconds = device ? device->oncard_seconds : 0.0;
+                          uint32_t tiles, double seconds)
+     * width is a defect in the INSTRUMENT, and failing a token because the instrument ran out
+    return device ? &device->census : NULL;
+    (9u + (PN_TT_REDUCE_MAX_MEMBERS - 2u) + (PN_TT_TOPK_MAX_MEMBERS - 1u) + PN_TT_RENDER_DIRECTIONS * PN_TT_RENDER_SPLIT_MAX_MEMBERS +                          \
+{
+    table[count++] = &device->eltwise;
+    table[count++] = &device->rope;
+    for (slot = 0; slot < (uint32_t)PN_TT_RENDER_DIRECTIONS; slot++)
+    for (slot = 0; slot < device->head_norm_count; slot++)
+            table[count++] = &device->attention_member[slot - 1u];
+                table[count++] = &device->head_norm[slot].member[m - 1u];
+    }
+    const pn_tt_residency *table[PN_TT_RESIDENCY_TABLE_MAX];
+    if (out_name)
+        *out_core = table[index]->core_index;
+    const pn_tt_residency *table[PN_TT_RESIDENCY_TABLE_MAX];
+        out_names[written] = table[index]->name;
+    if (written < max) {
+        out_names[written] = "gdnc-stage";
+        unsigned clock;
+}
+                                     uint64_t *out_poll, uint64_t *out_settle,
+        *out_awaits = 0;
+    if (!device)
+        if (table[index]->awaits != 0u && table[index]->await_shape == PN_TT_AWAIT_LINE)
+    if (out_settle)
+                                     double *out_ring_seconds, double *out_head_seconds,
+    if (out_issues)
+        *out_ring_seconds = 0.0;
+    count = residency_table(device, table, true);
+        if (table[index]->issues != 0u && table[index]->issue_shape == PN_TT_ISSUE_WIDE)
+    if (out_param_seconds)
+        *out_wide = wide;
+        *out_issue_seconds = device ? device->dispatch_issue_seconds : 0.0;
+    if (out_wait_descriptors)
+    if (out_seconds)
+                                     uint64_t *out_rearms)
+    if (out_rearms)
+uint64_t pn_tt_device_bytes_written(const pn_tt_device *device)
+    if (out_resident)
+void pn_tt_device_window_traffic(const pn_tt_device *device, uint64_t *out_register_read,
+    if (!device || ft_tt_runtime_window_stats_read(&device->runtime, &stats) != FT_TT_OK)
+        *out_bulk_read = stats.bulk_read;
+    ft_tt_runtime_window_stats stats;
+    if (out_failures)
+    if (!device || ft_tt_runtime_window_stats_read(&device->runtime, &stats) != FT_TT_OK)
+void pn_tt_device_window_bank(const pn_tt_device *device, uint32_t *out_register_windows,
+    if (!device || ft_tt_runtime_window_stats_read(&device->runtime, &stats) != FT_TT_OK)
+        *out_register_hits = stats.register_hits;
+    if (out_misaims)
+/**
+    static const uint16_t tags[] = { 14, 15, 16, 6, 7, 8, 11, 54, 63, 64, 65, 66, 67, 68, 38,
+    enum { kCount = sizeof(tags) / sizeof(tags[0]) };
+    rc = ft_tt_runtime_udrv_read_telemetry(device->runtime.udrv, tags, kCount, values, found);
+        if (!found[i])
+    fprintf(stderr, "\n");
+ * main residencies) is the card-idle time the host's issue/await chain puts in a token —
+static pn_tt_idle_sample idle_clock_sample(pn_tt_device *device, const ft_tt_queue *queue,
+                                              queue->control_address + 60u * 4u, &sample.word,
+        sample.waiting_known = state >= (uint32_t)FT_TT_QUEUE_STATE_BOOT &&
+ * TTFT lane (`PN_TT_IDLE_CLOCK=2`, measure only): the cores the idle clock's table leaves out —
+static double idle_clock_members(pn_tt_device *device, int stage, double window, double tokens,
+    static pn_tt_idle_sample start_sample[kMaxExtra];
+    for (m = 1u; m < device->gdn_members; m++) IDLE_EXTRA(&device->gdn_member[m - 1u], kFamGdn);
+    for (slot = 0; slot < device->head_norm_count; slot++)
+    for (m = 1u; m < device->gdnc_members; m++) IDLE_EXTRA(&device->gdnc_member[m - 1u], kFamGdnc);
+        if (stage == 0) {
+         * and gdnc read as busy for the whole window), and one not running at the start has
+        return 0.0;
+        fprintf(stderr, " %s %.2f/%.2f", fam_name[f], fam_max[f] * 1e3,
+}
+        fprintf(stderr, " [%s raw 0x%08x->0x%08x run %d/%d wait %d/%d idle %.3fs of %.3fs]",
+        return 0.0;
+        fprintf(stderr, " %s %.2fms%s", name, r->busy_per_token * 1e3,
+    enum { kMax = PN_TT_RESIDENCY_TABLE_MAX + PN_TT_MATMUL_MAX_CORES };
+     * order (gdn, eltwise, attention, head-norm, render, gdnc, gdngate). */
+        return;
+                (wall - start_wall) / tokens);
+        double busy;
+            name = "matmul";
+         * against a zero start word. */
+            continue;
+        r = pn_tt_idle_window_judge(&start_sample[index], &now, wall - start_wall, tokens,
+                matmul_max = r.busy_per_token;
+        /* A SPLIT MEMBER runs CONCURRENTLY with its main (the table lists it right after):
+        } else {
+            unsigned f;
+    }
+                            "UPPER bound (in flight at the end), ! idle passed the window and "
+    }
+    }
+ * ---------------------------------------------------------------------------------- */
+    if (!queue || queue->control_address == 0u ||
+        fprintf(stderr, " %s %.2f ms (%u)", names[p],
+{
+                                 queue->control_address + 12u * 4u, w, sizeof(w[0])) != FT_TT_OK)
+                    "reader %.2f) ms/token\n",
+        return;
+        pn_tt_gdn_reader_clocks(device, &device->gdn.queue, "gdn", tokens);
+        uint32_t w[3];
+                            "ms/token\n",
+}
+ *        one primitive the model path needs — a row vector times a resident matrix, with
+ * ---------------------------------------------------------------------------
+ * They hand activations to each other through card DRAM, which the host never touches —
+ *    foundry/tt/ft_tt_op_rope.h refuses INTERLEAVED rotary pairing (2i, 2i+1), which is the
+ *    regardless of pairing. **RoPE, KV-append and attention have to move together or none
+ *  - **Attention.** The flash-decode op exists and is green; it stays on the host here
+ *
+ * one-shot path it replaces — `ft_tt_op_matmul_run()` — re-uploaded five kernel images per
+ * perplexity and per-op PCC 0.991-0.993 against 0.9999 everywhere else, at no throughput
+ * 1,088 B cb1 pages. The choice is the artifact's dense tile-size mask (pn_tt_mixw_arm.h); a
+ * **IT IS NO LONGER A FALLBACK.** If `rtriad_bfp8` (or the `rtriad_mixw` a mixed artifact
+ * path that is chosen FOR you is a wrong measurement waiting to be published; one that is
+ *
+ * is refused, the residency is re-armed on the same core, the remaining ops run resident,
+ * bytes go over PCIe and through which accessor. Two rules hold this path:
+ *     the other 31 rows are the tile quantum's zero padding (ft_tt_tile_row0.h).
+ * @status Phase 7. Matmul, RMS norm, SwiGLU, residual add and top-N on the card.
+ */
+#include "pn_tt_column_runs.h"
+ *  on a bank rather than a new one. That argument is about BANDWIDTH and it still holds;
+ *  RAISED TO 32 ON 2026-08-19, for the same reason it was raised from 8: the bound was
+ *  a wide arm is an experiment and not a default. */
+/** The deepest chain `PN_TT_MATVEC_CHAIN` may ask for. The ring and the parameter-slot table
+ * `dispatch` is 0.305 s/token over 249 matmuls and the project has read 1.23 ms a matmul as a
+ * when unset.
+ *  the artifact's `layout` field and are checked, never assumed. */
+    uint32_t in_features;
+     * else means member c reads `shard_tile_cols[c]` columns from column 0 of its OWN panel:
+     * rather than `c * width`. MEASURED 2026-08-16: under the old rule N=5 left 3,864 of
+    uint32_t shard_address[PN_TT_MATMUL_MAX_CORES];
+    /** TIMING PROBE ONLY: `PN_TT_MATMUL_PROBE` applies to this weight (all weights when
+ * Open the card, claim a core, boot its firmware, and load the matmul programs.
+ */
+ */
+ * @return NOPs sent (0 when nothing was due), or -1
+ * Only tensors the artifact marks MATMUL_NMAJOR are uploaded. Norms are 1-D fp32 and the
+int pn_tt_device_load_artifact(pn_tt_device *device, const char *path);
+ */
+ */
+/** The round-robin strip cursor `pn_tt_dram_alloc_any()` takes its next bank from. */
+ * Upload every N-major tensor whose name ends in `suffix` and whose width is exactly
+ * the halves, and the joint copy (0.996 GiB on Qwen3.8-27B) is never uploaded.
+/** Look up column part `part` of a tensor a split rule uploaded as parts.
+ * This is how a JOINT projection is split: Ornith's `blk.N.attn_q.weight` emits Q and the
+ * against. The cost is therefore a second copy — 71.3 MiB per attention layer for Ornith.
+ * Thread-safe: no    Reentrant: no    Signal-safe: no
+/**
+/** Is the extra artifact open? The Qwen load opens it before the trunk places, so its dense
+                                     pn_tt_weight *out_weight);
+                                       uint32_t *tile_rows, uint32_t *tile_cols,
+ * second copy, spread over the matmul group's members. Refused when the group cooperates (a
+int pn_tt_device_view_weight_columns(const pn_tt_device *device, const pn_tt_weight *source,
+ * Card DRAM handed out and still free, summed over the live banks.
+ *
+                             uint64_t *total_out);
+ *
+void pn_tt_device_report_dram(const pn_tt_device *device, const char *tag);
+ * Non-zero when the loaded artifact stores `attn_q`/`attn_k` with SPLIT-HALF rotary
+ * rotating split-half rows with the interleaved form (or the reverse) is wrong with no
+int pn_tt_device_rope_is_split_half(const pn_tt_device *device);
+ * `p` holds the model's rotary pair `half - 1 - p`, so apply frequency `half - 1 - p`
+ * order — grow a branch.
+/**
+ * @param x  `weight->in_features` floats
+/* ================================================================
+ *
+ *  copy would be a second copy in a bank that already has one. */
+     * MIRRORS, so N matmul members do not all read ONE bank
+     * the shipped setting is four cores on a 140-Tensix part.
+     * `replica_count` 1 is the unreplicated strip and every branch on it is then a no-op.
+    uint32_t replica_count;
+     * `m * tile_count * PN_TT_TILE_BF16`. That is the layout both matmul kernels already
+     * it is a separate number because most ops are NOT tile-row-general: an RMS norm is
+     *
+    uint32_t active_rows; /**< tile-rows the next op spans; 1..tile_rows */
+    uint32_t address;
+    PN_TT_ONCARD_RESIDUAL,  /**< the two residual adds, on the same residency */
+     * deliberate.** The other four move an op whose arithmetic the card reproduces in a
+     * The whole Gated-Delta-Net block — `conv1d + SiLU` and the delta rule — on ONE more
+     * than the host recurrence — the L2 norm in the middle of the block forces `conv_out`
+/**
+ * The shapes are the CALLER's because they are the model's, not the artifact's: a reduce
+ * @param norm_tile_cols        width / 32 of every vector the norms reduce over
+ */
+bool pn_tt_device_oncard(const pn_tt_device *device, pn_tt_oncard_op op);
+ * the selection so `pn_tt_device_oncard_requested()` is answerable immediately.
+ * side effect of shipping the first — and silently, because the llama backend arms attention
+ */
+ * and quietly running the host block instead would be a different model reported as the same
+ * moment either is defaulted on.
+ *
+ *
+ * the resident vector writer's replica table (`pn_tt_device_publish_replica_table`). A strip
+ *
+int pn_tt_activation_alloc_rows(pn_tt_device *device, uint32_t tile_count, uint32_t tile_rows,
+ *  (pn_tt_strip_placement.h). */
+int pn_tt_activation_upload(pn_tt_device *device, const pn_tt_activation *activation,
+ * Read only SOME of logical row 0: every 16-float chunk i (row 0 columns 16*i .. 16*i+15,
+ * @param count  a multiple of 32, no wider than the strip
+                                     uint32_t count);
+ * (pn_tt_oncard.c, invariant 1) — measuring that claim is what this exists for. It moves 32x
+ * Thread-safe: no    Reentrant: no    Signal-safe: no
+ * ---------------------------------------------------------------------------
+ * positions into one tile pays the card once for 32 tokens: not an optimisation of the
+ * a saving on ONE row; whole tiles are 16x the bytes for 32x the rows, so the batched
+ *
+int pn_tt_activation_upload_rows(pn_tt_device *device, const pn_tt_activation *activation,
+ *
+ *
+/** `pn_tt_activation_zero_bands` with every byte `value` (0xFF = bf16 NaN: a residue poison). */
+/** How many 32-row bands every activation strip is allocated with. See the `tile_rows` block
+ * neighbours' is a matmul reading one band and writing another. 1 is the shipped value and
+ * chunk paths — any other model at more than one band declines its batched prefill.
+ * zero-padding invariant holds only because their inputs are zero. Clear it before any
+/** S2c: the logits row pn_tt_topk() selects over (0 = the decode row). */
+ * The matmul K-block depth this model wants when `PN_TT_PREFETCH_TILES` is unset. Call before
+void pn_tt_device_prefer_matmul_pipe(pn_tt_device *device, bool pipe);
+ *
+ * through the operand's `address`, so sliding the address by a whole band is the same
+ * @param row  0..tile_rows-1
+int pn_tt_activation_span(pn_tt_activation *activation, uint32_t rows);
+                          const pn_tt_activation *input, const pn_tt_activation *output);
+ * The resident queue was built so the host enqueues and bumps a counter, and the forward
+ *
+ *
+ */
+ * (pn_tt_matmul_group_enqueue_swiglu()).
+ */
+ * pn_tt_add(residual, project, output) would leave in `output`. Flushes first and waits, as
+ * Thread-safe: no    Reentrant: no    Signal-safe: no
+int pn_tt_matvec_flush(pn_tt_device *device);
+我们需要在明天之前完成这个项目。
+東京は日本の首都です。カタカナとひらがな
+안녕하세요, 반갑습니다!
+Привет, как дела? Всё хорошо.
+مرحبا بالعالم، كيف حالك؟
+नमस्ते दुनिया, आप कैसे हैं?
+Γειά σου Κόσμε
+שלום עולם
+ไทย ภาษาไทย
+Tiếng Việt có dấu: ở đâu?
+café naïve résumé façade Ångström Øre straße
+emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵
+math ∑∫√∞≠≤≥ ±×÷ αβγ
+price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010
+I'm sure you'll see they've done it, WE'LL GO, it's 'quoted'
+tabs	and		more	tabs
+  leading spaces
+trailing spaces   
+many     internal      spaces
+!!!???...,,,;;;:::
+a-b_c.d/e\f|g
+<html><body class="x">Hello &amp; bye</body></html>
+SELECT * FROM users WHERE id = 42;
+def f(x): return x**2  # comment
+fn main() { println!("{}", 1 + 2); }
+{"key": [1, 2, {"n": null}], "t": true}
+https://example.com/path?q=1&r=two#frag
+user@example.org
+C:\Program Files\x.exe
+1234567890 12 345 6789
+١٢٣٤٥ ٠٩
+x²+y²=z² ½ ¼ ⅓
+™ © ® § ¶ † ‡ • …
+ nbsp here
+안녕하세요, 반갑습니다! emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵
+trailing spaces    !!!???...,,,;;;::: नमस्ते दुनिया, आप कैसे हैं?
+def f(x): return x**2  # comment ไทย ภาษาไทย नमस्ते दुनिया, आप कैसे हैं? user@example.org
+Tiếng Việt có dấu: ở đâu? user@example.org !!!???...,,,;;;:::
+trailing spaces    C:\Program Files\x.exe
+ไทย ภาษาไทย {"key": [1, 2, {"n": null}], "t": true} 안녕하세요, 반갑습니다! {"key": [1, 2, {"n": null}], "t": true}
+1234567890 12 345 6789 안녕하세요, 반갑습니다! C:\Program Files\x.exe 我们需要在明天之前完成这个项目。
+C:\Program Files\x.exe café naïve résumé façade Ångström Øre straße !!!???...,,,;;;::: many     internal      spaces
+  leading spaces trailing spaces    <html><body class="x">Hello &amp; bye</body></html>   leading spaces
+مرحبا بالعالم، كيف حالك؟ שלום עולם user@example.org
+שלום עולם !!!???...,,,;;;:::
+a-b_c.d/e\f|g café naïve résumé façade Ångström Øre straße
+many     internal      spaces 1234567890 12 345 6789 안녕하세요, 반갑습니다!
+東京は日本の首都です。カタカナとひらがな x²+y²=z² ½ ¼ ⅓
+שלום עולם नमस्ते दुनिया, आप कैसे हैं? 我们需要在明天之前完成这个项目。
+{"key": [1, 2, {"n": null}], "t": true} x²+y²=z² ½ ¼ ⅓
+I'm sure you'll see they've done it, WE'LL GO, it's 'quoted' https://example.com/path?q=1&r=two#frag
+café naïve résumé façade Ångström Øre straße x²+y²=z² ½ ¼ ⅓ !!!???...,,,;;;:::
+price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010 مرحبا بالعالم، كيف حالك؟ café naïve résumé façade Ångström Øre straße 안녕하세요, 반갑습니다!
+ไทย ภาษาไทย café naïve résumé façade Ångström Øre straße <html><body class="x">Hello &amp; bye</body></html> price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010
+math ∑∫√∞≠≤≥ ±×÷ αβγ price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010 Γειά σου Κόσμε
+東京は日本の首都です。カタカナとひらがな ไทย ภาษาไทย
+price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010 <html><body class="x">Hello &amp; bye</body></html>   leading spaces
+{"key": [1, 2, {"n": null}], "t": true} ™ © ® § ¶ † ‡ • … user@example.org x²+y²=z² ½ ¼ ⅓
+emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵 SELECT * FROM users WHERE id = 42; SELECT * FROM users WHERE id = 42;
+안녕하세요, 반갑습니다! مرحبا بالعالم، كيف حالك؟
+™ © ® § ¶ † ‡ • … ١٢٣٤٥ ٠٩ 안녕하세요, 반갑습니다! Tiếng Việt có dấu: ở đâu?
+SELECT * FROM users WHERE id = 42; مرحبا بالعالم، كيف حالك؟
+Привет, как дела? Всё хорошо. ไทย ภาษาไทย Привет, как дела? Всё хорошо.
+!!!???...,,,;;;::: x²+y²=z² ½ ¼ ⅓ user@example.org def f(x): return x**2  # comment
+東京は日本の首都です。カタカナとひらがな café naïve résumé façade Ångström Øre straße  nbsp here
+東京は日本の首都です。カタカナとひらがな Tiếng Việt có dấu: ở đâu? café naïve résumé façade Ångström Øre straße a-b_c.d/e\f|g
+x²+y²=z² ½ ¼ ⅓ price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010
+many     internal      spaces ™ © ® § ¶ † ‡ • … 我们需要在明天之前完成这个项目。 Tiếng Việt có dấu: ở đâu?
+שלום עולם x²+y²=z² ½ ¼ ⅓
+ nbsp here many     internal      spaces مرحبا بالعالم، كيف حالك؟
+many     internal      spaces emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵 ™ © ® § ¶ † ‡ • … a-b_c.d/e\f|g
+!!!???...,,,;;;::: مرحبا بالعالم، كيف حالك؟ a-b_c.d/e\f|g
+x²+y²=z² ½ ¼ ⅓ 我们需要在明天之前完成这个项目。 many     internal      spaces ١٢٣٤٥ ٠٩
+שלום עולם x²+y²=z² ½ ¼ ⅓ Γειά σου Κόσμε   leading spaces
+math ∑∫√∞≠≤≥ ±×÷ αβγ ١٢٣٤٥ ٠٩ many     internal      spaces
+math ∑∫√∞≠≤≥ ±×÷ αβγ trailing spaces    1234567890 12 345 6789 ١٢٣٤٥ ٠٩
+مرحبا بالعالم، كيف حالك؟ 我们需要在明天之前完成这个项目。 مرحبا بالعالم، كيف حالك؟
+price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010   leading spaces Γειά σου Κόσμε a-b_c.d/e\f|g
+x²+y²=z² ½ ¼ ⅓ Привет, как дела? Всё хорошо. 我们需要在明天之前完成这个项目。
+™ © ® § ¶ † ‡ • … ١٢٣٤٥ ٠٩ ™ © ® § ¶ † ‡ • … a-b_c.d/e\f|g
+™ © ® § ¶ † ‡ • … שלום עולם a-b_c.d/e\f|g https://example.com/path?q=1&r=two#frag
+x²+y²=z² ½ ¼ ⅓ Привет, как дела? Всё хорошо. مرحبا بالعالم، كيف حالك؟
+{"key": [1, 2, {"n": null}], "t": true} مرحبا بالعالم، كيف حالك؟ math ∑∫√∞≠≤≥ ±×÷ αβγ {"key": [1, 2, {"n": null}], "t": true}
+I'm sure you'll see they've done it, WE'LL GO, it's 'quoted' tabs	and		more	tabs
+Tiếng Việt có dấu: ở đâu? C:\Program Files\x.exe emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵
+東京は日本の首都です。カタカナとひらがな SELECT * FROM users WHERE id = 42; नमस्ते दुनिया, आप कैसे हैं? C:\Program Files\x.exe
+emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵 emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵 tabs	and		more	tabs café naïve résumé façade Ångström Øre straße
+Γειά σου Κόσμε fn main() { println!("{}", 1 + 2); } C:\Program Files\x.exe
+emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵 x²+y²=z² ½ ¼ ⅓
+café naïve résumé façade Ångström Øre straße tabs	and		more	tabs def f(x): return x**2  # comment
+https://example.com/path?q=1&r=two#frag ١٢٣٤٥ ٠٩
+SELECT * FROM users WHERE id = 42; {"key": [1, 2, {"n": null}], "t": true} ™ © ® § ¶ † ‡ • …
+SELECT * FROM users WHERE id = 42; SELECT * FROM users WHERE id = 42;
+שלום עולם 我们需要在明天之前完成这个项目。
+emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵 مرحبا بالعالم، كيف حالك؟ {"key": [1, 2, {"n": null}], "t": true} Привет, как дела? Всё хорошо.
+ไทย ภาษาไทย emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵
+١٢٣٤٥ ٠٩ !!!???...,,,;;;:::
+many     internal      spaces שלום עולם I'm sure you'll see they've done it, WE'LL GO, it's 'quoted'
+a-b_c.d/e\f|g   leading spaces Tiếng Việt có dấu: ở đâu? <html><body class="x">Hello &amp; bye</body></html>
+a-b_c.d/e\f|g math ∑∫√∞≠≤≥ ±×÷ αβγ fn main() { println!("{}", 1 + 2); }
+many     internal      spaces a-b_c.d/e\f|g Tiếng Việt có dấu: ở đâu?
+SELECT * FROM users WHERE id = 42; many     internal      spaces fn main() { println!("{}", 1 + 2); } trailing spaces   
+مرحبا بالعالم، كيف حالك؟ tabs	and		more	tabs
+price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010 我们需要在明天之前完成这个项目。 emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵
+Tiếng Việt có dấu: ở đâu? <html><body class="x">Hello &amp; bye</body></html>
+fn main() { println!("{}", 1 + 2); } {"key": [1, 2, {"n": null}], "t": true}  nbsp here
+many     internal      spaces many     internal      spaces
+Привет, как дела? Всё хорошо. def f(x): return x**2  # comment
+SELECT * FROM users WHERE id = 42; emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵
+x²+y²=z² ½ ¼ ⅓ user@example.org price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010
+math ∑∫√∞≠≤≥ ±×÷ αβγ 안녕하세요, 반갑습니다! many     internal      spaces مرحبا بالعالم، كيف حالك؟
+emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵 café naïve résumé façade Ångström Øre straße def f(x): return x**2  # comment a-b_c.d/e\f|g
+I'm sure you'll see they've done it, WE'LL GO, it's 'quoted' C:\Program Files\x.exe emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵
+x²+y²=z² ½ ¼ ⅓ SELECT * FROM users WHERE id = 42;
+Γειά σου Κόσμε नमस्ते दुनिया, आप कैसे हैं?
+  leading spaces I'm sure you'll see they've done it, WE'LL GO, it's 'quoted' Tiếng Việt có dấu: ở đâu? 東京は日本の首都です。カタカナとひらがな
+  leading spaces tabs	and		more	tabs 我们需要在明天之前完成这个项目。  nbsp here
+안녕하세요, 반갑습니다! tabs	and		more	tabs
+x²+y²=z² ½ ¼ ⅓ C:\Program Files\x.exe
+price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010 C:\Program Files\x.exe user@example.org
+مرحبا بالعالم، كيف حالك؟ ไทย ภาษาไทย
+Γειά σου Κόσμε fn main() { println!("{}", 1 + 2); } 我们需要在明天之前完成这个项目。 Tiếng Việt có dấu: ở đâu?
+١٢٣٤٥ ٠٩ I'm sure you'll see they've done it, WE'LL GO, it's 'quoted' tabs	and		more	tabs
+Γειά σου Κόσμε 東京は日本の首都です。カタカナとひらがな <html><body class="x">Hello &amp; bye</body></html> price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010
+café naïve résumé façade Ångström Øre straße Tiếng Việt có dấu: ở đâu?
+price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010 <html><body class="x">Hello &amp; bye</body></html> many     internal      spaces
+https://example.com/path?q=1&r=two#frag a-b_c.d/e\f|g Tiếng Việt có dấu: ở đâu?
+tabs	and		more	tabs café naïve résumé façade Ångström Øre straße C:\Program Files\x.exe
+我们需要在明天之前完成这个项目。 我们需要在明天之前完成这个项目。
+1234567890 12 345 6789 trailing spaces      leading spaces 我们需要在明天之前完成这个项目。
+math ∑∫√∞≠≤≥ ±×÷ αβγ Tiếng Việt có dấu: ở đâu? math ∑∫√∞≠≤≥ ±×÷ αβγ
+ nbsp here I'm sure you'll see they've done it, WE'LL GO, it's 'quoted' x²+y²=z² ½ ¼ ⅓
+안녕하세요, 반갑습니다! I'm sure you'll see they've done it, WE'LL GO, it's 'quoted' Γειά σου Κόσμε 東京は日本の首都です。カタカナとひらがな
+™ © ® § ¶ † ‡ • … Tiếng Việt có dấu: ở đâu? tabs	and		more	tabs
+안녕하세요, 반갑습니다! ไทย ภาษาไทย
+trailing spaces    <html><body class="x">Hello &amp; bye</body></html>
+Привет, как дела? Всё хорошо. Привет, как дела? Всё хорошо.
+안녕하세요, 반갑습니다! नमस्ते दुनिया, आप कैसे हैं? C:\Program Files\x.exe
+https://example.com/path?q=1&r=two#frag ไทย ภาษาไทย ไทย ภาษาไทย 東京は日本の首都です。カタカナとひらがな
+東京は日本の首都です。カタカナとひらがな  nbsp here math ∑∫√∞≠≤≥ ±×÷ αβγ I'm sure you'll see they've done it, WE'LL GO, it's 'quoted'
+café naïve résumé façade Ångström Øre straße x²+y²=z² ½ ¼ ⅓ x²+y²=z² ½ ¼ ⅓
+price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010 C:\Program Files\x.exe
+emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵 tabs	and		more	tabs Привет, как дела? Всё хорошо.
+https://example.com/path?q=1&r=two#frag   leading spaces
+ไทย ภาษาไทย नमस्ते दुनिया, आप कैसे हैं? Привет, как дела? Всё хорошо. 我们需要在明天之前完成这个项目。
+C:\Program Files\x.exe many     internal      spaces
+I'm sure you'll see they've done it, WE'LL GO, it's 'quoted' SELECT * FROM users WHERE id = 42; tabs	and		more	tabs ไทย ภาษาไทย
+Привет, как дела? Всё хорошо.  nbsp here x²+y²=z² ½ ¼ ⅓ 東京は日本の首都です。カタカナとひらがな
+def f(x): return x**2  # comment x²+y²=z² ½ ¼ ⅓
+ไทย ภาษาไทย café naïve résumé façade Ångström Øre straße 안녕하세요, 반갑습니다!
+Γειά σου Κόσμε Tiếng Việt có dấu: ở đâu?
+{"key": [1, 2, {"n": null}], "t": true} Привет, как дела? Всё хорошо.
+١٢٣٤٥ ٠٩ C:\Program Files\x.exe C:\Program Files\x.exe SELECT * FROM users WHERE id = 42;
+price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010   leading spaces def f(x): return x**2  # comment math ∑∫√∞≠≤≥ ±×÷ αβγ
+مرحبا بالعالم، كيف حالك؟ tabs	and		more	tabs 안녕하세요, 반갑습니다! café naïve résumé façade Ångström Øre straße
+SELECT * FROM users WHERE id = 42; ™ © ® § ¶ † ‡ • … SELECT * FROM users WHERE id = 42;
+Γειά σου Κόσμε def f(x): return x**2  # comment
+ nbsp here x²+y²=z² ½ ¼ ⅓ नमस्ते दुनिया, आप कैसे हैं?
+Tiếng Việt có dấu: ở đâu? Γειά σου Κόσμε
+I'm sure you'll see they've done it, WE'LL GO, it's 'quoted' ไทย ภาษาไทย
+def f(x): return x**2  # comment ™ © ® § ¶ † ‡ • …
+SELECT * FROM users WHERE id = 42; 안녕하세요, 반갑습니다! C:\Program Files\x.exe
+def f(x): return x**2  # comment Привет, как дела? Всё хорошо. 我们需要在明天之前完成这个项目。
+emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵 price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010
+שלום עולם café naïve résumé façade Ångström Øre straße
+我们需要在明天之前完成这个项目。 {"key": [1, 2, {"n": null}], "t": true} !!!???...,,,;;;::: 안녕하세요, 반갑습니다!
+東京は日本の首都です。カタカナとひらがな Γειά σου Κόσμε emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵 https://example.com/path?q=1&r=two#frag
+안녕하세요, 반갑습니다!  nbsp here
+我们需要在明天之前完成这个项目。 ไทย ภาษาไทย ไทย ภาษาไทย 東京は日本の首都です。カタカナとひらがな
+user@example.org emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵
+  leading spaces   leading spaces <html><body class="x">Hello &amp; bye</body></html> Tiếng Việt có dấu: ở đâu?
+price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010 trailing spaces    price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010
+tabs	and		more	tabs café naïve résumé façade Ångström Øre straße
+Tiếng Việt có dấu: ở đâu? 1234567890 12 345 6789 <html><body class="x">Hello &amp; bye</body></html> <html><body class="x">Hello &amp; bye</body></html>
+ไทย ภาษาไทย مرحبا بالعالم، كيف حالك؟ user@example.org
+{"key": [1, 2, {"n": null}], "t": true} 1234567890 12 345 6789 I'm sure you'll see they've done it, WE'LL GO, it's 'quoted'
+https://example.com/path?q=1&r=two#frag  nbsp here
+नमस्ते दुनिया, आप कैसे हैं? Γειά σου Κόσμε x²+y²=z² ½ ¼ ⅓ !!!???...,,,;;;:::
+١٢٣٤٥ ٠٩ x²+y²=z² ½ ¼ ⅓ ™ © ® § ¶ † ‡ • … Γειά σου Κόσμε
+tabs	and		more	tabs tabs	and		more	tabs café naïve résumé façade Ångström Øre straße
+many     internal      spaces many     internal      spaces
+math ∑∫√∞≠≤≥ ±×÷ αβγ I'm sure you'll see they've done it, WE'LL GO, it's 'quoted'
+नमस्ते दुनिया, आप कैसे हैं? שלום עולם SELECT * FROM users WHERE id = 42; https://example.com/path?q=1&r=two#frag
+Γειά σου Κόσμε 我们需要在明天之前完成这个项目。
+ไทย ภาษาไทย fn main() { println!("{}", 1 + 2); } 我们需要在明天之前完成这个项目。 a-b_c.d/e\f|g
+café naïve résumé façade Ångström Øre straße fn main() { println!("{}", 1 + 2); } tabs	and		more	tabs Tiếng Việt có dấu: ở đâu?
+many     internal      spaces C:\Program Files\x.exe math ∑∫√∞≠≤≥ ±×÷ αβγ C:\Program Files\x.exe
+안녕하세요, 반갑습니다! price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010
+def f(x): return x**2  # comment a-b_c.d/e\f|g user@example.org שלום עולם
+Tiếng Việt có dấu: ở đâu? ™ © ® § ¶ † ‡ • … Tiếng Việt có dấu: ở đâu? trailing spaces   
+™ © ® § ¶ † ‡ • … https://example.com/path?q=1&r=two#frag  nbsp here مرحبا بالعالم، كيف حالك؟
+שלום עולם   leading spaces
+™ © ® § ¶ † ‡ • … <html><body class="x">Hello &amp; bye</body></html> مرحبا بالعالم، كيف حالك؟ x²+y²=z² ½ ¼ ⅓
+price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010 C:\Program Files\x.exe
+user@example.org {"key": [1, 2, {"n": null}], "t": true}
+שלום עולם x²+y²=z² ½ ¼ ⅓ café naïve résumé façade Ångström Øre straße
+<html><body class="x">Hello &amp; bye</body></html> 東京は日本の首都です。カタカナとひらがな
+I'm sure you'll see they've done it, WE'LL GO, it's 'quoted' user@example.org
+trailing spaces    1234567890 12 345 6789  nbsp here
+™ © ® § ¶ † ‡ • … café naïve résumé façade Ångström Øre straße https://example.com/path?q=1&r=two#frag
+1234567890 12 345 6789 東京は日本の首都です。カタカナとひらがな <html><body class="x">Hello &amp; bye</body></html> 東京は日本の首都です。カタカナとひらがな
+café naïve résumé façade Ångström Øre straße price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010
+١٢٣٤٥ ٠٩ Tiếng Việt có dấu: ở đâu? Γειά σου Κόσμε ١٢٣٤٥ ٠٩
+Tiếng Việt có dấu: ở đâu? 我们需要在明天之前完成这个项目。 price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010 tabs	and		more	tabs
+東京は日本の首都です。カタカナとひらがな ™ © ® § ¶ † ‡ • …
+SELECT * FROM users WHERE id = 42; I'm sure you'll see they've done it, WE'LL GO, it's 'quoted' Tiếng Việt có dấu: ở đâu? trailing spaces   
+नमस्ते दुनिया, आप कैसे हैं?   leading spaces !!!???...,,,;;;::: café naïve résumé façade Ångström Øre straße
+!!!???...,,,;;;:::  nbsp here
+Привет, как дела? Всё хорошо. {"key": [1, 2, {"n": null}], "t": true} user@example.org
+trailing spaces    emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵
+東京は日本の首都です。カタカナとひらがな Tiếng Việt có dấu: ở đâu? many     internal      spaces
+!!!???...,,,;;;::: tabs	and		more	tabs C:\Program Files\x.exe tabs	and		more	tabs
+안녕하세요, 반갑습니다! Привет, как дела? Всё хорошо.
+price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010 SELECT * FROM users WHERE id = 42; Tiếng Việt có dấu: ở đâu?
+  leading spaces   leading spaces
+我们需要在明天之前完成这个项目。 안녕하세요, 반갑습니다! नमस्ते दुनिया, आप कैसे हैं? trailing spaces   
+™ © ® § ¶ † ‡ • … Γειά σου Κόσμε <html><body class="x">Hello &amp; bye</body></html>
+!!!???...,,,;;;::: math ∑∫√∞≠≤≥ ±×÷ αβγ trailing spaces   
+안녕하세요, 반갑습니다! {"key": [1, 2, {"n": null}], "t": true}
+x²+y²=z² ½ ¼ ⅓ Γειά σου Κόσμε
+  leading spaces many     internal      spaces 我们需要在明天之前完成这个项目。
+Привет, как дела? Всё хорошо. ™ © ® § ¶ † ‡ • … ™ © ® § ¶ † ‡ • …
+ nbsp here Привет, как дела? Всё хорошо. !!!???...,,,;;;:::
+我们需要在明天之前完成这个项目。  nbsp here a-b_c.d/e\f|g 1234567890 12 345 6789
+<html><body class="x">Hello &amp; bye</body></html> https://example.com/path?q=1&r=two#frag 我们需要在明天之前完成这个项目。 x²+y²=z² ½ ¼ ⅓
+fn main() { println!("{}", 1 + 2); } https://example.com/path?q=1&r=two#frag <html><body class="x">Hello &amp; bye</body></html>
+Tiếng Việt có dấu: ở đâu? SELECT * FROM users WHERE id = 42;
+café naïve résumé façade Ångström Øre straße שלום עולם
+user@example.org fn main() { println!("{}", 1 + 2); } {"key": [1, 2, {"n": null}], "t": true}
+C:\Program Files\x.exe tabs	and		more	tabs
+{"key": [1, 2, {"n": null}], "t": true} שלום עולם SELECT * FROM users WHERE id = 42; math ∑∫√∞≠≤≥ ±×÷ αβγ
+price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010 Tiếng Việt có dấu: ở đâu? price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010 SELECT * FROM users WHERE id = 42;
+مرحبا بالعالم، كيف حالك؟ I'm sure you'll see they've done it, WE'LL GO, it's 'quoted' café naïve résumé façade Ångström Øre straße
+café naïve résumé façade Ångström Øre straße user@example.org
+שלום עולם emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵 a-b_c.d/e\f|g I'm sure you'll see they've done it, WE'LL GO, it's 'quoted'
+1234567890 12 345 6789 many     internal      spaces fn main() { println!("{}", 1 + 2); } SELECT * FROM users WHERE id = 42;
+مرحبا بالعالم، كيف حالك؟ Γειά σου Κόσμε
+नमस्ते दुनिया, आप कैसे हैं? trailing spaces   
+many     internal      spaces def f(x): return x**2  # comment trailing spaces   
+™ © ® § ¶ † ‡ • … many     internal      spaces Γειά σου Κόσμε
+مرحبا بالعالم، كيف حالك؟ C:\Program Files\x.exe
+C:\Program Files\x.exe math ∑∫√∞≠≤≥ ±×÷ αβγ x²+y²=z² ½ ¼ ⅓
+C:\Program Files\x.exe user@example.org 1234567890 12 345 6789 我们需要在明天之前完成这个项目。
+x²+y²=z² ½ ¼ ⅓ 안녕하세요, 반갑습니다! I'm sure you'll see they've done it, WE'LL GO, it's 'quoted'
+™ © ® § ¶ † ‡ • … ™ © ® § ¶ † ‡ • …
+안녕하세요, 반갑습니다! trailing spaces   
+שלום עולם ไทย ภาษาไทย {"key": [1, 2, {"n": null}], "t": true}
+trailing spaces    many     internal      spaces C:\Program Files\x.exe user@example.org
+<html><body class="x">Hello &amp; bye</body></html> ١٢٣٤٥ ٠٩ SELECT * FROM users WHERE id = 42; ™ © ® § ¶ † ‡ • …
+ไทย ภาษาไทย 1234567890 12 345 6789
+fn main() { println!("{}", 1 + 2); } ™ © ® § ¶ † ‡ • … ไทย ภาษาไทย
+SELECT * FROM users WHERE id = 42; price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010 I'm sure you'll see they've done it, WE'LL GO, it's 'quoted' مرحبا بالعالم، كيف حالك؟
+我们需要在明天之前完成这个项目。 math ∑∫√∞≠≤≥ ±×÷ αβγ
+ nbsp here   leading spaces
+SELECT * FROM users WHERE id = 42; emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵 a-b_c.d/e\f|g
+  leading spaces emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵 price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010
+我们需要在明天之前完成这个项目。 math ∑∫√∞≠≤≥ ±×÷ αβγ price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010
+tabs	and		more	tabs 我们需要在明天之前完成这个项目。
+café naïve résumé façade Ångström Øre straße price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010 !!!???...,,,;;;:::
+Привет, как дела? Всё хорошо. SELECT * FROM users WHERE id = 42;
+https://example.com/path?q=1&r=two#frag math ∑∫√∞≠≤≥ ±×÷ αβγ emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵
+I'm sure you'll see they've done it, WE'LL GO, it's 'quoted' def f(x): return x**2  # comment x²+y²=z² ½ ¼ ⅓
+नमस्ते दुनिया, आप कैसे हैं? {"key": [1, 2, {"n": null}], "t": true} x²+y²=z² ½ ¼ ⅓ user@example.org
+東京は日本の首都です。カタカナとひらがな 안녕하세요, 반갑습니다! 東京は日本の首都です。カタカナとひらがな
+fn main() { println!("{}", 1 + 2); } 我们需要在明天之前完成这个项目。 我们需要在明天之前完成这个项目。 def f(x): return x**2  # comment
+emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵 x²+y²=z² ½ ¼ ⅓ Γειά σου Κόσμε emoji 😀🚀🔥👍🏽 family 👨‍👩‍👧‍👦 flags 🇺🇸🇯🇵
+tabs	and		more	tabs Γειά σου Κόσμε
+1234567890 12 345 6789 مرحبا بالعالم، كيف حالك؟ Γειά σου Κόσμε
+١٢٣٤٥ ٠٩ SELECT * FROM users WHERE id = 42; ™ © ® § ¶ † ‡ • … !!!???...,,,;;;:::
+مرحبا بالعالم، كيف حالك؟ SELECT * FROM users WHERE id = 42; مرحبا بالعالم، كيف حالك؟
+東京は日本の首都です。カタカナとひらがな {"key": [1, 2, {"n": null}], "t": true}
+café naïve résumé façade Ångström Øre straße नमस्ते दुनिया, आप कैसे हैं?
+x²+y²=z² ½ ¼ ⅓ 東京は日本の首都です。カタカナとひらがな
+Привет, как дела? Всё хорошо. 안녕하세요, 반갑습니다! مرحبا بالعالم، كيف حالك؟
+1234567890 12 345 6789 東京は日本の首都です。カタカナとひらがな trailing spaces    math ∑∫√∞≠≤≥ ±×÷ αβγ
+C:\Program Files\x.exe SELECT * FROM users WHERE id = 42; C:\Program Files\x.exe
+Γειά σου Κόσμε trailing spaces    https://example.com/path?q=1&r=two#frag
+x²+y²=z² ½ ¼ ⅓ fn main() { println!("{}", 1 + 2); }
+math ∑∫√∞≠≤≥ ±×÷ αβγ Γειά σου Κόσμε user@example.org
+SELECT * FROM users WHERE id = 42; <html><body class="x">Hello &amp; bye</body></html>   leading spaces
+안녕하세요, 반갑습니다! !!!???...,,,;;;::: a-b_c.d/e\f|g
+ nbsp here Tiếng Việt có dấu: ở đâu?
+™ © ® § ¶ † ‡ • …  nbsp here <html><body class="x">Hello &amp; bye</body></html> https://example.com/path?q=1&r=two#frag
+many     internal      spaces 我们需要在明天之前完成这个项目。 <html><body class="x">Hello &amp; bye</body></html>
+I'm sure you'll see they've done it, WE'LL GO, it's 'quoted' x²+y²=z² ½ ¼ ⅓
+def f(x): return x**2  # comment 1234567890 12 345 6789 ไทย ภาษาไทย
+Tiếng Việt có dấu: ở đâu? 東京は日本の首都です。カタカナとひらがな
+I'm sure you'll see they've done it, WE'LL GO, it's 'quoted' नमस्ते दुनिया, आप कैसे हैं? user@example.org
+café naïve résumé façade Ångström Øre straße <html><body class="x">Hello &amp; bye</body></html> 안녕하세요, 반갑습니다! math ∑∫√∞≠≤≥ ±×÷ αβγ
+C:\Program Files\x.exe def f(x): return x**2  # comment SELECT * FROM users WHERE id = 42;
+ nbsp here 안녕하세요, 반갑습니다! مرحبا بالعالم، كيف حالك؟ price $1,234,567.89 or €0.50; 3.14159 2e-10 0x1F 0b1010
+many     internal      spaces many     internal      spaces
+नमस्ते दुनिया, आप कैसे हैं? 我们需要在明天之前完成这个项目。 ١٢٣٤٥ ٠٩
+{"key": [1, 2, {"n": null}], "t": true} def f(x): return x**2  # comment
+שלום עולם Tiếng Việt có dấu: ở đâu?   leading spaces <html><body class="x">Hello &amp; bye</body></html>
+™ © ® § ¶ † ‡ • … 東京は日本の首都です。カタカナとひらがな
+math ∑∫√∞≠≤≥ ±×÷ αβγ many     internal      spaces 我们需要在明天之前完成这个项目。 مرحبا بالعالم، كيف حالك؟
+שלום עולם 1234567890 12 345 6789   leading spaces   leading spaces
+Γειά σου Κόσμε 안녕하세요, 반갑습니다!
+fn main() { println!("{}", 1 + 2); } 1234567890 12 345 6789 trailing spaces   
+the end<|endoftext|>	
+hello<|im_start|>
+the end<|im_end|>
+'<|object_ref_start|>' and "<|object_ref_start|>"
+<|object_ref_end|><|object_ref_end|>
+ <|box_start|>assistant
+assistant <|box_end|> 
+<|quad_start|>42
+<|quad_end|>	
+<|vision_start|><|vision_start|>
+<|vision_end|>x
+'<|vision_pad|>' and "<|vision_pad|>"
+<|image_pad|><|image_pad|>
+<|video_pad|> 
+<tool_call><tool_call>
+</tool_call>x
+<|fim_prefix|><|fim_prefix|>
+<|fim_middle|><|fim_middle|>
+'<|fim_suffix|>' and "<|fim_suffix|>"
+<|fim_pad|>the end
+<|repo_name|>	
+user<|file_sep|>
+<tool_response>user
+the end </tool_response> assistant
+assistant<think>assistant
+user </think> 
+'<|audio_start|>' and "<|audio_start|>"
+assistant<|audio_end|>hello
+'<tts_pad>' and "<tts_pad>"
+'<tts_text_bos>' and "<tts_text_bos>"
+<tts_text_eod><tts_text_eod>
+hello<tts_text_bos_single>hello
+assistant<|audio_pad|>
+'[PAD248077]' and "[PAD248077]"
+[PAD248150]the end
+'[PAD248319]' and "[PAD248319]"
+	 <|endoftext|> 	
+<|im_start|><|im_start|>
+'<|im_end|>' and "<|im_end|>"
+<|object_ref_start|>user
+x <|object_ref_end|> world
+x<|box_start|>
+<|box_end|><|box_end|>
+<|quad_start|><|quad_start|>
+	<|quad_end|>user
+<|vision_start|><|vision_start|>
+<|vision_end|><|vision_end|>
+<|vision_pad|>user
+'<|image_pad|>' and "<|image_pad|>"
+hello<|video_pad|>
+	<tool_call>user
+</tool_call>user
+<|fim_prefix|><|fim_prefix|>
+<|fim_middle|><|fim_middle|>
+hello<|fim_suffix|>user
+	<|fim_pad|>
+  <|repo_name|>  
+assistant<|file_sep|>
+<tool_response> 
+the end</tool_response>
+<think>hello
+world</think>world
+the end <|audio_start|> world
+42 <|audio_end|> assistant
+ <tts_pad> assistant
+<tts_text_bos>assistant
+<tts_text_eod><tts_text_eod>
+ <tts_text_bos_single>assistant
+hello<|audio_pad|>42
+ [PAD248077] the end
+42 [PAD248150] the end
+'[PAD248319]' and "[PAD248319]"
+42 <|endoftext|> world
+assistant <|im_start|> 42
+'<|im_end|>' and "<|im_end|>"
+<|object_ref_start|><|object_ref_start|>
+'<|object_ref_end|>' and "<|object_ref_end|>"
+<|box_start|><|box_start|>
+<|box_end|> 
+user <|quad_start|> assistant
+<|quad_end|>
+<|vision_start|><|vision_start|>
+ <|vision_end|> 
+	<|vision_pad|>
+<|image_pad|><|image_pad|>
+'<|video_pad|>' and "<|video_pad|>"
+<tool_call><tool_call>
+42 </tool_call> assistant
+'<|fim_prefix|>' and "<|fim_prefix|>"
+x<|fim_middle|>
+user <|fim_suffix|> hello
+<|fim_pad|>
+<|repo_name|><|repo_name|>
+world <|file_sep|> 	
+world<tool_response>	
+'</tool_response>' and "</tool_response>"
+<think><think>
+</think>user
+'<|audio_start|>' and "<|audio_start|>"
+<|audio_end|>	
+x <tts_pad> the end
+assistant<tts_text_bos>
+the end<tts_text_eod>
+<tts_text_bos_single>
+the end<|audio_pad|>assistant
+	 [PAD248077] the end
+world [PAD248150] hello
+ [PAD248319]
+<|endoftext|><|endoftext|>
+<|im_start|><|im_start|>
+world<|im_end|>
+<|object_ref_start|><|object_ref_start|>
+<|object_ref_end|>	
+42<|box_start|>x
+<|box_end|><|box_end|>
+	<|quad_start|>
+'<|quad_end|>' and "<|quad_end|>"
+'<|vision_start|>' and "<|vision_start|>"
+	 <|vision_end|> 	
+user<|vision_pad|>hello
+'<|image_pad|>' and "<|image_pad|>"
+<|video_pad|>x
+<tool_call>assistant
+	</tool_call>
+<|fim_prefix|>the end
+world<|fim_middle|>
+'<|fim_suffix|>' and "<|fim_suffix|>"
+<|fim_pad|><|fim_pad|>
+42 <|repo_name|> user
+'<|file_sep|>' and "<|file_sep|>"
+<tool_response>42
+the end </tool_response> 
+'<think>' and "<think>"
+</think>
+<|audio_start|><|audio_start|>
+world <|audio_end|> the end
+x<tts_pad>42
+'<tts_text_bos>' and "<tts_text_bos>"
+the end <tts_text_eod> assistant
+<tts_text_bos_single>the end
+<|audio_pad|><|audio_pad|>
+'[PAD248077]' and "[PAD248077]"
+ [PAD248150]assistant
+assistant [PAD248319] user
+hello<|endoftext|>
+world<|im_start|>42
+world <|im_end|> user
+<|object_ref_start|>42
+<|object_ref_end|>	
+hello<|box_start|>assistant
+user<|box_end|>assistant
+world<|quad_start|>
+<|quad_end|>	
+the end<|vision_start|>x
+  <|vision_end|> assistant
+the end<|vision_pad|>hello
+42<|image_pad|>	
+<|video_pad|>
+the end<tool_call>
+</tool_call>x
+<|fim_prefix|>42
+hello<|fim_middle|>
+<|fim_suffix|>world
+'<|fim_pad|>' and "<|fim_pad|>"
+world <|repo_name|> user
+<|file_sep|><|file_sep|>
+<tool_response> 
+</tool_response>assistant
+x<think>
+hello</think>	
+'<|audio_start|>' and "<|audio_start|>"
+'<|audio_end|>' and "<|audio_end|>"
+x <tts_pad> the end
+<tts_text_bos>hello
+'<tts_text_eod>' and "<tts_text_eod>"
+x<tts_text_bos_single> 
+ <|audio_pad|>
+user[PAD248077]user
+[PAD248150]	
+[PAD248319]assistant
+assistant<|endoftext|>	
+ <|im_start|>world
+<|im_end|>
+42<|object_ref_start|>the end
+<|object_ref_end|>	
+<|box_start|>x
+42 <|box_end|> 42
+hello <|quad_start|> 42
+'<|quad_end|>' and "<|quad_end|>"
+'<|vision_start|>' and "<|vision_start|>"
+<|vision_end|><|vision_end|>
+<|vision_pad|><|vision_pad|>
+  <|image_pad|> world
+x<|video_pad|>
+<tool_call><tool_call>
+</tool_call>the end
+hello <|fim_prefix|>  
+hello<|fim_middle|>user
+<|fim_suffix|><|fim_suffix|>
+<|fim_pad|>the end
+<|repo_name|> 
+world <|file_sep|> 42
+user<tool_response>
+</tool_response></tool_response>
+user <think> x
+</think>assistant
+<|audio_start|> 
+'<|audio_end|>' and "<|audio_end|>"
+	<tts_pad>
+<tts_text_bos><tts_text_bos>
+<tts_text_eod><tts_text_eod>
+<tts_text_bos_single>the end
+<|audio_pad|>world
+hello [PAD248077] x
+world [PAD248150] 42
+user [PAD248319] the end
+hello <|endoftext|> user
+the end <|im_start|> x
+'<|im_end|>' and "<|im_end|>"
+<|object_ref_start|>	
+<|object_ref_end|>	
+<|box_start|><|box_start|>
+<|box_end|>assistant
+<|quad_start|>	
+  <|quad_end|> the end
+user<|vision_start|> 
+world<|vision_end|>assistant
+<|vision_pad|><|vision_pad|>
+<|image_pad|><|image_pad|>
+user <|video_pad|> hello
+<tool_call>user
+</tool_call></tool_call>
+ <|fim_prefix|>	
+'<|fim_middle|>' and "<|fim_middle|>"
+'<|fim_suffix|>' and "<|fim_suffix|>"
+	<|fim_pad|>the end
+<|repo_name|><|repo_name|>
+the end<|file_sep|>
+the end<tool_response>
+assistant </tool_response> the end
+'<think>' and "<think>"
+the end</think>world
+'<|audio_start|>' and "<|audio_start|>"
+	 <|audio_end|> 	
+	<tts_pad>
+'<tts_text_bos>' and "<tts_text_bos>"
+x<tts_text_eod>assistant
+the end<tts_text_bos_single>the end
+'<|audio_pad|>' and "<|audio_pad|>"
+world[PAD248077]world
+'[PAD248150]' and "[PAD248150]"
+[PAD248319][PAD248319]
+world<|endoftext|>
+<|im_start|><|im_start|>
+'<|im_end|>' and "<|im_end|>"
+user<|object_ref_start|>the end
+user <|object_ref_end|> 	
+<|box_start|>user
+assistant<|box_end|>
+<|quad_start|><|quad_start|>
+42 <|quad_end|> world
+the end<|vision_start|>
+'<|vision_end|>' and "<|vision_end|>"
+<|vision_pad|>
+<|image_pad|>	
+'<|video_pad|>' and "<|video_pad|>"
+	<tool_call>hello
+assistant</tool_call>hello
+x<|fim_prefix|>
+<|fim_middle|><|fim_middle|>
+<|fim_suffix|><|fim_suffix|>
+x<|fim_pad|>	
+  <|repo_name|> 
+'<|file_sep|>' and "<|file_sep|>"
+ <tool_response> assistant
+</tool_response></tool_response>
+world <think> user
+</think></think>
+'<|audio_start|>' and "<|audio_start|>"
+<|audio_end|><|audio_end|>
+<tts_pad><tts_pad>
+  <tts_text_bos> hello
+<tts_text_eod> 
+<tts_text_bos_single>hello
+'<|audio_pad|>' and "<|audio_pad|>"
+[PAD248077][PAD248077]
+the end[PAD248150]
+assistant[PAD248319]	
+<|endoftext|>	
+'<|im_start|>' and "<|im_start|>"
+  <|im_end|> user
+  <|object_ref_start|> 42
+'<|object_ref_end|>' and "<|object_ref_end|>"
+user<|box_start|>
+<|box_end|><|box_end|>
+hello <|quad_start|>  
+'<|quad_end|>' and "<|quad_end|>"
+'<|vision_start|>' and "<|vision_start|>"
+	<|vision_end|>the end
+user <|vision_pad|> 

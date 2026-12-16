@@ -48,8 +48,8 @@ typedef struct {
 typedef struct pn_install_worker pn_install_worker;
 
 /**
- * Start the worker. cfg's strings are copied; cfg->catalog is not used (each job brings
- * its own, pn_install_worker_submit).
+ * Start the worker. cfg's strings and cfg->p2p are copied; cfg->catalog and cfg->on_bytes
+ * are not used (each job brings its own catalog, pn_install_worker_submit).
  *
  * Thread-safe: yes. Reentrant: yes. Signal-safe: no
  */

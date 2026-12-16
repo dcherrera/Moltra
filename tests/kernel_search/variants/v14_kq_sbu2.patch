@@ -1,0 +1,12 @@
+# module matvec_kquants
+# desc dense Q4_K/Q5_K/Q6_K (single + batched): unroll 2 on the super-block loop of the row-pair body (same op order)
+--- a/cuda_kernels/matvec_kquants.cu	2026-12-12 20:13:48
++++ b/cuda_kernels/matvec_kquants.cu	2026-12-12 20:13:48
+@@ -386,6 +386,7 @@
+         if (KIND == FC_KQ_KIND_Q4K)
+             fc_q4k_min_half<NC, CHUNK>(b0, b1, xs, nsb, cbase, lane, m0, m1);
+         const float *xb = sx;
++        #pragma unroll 2
+         for (int sb = 0; sb < nsb; sb++) {
+             fc_kq_superblock<KIND, NC, CHUNK>(b0, b1, xb, lane, p0, p1);
+             b0 += block_bytes;

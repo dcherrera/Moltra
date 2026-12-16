@@ -22,8 +22,10 @@
  *
  * What is held back (not yet in `out`): a number or literal until the byte that
  * ends it (its value — and so its re-serialized form — is unknown until then),
- * an object key until its closing quote, a partial escape sequence, and a high
- * surrogate until the next bytes show whether a low surrogate follows.  String
+ * an object key until its closing quote, a partial escape sequence, a high
+ * surrogate until the next bytes show whether a low surrogate follows, and a
+ * UTF-8 character cut by a feed boundary until its last byte (ill-formed bytes
+ * go out as U+FFFD, exactly as jw_string writes them whole).  String
  * CONTENT is written as it arrives, which is what makes a long string value
  * stream.
  *
@@ -46,6 +48,7 @@
 #include <stddef.h>
 
 #include "json_writer.h"
+#include "utf8_repair.h"
 
 typedef enum {
     JCS_RUNNING = 0,   /* more input wanted */
@@ -90,6 +93,7 @@ typedef struct {
     int         hex_n;        /* hex digits read in the current \u */
     int         hex_val;
     int         high;         /* pending high surrogate */
+    u8_carry    u8;           /* a value's UTF-8 character cut by the feed */
 } jcs_parser;
 
 /** Initialize. `ev` may be NULL. Returns false on allocation failure. */

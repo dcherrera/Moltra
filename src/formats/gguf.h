@@ -55,6 +55,7 @@ typedef enum {
     GGUF_QUANT_Q6_K  = 14,
     GGUF_QUANT_Q8_K  = 15,
     GGUF_QUANT_BF16  = 30,  /* 1|8|7. The format the checkpoints actually ship in: same 2 bytes/weight as F16 but the fp32 exponent range, so widening is the top-16-bits reinterpret and no weight is re-rounded. */
+    GGUF_QUANT_NVFP4 = 40,  /* 64 values a 36-byte block: 4 e4m3 group scales (one per 16 values), then 8 bytes a group, byte j = code j (low nibble) | code j+8 (high nibble); value = e2m1(code) * e4m3(scale). A tensor's second-level scale is a separate `.scale` tensor the model applies (Inkling 2). From the release format as foundry ft_nvfp4.h records it. */
     GGUF_QUANT_Q2_0_G128 = 142,  /* PrismML Bonsai native ternary (g128 release): 128-elem blocks, fp16 group scale + 2-bit codes. NOTE: the shipped Q2_0_g128 pack tags tensors type 142 / general.file_type 141; the older g64 pack used id 42. The 34-byte block layout ([fp16 d][32 codes], 128 elems) is identical — only the type id differs. */
     PN_QUANT_TERNARY = 100,  /* Packed 2-bit ternary with per-group float32 scales */
     /* Foundry FTTW tiles, read through an attached artifact (gguf_fttw_overlay.h): the
@@ -63,9 +64,12 @@ typedef enum {
      * tile_bytes/32 bytes, so numel/32 * bpb is the exact size of whole tiles and a 32-row
      * group starts at data + r0 * row_stride. gguf_tiled.h has the layout. */
     PN_QUANT_TILED_FP32 = 2000,      /* N-major, fp32 face-ordered tiles (the exact-values arm) */
+    PN_QUANT_TILED_BF16 = 2001,      /* N-major, bf16 face-ordered tiles (a release's BF16 matmuls, FTTW v4) */
     PN_QUANT_TILED_BFP8 = 2002,      /* N-major: K x N tiles, column-major grid (matmul weights) */
     PN_QUANT_TILED_BFP4 = 2003,
     PN_QUANT_TILED_BFP6 = 2004,
+    PN_QUANT_TILED_NVFP4_IN = 2006,  /* IN layout (not transposed), 576 B NVFP4 tiles, T out (FTTW v4) */
+    PN_QUANT_TILED_MXFP8 = 2007,     /* IN layout, per tile column: Kt 1024 B e4m3 tiles then Kt x 32 ue8m0 */
     PN_QUANT_TILED_ROWS_FP32 = 2100, /* source layout, fp32 face-ordered tiles */
     PN_QUANT_TILED_ROWS_BFP8 = 2102, /* source layout: row-major tile grid (the embedding) */
 } pn_gguf_quant;
@@ -122,6 +126,10 @@ typedef struct {
      * to the card); their overlay tensors point into a PROT_NONE reservation, so a host read
      * faults instead of returning coded bytes. The CPU oracle refuses such an artifact. */
     int overlay_card_only;
+    /* A coded GGUF (gguf_ingot.h): the .ingot it decodes from, closed by coded_close; its tensor
+     * data is PROT_NONE until pn_gguf_acquire decodes it. NULL for a plain GGUF. */
+    void *coded;
+    void (*coded_close)(void *coded);
     int fd;                         /* File descriptor */
 } pn_gguf_file;
 
@@ -149,6 +157,11 @@ const char* pn_gguf_arr_str(pn_gguf_arr *arr, uint64_t idx);
 
 /* Open and parse a GGUF file (header + metadata + tensor info, mmap data) */
 pn_gguf_file* pn_gguf_open(const char *path);
+
+/* Parse a GGUF laid out at mmap_base (file_size bytes; fd, or -1). The file takes the mapping
+ * (munmap on close, also on failure) and the fd. pn_gguf_open maps the file itself; a coded GGUF
+ * (gguf_ingot.h) maps its header over a reservation of the file's size. */
+pn_gguf_file* pn_gguf_open_mapped(void *mmap_base, size_t file_size, int fd, const char *path);
 
 /* Close and free a GGUF file */
 void pn_gguf_close(pn_gguf_file *file);

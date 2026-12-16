@@ -130,6 +130,14 @@ static int qwen35moe_routed(const pn_qwen35moe_moe *moe,
     int top_idx[PN_QWEN35MOE_MAX_TOPK];
     float top_wt[PN_QWEN35MOE_MAX_TOPK];
     float wt_sum = qwen35moe_select_topk(logits, n_expert, k, top_idx, top_wt);
+    if (cfg->forced_top) {
+        wt_sum = 0.0f;
+        for (int s = 0; s < k; s++) {
+            top_idx[s] = cfg->forced_top[s];
+            top_wt[s] = logits[top_idx[s]];
+            wt_sum += top_wt[s];
+        }
+    }
 
     /* norm_topk_prob: renormalize the selected weights to sum to 1, then apply
      * the routed-weight scale (1.0 unless the GGUF carries the key). */

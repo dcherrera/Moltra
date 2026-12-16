@@ -1,0 +1,13 @@
+# module moe_expert_group
+# desc MoE gate+up: no barrier before the first x chunk is staged (nothing reads sh_x yet)
+--- a/cuda_kernels/moe_expert_group.cu	2026-12-13 04:02:55
++++ b/cuda_kernels/moe_expert_group.cu	2026-12-13 04:02:55
+@@ -790,7 +790,7 @@
+     float pg = 0.0f, pu = 0.0f;                                               \
+     for (int cbase = 0; cbase < cols; cbase += 2048) {                        \
+         int cend = cols - cbase < 2048 ? cols - cbase : 2048;                 \
+-        __syncthreads();                                                      \
++        if (cbase) __syncthreads();                                           \
+         for (int i = threadIdx.x; i < cend; i += 256)                         \
+             sh_x[i] = __ldg((XPTR) + cbase + i);                              \
+         __syncthreads();                                                      \

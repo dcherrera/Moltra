@@ -69,6 +69,11 @@ int pn_load_options_grid(const pn_cat_profile *p, pn_load_option *out, int max)
     return n;
 }
 
+uint64_t pn_load_option_margin(const pn_cat_load_options *o)
+{
+    return o->mem_margin_set ? o->mem_margin : PN_LOAD_FIT_MARGIN_BYTES;
+}
+
 pn_unit_request pn_load_option_request(const pn_cat_profile *p, const pn_load_option *o,
                                        const pn_hw_report *hw)
 {
@@ -76,7 +81,7 @@ pn_unit_request pn_load_option_request(const pn_cat_profile *p, const pn_load_op
     pn_unit_request r = p->hardware;
 
     if (p->options.present && strcmp(r.unit_type, "cpu") != 0) {
-        uint64_t want = o->need_per_unit + PN_LOAD_FIT_MARGIN_BYTES;
+        uint64_t want = o->need_per_unit + pn_load_option_margin(&p->options);
         uint64_t budget = want > reserve ? want - reserve : 0;
         if (budget > r.min_mem_per_unit)
             r.min_mem_per_unit = budget;
@@ -206,7 +211,7 @@ int pn_load_options_choose(const pn_cat_profile *p, const pn_hw_report *hw, int 
             return -1;   /* short of units, whatever the memory: say that */
         snprintf(why, cap, "%d tokens x %d user(s) needs %.1f GB on each %s%s; the free "
                  "ones have at most %.1f GB", ctx, sessions,
-                 (double)(opts[i].need_per_unit + PN_LOAD_FIT_MARGIN_BYTES) / GB,
+                 (double)(opts[i].need_per_unit + pn_load_option_margin(&p->options)) / GB,
                  p->hardware.unit_type,
                  p->hardware.same_card ? " (on one card)"
                  : p->hardware.per_card > 0 ? " (whole cards)" : "",
@@ -227,6 +232,12 @@ int pn_local_kv_format_of(const char *kv_type)
         return PN_KV_FORMAT_Q4;
     if (kv_type && strcmp(kv_type, "fp32") == 0)
         return PN_KV_FORMAT_FP32;
+    if (kv_type && strcmp(kv_type, "f16") == 0)
+        return PN_KV_FORMAT_F16;
+    if (kv_type && strcmp(kv_type, "q8") == 0)
+        return PN_KV_FORMAT_Q8;
+    if (kv_type && strcmp(kv_type, "q8w") == 0)
+        return PN_KV_FORMAT_Q8W;
     return PN_KV_FORMAT_DEFAULT;
 }
 

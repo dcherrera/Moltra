@@ -500,6 +500,61 @@ static void test_reasoning_reserve(void)
     free(m);
 }
 
+/* Qwen4's caches on the K80 and options.mem.margin: optional, 0 .. 4 GiB, absent = the
+ * default (256 MiB); a profile without it keeps the default. */
+static void test_qwen4_kv_and_margin(void)
+{
+    pn_catalog_manifest *m = calloc(1, sizeof(*m));
+    char err[256];
+    char *fx = slurp("catalog/catalog.json", NULL);
+    const char *margin = "\"kv_per_token\": 3040,\n              \"margin\": 0";
+
+    printf("qwen4_kv_and_margin:\n");
+    CHECK(fx && pn_cat_manifest_parse(fx, m, err, sizeof(err)) == 0, "catalog/catalog.json parses");
+    const pn_cat_model *q = pn_cat_find_model(m, "qwen4-35b-a3b");
+    const pn_cat_profile *d = q ? pn_cat_find_profile(q, "k80-three-boards") : NULL;
+    const pn_cat_profile *w = q ? pn_cat_find_profile(q, "k80-three-boards-1m") : NULL;
+    const pn_cat_model *q36 = pn_cat_find_model(m, "qwen3.6-35b-a3b-q8");
+    const pn_cat_profile *t = q36 ? pn_cat_find_profile(q36, "k80-two-boards") : NULL;
+    CHECK(d && w && strcmp(d->options.kv_type, "f16") == 0 && strcmp(w->options.kv_type, "q8w") == 0 &&
+          pn_local_kv_format_of(d->options.kv_type) == PN_KV_FORMAT_F16 &&
+          pn_local_kv_format_of(w->options.kv_type) == PN_KV_FORMAT_Q8W,
+          "Qwen4: f16 and q8w KV reach the load as their formats");
+    CHECK(d && d->options.mem_margin_set && pn_load_option_margin(&d->options) == 0,
+          "Qwen4: margin 0");
+    CHECK(t && !t->options.mem_margin_set &&
+          pn_load_option_margin(&t->options) == PN_LOAD_FIT_MARGIN_BYTES,
+          "a profile without mem.margin keeps the default");
+    CHECK(parse_swapped(fx, margin, "\"kv_per_token\": 3040,\n              \"margin\": 67108864",
+                        m, err) == 0, "margin 64 MiB parses");
+    CHECK(parse_swapped(fx, margin, "\"kv_per_token\": 3040,\n              \"margin\": -1",
+                        m, err) == -1 && strstr(err, "margin"), "a negative margin refuses the catalog");
+    CHECK(parse_swapped(fx, margin, "\"kv_per_token\": 3040,\n              \"margin\": \"0\"",
+                        m, err) == -1 && strstr(err, "margin"), "a margin that is not a number refuses");
+    CHECK(parse_swapped(fx, margin, "\"kv_per_token\": 3040,\n              \"margin\": 4294967297",
+                        m, err) == -1 && strstr(err, "margin"), "a margin over 4 GiB refuses");
+    CHECK(parse_swapped(fx, "\"kv_type\": \"q8w\"", "\"kv_type\": \"q8x\"", m, err) == -1 &&
+          strstr(err, "kv_type"), "an unknown K80 kv_type refuses the catalog");
+    /* files[].ingot.keep: the engram and the weights file are stored coded (the Qwen4 trunk
+     * decodes at load); never a delta */
+    char to[512];
+    CHECK(pn_cat_manifest_parse(fx, m, err, sizeof(err)) == 0, "catalog/catalog.json parses");
+    q = pn_cat_find_model(m, "qwen4-35b-a3b");
+    CHECK(q && q->n_files == 2 && q->files[1].ingot.present && q->files[1].ingot.keep &&
+          q->files[1].ingot.size == 20266162760ull &&
+          strcmp(q->files[1].ingot.filename, "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf.ingot") == 0,
+          "Qwen4: the engram ships as a kept .ingot");
+    CHECK(q && strcmp(q->files[0].role, "weights") == 0 && q->files[0].ingot.present &&
+          q->files[0].ingot.keep && q->files[0].ingot.size == 34414186928ull &&
+          strcmp(q->files[0].ingot.filename, "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf.ingot") == 0,
+          "Qwen4: the trunk (weights file) ships as a kept .ingot");
+    snprintf(to, sizeof(to), "\"keep\": true, \"base_sha256\": \"%064d\"", 0);
+    CHECK(parse_swapped(fx, "\"keep\": true", to, m, err) == -1 && strstr(err, "keep"),
+          "keep on a delta refuses the catalog");
+    free(fx);
+    free(m);
+}
+
 int main(void)
 {
     test_accept_and_rollback();
@@ -510,5 +565,6 @@ int main(void)
     test_unit_types();
     test_tt_profile_fields();
     test_ingot_fields();
+    test_qwen4_kv_and_margin();
     return lt_report("test_local_catalog");
 }

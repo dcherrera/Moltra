@@ -94,8 +94,20 @@ static size_t overlay_card_only_bytes(const ft_tt_artifact_entry *dir, uint32_t 
     return total;
 }
 
+/**
+ * A v4 (release) artifact's 1-D fp32 entry — an expert stack's T table, `blk.L.ffn_*_exps.scale` —
+ * becomes an F32 tensor, so the metadata GGUF beside the artifact need not carry it: the card's
+ * own bytes give both the experts and their T. 1 = usable, 0 = not such an entry.
+ */
+static int overlay_release_vector(const ft_tt_artifact_entry *e, uint32_t version)
+{
+    return version >= FT_TT_ARTIFACT_VERSION_RELEASE && e->n_dims == 1u && e->format == FT_TT_FORMAT_FP32 &&
+           e->layout == FT_TT_LAYOUT_SOURCE && e->tile_rows == 0u && e->byte_count == e->dims[0] * 4u;
+}
+
 /** The 2-D (or expert-stack) entries that become tensors; 0 = skip, -1 = refuse. */
-static int overlay_entry_usable(const pn_gguf_file *file, const ft_tt_artifact_entry *stored, pn_gguf_quant *type)
+static int overlay_entry_usable(const pn_gguf_file *file, const ft_tt_artifact_entry *stored, uint32_t version,
+                                pn_gguf_quant *type)
 {
     const ft_tt_artifact_entry logical = overlay_logical_entry(stored);
     const ft_tt_artifact_entry *e = &logical;
@@ -103,8 +115,13 @@ static int overlay_entry_usable(const pn_gguf_file *file, const ft_tt_artifact_e
     uint64_t tiles;
     size_t tile_bytes;
 
-    if (e->n_dims < 2u || pn_gguf_find_tensor((pn_gguf_file *)file, e->name) ||
-        !overlay_block_present(file, e->name))
+    if (pn_gguf_find_tensor((pn_gguf_file *)file, e->name) || !overlay_block_present(file, e->name))
+        return 0;
+    if (overlay_release_vector(e, version)) {
+        *type = GGUF_QUANT_F32;
+        return 1;
+    }
+    if (e->n_dims < 2u)
         return 0;
     *type = pn_tiled_type_for(e->format, e->layout);
     tile_bytes = pn_tiled_tile_bytes(*type);
@@ -165,7 +182,7 @@ static int overlay_append(pn_gguf_file *file, const unsigned char *base, const f
     file->tensors = grown;
     for (uint32_t i = 0; i < h->tensor_count; i++) {
         pn_gguf_quant type;
-        int usable = overlay_entry_usable(file, &dir[i], &type);
+        int usable = overlay_entry_usable(file, &dir[i], h->version, &type);
         pn_gguf_tensor_info *t = &file->tensors[file->n_tensors];
 
         if (usable < 0)
@@ -207,10 +224,10 @@ int pn_gguf_attach_fttw(pn_gguf_file *file, const char *fttw_path)
     fd = open(fttw_path, O_RDONLY);
     if (fd < 0 || fstat(fd, &st) != 0 || pread(fd, &header, sizeof(header), 0) != (ssize_t)sizeof(header) ||
         header.magic != FT_TT_ARTIFACT_MAGIC || header.version < FT_TT_ARTIFACT_VERSION_MIN ||
-        header.version > FT_TT_ARTIFACT_VERSION ||
+        header.version > FT_TT_ARTIFACT_VERSION_MAX ||
         header.directory_offset + (uint64_t)header.tensor_count * FT_TT_ARTIFACT_ENTRY_BYTES > (uint64_t)st.st_size) {
         fprintf(stderr, "gguf_fttw: '%s' is not a readable FTTW artifact (v%u..v%u)\n", fttw_path,
-                FT_TT_ARTIFACT_VERSION_MIN, FT_TT_ARTIFACT_VERSION);
+                FT_TT_ARTIFACT_VERSION_MIN, FT_TT_ARTIFACT_VERSION_MAX);
         if (fd >= 0)
             close(fd);
         return -1;

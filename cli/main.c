@@ -23,6 +23,7 @@ static void print_usage(const char *prog) {
     printf("  --model <path>        Model file (GGUF or safetensors)\n");
     printf("  --config <path>       HuggingFace config.json (for safetensors models)\n");
     printf("  --vocab <path>        RWKV World tokenizer vocab file\n");
+    printf("  --engram <path>       Qwen4: GGUF holding the n-gram engram table (shard 2)\n");
     printf("  --prompt <text>       Input prompt (one-shot mode; chat template applied unless --raw)\n");
     printf("  --raw                 One-shot --prompt: send raw text, no chat template\n");
     printf("  --chat                Interactive chat mode\n");
@@ -68,6 +69,7 @@ int main(int argc, char **argv) {
     const char *model_path = NULL;
     const char *config_path = NULL;
     const char *vocab_path = NULL;
+    const char *engram_path = NULL;
     const char *prompt = NULL;
     const char *system_prompt = NULL;
     int max_tokens = 128;
@@ -109,6 +111,8 @@ int main(int argc, char **argv) {
             config_path = argv[++i];
         } else if (strcmp(argv[i], "--vocab") == 0 && i + 1 < argc) {
             vocab_path = argv[++i];
+        } else if (strcmp(argv[i], "--engram") == 0 && i + 1 < argc) {
+            engram_path = argv[++i];
         } else if (strcmp(argv[i], "--quantize") == 0) {
             quantize = 1;
         } else if (strcmp(argv[i], "--cpu") == 0) {
@@ -171,7 +175,7 @@ int main(int argc, char **argv) {
         double t0 = pn_time_ms();
         pn_load_opts opts = { .vocab_path = vocab_path, .config_path = config_path,
                               .quantize = quantize, .ctx_cap = ctx_cap,
-                              .cpu_only = cpu_only };
+                              .cpu_only = cpu_only, .engram_path = engram_path };
         pn_model *model = pn_load_ex(model_path, &opts);
         if (!model) {
             fprintf(stderr, "Failed to load model: %s\n", model_path);

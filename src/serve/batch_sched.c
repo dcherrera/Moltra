@@ -45,6 +45,8 @@
 
 #include "batch_sched.h"
 #include "batch_sched_admission.h"
+#include "batch_sched_prefill_rr.h"
+#include "batch_sched_turn_order.h"
 #include "batch_sched_prefill_share.h"
 #include "batch_sched_slots.h"
 #include "batch_sched_spec.h"
@@ -64,6 +66,7 @@
 #include "../core/session_snapshot.h"
 #include "../core/mem/pn_mem_state.h"
 #include "../core/mem/pn_memwatch.h"
+#include "../models/qwen4exp_serve.h"   /* pn_qwen4exp_topk_rows, pn_qwen4exp_dense_row */
 #include "tokenizer/tokenizer.h"
 
 /* The qwen35moe header is needed on ALL builds now: the SYS1-batched
@@ -132,18 +135,103 @@ static double bs_now_ms(void)
  * after they own (and release) the turn.
  * ============================================================ */
 
+/* One queued owner: its ticket (rewritten by a release that moves a shorter
+ * prefill ahead, under mu) and, for a prefill, its slot. On the waiter's
+ * stack, linked into sched->turn_waiters while it waits. */
+typedef struct bs_turn_waiter {
+    uint64_t               ticket;
+    int                    slot;    /* -1: not a prefill */
+    bool                   fresh;   /* a prefill that has not started */
+    struct bs_turn_waiter *next;
+} bs_turn_waiter;
+
+static void bs_gpu_wait_locked(pn_batch_sched *sched, bs_turn_waiter *w)
+{
+    w->ticket = sched->gpu_ticket_next++;
+    w->next = sched->turn_waiters;
+    sched->turn_waiters = w;
+    while (sched->gpu_ticket_serving != w->ticket)
+        pthread_cond_wait(&sched->cv_gpu, &sched->mu);
+    for (bs_turn_waiter **pp = &sched->turn_waiters; *pp; pp = &(*pp)->next)
+        if (*pp == w) {
+            *pp = w->next;
+            break;
+        }
+    sched->gpu_turn_t0_ms = bs_now_ms();
+}
+
 static void bs_gpu_acquire_locked(pn_batch_sched *sched)
 {
-    uint64_t my = sched->gpu_ticket_next++;
-    while (sched->gpu_ticket_serving != my)
-        pthread_cond_wait(&sched->cv_gpu, &sched->mu);
-    sched->gpu_turn_t0_ms = bs_now_ms();
+    bs_turn_waiter w = { 0, -1, false, NULL };
+    bs_gpu_wait_locked(sched, &w);
+}
+
+/* QWEN35_BS_TURN_SHORTEST, read once (batch_sched_turn_order.h). */
+static bool bs_turn_shortest_on(void)
+{
+    static int v = -1;
+    if (v < 0)
+        v = bs_turn_shortest_parse(getenv("QWEN35_BS_TURN_SHORTEST")) ? 1 : 0;
+    return v == 1;
+}
+
+#define BS_TURN_MAX_PREFILLS 64
+
+/* Before the turn passes on: let the shortest fresh prefill hold the earliest
+ * of the waiting prefills' tickets (batch_sched_turn_order.h). Other owners'
+ * tickets do not move. Under mu. */
+static void bs_turn_shortest_first_locked(pn_batch_sched *sched)
+{
+    if (!bs_turn_shortest_on())
+        return;
+    bs_turn_waiter *w[BS_TURN_MAX_PREFILLS];
+    int n = 0;
+    for (bs_turn_waiter *it = sched->turn_waiters; it && n < BS_TURN_MAX_PREFILLS;
+         it = it->next)
+        if (it->slot >= 0 && it->slot < sched->cap)
+            w[n++] = it;
+    if (n < 2)
+        return;
+    for (int i = 1; i < n; i++)            /* ticket order */
+        for (int j = i; j > 0 && w[j]->ticket < w[j - 1]->ticket; j--) {
+            bs_turn_waiter *t = w[j];
+            w[j] = w[j - 1];
+            w[j - 1] = t;
+        }
+    bs_turn_prefill p[BS_TURN_MAX_PREFILLS];
+    for (int i = 0; i < n; i++) {
+        const bs_slot *sl = &sched->slots[w[i]->slot];
+        p[i].fresh = w[i]->fresh;
+        p[i].left = w[i]->fresh ? sl->pf_wait_est : sl->pf_left;
+    }
+    const int c = bs_turn_pick(p, n, BS_PD_SRPT_MARGIN);
+    if (c <= 0)
+        return;
+    const uint64_t first = w[0]->ticket;
+    for (int i = 0; i < c; i++)
+        w[i]->ticket = w[i + 1]->ticket;
+    w[c]->ticket = first;
+    fprintf(stderr, "[batch_sched] turn: shorter prefill first, slot=%d (%d tokens) "
+            "ahead of slot=%d (%s%d tokens)\n", w[c]->slot, p[c].left, w[0]->slot,
+            p[0].fresh ? "" : "left ", p[0].left);
 }
 
 static void bs_gpu_release_locked(pn_batch_sched *sched)
 {
+    bs_turn_shortest_first_locked(sched);
     sched->gpu_ticket_serving++;
     pthread_cond_broadcast(&sched->cv_gpu);
+}
+
+/* A prefill queuing for the turn, counted so the holder can hand it over
+ * (QWEN35_BS_PREFILL_RR_MS). `fresh`: it has not started (its size is
+ * slots[idx].pf_wait_est), so it may move ahead of longer prefills. */
+static void bs_gpu_acquire_prefill_locked(pn_batch_sched *sched, int idx, bool fresh)
+{
+    bs_turn_waiter w = { 0, idx, fresh, NULL };
+    sched->n_prefill_waiting++;
+    bs_gpu_wait_locked(sched, &w);
+    sched->n_prefill_waiting--;
 }
 
 static void bs_gpu_acquire(pn_batch_sched *sched)
@@ -721,10 +809,13 @@ static void driver_note_step_width(bs_slot *sl, int width)
 
 /* Snapshot the next step (mu held, turn owned): refresh the active list if a
  * user joined, left or finished since the last step, then tokens[] / states[]
- * for the active slots, gpu_map_snap[k] = slot = its fixed GPU row. Returns
- * the step width (0: every active slot was released meanwhile). */
+ * for the active slots, gpu_map_snap[k] = slot = its fixed GPU row. skip (or
+ * NULL): slots left out (a pipelined group in flight), and so is a decoding
+ * slot with no token armed. Returns the step width (0: every active slot was
+ * released meanwhile). */
 static int driver_snapshot_locked(pn_batch_sched *sched, uint32_t *tokens,
-                                  pn_state **states, int *gpu_map_snap)
+                                  pn_state **states, int *gpu_map_snap,
+                                  const bool *skip)
 {
     /* ── Refresh the active list if a user joined, left, or finished
      *    since the last step (mu held; bookkeeping only). ── */
@@ -739,6 +830,8 @@ static int driver_snapshot_locked(pn_batch_sched *sched, uint32_t *tokens,
         if (i < 0 || i >= sched->cap)
             continue;             /* stale map entry (should not happen) */
         bs_slot *sl = &sched->slots[i];
+        if (skip && (skip[i] || (sl->status == BS_SLOT_DECODE && !sl->token_ready)))
+            continue;
         states[snap_n] = sl->state;
         if (sl->status == BS_SLOT_BOUND && !sl->finished) {
             sl->status      = BS_SLOT_DECODE;   /* first step */
@@ -835,6 +928,7 @@ static void driver_deposit_locked(pn_batch_sched *sched, const uint32_t *tokens,
                 pn_qwen35moe_short_row(sl->state, &sr_bound))   /* QWEN35_SHORT_ROW */
                 pn_sampler_short_row(lo[g], sr_bound, pn_qwen35moe_short_row_fill,
                                      pn_qwen35moe_short_row_ctx(sl->state));
+            pn_qwen4exp_arm_sampler(sched->model, sl->state, &sl->sp, lo[g]);   /* top-k rows */
             next = pn_sample_next_token(lo[g], sched->n_vocab,
                                         &sl->sp, sl->recent,
                                         sl->n_recent);
@@ -867,6 +961,118 @@ static void driver_deposit_locked(pn_batch_sched *sched, const uint32_t *tokens,
         pn_ht_bind(NULL);
     }
     sched->driver_steps++;
+}
+
+/* Does anyone queue for the GPU turn the driver holds? (mu held) */
+static bool driver_turn_wanted_locked(const pn_batch_sched *sched)
+{
+    return sched->gpu_ticket_next > sched->gpu_ticket_serving + 1;
+}
+
+/*
+ * Pipelined decode (ENGINE_SEQ on a multi-stage K80, bs_slots_pipe_ok): two
+ * groups of slots alternate across the forward's stages. Each call starts the
+ * ready slots that are not in flight and returns the group started the call
+ * before; that group is deposited (sampled, re-armed) while the next one runs.
+ * The first call starts the first half of the snapshot, the second the rest.
+ * Every row's logits are its batched step's bits, whatever the grouping.
+ *
+ * The engine refuses every other call while a group is in flight, so this
+ * keeps the GPU turn until the pipe is empty: it drains (a call that starts
+ * nothing) once anyone queues for the turn (a prefill, a bind), at shutdown,
+ * or when nothing is ready to start. A slot released meanwhile is skipped at
+ * deposit, as in the plain step. Called with the turn owned, mu held and a
+ * snapshot of snap_n >= 2 slots; returns with nothing in flight.
+ * PN_HOST_TIMING stages are not charged to pipelined calls.
+ */
+static void driver_pipe_locked(pn_batch_sched *sched, const uint32_t *snap_tok,
+                               pn_state *const *snap_st, const int *snap_map,
+                               int snap_n)
+{
+    uint32_t  tok[BS_MAX_SLOTS], ftok[2 * BS_MAX_SLOTS], dtok[BS_MAX_SLOTS];
+    pn_state *st[BS_MAX_SLOTS], *done[BS_MAX_SLOTS];
+    int       map[BS_MAX_SLOTS], fmap[2 * BS_MAX_SLOTS], dmap[BS_MAX_SLOTS];
+    float    *lo[BS_MAX_SLOTS], *dlo[BS_MAX_SLOTS];
+    bool      busy[BS_MAX_SLOTS] = { false };
+    int       n = snap_n / 2, rest = snap_n - n, fn = 0;
+    const int stats = bs_stats_on();
+
+    memcpy(tok, snap_tok, (size_t)n * sizeof(*tok));
+    memcpy(st, snap_st, (size_t)n * sizeof(*st));
+    memcpy(map, snap_map, (size_t)n * sizeof(*map));
+    for (;;) {
+        for (int k = 0; k < n; k++) {
+            busy[map[k]] = true;
+            fmap[fn + k] = map[k];   /* in flight: the group before, then this one */
+            ftok[fn + k] = tok[k];
+        }
+        pthread_mutex_unlock(&sched->mu);
+        const double t0 = bs_now_ms();
+        int nd = 0;
+        memset(lo, 0, sizeof(lo));
+        int rc = bs_slots_pipe(sched, tok, st, n, done, &nd, lo);
+        const double ms = bs_now_ms() - t0;
+        pthread_mutex_lock(&sched->mu);
+        /* The finished rows -> their slots (a forward that does not pipeline
+         * returns the call's own group). */
+        int all = fn + n, dn = 0;
+        for (int j = 0; rc == 0 && j < nd; j++) {
+            int k = 0;
+            while (k < all && sched->slots[fmap[k]].state != done[j])
+                k++;
+            if (k == all) {
+                fprintf(stderr, "[batch_sched] pipelined decode returned a row no "
+                        "slot started\n");
+                rc = -1;
+                break;
+            }
+            dmap[dn] = fmap[k];
+            dtok[dn] = ftok[k];
+            dlo[dn++] = lo[j];
+            busy[fmap[k]] = false;
+            fmap[k] = fmap[--all];
+            ftok[k] = ftok[all];
+        }
+        fn = all;
+        if (rc != 0) {
+            /* both groups' sequences are broken: drain whatever the engine still
+             * holds and error every slot of both */
+            int nx = 0;
+            pthread_mutex_unlock(&sched->mu);
+            (void)bs_slots_pipe(sched, NULL, NULL, 0, done, &nx, lo);
+            pthread_mutex_lock(&sched->mu);
+            fprintf(stderr, "[batch_sched] pipelined decode failed (start %d, in "
+                    "flight %d); erroring out their slots\n", n, fn + dn);
+            driver_deposit_locked(sched, dtok, dmap, dn, dlo, -1, ms);
+            driver_deposit_locked(sched, ftok, fmap, fn, dlo, -1, ms);
+            return;
+        }
+        for (int k = 0; k < dn; k++)
+            driver_note_step_width(&sched->slots[dmap[k]], dn + fn);
+        if (dn > 0)
+            driver_deposit_locked(sched, dtok, dmap, dn, dlo, 0, ms);
+        if (stats)
+            fprintf(stderr, "[bs] pipe start=%d done=%d in_flight=%d call_ms=%.1f\n",
+                    n, dn, fn, ms);
+        if (rest > 0) {   /* the snapshot's second half (released ones skipped) */
+            n = 0;
+            for (int k = snap_n - rest; k < snap_n; k++) {
+                const bs_slot *sl = &sched->slots[snap_map[k]];
+                if (sl->status != BS_SLOT_DECODE || sl->finished)
+                    continue;
+                tok[n] = snap_tok[k];
+                st[n] = snap_st[k];
+                map[n++] = snap_map[k];
+            }
+            rest = 0;
+        } else if (sched->shutdown || driver_turn_wanted_locked(sched)) {
+            n = 0;   /* drain: the turn passes on with nothing in flight */
+        } else {
+            n = driver_snapshot_locked(sched, tok, st, map, busy);
+        }
+        if (n == 0 && fn == 0)
+            return;
+    }
 }
 
 static void *driver_thread(void *arg)
@@ -913,7 +1119,7 @@ static void *driver_thread(void *arg)
             continue;
         }
 
-        int snap_n = driver_snapshot_locked(sched, tokens, states, gpu_map_snap);
+        int snap_n = driver_snapshot_locked(sched, tokens, states, gpu_map_snap, NULL);
         /* snap_n may be < n_active if a release raced us; that's fine. */
         for (int k = 0; k < snap_n; k++)
             driver_note_step_width(&sched->slots[gpu_map_snap[k]], snap_n);
@@ -931,6 +1137,15 @@ static void *driver_thread(void *arg)
          *    one-token step (batch_sched_spec.h). ── */
         if (snap_n == 1 && driver_spec_step(sched, gpu_map_snap[0], tokens[0])) {
             sched->driver_steps++;
+            bs_gpu_release_locked(sched);
+            continue;
+        }
+        /* ── Two seats or more on a multi-stage Qwen4 forward, nobody queued
+         *    for the turn: the pipelined decode, which keeps the turn until
+         *    its pipe is empty. ── */
+        if (snap_n >= 2 && sched->driver_sample && bs_slots_pipe_ok(sched) &&
+            !driver_turn_wanted_locked(sched)) {
+            driver_pipe_locked(sched, tokens, states, gpu_map_snap, snap_n);
             bs_gpu_release_locked(sched);
             continue;
         }
@@ -1046,7 +1261,8 @@ int bs_pd_cycle(pn_batch_sched *sched, void *cursor)
     int       gpu_map_snap[BS_MAX_SLOTS];
 
     pthread_mutex_lock(&sched->mu);
-    int snap_n = gate_ok(sched) ? driver_snapshot_locked(sched, tokens, states, gpu_map_snap)
+    int snap_n = gate_ok(sched) ? driver_snapshot_locked(sched, tokens, states, gpu_map_snap,
+                                                         NULL)
                                 : 0;
     if (snap_n == 0) {
         pthread_mutex_unlock(&sched->mu);
@@ -1116,6 +1332,10 @@ pn_batch_sched *bs_create(pn_model *model, int cap, const char *model_name)
      * refuse a set that does not fit BEFORE allocating it. */
     if (bs_slots_precheck(model, cap, model_name) != 0)
         return NULL;
+    /* ENGINE_SEQ (Qwen4): the engine's sequences are the session blocks; it
+     * holds as many as fit its dies, and the slot count follows. */
+    if ((cap = bs_slots_reserve(model, cap, model_name)) < 1)
+        return NULL;
 
     pn_batch_sched *sched = calloc(1, sizeof(*sched));
     /* Stamp the log name BEFORE the driver thread starts, so a force-close
@@ -1132,6 +1352,7 @@ pn_batch_sched *bs_create(pn_model *model, int cap, const char *model_name)
     /* GPU turnstile: ticket 0 is the first served. */
     sched->gpu_ticket_next    = 0;
     sched->gpu_ticket_serving = 0;
+    sched->turn_waiters       = NULL;
     bs_pd_budget_init(&sched->pd_budget, bs_pd_pieces_parse(getenv("QWEN35_BS_PD_PIECES")));
 
     /* L3 — in-driver sampling (default ON; QWEN35_BS_DRIVER_SAMPLE=0
@@ -1467,7 +1688,10 @@ void bs_prefill_begin(pn_batch_sched *sched, int idx)
      * prefill chunk, no decode step.  FIFO ticket: a joiner waits at most
      * one step / one chunk of every earlier waiter — the free-running L3
      * driver cannot starve it. */
-    bs_gpu_acquire(sched);
+    pthread_mutex_lock(&sched->mu);
+    sched->slots[idx].pf_left = 0;
+    bs_gpu_acquire_prefill_locked(sched, idx, true);
+    pthread_mutex_unlock(&sched->mu);
     bs_slot_reset_state(sched, idx);
 }
 
@@ -1647,7 +1871,7 @@ static int bs_sys_snap_restore(pn_batch_sched *sched, bs_slot *sl, int sys_len)
     if (!bs_sys_snapshot_supported(sched))
         return -1;
     if (pn_session_snapshot_restore(sched->model->config.arch,
-                                    sl->state->kv_cache, sl->sys_snap) != 0)
+                                    sl->state, sl->sys_snap) != 0)
         return -1;
     sl->state->pos = sys_len;
 #ifdef USE_CUDA
@@ -2363,7 +2587,8 @@ void bs_prefill_resume_think(pn_batch_sched *sched, int idx, const char *sid,
     const int est = bs_pd_wait_estimate(sched, idx, sid, tokens, n_ctx);
     pthread_mutex_lock(&sched->mu);
     sched->slots[idx].pf_wait_est = est;
-    bs_gpu_acquire_locked(sched);
+    sched->slots[idx].pf_left = 0;
+    bs_gpu_acquire_prefill_locked(sched, idx, true);
     sched->slots[idx].pf_wait_est = 0;
     pthread_mutex_unlock(&sched->mu);
 
@@ -2489,7 +2714,7 @@ int bs_prefill_capture_sys(pn_batch_sched *sched, int idx, const char *sid,
 #endif
 
     const pn_arch arch = sched->model->config.arch;
-    void *snap = pn_session_snapshot_capture(arch, sl->state->kv_cache, sys_len);
+    void *snap = pn_session_snapshot_capture(arch, sl->state, sys_len);
     if (!snap)
         return -1;
     uint32_t *st = realloc(sl->sys_tokens, (size_t)sys_len * sizeof(uint32_t));
@@ -2712,7 +2937,7 @@ bs_session_result bs_session_export(pn_batch_sched *sched, const char *sid,
 #endif
         if (rc == BS_SESSION_OK) {
             snap = pn_session_snapshot_capture(sched->model->config.arch,
-                                               sl->state->kv_cache, n_tok);
+                                               sl->state, n_tok);
             if (!snap)
                 rc = BS_SESSION_ERROR;
         }
@@ -2789,7 +3014,7 @@ bs_session_result bs_session_restore(pn_batch_sched *sched, const char *sid,
          * The explicit forget covers the SSM shadows the same way — exactly the
          * SYS1-batched boundary-restore protocol (bs_sys_snap_restore). */
         if (pn_session_snapshot_restore(sched->model->config.arch,
-                                        sl->state->kv_cache, snap) != 0) {
+                                        sl->state, snap) != 0) {
             rc = BS_SESSION_ERROR;
         } else {
             sl->state->pos = n_tok;
@@ -3037,11 +3262,16 @@ void bs_prefill_yield(pn_batch_sched *sched, int idx)
      * alternating two prompts chunk by chunk delays both first tokens.
      * Racing a token post / release / finalize here is harmless — worst case
      * one missed (or one empty) interleave window. */
+    const bool rr = bs_prefill_rr_due(sched);
     pthread_mutex_lock(&sched->mu);
     const int runnable = gate_ok(sched);
     const int finalizers = sched->n_finalize_waiting;
+    const int left = sched->slots[idx].pf_left;
     pthread_mutex_unlock(&sched->mu);
-    if (!runnable && !finalizers)
+    /* A clearly shorter prefill waiting: it takes the turn next
+     * (bs_turn_shortest_first_locked), then this one carries on. */
+    const bool shorter = bs_prefill_shorter_due(sched, left);
+    if (!runnable && !finalizers && !rr && !shorter)
         return;                      /* keep the turn; nothing to interleave */
 
 #ifdef USE_CUDA
@@ -3079,12 +3309,49 @@ void bs_prefill_yield(pn_batch_sched *sched, int idx)
     const uint64_t steps = sched->driver_steps - steps0;
     /* Re-acquire FIFO: the driver, a queued finalize (and any earlier waiter)
      * go first — this is the chunk → step(s) → chunk alternation. */
-    bs_gpu_acquire_locked(sched);
+    bs_gpu_acquire_prefill_locked(sched, idx, false);
     pthread_mutex_unlock(&sched->mu);
     if (bs_stats_on())
         fprintf(stderr, "[bs] prefill_yield slot=%d chunk_ms=%.1f "
-                "window_ms=%.1f decode_steps=%llu finalizers=%d\n", idx,
-                held_ms, window_ms, (unsigned long long)steps, finalizers);
+                "window_ms=%.1f decode_steps=%llu finalizers=%d rr=%d shorter=%d\n",
+                idx, held_ms, window_ms, (unsigned long long)steps, finalizers, rr,
+                shorter);
+}
+
+/* QWEN35_BS_PREFILL_RR_MS, read once (batch_sched_prefill_rr.h). */
+static int bs_prefill_rr_ms(void)
+{
+    static int v = -1;
+    if (v < 0)
+        v = bs_prefill_rr_ms_parse(getenv("QWEN35_BS_PREFILL_RR_MS"));
+    return v;
+}
+
+bool bs_prefill_rr_due(pn_batch_sched *sched)
+{
+    const int quantum_ms = bs_prefill_rr_ms();
+    if (!sched || quantum_ms <= 0)
+        return false;
+    pthread_mutex_lock(&sched->mu);
+    const bool due = bs_prefill_rr_should_yield(
+        quantum_ms, bs_now_ms() - sched->gpu_turn_t0_ms, sched->n_prefill_waiting);
+    pthread_mutex_unlock(&sched->mu);
+    return due;
+}
+
+void bs_prefill_note_left(pn_batch_sched *sched, int idx, int left)
+{
+    if (!sched || idx < 0 || idx >= sched->cap)
+        return;
+    pthread_mutex_lock(&sched->mu);
+    sched->slots[idx].pf_left = left > 0 ? left : 0;
+    pthread_mutex_unlock(&sched->mu);
+}
+
+bool bs_prefill_shorter_due(pn_batch_sched *sched, int left)
+{
+    return sched && left > 0 && bs_turn_shortest_on() &&
+           bs_pd_shorter_waiting(sched, left);
 }
 
 bool bs_pd_overlap_on(const pn_batch_sched *sched)
@@ -3109,6 +3376,16 @@ bool bs_pd_shorter_waiting(pn_batch_sched *sched, int remaining)
     }
     pthread_mutex_unlock(&sched->mu);
     return shorter;
+}
+
+bool bs_slot_step_failed(pn_batch_sched *sched, int idx)
+{
+    if (!sched || idx < 0 || idx >= sched->cap)
+        return false;
+    pthread_mutex_lock(&sched->mu);
+    const bool failed = sched->slots[idx].step_error && !sched->shutdown;
+    pthread_mutex_unlock(&sched->mu);
+    return failed;
 }
 
 int bs_pd_finalize_waiting(pn_batch_sched *sched)
@@ -3138,7 +3415,7 @@ void bs_pd_yield(pn_batch_sched *sched, int idx)
     pthread_mutex_lock(&sched->mu);
     bs_gpu_release_locked(sched);
     pthread_cond_signal(&sched->cv_work);   /* the driver may be parked */
-    bs_gpu_acquire_locked(sched);           /* FIFO: every earlier waiter goes first */
+    bs_gpu_acquire_prefill_locked(sched, idx, false);   /* FIFO: every earlier waiter goes first */
     pthread_mutex_unlock(&sched->mu);
 }
 
@@ -3359,7 +3636,7 @@ static int bs_slot_bind_common(pn_batch_sched *sched, int idx,
          * short-row handoff: keep its row full (QWEN35_SHORT_ROW), unless the cycle's rows
          * go short too (QWEN35_SHORT_ROW_VERIFY): its plain steps then keep the short row. */
         if (sl->mtp_on && sp && sp->tool_grammar && bs_spec_grammar_draws(sp->tool_grammar) &&
-            !pn_qwen35moe_spec_short_rows_on())
+            pn_qwen35moe_owns_state(sched->model) && !pn_qwen35moe_spec_short_rows_on())
             pn_qwen35moe_state_set_short_row_ok(sl->state, 0);
 #endif
         sl->spec_live_pos = -1;

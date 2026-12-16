@@ -354,6 +354,19 @@ static const measured_peak k80_ornith_one_fp32[] = {
     { 8192, 2, 11014242304ull },
 };
 
+/* Qwen4 35B-A3B Q8_0 on three K80 boards (2 TP2 trunk stages + 2 engram dies), the fullest
+ * trunk die as the fit tool reports it (MiB), per KV type: f16 j-20261209-1019 (150,000 /
+ * 300,000) and the qwen4-1m-reclaim fit (606,241 x 1); Q8W j-20261209-1018 (262,144) and the
+ * reclaim fit (1,085,473 x 1). Regenerated PTX (Q8_0 HC mixers kept Q8_0); the engram dies hold
+ * a constant 11,058 MiB. */
+static const measured_peak k80_qwen4_f16[] = {
+    { 150000, 1, MIB(9826) },  { 150000, 3, MIB(11414) }, { 300000, 1, MIB(10609) },
+    { 300000, 2, MIB(12181) }, { 606241, 1, MIB(12186) },
+};
+static const measured_peak k80_qwen4_q8w[] = {
+    { 262144, 1, MIB(9762) }, { 262144, 4, MIB(12091) }, { 1085473, 1, MIB(12175) },
+};
+
 static void check_profile_vs_measured(const pn_cat_profile *p, const measured_peak *pts, int n,
                                       uint64_t device_total, uint64_t tolerance, const char *label)
 {
@@ -378,7 +391,7 @@ static void check_profile_vs_measured(const pn_cat_profile *p, const measured_pe
         offered++;
         snprintf(msg, sizeof(msg), "%s: offered %d x %d keeps the margin", label, o[i].ctx_cap,
                  o[i].max_sessions);
-        CHECK(o[i].need_per_unit + PN_LOAD_FIT_MARGIN_BYTES <= device_total, msg);
+        CHECK(o[i].need_per_unit + pn_load_option_margin(&p->options) <= device_total, msg);
     }
     snprintf(msg, sizeof(msg), "%s: an idle card offers at least one choice", label);
     CHECK(offered > 0, msg);
@@ -412,6 +425,80 @@ static void check_qwen38_p150(const pn_catalog_manifest *m)
             f16 |= o[i].ctx_cap == 16384 && o[i].fits;
         }
         CHECK(r30 && f8 && f16, what);
+    }
+}
+
+/* Qwen4 (David, 12-09): three whole K80 boards, five fixed profiles, f16 4 x 147,456 the
+ * default. Each one's own choice fits an idle three-board box and is the recommended one; the
+ * margin is 0 (the engine allocates each sequence, then keeps 64 MiB free per trunk die). */
+static void check_qwen4_k80(const pn_catalog_manifest *m)
+{
+    static const struct {
+        const char *id, *kv;
+        int ctx, users, rank;
+    } want[] = {
+        { "k80-three-boards", "f16", 147456, 4, 1 },
+        { "k80-three-boards-2x288k", "f16", 294912, 2, 2 },
+        { "k80-three-boards-576k", "f16", 589824, 1, 2 },
+        { "k80-three-boards-1m", "q8w", 1048576, 1, 2 },
+        { "k80-three-boards-4x256k", "q8w", 262144, 4, 2 },
+    };
+    const pn_cat_model *q = pn_cat_find_model(m, "qwen4-35b-a3b");
+    char what[200];
+
+    CHECK(q && q->n_profiles == 5, "qwen4: five profiles");
+    for (size_t i = 0; q && i < sizeof(want) / sizeof(want[0]); i++) {
+        const pn_cat_profile *p = pn_cat_find_profile(q, want[i].id);
+        snprintf(what, sizeof(what), "qwen4 %s: 6 k80-gpu as three whole boards, %s KV, %d x %d, "
+                 "rank %d, margin 0", want[i].id, want[i].kv, want[i].ctx, want[i].users,
+                 want[i].rank);
+        CHECK(p && p->hardware.count == 6 && p->hardware.per_card == 2 &&
+                  !p->hardware.same_card && !p->mtp && p->options.present &&
+                  strcmp(p->options.kv_type, want[i].kv) == 0 && p->ctx_cap == want[i].ctx &&
+                  p->max_sessions == want[i].users && p->options.sessions_max == want[i].users &&
+                  p->options.ctx_min == want[i].ctx && p->options.ctx_max == want[i].ctx &&
+                  p->rank == want[i].rank && p->options.mem_margin_set &&
+                  pn_load_option_margin(&p->options) == 0,
+              what);
+        if (!p)
+            continue;
+        bool f16 = strcmp(want[i].kv, "f16") == 0;
+        check_profile_vs_measured(p, f16 ? k80_qwen4_f16 : k80_qwen4_q8w, f16 ? 5 : 3,
+                                  12799180800ull, MODEL_TOLERANCE, want[i].id);
+        pn_load_option o[PN_LOAD_OPTIONS_MAX];
+        pn_hw_report hw;
+        make_box(&hw, "k80-gpu", 3, 12799180800ull, NULL, 0);
+        int k = pn_load_options_fit(p, &hw, o, PN_LOAD_OPTIONS_MAX);
+        bool rec = false;
+        for (int j = 0; j < k; j++)
+            rec |= o[j].ctx_cap == want[i].ctx && o[j].max_sessions == want[i].users &&
+                   o[j].fits && o[j].recommended;
+        snprintf(what, sizeof(what), "qwen4 %s: its own %d x %d fits an idle 3-board box, "
+                 "recommended", want[i].id, want[i].ctx, want[i].users);
+        CHECK(rec, what);
+        int units[PN_UNIT_PLACE_MAX], n = 0;
+        char why[160];
+        pn_unit_request r = pn_load_option_request(p, &o[0], &hw);
+        snprintf(what, sizeof(what), "qwen4 %s: placed board by board (0,1 | 2,3 | 4,5)",
+                 want[i].id);
+        CHECK(pn_unit_place(&hw, &r, units, &n, why, sizeof(why)) == 0 && n == 6 &&
+                  units[0] == 0 && units[1] == 1 && units[2] == 2 && units[3] == 3 &&
+                  units[4] == 4 && units[5] == 5,
+              what);
+    }
+    /* Two boards are not enough; a busy die on the third refuses the default with numbers. */
+    const pn_cat_profile *d = q ? pn_cat_find_profile(q, "k80-three-boards") : NULL;
+    if (d) {
+        pn_hw_report hw2;
+        pn_load_option ch;
+        char why[200];
+        make_box(&hw2, "k80-gpu", 2, 12799180800ull, NULL, 0);
+        CHECK(pn_load_options_choose(d, &hw2, 0, 0, &ch, why, sizeof(why)) != 0,
+              "qwen4: two boards cannot take the default");
+        int busy[] = { 5 };
+        make_box(&hw2, "k80-gpu", 3, 12799180800ull, busy, 1);
+        CHECK(pn_load_options_choose(d, &hw2, 147456, 4, &ch, why, sizeof(why)) != 0,
+              "qwen4: a busy die on the third board refuses the default");
     }
 }
 
@@ -525,7 +612,7 @@ static void test_catalog_vs_measured(void)
         }
         CHECK(r32 && f128, "qwen3.8 k80-two-boards: 32k x 1 recommended, 128k x 1 offered");
     }
-    CHECK(m->version == 11, "catalog version 11 (Qwen3.6 Q8 k80-two-boards offers up to 6 users)");
+    CHECK(m->version == 13, "catalog version 13 (Qwen4 files pinned to their HF revision)");
     const pn_cat_profile *ok80 = o ? pn_cat_find_profile(o, "k80-one") : NULL;
     CHECK(ok80 && ok80->hardware.count == 1 && strcmp(ok80->hardware.unit_type, "k80-gpu") == 0 &&
               ok80->mtp && strcmp(ok80->options.kv_type, "q4") == 0,
@@ -556,6 +643,7 @@ static void test_catalog_vs_measured(void)
         check_profile_vs_measured(op, p150_ornith, 4, 34225520640ull, MODEL_TOLERANCE,
                                   "p150-one");
     check_qwen38_p150(m);
+    check_qwen4_k80(m);
     free(text);
     free(m);
 }

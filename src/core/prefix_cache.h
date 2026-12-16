@@ -298,6 +298,11 @@ pn_state *pn_prefix_cache_acquire_bounded(pn_prefix_cache *cache,
  *  the host side: the archs SYS1 supports)? */
 bool pn_prefix_cache_turn_snapshot_supported(const pn_prefix_cache *cache);
 
+/** Does this cache keep a turn snapshot EVERY turn and resume from it when the
+ *  append tier misses (Qwen4: a recurrent checkpoint of its resident sequence,
+ *  because its history re-renders the last reply)? */
+bool pn_prefix_cache_turn_snapshot_always(const pn_prefix_cache *cache);
+
 /** Does this cache serve think_history drop_last: the turn snapshot, or on
  *  Tenstorrent (K/V on the card) the card's multi-turn prefill checkpoint? */
 bool pn_prefix_cache_drop_last_supported(const pn_prefix_cache *cache);

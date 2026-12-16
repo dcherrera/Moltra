@@ -1,0 +1,12 @@
+# module matvec_q3k
+# desc dense Q3_K n=1: #pragma unroll 4 on the super-block loop (same op order)
+--- a/cuda_kernels/matvec_q3k.cu	2026-12-12 20:10:21
++++ b/cuda_kernels/matvec_q3k.cu	2026-12-12 20:10:21
+@@ -207,6 +207,7 @@
+         if (active0) {
+             int nsb = cend >> 8;
+             const float *xb = sh_x;
++#pragma unroll 4
+             for (int sb = 0; sb < nsb; sb++) {
+                 fc_q3k_sb_lane_dot2(b0, b1, xb, lane, &p0, &p1);
+                 b0 += FC_Q3K_RBLOCK_BYTES;

@@ -19,6 +19,7 @@
 
 #include "lib/test.h"
 #include "../src/core/bpe_pretokenize.h"
+#include "../src/core/bpe_unicode_classes.h"
 #include "../src/core/engine.h"
 #include "tokenizer/tokenizer.h"
 #include <stdio.h>
@@ -132,7 +133,7 @@ static void test_worked_examples(void) {
     expect_split("e\xCC\x81x", 1, "e|\xCC\x81x");
     expect_split("e\xCC\x81!", 0, "e\xCC\x81|!");
     expect_split("e\xCC\x81!", 1, "e|\xCC\x81!");
-    expect_split("1\xD9\xA0\xD9\xA1", 0, "1|\xD9\xA0\xD9\xA1");
+    expect_split("1\xD9\xA0\xD9\xA1", 0, "1|\xD9\xA0|\xD9\xA1");   /* Arabic-Indic digits: Nd */
     expect_split("1\xD9\xA0\xD9\xA1", 1, "1\xD9\xA0\xD9\xA1");
     expect_both("foo'", "foo|'");
     expect_both("\xC3\x0A" "a", "\xC3\x0A" "a");
@@ -226,7 +227,7 @@ static void test_digits(void) {
     expect_split(mix, 1, "1\xEF\xBC\x91\xD9\xA1|2");
     /* Extended Arabic-Indic and Devanagari digits */
     expect_split("1\xDB\xB1", 1, "1\xDB\xB1");
-    expect_split("1\xE0\xA5\xA7", 1, "1|\xE0\xA5\xA7"); /* U+0967: letter only */
+    expect_split("1\xE0\xA5\xA7", 1, "1\xE0\xA5\xA7"); /* U+0967: a number (Nd) */
     ASSERT_INT_EQ(g_split_fail, 0);
 }
 
@@ -234,17 +235,6 @@ static void test_digits(void) {
 
 typedef struct { unsigned lo, hi; } rng;
 
-static const rng X_LETTER[] = {
-    {'A','Z'},{'a','z'},{0xAA,0xAA},{0xB5,0xB5},{0xBA,0xBA},{0xC0,0xD6},{0xD8,0xF6},{0xF8,0xFF},
-    {0x100,0x2AF},{0x370,0x3FF},{0x400,0x4FF},{0x530,0x58F},{0x590,0x5FF},{0x600,0x6FF},
-    {0x900,0x97F},{0x1100,0x11FF},{0x3040,0x309F},{0x30A0,0x30FF},{0x3400,0x4DBF},
-    {0x4E00,0x9FFF},{0xAC00,0xD7AF},{0xF900,0xFAFF},{0x20000,0x2FA1F},
-};
-static const rng X_NUMBER[] = { {'0','9'},{0x660,0x669},{0x6F0,0x6F9},{0xFF10,0xFF19} };
-static const rng X_MARK[] = {
-    {0x300,0x36F},{0x483,0x489},{0x591,0x5BD},{0x64B,0x65F},{0x900,0x903},{0x93A,0x94F},
-    {0x1AB0,0x1AFF},{0x1DC0,0x1DFF},{0x20D0,0x20FF},{0xFE20,0xFE2F},
-};
 static const rng X_SPACE[] = {
     {0x20,0x20},{0x09,0x09},{0x0A,0x0A},{0x0D,0x0D},{0x0B,0x0B},{0x0C,0x0C},{0x85,0x85},
     {0xA0,0xA0},{0x1680,0x1680},{0x2000,0x200A},{0x2028,0x2029},{0x202F,0x202F},
@@ -256,6 +246,19 @@ static int in_set(unsigned cp, const rng *r, size_t n) {
     return 0;
 }
 #define IN(cp, set) in_set((cp), set, sizeof(set) / sizeof(set[0]))
+
+/* Letters, marks and numbers are the Unicode categories L / M / N (the generated tables). */
+static int in_ucd(unsigned cp, const pn_cp_range *r, size_t n) {
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (cp < r[mid].lo) hi = mid;
+        else if (cp > r[mid].hi) lo = mid + 1;
+        else return 1;
+    }
+    return 0;
+}
+#define UCD(cp, set) in_ucd((cp), set, sizeof(set) / sizeof(set[0]))
 
 static int utf8_put(unsigned cp, char *o) {
     if (cp < 0x80) { o[0] = (char)cp; return 1; }
@@ -282,8 +285,8 @@ static int joined(const char *pre, unsigned cp, const char *post, int llama) {
 }
 
 static int check_cp(unsigned cp) {
-    int letter = IN(cp, X_LETTER), number = IN(cp, X_NUMBER);
-    int mark = IN(cp, X_MARK), space = IN(cp, X_SPACE);
+    int letter = UCD(cp, pn_ucd_letter), number = UCD(cp, pn_ucd_number);
+    int mark = UCD(cp, pn_ucd_mark), space = IN(cp, X_SPACE);
     int nl = cp == 0x0A || cp == 0x0D;
     int symq = !space && !letter && !number && !mark;
     int syml = !space && !letter && !number;
@@ -302,6 +305,13 @@ static int check_cp(unsigned cp) {
 
 static void test_class_table(void) {
     int fails = 0;
+    /* the generated tables hold known categories (a broken generator fails here) */
+    ASSERT_TRUE(UCD(0x0041, pn_ucd_letter) && UCD(0x0E01, pn_ucd_letter));   /* A, Thai ko kai */
+    ASSERT_TRUE(UCD(0x1EA1, pn_ucd_letter) && UCD(0x4E00, pn_ucd_letter));   /* a-dot-below, CJK */
+    ASSERT_TRUE(UCD(0x0301, pn_ucd_mark) && UCD(0x0E31, pn_ucd_mark));       /* acute, Thai mai han-akat */
+    ASSERT_TRUE(UCD(0x00B2, pn_ucd_number) && UCD(0x0967, pn_ucd_number));   /* superscript 2, Devanagari 1 */
+    ASSERT_TRUE(UCD(0x00BD, pn_ucd_number) && !UCD(0x00BD, pn_ucd_letter));  /* one half */
+    ASSERT_TRUE(!UCD(0x0021, pn_ucd_letter) && !UCD(0x2122, pn_ucd_letter)); /* !, trade mark */
     for (unsigned cp = 1; cp <= 0x10FFFF && fails < 10; cp++)
         fails += check_cp(cp);
     /* Values above U+10FFFF (leads F4..F7) decode as-is and belong to no set. */

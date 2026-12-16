@@ -21,6 +21,9 @@
  *         position-invariant, so pos is simply truncated). MULTI-CONVO: one
  *         id holds an entry per conversation it carries; max_sessions counts
  *         session families (session_family.h). Content dedup is follow-up.
+ *         QWEN4: one resident sequence shared by the entries' states; the
+ *         system-prefix and turn tiers use its checkpoints (recurrent state
+ *         over the rows the sequence still holds), the turn one every turn.
  * @issues None
  * @todo Increment 2: content-addressed cross-session prefix dedup.
  */
@@ -29,6 +32,7 @@
 #include "session_family.h"
 #include "session_snapshot.h"
 #include "../models/qwen35moe.h"
+#include "../models/qwen4exp_serve.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -160,14 +164,75 @@ static int kv_is_off_host(const pn_prefix_cache *c)
 #endif
 }
 
+/* Qwen4: the entries' states share one resident sequence (qwen4exp_serve.h). */
+static int is_qwen4(const pn_prefix_cache *c)
+{
+    return c->model->config.arch == PN_ARCH_QWEN4EXP;
+}
+
 /* Is this cache's model one whose dual state supports snapshot/restore?
- * (Bonsai shares the qwen35moe dual-state machinery.) */
+ * (Bonsai shares the qwen35moe dual-state machinery; Qwen4 checkpoints its
+ * resident sequence.) */
 static int sys_snapshot_supported(const pn_prefix_cache *c)
 {
     if (kv_is_off_host(c))
         return 0;
     return c->model->config.arch == PN_ARCH_QWEN35MOE ||
-           c->model->config.arch == PN_ARCH_BONSAI;
+           c->model->config.arch == PN_ARCH_BONSAI || is_qwen4(c);
+}
+
+/* Qwen4 keeps a turn checkpoint EVERY turn, not only for think_history: its
+ * history re-renders the last reply (reasoning stripped and re-tokenized), so
+ * the append tier often misses by a few tokens and the turn start is the
+ * longest prefix the next prompt reliably shares. */
+static int turn_always(const pn_prefix_cache *c)
+{
+    return is_qwen4(c) && sys_snapshot_supported(c);
+}
+
+/* BOUNDARY SNAPSHOTS (the SYS1 and TURN tiers), per family. qwen35/Bonsai: a
+ * dual-state image (the system prefix with its KV rows, the turn without),
+ * captured from the host mirror after a GPU sync and restored with the GPU
+ * bindings forgotten. Qwen4: a checkpoint of the resident sequence for both,
+ * usable only while the state still owns that sequence (boundary_valid). */
+static void *boundary_take(pn_prefix_cache *c, pn_state *st, int pos, int sys)
+{
+    if (is_qwen4(c))
+        return pn_qwen4exp_state_snapshot(st, pos, 0);
+#ifdef USE_CUDA
+    if (pn_qwen35moe_gpu_state_to_host(c->model, st) != 0)
+        return NULL;
+#endif
+    return sys ? pn_qwen35moe_state_snapshot(st->kv_cache, pos)
+               : pn_qwen35moe_state_snapshot_recurrent(st->kv_cache, pos);
+}
+
+/* Put a boundary snapshot back; the state then sits at `pos`. 0 or -1. */
+static int boundary_restore(pn_prefix_cache *c, pn_state *st, const void *snap,
+                            int pos, int mtp_rewind)
+{
+    if (is_qwen4(c))
+        return pn_qwen4exp_state_restore(st, snap);
+    if (pn_qwen35moe_state_restore(st->kv_cache, snap) != 0)
+        return -1;
+    st->pos = pos;
+#ifdef USE_CUDA
+    pn_qwen35moe_gpu_forget_state(c->model, st);
+    if (mtp_rewind)
+        (void)pn_qwen35moe_mtp_rewind(c->model, st);
+#else
+    (void)mtp_rewind;
+#endif
+    return 0;
+}
+
+/* Can the entry's state take this boundary snapshot back now? (A qwen35
+ * image is self-contained; a Qwen4 checkpoint needs its sequence.) */
+static int boundary_valid(const pn_prefix_cache *c, const pn_prefix_entry *e,
+                          const void *snap)
+{
+    return !is_qwen4(c) ||
+           (e->state && pn_qwen4exp_state_snapshot_valid(e->state, snap));
 }
 
 /* SESSION EXPORT/RESTORE — can this model's session be captured into a blob a
@@ -266,30 +331,29 @@ static int tt_card_tier(pn_prefix_cache *c, pn_prefix_entry *e, const uint32_t *
 #endif
 
 /* Drop an entry's system-prefix snapshot (keeps the tokens buffer for reuse).
- * `sys_snap` is produced ONLY by pn_prefix_cache_capture_sys, which is gated on
- * sys_snapshot_supported(), so it is always a qwen35-family snapshot and the
- * typed free below is correct. If SYS1 is ever opened to another family this
- * must go through session_snapshot.h like the export path does. */
-static void sys_snap_drop(pn_prefix_entry *e)
+ * `sys_snap` is produced ONLY by pn_prefix_cache_capture_sys (boundary_take),
+ * so it is of the model's own family and session_snapshot.h frees it (a qwen35
+ * image and a Qwen4 checkpoint alike). */
+static void sys_snap_drop(const pn_prefix_cache *c, pn_prefix_entry *e)
 {
-    pn_qwen35moe_state_snapshot_free(e->sys_snap);
+    pn_session_snapshot_free(c->model->config.arch, e->sys_snap);
     e->sys_snap = NULL;
     e->sys_len = 0;
 }
 
 /* Drop an entry's turn snapshot (keeps the tokens buffer for reuse). */
-static void turn_snap_drop(pn_prefix_entry *e)
+static void turn_snap_drop(const pn_prefix_cache *c, pn_prefix_entry *e)
 {
-    pn_qwen35moe_state_snapshot_free(e->turn_snap);
+    pn_session_snapshot_free(c->model->config.arch, e->turn_snap);
     e->turn_snap = NULL;
     e->turn_n = 0;
 }
 
 /* The entry's state was replaced or reset: neither snapshot describes it. */
-static void entry_snaps_drop(pn_prefix_entry *e)
+static void entry_snaps_drop(const pn_prefix_cache *c, pn_prefix_entry *e)
 {
-    sys_snap_drop(e);
-    turn_snap_drop(e);
+    sys_snap_drop(c, e);
+    turn_snap_drop(c, e);
 }
 
 void pn_prefix_cache_free(pn_prefix_cache *c)
@@ -300,9 +364,9 @@ void pn_prefix_cache_free(pn_prefix_cache *c)
         if (c->ents[i].state)
             pn_state_free(c->ents[i].state);
         free(c->ents[i].tokens);
-        pn_qwen35moe_state_snapshot_free(c->ents[i].sys_snap);
+        pn_session_snapshot_free(c->model->config.arch, c->ents[i].sys_snap);
         free(c->ents[i].sys_tokens);
-        pn_qwen35moe_state_snapshot_free(c->ents[i].turn_snap);
+        pn_session_snapshot_free(c->model->config.arch, c->ents[i].turn_snap);
         free(c->ents[i].turn_tokens);
     }
     free(c->ents);
@@ -395,7 +459,7 @@ static void free_slot(pn_prefix_cache *c, pn_prefix_entry *e)
     e->n_tok = 0;
     e->sid[0] = '\0';
     e->last_active_ms = 0;
-    entry_snaps_drop(e);
+    entry_snaps_drop(c, e);
     publish_session_count(c);
 }
 
@@ -507,7 +571,7 @@ static pn_prefix_entry *alloc_entry(pn_prefix_cache *c, const char *sid)
         pn_state_free(lru->state);
         lru->state = NULL;
         lru->n_tok = 0;                 /* keep tokens buffer for reuse */
-        entry_snaps_drop(lru);
+        entry_snaps_drop(c, lru);
         slot = lru;
     }
 
@@ -523,17 +587,29 @@ static pn_prefix_entry *alloc_entry(pn_prefix_cache *c, const char *sid)
     return slot;
 }
 
-/* SYS1 — does the entry hold a snapshot covering EXACTLY this system prefix? */
-static int sys_snap_matches(const pn_prefix_entry *e, const uint32_t *tokens,
-                            int sys_len)
+/* SYS1 — does the entry hold a usable snapshot covering EXACTLY this system
+ * prefix? */
+static int sys_snap_matches(const pn_prefix_cache *c, const pn_prefix_entry *e,
+                            const uint32_t *tokens, int sys_len)
 {
     return e->sys_snap && e->sys_len == sys_len &&
            memcmp(e->sys_tokens, tokens,
-                  (size_t)sys_len * sizeof(uint32_t)) == 0;
+                  (size_t)sys_len * sizeof(uint32_t)) == 0 &&
+           boundary_valid(c, e, e->sys_snap);
+}
+
+/* Qwen4 — does the entry's turn checkpoint cover a prefix of this prompt (with
+ * at least one token after it) and still apply? */
+static int turn_snap_fits(const pn_prefix_cache *c, const pn_prefix_entry *e,
+                          const uint32_t *tokens, int n_ctx)
+{
+    return turn_always(c) && e->turn_snap && e->turn_n > 0 && e->turn_n < n_ctx &&
+           memcmp(e->turn_tokens, tokens, (size_t)e->turn_n * sizeof(uint32_t)) == 0 &&
+           boundary_valid(c, e, e->turn_snap);
 }
 
 /* What an entry's cached state is worth to a prompt (higher wins). */
-enum { PC_FIT_NONE, PC_FIT_SHARED, PC_FIT_SYS, PC_FIT_WARM };
+enum { PC_FIT_NONE, PC_FIT_SHARED, PC_FIT_SYS, PC_FIT_TURN, PC_FIT_WARM };
 
 /* Mirrors the acquire ladder's token checks, as bs_slot_fit does for the
  * batched slots: the committed history is a prefix of the prompt (append), or
@@ -546,7 +622,9 @@ static int entry_fit(const pn_prefix_cache *c, const pn_prefix_entry *e,
     *lcp = lcp_len(e->tokens, e->n_tok, tokens, n_ctx);
     if (e->n_tok > 0 && *lcp == e->n_tok)
         return PC_FIT_WARM;
-    if (sys_len > 0 && sys_len < n_ctx && sys_snap_matches(e, tokens, sys_len))
+    if (turn_snap_fits(c, e, tokens, n_ctx))
+        return PC_FIT_TURN;
+    if (sys_len > 0 && sys_len < n_ctx && sys_snap_matches(c, e, tokens, sys_len))
         return PC_FIT_SYS;
     if (*lcp > 0 && *lcp >= sys_len &&
         (lcp_rewind_supported(c) || kv_is_off_host(c)))
@@ -593,13 +671,7 @@ static int sys_snap_restore(pn_prefix_cache *c, pn_prefix_entry *e, int sys_len)
 {
     if (!sys_snapshot_supported(c))
         return -1;
-    if (pn_qwen35moe_state_restore(e->state->kv_cache, e->sys_snap) != 0)
-        return -1;
-    e->state->pos = sys_len;
-#ifdef USE_CUDA
-    pn_qwen35moe_gpu_forget_state(c->model, e->state);
-#endif
-    return 0;
+    return boundary_restore(c, e->state, e->sys_snap, sys_len, 0);
 }
 
 /* TURN tier (think_history drop_last): when `tokens` start with the entry's
@@ -616,17 +688,11 @@ static int turn_snap_resume(pn_prefix_cache *c, pn_prefix_entry *e,
         lcp_len(e->tokens, e->n_tok, tokens, n_ctx) < n ||
         memcmp(e->turn_tokens, tokens, (size_t)n * sizeof(uint32_t)) != 0)
         return 0;
-    if (pn_qwen35moe_state_restore(e->state->kv_cache, e->turn_snap) != 0) {
-        turn_snap_drop(e);
+    if (!boundary_valid(c, e, e->turn_snap) ||
+        boundary_restore(c, e->state, e->turn_snap, n, 1) != 0) {
+        turn_snap_drop(c, e);
         return 0;
     }
-    e->state->pos = n;
-#ifdef USE_CUDA
-    pn_qwen35moe_gpu_forget_state(c->model, e->state);
-    (void)pn_qwen35moe_mtp_rewind(c->model, e->state);
-#else
-    (void)c;
-#endif
     e->n_tok = n;   /* committed history truncated to the turn start */
     *delta = n;
     fprintf(stderr, "[prefix_cache] turn snapshot sid=%s: resume at %d, "
@@ -710,7 +776,12 @@ static pn_resume_kind resume_entry(pn_prefix_cache *c, pn_prefix_entry *e,
         *delta = l;
         return PN_RESUME_EXACT;
     }
-    if (sys_ok && sys_snap_matches(e, tokens, sys_len) &&
+    /* Qwen4's every-turn checkpoint: the history re-rendered the last reply,
+     * so resume at the start of the last turn instead of the system prefix. */
+    if (turn_always(c) && !opts->drop_last && e->turn_n <= ceiling &&
+        turn_snap_resume(c, e, sid, tokens, n_ctx, delta))
+        return PN_RESUME_TURN_CKPT;
+    if (sys_ok && sys_snap_matches(c, e, tokens, sys_len) &&
         sys_snap_restore(c, e, sys_len) == 0) {
         /* Divergent history but identical system prefix (the reasoning-model
          * turn): resume at the system boundary, prefill only the
@@ -769,7 +840,7 @@ pn_state *pn_prefix_cache_acquire_bounded(pn_prefix_cache *c, const char *sid,
         kind = resume_entry(c, e, sid, tokens, n_ctx, opts, &delta);
         /* KV rows from the resume point on are rewritten by this prefill. */
         if (e->turn_snap && delta < e->turn_n)
-            turn_snap_drop(e);
+            turn_snap_drop(c, e);
     } else {
         /* A new session, or a new conversation of this one: its own entry, so
          * the conversations it already holds keep their caches. */
@@ -785,7 +856,7 @@ pn_state *pn_prefix_cache_acquire_bounded(pn_prefix_cache *c, const char *sid,
      * ask the caller to capture the boundary state (replacing a stale snapshot
      * from a changed system prompt). */
     if (delta == 0 && sys_ok && sys_snapshot_supported(c) &&
-        !sys_snap_matches(e, tokens, sys_len))
+        !sys_snap_matches(c, e, tokens, sys_len))
         out->capture_sys = 1;
 
     /* Any forward the caller now runs re-seeds/re-syncs this session's GPU
@@ -840,24 +911,20 @@ int pn_prefix_cache_capture_sys(pn_prefix_cache *c, const char *sid,
     if (!e || e->state->pos != sys_len)
         return -1;
 
-#ifdef USE_CUDA
-    /* Make the host mirror self-contained (GPU SSM image D2H + stale KV
-     * mirror refresh) before copying it. Continuing the prefill afterwards is
-     * unaffected: the D2H reads the GPU state without invalidating it. */
-    if (pn_qwen35moe_gpu_state_to_host(c->model, e->state) != 0)
-        return -1;
-#endif
-
-    void *snap = pn_qwen35moe_state_snapshot(e->state->kv_cache, sys_len);
+    /* qwen35 on the GPU path makes the host mirror self-contained (GPU SSM
+     * image D2H + stale KV mirror refresh) before copying it. Continuing the
+     * prefill afterwards is unaffected: the D2H reads the GPU state without
+     * invalidating it. Qwen4 copies its recurrent state off the dies. */
+    void *snap = boundary_take(c, e->state, sys_len, 1);
     if (!snap)
         return -1;
     uint32_t *st = realloc(e->sys_tokens, (size_t)sys_len * sizeof(uint32_t));
     if (!st) {
-        pn_qwen35moe_state_snapshot_free(snap);
+        pn_session_snapshot_free(c->model->config.arch, snap);
         return -1;
     }
     memcpy(st, tokens, (size_t)sys_len * sizeof(uint32_t));
-    pn_qwen35moe_state_snapshot_free(e->sys_snap);
+    pn_session_snapshot_free(c->model->config.arch, e->sys_snap);
     e->sys_snap = snap;
     e->sys_tokens = st;
     e->sys_len = sys_len;
@@ -869,6 +936,11 @@ int pn_prefix_cache_capture_sys(pn_prefix_cache *c, const char *sid,
 bool pn_prefix_cache_turn_snapshot_supported(const pn_prefix_cache *c)
 {
     return c && sys_snapshot_supported(c);
+}
+
+bool pn_prefix_cache_turn_snapshot_always(const pn_prefix_cache *c)
+{
+    return c && turn_always(c);
 }
 
 bool pn_prefix_cache_drop_last_supported(const pn_prefix_cache *c)
@@ -891,22 +963,18 @@ int pn_prefix_cache_capture_turn(pn_prefix_cache *c, const char *sid,
     pn_prefix_entry *e = find_entry(c, sid);
     if (!e || e->state->pos != cut)
         return -1;
-#ifdef USE_CUDA
     /* Same as the system-prefix capture: the host mirror must hold the SSM
      * image and the KV rows [0, cut) the restore will resume over. */
-    if (pn_qwen35moe_gpu_state_to_host(c->model, e->state) != 0)
-        return -1;
-#endif
-    void *snap = pn_qwen35moe_state_snapshot_recurrent(e->state->kv_cache, cut);
+    void *snap = boundary_take(c, e->state, cut, 0);
     if (!snap)
         return -1;
     uint32_t *tt = realloc(e->turn_tokens, (size_t)cut * sizeof(uint32_t));
     if (!tt) {
-        pn_qwen35moe_state_snapshot_free(snap);
+        pn_session_snapshot_free(c->model->config.arch, snap);
         return -1;
     }
     memcpy(tt, tokens, (size_t)cut * sizeof(uint32_t));
-    pn_qwen35moe_state_snapshot_free(e->turn_snap);
+    pn_session_snapshot_free(c->model->config.arch, e->turn_snap);
     e->turn_snap = snap;
     e->turn_tokens = tt;
     e->turn_n = cut;
@@ -946,16 +1014,20 @@ void *pn_prefix_cache_export_snapshot(pn_prefix_cache *c, const char *sid,
     /* Make the host mirror self-contained before copying (GPU SSM image D2H +
      * stale-KV refresh). This session must own the shared GPU buffers for the
      * D2H to read its live state — preserve any OTHER live session first, then
-     * claim `live` for this one (a read-only D2H does not disturb it). */
-    if (c->live && c->live != e->state)
-        preserve_live(c);
-    c->live = e->state;
-    if (pn_qwen35moe_gpu_state_to_host(c->model, e->state) != 0)
-        return NULL;
+     * claim `live` for this one (a read-only D2H does not disturb it). Qwen4
+     * copies off the dies inside its capture (the state owns the sequence:
+     * a state another one displaced sits at 0 and was refused above). */
+    if (!is_qwen4(c)) {
+        if (c->live && c->live != e->state)
+            preserve_live(c);
+        c->live = e->state;
+        if (pn_qwen35moe_gpu_state_to_host(c->model, e->state) != 0)
+            return NULL;
+    }
 #endif
 
     void *snap = pn_session_snapshot_capture(c->model->config.arch,
-                                             e->state->kv_cache, e->n_tok);
+                                             e->state, e->n_tok);
     if (!snap)
         return NULL;
     if (n_tok_out) *n_tok_out = e->n_tok;
@@ -1012,7 +1084,7 @@ int pn_prefix_cache_import_snapshot(pn_prefix_cache *c, const char *sid,
      * corrupts the slot. A brand-new entry is freed on failure so it does not
      * linger as an empty live conversation; a reused one keeps its prior state
      * intact (we have not touched it yet). */
-    if (pn_session_snapshot_restore(c->model->config.arch, e->state->kv_cache,
+    if (pn_session_snapshot_restore(c->model->config.arch, e->state,
                                     snap) != 0) {
         if (is_new)
             free_slot(c, e);
@@ -1022,11 +1094,14 @@ int pn_prefix_cache_import_snapshot(pn_prefix_cache *c, const char *sid,
 #ifdef USE_CUDA
     /* A restore to a non-zero pos never trips the pos==0 restart re-sync, so
      * forget the GPU bindings: the next forward re-seeds from the restored host
-     * mirror. This session now owns the shared GPU buffers. */
-    pn_qwen35moe_gpu_forget_state(c->model, e->state);
-    if (c->live && c->live != e->state)
-        preserve_live(c);
-    c->live = e->state;
+     * mirror. This session now owns the shared GPU buffers. (Qwen4's restore
+     * wrote the dies and took its resident sequence over itself.) */
+    if (!is_qwen4(c)) {
+        pn_qwen35moe_gpu_forget_state(c->model, e->state);
+        if (c->live && c->live != e->state)
+            preserve_live(c);
+        c->live = e->state;
+    }
 #endif
 
     /* Install the committed history (drives next turn's delta computation). On a
@@ -1046,7 +1121,7 @@ int pn_prefix_cache_import_snapshot(pn_prefix_cache *c, const char *sid,
     }
     memcpy(e->tokens, tokens, (size_t)n_tok * sizeof(uint32_t));
     e->n_tok = n_tok;
-    entry_snaps_drop(e);         /* the restored state is the new truth */
+    entry_snaps_drop(c, e);         /* the restored state is the new truth */
     e->stamp = ++c->clock;
     return 0;
 }
@@ -1060,7 +1135,7 @@ void pn_prefix_cache_reset_session(pn_prefix_cache *c, const char *sid)
         return;
     pn_state_reset(e->state);   /* drop the (partial) KV/SSM state */
     e->n_tok = 0;               /* no committed history → next acquire full-prefills */
-    entry_snaps_drop(e);        /* invalidate the system-prefix and turn snapshots */
+    entry_snaps_drop(c, e);        /* invalidate the system-prefix and turn snapshots */
 }
 
 void pn_prefix_cache_release_session(pn_prefix_cache *c, const char *sid)

@@ -43,6 +43,7 @@
 #include <stddef.h>
 
 #include "serve_generation.h"   /* sg_delta_fn */
+#include "utf8_repair.h"
 
 /* How many tokens' logprobs can queue up behind a held-back tail before the
  * oldest are dropped.  The hold-back is bounded by the longest marker (a dozen
@@ -77,6 +78,14 @@ typedef struct {
     text_channel reasoning;
     text_channel content;
     text_channel tool;         /* raw model text from the tool-call opener onward */
+
+    /* A UTF-8 character a token split (byte-fallback pieces) waits here until
+     * its last byte; when the channel's text ends first it becomes U+FFFD, as
+     * does any ill-formed byte.  So every delta and both channels are valid
+     * UTF-8 (utf8_repair.h).  The raw tool channel is left as generated: its
+     * strings are repaired where they are written to JSON. */
+    u8_carry     reasoning_u8;
+    u8_carry     content_u8;
     sg_delta_fn  cb;
     void        *ud;
     char       **stops;
@@ -121,7 +130,8 @@ void em_feed(emitter *em, const char *piece);
  * (the serve preallocates the whole array for the turn).  NULL is a no-op. */
 void em_note_token_logprob(emitter *em, const sg_token_logprob *lp);
 
-/* Flush any held-back tail at end of generation (no marker/stop completed). */
+/* Flush any held-back tail at end of generation (no marker/stop completed); a
+ * UTF-8 character still unfinished goes out as U+FFFD. */
 void em_flush(emitter *em);
 
 /* Free the emitter's owned buffers. */

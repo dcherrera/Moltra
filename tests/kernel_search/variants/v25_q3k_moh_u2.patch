@@ -1,0 +1,86 @@
+# module matvec_q3k
+# desc v21 (magic-OR hoist, AND in PTX) + v04 (unroll 2)
+--- a/cuda_kernels/matvec_q3k.cu	2026-12-13 09:08:01
++++ b/cuda_kernels/matvec_q3k.cu	2026-12-13 09:08:01
+@@ -79,6 +79,20 @@
+     __fmaf_rn(__int_as_float(0x4B000000u | ((w) & (0xFu << (p)))),          \
+               1.0f / (float)(1u << (p)),                                    \
+               -(float)((1u << (23 - (p))) + (bias)))
++/* Kernel search: an AND the compiler cannot re-associate, so the hoisted exponent OR stays
++ * hoisted (in C the compiler folds (w | E) & (m | E) back to (w & m) | E). */
++__device__ __forceinline__ unsigned int fc_ks_and(unsigned int a, unsigned int b) {
++    unsigned int r;
++    asm("and.b32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
++    return r;
++}
++/* Magic decode of a word whose exponent bits were OR'd in ONCE (we = w | 0x4B000000):
++ * we & (0x4B000000 | field mask) is the same bits as 0x4B000000 | (w & field mask) while the
++ * field stays below bit 24, so each element saves the OR. */
++#define FC_MAGIC_NIB_E(we, p, bias)                                         \
++    __fmaf_rn(__int_as_float(fc_ks_and((we), 0x4B000000u | (0xFu << (p)))),         \
++              1.0f / (float)(1u << (p)),                                    \
++              -(float)((1u << (23 - (p))) + (bias)))
+ #define FC_MAGIC_BYTE(w, p, bias)                                           \
+     __fmaf_rn(__int_as_float(0x4B000000u | ((w) & (0xFFu << (p)))),         \
+               1.0f / (float)(1u << (p)),                                    \
+@@ -147,19 +161,21 @@
+     uint2 sw0 = __ldg((const uint2 *)(blk0 + 128) + (lane >> 4));
+     uint2 sw1 = __ldg((const uint2 *)(blk1 + 128) + (lane >> 4));
+     unsigned int wh0 = wv0 >> 16, wh1 = wv1 >> 16;
++    const unsigned int we0 = wv0 | 0x4B000000u, we1 = wv1 | 0x4B000000u;
++    const unsigned int whe0 = wh0 | 0x4B000000u, whe1 = wh1 | 0x4B000000u;
+ 
+     float a0 = 0.0f, a1 = 0.0f;
+ #pragma unroll
+     for (int i = 0; i < 8; i++) {
+         int qp = (i <= 4) ? 4 * i : 4 * i - 16;
+-        unsigned int q0 = (i <= 4) ? wv0 : wh0;
+-        unsigned int q1 = (i <= 4) ? wv1 : wh1;
++        unsigned int q0 = (i <= 4) ? we0 : whe0;
++        unsigned int q1 = (i <= 4) ? we1 : whe1;
+         unsigned int s0 = (i < 4) ? sw0.x : sw0.y;
+         unsigned int s1 = (i < 4) ? sw1.x : sw1.y;
+         float xv = xb[32 * i + lane];
+-        float fq0 = FC_MAGIC_NIB(q0, qp, 4);
++        float fq0 = FC_MAGIC_NIB_E(q0, qp, 4);
+         float fs0 = __fsub_rn(FC_CVT_BYTE(s0, i & 3), 32.0f);
+-        float fq1 = FC_MAGIC_NIB(q1, qp, 4);
++        float fq1 = FC_MAGIC_NIB_E(q1, qp, 4);
+         float fs1 = __fsub_rn(FC_CVT_BYTE(s1, i & 3), 32.0f);
+         a0 = __fmaf_rn(__fmul_rn(fs0, fq0), xv, a0);
+         a1 = __fmaf_rn(__fmul_rn(fs1, fq1), xv, a1);
+@@ -207,6 +223,7 @@
+         if (active0) {
+             int nsb = cend >> 8;
+             const float *xb = sh_x;
++#pragma unroll 2
+             for (int sb = 0; sb < nsb; sb++) {
+                 fc_q3k_sb_lane_dot2(b0, b1, xb, lane, &p0, &p1);
+                 b0 += FC_Q3K_RBLOCK_BYTES;
+@@ -276,6 +293,8 @@
+     uint2 sw0 = __ldg((const uint2 *)(blk0 + 128) + (lane >> 4));
+     uint2 sw1 = __ldg((const uint2 *)(blk1 + 128) + (lane >> 4));
+     unsigned int wh0 = wv0 >> 16, wh1 = wv1 >> 16;
++    const unsigned int we0 = wv0 | 0x4B000000u, we1 = wv1 | 0x4B000000u;
++    const unsigned int whe0 = wh0 | 0x4B000000u, whe1 = wh1 | 0x4B000000u;
+ 
+     float a0[NC], a1[NC];
+ #pragma unroll
+@@ -286,13 +305,13 @@
+ #pragma unroll
+     for (int i = 0; i < 8; i++) {
+         int qp = (i <= 4) ? 4 * i : 4 * i - 16;
+-        unsigned int q0 = (i <= 4) ? wv0 : wh0;
+-        unsigned int q1 = (i <= 4) ? wv1 : wh1;
++        unsigned int q0 = (i <= 4) ? we0 : whe0;
++        unsigned int q1 = (i <= 4) ? we1 : whe1;
+         unsigned int s0 = (i < 4) ? sw0.x : sw0.y;
+         unsigned int s1 = (i < 4) ? sw1.x : sw1.y;
+-        float fq0 = FC_MAGIC_NIB(q0, qp, 4);
++        float fq0 = FC_MAGIC_NIB_E(q0, qp, 4);
+         float fs0 = __fsub_rn(FC_CVT_BYTE(s0, i & 3), 32.0f);
+-        float fq1 = FC_MAGIC_NIB(q1, qp, 4);
++        float fq1 = FC_MAGIC_NIB_E(q1, qp, 4);
+         float fs1 = __fsub_rn(FC_CVT_BYTE(s1, i & 3), 32.0f);
+         float t0 = __fmul_rn(fs0, fq0);
+         float t1 = __fmul_rn(fs1, fq1);

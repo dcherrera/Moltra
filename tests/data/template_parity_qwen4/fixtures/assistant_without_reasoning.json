@@ -1,0 +1,18 @@
+{
+ "reasoning_effort": "off",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Hi"
+  },
+  {
+   "role": "assistant",
+   "content": "Hello!"
+  },
+  {
+   "role": "user",
+   "content": "Bye."
+  }
+ ],
+ "model": "qwen4-35b-a3b"
+}

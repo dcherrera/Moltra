@@ -1,0 +1,13 @@
+# module matvec_q3k
+# desc control SLOW: dense Q3_K row-pair dot inner loop not unrolled (same op order, bit-exact, slower)
+--- a/cuda_kernels/matvec_q3k.cu	2026-12-12 20:07:02
++++ b/cuda_kernels/matvec_q3k.cu	2026-12-12 20:07:02
+@@ -149,7 +149,7 @@
+     unsigned int wh0 = wv0 >> 16, wh1 = wv1 >> 16;
+ 
+     float a0 = 0.0f, a1 = 0.0f;
+-#pragma unroll
++#pragma unroll 1
+     for (int i = 0; i < 8; i++) {
+         int qp = (i <= 4) ? 4 * i : 4 * i - 16;
+         unsigned int q0 = (i <= 4) ? wv0 : wh0;

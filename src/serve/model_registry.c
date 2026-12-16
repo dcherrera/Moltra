@@ -37,11 +37,15 @@
 #include "../accel/backend_identity.h"
 #include "../accel/die_layer_split.h"
 #include "../accel/die_manager.h"
+#include "../core/chat.h"
 #include "../core/load_guard.h"
 #include "../core/mem/pn_admission.h"
 #include "../core/mem/pn_host_admission.h"
 #include "../core/mem/pn_ladder.h"
+#include "../formats/gguf_ingot.h"
 #include "../formats/gguf_layer_bytes.h"
+#include "../models/qwen4exp.h"
+#include "../models/qwen4exp_serve.h"
 #include "batch_sched.h"
 #include "batch_sched_slots.h"
 #include "model_session.h"
@@ -101,7 +105,7 @@ static uint64_t mr_die_weight_share(const char *path, int idx, int n_placed,
     if (!path || n_placed < 1 || idx < 0 || idx >= n_placed)
         return fallback;
 
-    pn_gguf_file *gf = pn_gguf_open(path);
+    pn_gguf_file *gf = pn_gguf_open_any(path);
     if (!gf)
         return fallback;
 
@@ -455,6 +459,23 @@ int mr_load_replica(mr_registry *reg, const char *path, const char *name,
          * that and fall back to the guess only when it is absent. */
         int admit_ctx = (opts && opts->ctx_cap > 0) ? opts->ctx_cap
                                                     : MR_ADMIT_CTX_GUESS;
+        /* Qwen4 on its six-die layout: each trunk die's KV + indexer state, exact for the
+         * load's KV type (the engine checks the same bytes against the die before it
+         * allocates); engram dies hold none. */
+        bool q4x = false;
+        uint64_t q4x_kv_bytes[PN_MODEL_MAX_DIES] = { 0 };
+        pn_gguf_file *q4x_gguf = n_placed == 6 ? pn_gguf_open_any(path) : NULL;
+        pn_qwen4exp_hparams q4x_hp;
+        if (q4x_gguf && pn_qwen4exp_read_hparams(q4x_gguf, &q4x_hp) == 0) {
+            int kvt = pn_qwen4exp_kv_type_of(opts ? opts->kv_format : PN_KV_FORMAT_DEFAULT);
+            kvt = kvt < 0 ? PN_QWEN4EXP_KV_FP32 : kvt;
+            q4x = true;
+            for (int i = 0; i < n_placed; i++)
+                q4x_kv_bytes[i] = pn_qwen4exp_die_state_bytes(q4x_gguf, kvt, admit_ctx, i,
+                                                              n_placed);
+        }
+        if (q4x_gguf)
+            pn_gguf_close(q4x_gguf);
         uint64_t need_total = 0;
         for (int i = 0; i < n_placed; i++) {
             pn_dm_die d;
@@ -483,8 +504,9 @@ int mr_load_replica(mr_registry *reg, const char *path, const char *name,
              * Scale by THIS die's layer share, the same way the weights were
              * sliced. Charging every die the whole model's KV double-counted it
              * across a 2-die split. */
-            uint64_t kv_bytes = pn_admit_die_kv_bytes(0, kv_q4, admit_ctx,
-                                                      n_layers_here, n_layer);
+            uint64_t kv_bytes = q4x ? q4x_kv_bytes[i]
+                                    : pn_admit_die_kv_bytes(0, kv_q4, admit_ctx,
+                                                            n_layers_here, n_layer);
             /* A GPU placement is a GPU load: project weights + KV + on-die
              * scratch, NOT the host activation LUT. die_free comes off
              * vram_budget, which the die manager already set to total minus the
@@ -632,8 +654,9 @@ int mr_load_replica(mr_registry *reg, const char *path, const char *name,
      * die headroom (e.g. saber, ~18 GB across 2 dies) is capped BELOW 8 so 8
      * snapshots can't OOM the card; the default stays byte-identical.  A
      * creation failure is non-fatal: prefix_cache stays NULL and serving falls
-     * back to full prefill (byte-identical to today). */
-    if (n_placed > 0) {
+     * back to full prefill (byte-identical to today). Qwen4's CPU reference
+     * gets one too: its checkpoints are host-side on either forward. */
+    if (n_placed > 0 || model->config.arch == PN_ARCH_QWEN4EXP) {
         pn_prefix_cache *pc = pn_prefix_cache_new(model, resolved_max_sessions);
         if (pc) {
             pthread_mutex_lock(&reg->lock);
@@ -1122,6 +1145,7 @@ int mr_snapshot(mr_registry *reg, mr_info *out, int max)
         pn_model_graph_residency_read(e->model, &out[n].graphs);
         pn_model_attn_residency_read(e->model, &out[n].attn);
         out[n].minicpm_tool_dialect = mr_model_is_minicpm(e->model);
+        out[n].reasoning_efforts = e->model && e->model->chat_style == PN_CHAT_QWEN4;
         out[n].refs = e->refs;
         out[n].watch_refs = e->watch_refs;
         out[n].replica = e->replica;

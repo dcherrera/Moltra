@@ -1,0 +1,13 @@
+# module fused_layer
+# desc fused F32 segments (router, ssm alpha/beta): weight and x loads through __ldg (same values, same fma chain and tree)
+--- a/cuda_kernels/fused_layer.cu	2026-12-13 04:03:26
++++ b/cuda_kernels/fused_layer.cu	2026-12-13 04:03:26
+@@ -678,7 +678,7 @@
+             ((const unsigned char *)(size_t)sg->w + (size_t)row * (size_t)rstride);
+         float partial = 0.0f;
+         for (int i = tid; i < cols; i += threads)
+-            partial = __fmaf_rn(w_row[i], x[i], partial);  /* fc_matvec_f32's
++            partial = __fmaf_rn(__ldg(w_row + i), __ldg(x + i), partial);  /* fc_matvec_f32's
+                                                             * fma chain */
+         sh[tid] = partial;
+         __syncthreads();

@@ -7,7 +7,7 @@
  *        caller (the prefix cache, the session facade, the export/restore HTTP
  *        handlers) never names a model family.
  *
- *        Two families exist today and they are not interchangeable:
+ *        Three families exist today and they are not interchangeable:
  *
  *          - QWEN35MOE / BONSAI — a hybrid DUAL state: per-layer SSM recurrent
  *            buffers plus attention KV (fp32 or q4 with fp16 sink/window
@@ -15,6 +15,10 @@
  *          - LLAMA / QWEN2 / QWEN3 / PHI / MISTRAL / MIXTRAL — pure causal
  *            attention, so the whole per-session state is an fp32 KV cache.
  *            llama_state_snapshot.c, blob magic "PNLK".
+ *          - QWEN4EXP — one resident sequence: GDN + PLE recurrent state and
+ *            QSA rows (K / V, indexer keys). A capture or restore goes through
+ *            the state's handle (the restore takes the sequence over).
+ *            qwen4exp_snapshot.c, blob magic "PNQ4".
  *
  *        The blobs carry different magics, so a blob of one family fed to the
  *        other is refused at parse, not misread. `pn_session_snapshot_*` never
@@ -52,7 +56,8 @@ int pn_session_snapshot_supported(pn_arch arch);
  * Capture a session's state at `pos` into an opaque, family-tagged snapshot.
  *
  * @param arch      the model's architecture (selects the family)
- * @param kv_cache  pn_state::kv_cache for that model
+ * @param state     the session's pn_state (a Qwen4 state names its engine sequence; the other
+ *                  families read its kv_cache)
  * @param pos       committed token count to capture
  * @return          Opaque snapshot (free with pn_session_snapshot_free), or NULL
  *
@@ -60,7 +65,7 @@ int pn_session_snapshot_supported(pn_arch arch);
  *   the state (gen_lock on the single-user path, the scheduler's on the batched)
  * Reentrant: yes  Signal-safe: no
  */
-void *pn_session_snapshot_capture(pn_arch arch, const void *kv_cache, int pos);
+void *pn_session_snapshot_capture(pn_arch arch, const pn_state *state, int pos);
 
 /**
  * Write a snapshot back into a live state. Dims are validated against the
@@ -70,7 +75,7 @@ void *pn_session_snapshot_capture(pn_arch arch, const void *kv_cache, int pos);
  *
  * Thread-safe: no (same discipline as capture)  Reentrant: yes  Signal-safe: no
  */
-int pn_session_snapshot_restore(pn_arch arch, void *kv_cache, const void *snap);
+int pn_session_snapshot_restore(pn_arch arch, pn_state *state, const void *snap);
 
 /** The position a snapshot was taken at, or -1. */
 int pn_session_snapshot_pos(pn_arch arch, const void *snap);

@@ -1,0 +1,110 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   qwen4exp_cuda_tp.c
+ * @brief  Qwen4 K80 forward: the rank pair's exchanges (gathers) and the peer link setup.
+ *
+ * Each layer has four exchange sites, each with its own source buffers (core_l, half, hidl,
+ * mol) and its own counter slot. On a board with a working peer link, every rank queues one
+ * fc_xchg_2d kernel per exchange: it copies its own rows and pulls the partner's once the
+ * partner's launch for the slot has started, so the partner has finished writing them. A
+ * source is next rewritten only after the rank has passed a later exchange, which the
+ * partner reaches only after its pull. Without a link (two contexts on one device, or dies
+ * on two boards) the exchange goes through the host; the bits are the same.
+ *
+ * @status None
+ * @issues None
+ * @todo   None
+ */
+#ifdef USE_CUDA
+
+#include "qwen4exp_cuda_internal.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct pn_qwen4exp_cuda pn_q4c;
+
+/* Host fallback: both ranks' runs read back, assembled into full rows, written to both. */
+static int gather_host(pn_q4c *g, int s, fc_buffer *const src[2], fc_buffer *const dst[2],
+                       int width, int chunks, int row, int n) {
+    const size_t run = (size_t)width, rows = (size_t)n * (size_t)chunks;
+    const size_t part = run * rows, full = (size_t)row * (size_t)n;
+    float *a = g->xfer_host, *b = a + part, *f = b + part;
+    for (int p = 0; p < 2; p++)
+        fc_sync_ctx(g->die[s][p].ctx);
+    fc_buffer_to_cpu_n(src[0], a, part * sizeof(float));
+    fc_buffer_to_cpu_n(src[1], b, part * sizeof(float));
+    const size_t stride = (size_t)row / (size_t)chunks;
+    for (size_t j = 0; j < rows; j++) {
+        memcpy(f + j * stride, a + j * run, run * sizeof(float));
+        memcpy(f + j * stride + run, b + j * run, run * sizeof(float));
+    }
+    for (int p = 0; p < 2; p++)
+        fc_buffer_from_cpu_n(dst[p], f, full * sizeof(float));
+    return 0;
+}
+
+int pn_q4c_gather(pn_q4c *g, int s, int slot, fc_buffer *const src[2], fc_buffer *const dst[2],
+                  int width, int chunks, int row, int n) {
+    if (g->n_rank == 1)
+        return 0;
+    if (!g->peer[s])
+        return gather_host(g, s, src, dst, width, chunks, row, n);
+    const size_t wb = (size_t)width * sizeof(float), pitch = (size_t)(row / chunks) * sizeof(float);
+    const size_t height = (size_t)n * (size_t)chunks;
+    for (int p = 0; p < 2; p++)
+        if (fc_xchg_2d_async(dst[p], (size_t)p * wb, (size_t)(1 - p) * wb, pitch, src[p], src[1 - p],
+                             wb, wb, height, g->die[s][p].sc.sync, g->die[s][1 - p].sc.sync, slot,
+                             g->die[s][p].ctx) != 0) {
+            fprintf(stderr, "qwen4exp cuda: stage %d exchange %d refused\n", s, slot);
+            return -1;
+        }
+    return 0;
+}
+
+/* A copy over the link from -> to lands the bytes it should (some hosts report success
+ * for a cross-board peer copy and deliver wrong bytes). */
+static int link_moves_bytes(fc_cuda_ctx *from, fc_cuda_ctx *to) {
+    enum { N = 64 };
+    float probe[N], back[N];
+    for (int i = 0; i < N; i++) {
+        probe[i] = (float)(i + 1) * 1.5f;
+        back[i] = -1.0f;
+    }
+    fc_buffer *src = fc_buffer_from_ptr_ctx(from, probe, sizeof(probe));
+    fc_buffer *dst = fc_buffer_from_ptr_ctx(to, back, sizeof(back));
+    int ok = 0;
+    if (src && dst && fc_buffer_copy_peer(dst, src, sizeof(probe)) == 0) {
+        fc_sync_ctx(to);
+        fc_buffer_to_cpu_n(dst, back, sizeof(back));
+        ok = memcmp(back, probe, sizeof(probe)) == 0;
+    }
+    fc_buffer_free(src);
+    fc_buffer_free(dst);
+    return ok;
+}
+
+int pn_q4c_tp_init(pn_q4c *g) {
+    static const uint8_t zero[PN_Q4C_N_XCHG * FC_XCHG_SYNC_BYTES];
+    if (g->n_rank == 1)
+        return 0;
+    for (int s = 0; s < pn_q4c_stages(g); s++) {
+        pn_q4c_die *a = &g->die[s][0], *b = &g->die[s][1];
+        g->peer[s] = a->device != b->device && fc_cuda_devices_same_board(a->device, b->device) == 1 &&
+                     fc_cuda_enable_peer(a->ctx, b->ctx) == 0 && link_moves_bytes(a->ctx, b->ctx) &&
+                     link_moves_bytes(b->ctx, a->ctx);
+        if (!g->peer[s])
+            fprintf(stderr, "qwen4exp cuda: stage %d (devices %d, %d): no peer link, exchanges "
+                    "go through the host\n", s, a->device, b->device);
+        for (int p = 0; p < 2; p++) {
+            g->die[s][p].sc.sync = fc_buffer_from_ptr_ctx(g->die[s][p].ctx, zero, sizeof(zero));
+            if (!g->die[s][p].sc.sync)
+                return -1;
+        }
+    }
+    return 0;
+}
+
+#endif /* USE_CUDA */

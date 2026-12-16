@@ -293,6 +293,9 @@ static const char *template_content(const struct pn_model *model,
                                     const char *content, char **owned)
 {
     *owned = NULL;
+    /* Qwen4 trims only an assistant body, and does it where the body is encoded
+     * (q4_push_assistant_body); user, system and tool text go in as sent. */
+    if (model->chat_style == PN_CHAT_QWEN4) return content;
     if (!model->chat_trim_content || !content) return content;
     *owned = dup_jinja_trimmed(content);
     if (!*owned) {
@@ -315,13 +318,14 @@ bool sg_no_think_enabled(void)
 bool sg_chat_style_is_think(int chat_style)
 {
     return chat_style == PN_CHAT_CHATML_THINK ||
-           chat_style == PN_CHAT_CHATML_THINK_NL;
+           chat_style == PN_CHAT_CHATML_THINK_NL ||
+           chat_style == PN_CHAT_QWEN4;
 }
 
 bool sg_thinking_suppressed(sg_thinking_mode mode)
 {
     if (mode == SG_THINKING_OFF) return true;
-    if (mode == SG_THINKING_ON)  return false;
+    if (mode != SG_THINKING_DEFAULT) return false;   /* ON or a graded effort */
     return sg_no_think_enabled();      /* SG_THINKING_DEFAULT → the env decides */
 }
 
@@ -331,7 +335,13 @@ static int tb_push_generation_prefill(token_builder *tb, ft_tokenizer *tok,
                                       int chat_style, sg_thinking_mode thinking)
 {
     int before = tb->len;
-    if (sg_chat_style_is_think(chat_style) && sg_thinking_suppressed(thinking)) {
+    if (chat_style == PN_CHAT_QWEN4) {
+        /* "<think>", and for effort off the closed block "<think></think>" with
+         * no newline anywhere: the official encoder's generation prompt. */
+        tb_push_special(tb, tok, "<think>");
+        if (sg_thinking_suppressed(thinking))
+            tb_push_special(tb, tok, "</think>");
+    } else if (sg_chat_style_is_think(chat_style) && sg_thinking_suppressed(thinking)) {
         /* No-Think: prefill a CLOSED empty think block so a hybrid
          * Think/No-Think model (MiniCPM5, saber-orch) skips reasoning and acts
          * DIRECTLY.  These four pushes are byte-for-byte the Qwen3.x template's
@@ -355,6 +365,301 @@ static int tb_push_generation_prefill(token_builder *tb, ft_tokenizer *tok,
         tb_push_text(tb, tok, "\n");
     }
     return tb->len - before;
+}
+
+/* ============================================================
+ * Qwen4 prompt builder
+ *
+ * Mirrors the official encoder (encoding_qwen4.py) segment for segment.  Each
+ * segment is encoded ON ITS OWN: Qwen's pre-tokenizer joins punctuation with a
+ * following newline, so "}}" and "\n" pushed apart are not the ids of "}}\n".
+ * Protocol words go in as ids, message data as plain text (never a control id).
+ * ============================================================ */
+
+/* Code points Python's str.strip() removes. */
+static bool is_python_space(uint32_t cp)
+{
+    if (cp <= 0x20) return cp == 0x20 || (cp >= 0x09 && cp <= 0x0d) ||
+                           (cp >= 0x1c && cp <= 0x1f);
+    return cp == 0x85 || cp == 0xa0 || cp == 0x1680 ||
+           (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 || cp == 0x2029 ||
+           cp == 0x202f || cp == 0x205f || cp == 0x3000;
+}
+
+/* Decode the UTF-8 code point at `at` (bytes left: `left`); *len gets its size.
+ * A malformed or 4-byte sequence yields a value that is never a space. */
+static uint32_t utf8_code_point(const unsigned char *at, size_t left, size_t *len)
+{
+    *len = 1;
+    if (at[0] < 0x80) return at[0];
+    if ((at[0] & 0xe0) == 0xc0 && left >= 2) {
+        *len = 2;
+        return ((uint32_t)(at[0] & 0x1f) << 6) | (at[1] & 0x3f);
+    }
+    if ((at[0] & 0xf0) == 0xe0 && left >= 3) {
+        *len = 3;
+        return ((uint32_t)(at[0] & 0x0f) << 12) | ((uint32_t)(at[1] & 0x3f) << 6) |
+               (at[2] & 0x3f);
+    }
+    if ((at[0] & 0xf8) == 0xf0 && left >= 4) *len = 4;
+    return 0x110000;
+}
+
+/* Narrow [*begin, *end) of `text` the way Python's str.strip() does. */
+static void python_strip_range(const char *text, size_t *begin, size_t *end)
+{
+    const unsigned char *bytes = (const unsigned char *)text;
+    while (*begin < *end) {
+        size_t len;
+        if (!is_python_space(utf8_code_point(bytes + *begin, *end - *begin, &len)))
+            break;
+        *begin += len;
+    }
+    while (*end > *begin) {
+        size_t start = *end - 1;
+        while (start > *begin && (bytes[start] & 0xc0) == 0x80) start--;
+        size_t len;
+        if (!is_python_space(utf8_code_point(bytes + start, *end - start, &len)) ||
+            start + len != *end)
+            break;
+        *end = start;
+    }
+}
+
+/* Push text.strip() as ONE data segment. */
+static void tb_push_stripped_text(token_builder *tb, ft_tokenizer *tok,
+                                  const char *text)
+{
+    size_t begin = 0, end = strlen(text);
+    python_strip_range(text, &begin, &end);
+    if (end == begin) return;
+    char *piece = malloc(end - begin + 1);
+    if (!piece) {
+        fprintf(stderr, "serve: qwen4 text alloc failed; pushed unstripped\n");
+        tb_push_text(tb, tok, text);
+        return;
+    }
+    memcpy(piece, text + begin, end - begin);
+    piece[end - begin] = '\0';
+    tb_push_text(tb, tok, piece);
+    free(piece);
+}
+
+static const char Q4_TOOL_CALL_OPEN[] = "<tool_call>";
+static const char Q4_TOOL_CALL_CLOSE[] = "</tool_call>";
+static const char Q4_CALL_START[] = "<tool_call>\n<function=";
+
+/* The tool-call part of an assistant body: each call is "<tool_call>" + "\n" as
+ * protocol, the body up to the closing marker as ONE data segment, then
+ * "</tool_call>".  Text that is not a well-formed call is pushed as data. */
+static void q4_push_tool_calls(token_builder *tb, ft_tokenizer *tok, const char *calls)
+{
+    const int open_id = ft_token_to_id(tok, Q4_TOOL_CALL_OPEN);
+    const int close_id = ft_token_to_id(tok, Q4_TOOL_CALL_CLOSE);
+    const size_t open_len = strlen(Q4_TOOL_CALL_OPEN) + 1;   /* + the "\n" */
+    const char *pos = calls;
+    while (*pos) {
+        const char *close = strstr(pos, Q4_TOOL_CALL_CLOSE);
+        if (open_id < 0 || close_id < 0 || !close ||
+            strncmp(pos, "<tool_call>\n", open_len) != 0) {
+            tb_push_text(tb, tok, pos);
+            return;
+        }
+        tb_push(tb, (uint32_t)open_id);
+        tb_push_text(tb, tok, "\n");
+        size_t body_len = (size_t)(close - (pos + open_len));
+        char *body = malloc(body_len + 1);
+        if (!body) return;
+        memcpy(body, pos + open_len, body_len);
+        body[body_len] = '\0';
+        tb_push_text(tb, tok, body);
+        free(body);
+        tb_push(tb, (uint32_t)close_id);
+        pos = close + strlen(Q4_TOOL_CALL_CLOSE);
+    }
+}
+
+/* An assistant body = content (stripped at both ends) + calls straight after. */
+static void q4_push_assistant_body(token_builder *tb, ft_tokenizer *tok,
+                                   const char *body)
+{
+    const char *calls = strstr(body, Q4_CALL_START);
+    size_t content_len = calls ? (size_t)(calls - body) : strlen(body);
+    char *content = malloc(content_len + 1);
+    if (!content) return;
+    memcpy(content, body, content_len);
+    content[content_len] = '\0';
+    tb_push_stripped_text(tb, tok, content);
+    free(content);
+    if (calls) q4_push_tool_calls(tb, tok, calls);
+}
+
+/* One tool as the encoder normalises it, written as Python json.dumps does. */
+static void q4_write_tool_json(const jr_value *tool, json_writer *jw)
+{
+    const jr_value *function = jr_object_get(tool, "function");
+    const char *type = jr_as_string(jr_object_get(tool, "type"));
+    if (function && type && strcmp(type, "function") == 0) {
+        jr_to_json_tojson(tool, jw);
+        return;
+    }
+    jw_raw(jw, "{\"type\": \"function\", \"function\": ");
+    jr_to_json_tojson(function ? function : tool, jw);
+    jw_raw(jw, "}");
+}
+
+/* The "# Tools" block: prose, one schema per line, the call format. */
+static void q4_push_tools_block(token_builder *tb, ft_tokenizer *tok,
+                                const jr_value *tools)
+{
+    tb_push_text(tb, tok,
+                 "# Tools\n\n"
+                 "You may call one or more functions to assist with the user query.\n\n"
+                 "You are provided with function signatures within <tools></tools> XML tags:\n"
+                 "<tools>\n");
+    for (int i = 0; i < jr_array_len(tools); i++) {
+        json_writer jw;
+        if (!jw_init(&jw)) return;
+        q4_write_tool_json(jr_array_get(tools, i), &jw);
+        if (!jw.oom) tb_push_text(tb, tok, jw.data);
+        jw_free(&jw);
+        tb_push_text(tb, tok, "\n");
+    }
+    tb_push_text(tb, tok,
+                 "</tools>\n\nIf you choose to call a function, use exactly this format:\n");
+    tb_push_special(tb, tok, Q4_TOOL_CALL_OPEN);
+    tb_push_text(tb, tok, "\n");
+    tb_push_text(tb, tok,
+                 "<function={function-name}>\n<parameter={parameter-name}>\n"
+                 "{parameter-value}\n</parameter>\n</function>\n");
+    tb_push_special(tb, tok, Q4_TOOL_CALL_CLOSE);
+}
+
+/* The effort word a request resolves to. */
+static const char *q4_effort_word(sg_thinking_mode mode)
+{
+    switch (mode) {
+    case SG_THINKING_OFF:          return "off";
+    case SG_THINKING_EFFORT_LOW:   return "low";
+    case SG_THINKING_EFFORT_XHIGH: return "xhigh";
+    case SG_THINKING_DEFAULT:      return sg_no_think_enabled() ? "off" : "high";
+    default:                       return "high";
+    }
+}
+
+/* "<|im_start|>{role}\n" */
+static void q4_push_role_open(token_builder *tb, ft_tokenizer *tok, const char *role)
+{
+    char header[32];
+    snprintf(header, sizeof(header), "%s\n", role);
+    tb_push_special(tb, tok, "<|im_start|>");
+    tb_push_text(tb, tok, header);
+}
+
+/* "<|im_end|>\n" */
+static void q4_push_role_close(token_builder *tb, ft_tokenizer *tok)
+{
+    tb_push_special(tb, tok, "<|im_end|>");
+    tb_push_text(tb, tok, "\n");
+}
+
+/* The first system block: the effort sentence, then the tools block when the
+ * request has tools. */
+static void q4_push_first_system_block(token_builder *tb, ft_tokenizer *tok,
+                                       sg_thinking_mode thinking, const jr_value *tools)
+{
+    char sentence[64];
+    snprintf(sentence, sizeof(sentence), "Reasoning effort is set to %s.",
+             q4_effort_word(thinking));
+    q4_push_role_open(tb, tok, "system");
+    tb_push_text(tb, tok, sentence);
+    if (jr_kind(tools) == JR_ARRAY && jr_array_len(tools) > 0) {
+        tb_push_text(tb, tok, "\n\n");
+        q4_push_tools_block(tb, tok, tools);
+    }
+    q4_push_role_close(tb, tok);
+}
+
+/* "<think>" + reasoning.strip() + "</think>" */
+static void q4_push_think_block(token_builder *tb, ft_tokenizer *tok,
+                                const char *reasoning)
+{
+    tb_push_special(tb, tok, "<think>");
+    tb_push_stripped_text(tb, tok, reasoning ? reasoning : "");
+    tb_push_special(tb, tok, "</think>");
+}
+
+/* One message after the first block. */
+static void q4_push_message(token_builder *tb, ft_tokenizer *tok, const sg_message *m)
+{
+    const char *role = m->role ? m->role : "user";
+    const char *content = m->content ? m->content : "";
+    q4_push_role_open(tb, tok, role);
+    if (strcmp(role, "assistant") == 0) {
+        q4_push_think_block(tb, tok, m->reasoning);
+        q4_push_assistant_body(tb, tok, content);
+        q4_push_role_close(tb, tok);
+        return;
+    }
+    tb_push_text(tb, tok, content);
+    if (strcmp(role, "tool") == 0) tb_push_text(tb, tok, "\n");
+    q4_push_role_close(tb, tok);
+}
+
+static uint32_t *build_prompt_qwen4(struct pn_model *model, const sg_message *messages,
+                                    int n_messages, const sg_prompt_opts *opts,
+                                    int *n_out, sg_prompt_bounds *bounds)
+{
+    ft_tokenizer *tok = model->tokenizer;
+    token_builder tb;
+    if (!tb_init(&tb)) return NULL;
+    q4_push_first_system_block(&tb, tok, opts->thinking, (const jr_value *)opts->tools);
+    bounds->sys_len = tb.len;
+    for (int i = 0; i < n_messages; i++)
+        q4_push_message(&tb, tok, &messages[i]);
+    bounds->turn_start = tb.len;
+    tb_push_special(&tb, tok, "<|im_start|>");
+    tb_push_text(&tb, tok, "assistant\n");
+    bounds->think_prefill = tb_push_generation_prefill(&tb, tok, PN_CHAT_QWEN4,
+                                                       opts->thinking);
+    *n_out = tb.len;
+    return tb.tokens;
+}
+
+int sg_resolve_qwen4_effort(sg_thinking_mode enable_thinking, const char *effort,
+                            sg_thinking_mode *resolved, const char **error)
+{
+    static const struct { const char *word; sg_thinking_mode mode; } known[] = {
+        { "xhigh", SG_THINKING_EFFORT_XHIGH }, { "high", SG_THINKING_EFFORT_HIGH },
+        { "low", SG_THINKING_EFFORT_LOW },     { "off", SG_THINKING_OFF },
+    };
+    sg_thinking_mode level = SG_THINKING_DEFAULT;   /* DEFAULT = no effort named */
+    if (effort && strcmp(effort, "none") == 0) effort = "off";
+    if (effort) {
+        level = (sg_thinking_mode)-1;
+        for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++)
+            if (strcmp(effort, known[i].word) == 0) level = known[i].mode;
+        if ((int)level < 0) {
+            *error = "unsupported reasoning_effort; supported efforts are xhigh, high, low, "
+                     "off and none";
+            return -1;
+        }
+    }
+    if (enable_thinking == SG_THINKING_OFF && level != SG_THINKING_DEFAULT &&
+        level != SG_THINKING_OFF) {
+        *error = "conflicting thinking settings: enable_thinking=false with a reasoning_effort "
+                 "other than off";
+        return -1;
+    }
+    if (enable_thinking == SG_THINKING_ON && level == SG_THINKING_OFF) {
+        *error = "conflicting thinking settings: enable_thinking=true with reasoning_effort=off";
+        return -1;
+    }
+    if (level != SG_THINKING_DEFAULT)           *resolved = level;
+    else if (enable_thinking == SG_THINKING_OFF) *resolved = SG_THINKING_OFF;
+    else if (enable_thinking == SG_THINKING_ON)  *resolved = SG_THINKING_EFFORT_HIGH;
+    else                                         *resolved = SG_THINKING_DEFAULT;
+    return 0;
 }
 
 uint32_t *sg_build_prompt_tokens(struct pn_model *model,
@@ -385,9 +690,22 @@ uint32_t *sg_build_prompt_tokens_bounded(struct pn_model *model,
                                          sg_thinking_mode thinking, int *n_out,
                                          sg_prompt_bounds *bounds)
 {
+    sg_prompt_opts opts = { .thinking = thinking, .tools = NULL };
+    return sg_build_prompt_tokens_ex(model, messages, n_messages, &opts, n_out,
+                                     bounds);
+}
+
+uint32_t *sg_build_prompt_tokens_ex(struct pn_model *model,
+                                    const sg_message *messages, int n_messages,
+                                    const sg_prompt_opts *opts, int *n_out,
+                                    sg_prompt_bounds *bounds)
+{
     ft_tokenizer *tok = model->tokenizer;
+    const sg_thinking_mode thinking = opts->thinking;
     token_builder tb;
     memset(bounds, 0, sizeof(*bounds));
+    if (model->chat_style == PN_CHAT_QWEN4)
+        return build_prompt_qwen4(model, messages, n_messages, opts, n_out, bounds);
     if (!tb_init(&tb)) return NULL;
 
     /* Templates that lead with {{ bos_token }} (e.g. MiniCPM5) need BOS at
@@ -439,7 +757,10 @@ uint32_t *sg_encode_history_think_block(struct pn_model *model,
     if (!sg_chat_style_is_think(model->chat_style)) return NULL;
     token_builder tb;
     if (!tb_init(&tb)) return NULL;
-    tb_push_history_think_block(&tb, model->tokenizer, reasoning);
+    if (model->chat_style == PN_CHAT_QWEN4)
+        q4_push_think_block(&tb, model->tokenizer, reasoning);
+    else
+        tb_push_history_think_block(&tb, model->tokenizer, reasoning);
     if (tb.len <= 0) {
         free(tb.tokens);
         return NULL;
@@ -455,7 +776,10 @@ uint32_t *sg_encode_assistant_content(struct pn_model *model, const char *text,
     if (!model || !text || !text[0]) return NULL;
     token_builder tb;
     if (!tb_init(&tb)) return NULL;
-    tb_push_assistant_content(&tb, model->tokenizer, text);
+    if (model->chat_style == PN_CHAT_QWEN4)
+        q4_push_assistant_body(&tb, model->tokenizer, text);
+    else
+        tb_push_assistant_content(&tb, model->tokenizer, text);
     if (tb.len <= 0) {
         free(tb.tokens);
         return NULL;

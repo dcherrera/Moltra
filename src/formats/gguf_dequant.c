@@ -261,6 +261,56 @@ void pn_dequantize_block_q6_k(const void *block, float *out) {
 
 typedef void (*block_fn)(const void *block, float *out);
 
+/* |e4m3| of the 7 low bits of `byte`, exact in fp32: normal 2^(e-7) (1 + m/8), subnormal m 2^-9. */
+static float e4m3_magnitude(unsigned byte) {
+    const unsigned e = (byte >> 3) & 15u, m = byte & 7u;
+    uint32_t bits = ((e + 120u) << 23) | (m << 20);
+    float value;
+
+    if (!e)
+        return (float)m * 0.001953125f; /* m * 2^-9, exact */
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static float with_sign(float magnitude, unsigned negative) {
+    uint32_t bits;
+
+    memcpy(&bits, &magnitude, sizeof(bits));
+    bits |= negative ? 0x80000000u : 0u;
+    memcpy(&magnitude, &bits, sizeof(bits));
+    return magnitude;
+}
+
+/* NVFP4 (GGUF type 40): e2m1 code (sign bit 3) x e4m3 group scale. Both are exact in fp32 and so
+ * is their product (at most 6 significant bits). Signs are set in the bits, never by negation, so
+ * -ffast-math (no signed zeros) cannot turn -0 (code 0x8, e4m3 0x80) into +0; every decoder of these
+ * bytes (here and gguf_tiled.c) goes through pn_nvfp4_value / pn_mxfp8_value. */
+float pn_nvfp4_value(unsigned code, unsigned scale) {
+    static const float e2m1[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+
+    return with_sign(e2m1[code & 7u] * e4m3_magnitude(scale), (code & 8u) != 0u);
+}
+
+float pn_mxfp8_value(unsigned byte, unsigned scale) {
+    const uint32_t power_bits = (uint32_t)(scale & 0xffu) << 23; /* 2^(scale - 127), scale 1..254 */
+    float power;
+
+    memcpy(&power, &power_bits, sizeof(power));
+    return with_sign(e4m3_magnitude(byte) * power, (byte & 0x80u) != 0u);
+}
+
+void pn_dequantize_block_nvfp4(const void *block, float *out) {
+    const uint8_t *b = (const uint8_t *)block;
+    for (int s = 0; s < 4; s++) {
+        for (int j = 0; j < 8; j++) {
+            const uint8_t byte = b[4 + 8 * s + j];
+            out[16 * s + j] = pn_nvfp4_value(byte & 15u, b[s]);
+            out[16 * s + j + 8] = pn_nvfp4_value(byte >> 4, b[s]);
+        }
+    }
+}
+
 static void run_blocks(const void *src, float *dst, size_t numel,
                        size_t elems, size_t bytes, block_fn fn) {
     const uint8_t *p = (const uint8_t *)src;
@@ -309,6 +359,9 @@ int pn_dequantize(const void *src, float *dst, size_t numel, pn_gguf_quant type)
     case GGUF_QUANT_Q6_K:
         run_blocks(src, dst, numel, 256, sizeof(pn_block_q6_k), pn_dequantize_block_q6_k);
         return 0;
+    case GGUF_QUANT_NVFP4:
+        run_blocks(src, dst, numel, 64, 36, pn_dequantize_block_nvfp4);
+        return 0;
     default:
         fprintf(stderr, "pn_dequantize: unsupported quant type %d\n", (int)type);
         return -1;
@@ -341,7 +394,12 @@ int pn_gguf_block_size(pn_gguf_quant type) {
         return 256;
     case GGUF_QUANT_Q2_0_G128:
         return 128;
+    case GGUF_QUANT_NVFP4:
+        return 64;
     case PN_QUANT_TILED_FP32:
+    case PN_QUANT_TILED_BF16:
+    case PN_QUANT_TILED_NVFP4_IN:
+    case PN_QUANT_TILED_MXFP8:
     case PN_QUANT_TILED_BFP8:
     case PN_QUANT_TILED_BFP4:
     case PN_QUANT_TILED_BFP6:
@@ -365,13 +423,17 @@ size_t pn_gguf_bytes_per_block(pn_gguf_quant type) {
     case GGUF_QUANT_Q4_K:      return sizeof(pn_block_q4_k);
     case GGUF_QUANT_Q5_K:      return sizeof(pn_block_q5_k);
     case GGUF_QUANT_Q6_K:      return sizeof(pn_block_q6_k);
+    case GGUF_QUANT_NVFP4:     return 36;
     case PN_QUANT_TILED_FP32:
+    case PN_QUANT_TILED_BF16:
+    case PN_QUANT_TILED_NVFP4_IN:
+    case PN_QUANT_TILED_MXFP8:
     case PN_QUANT_TILED_BFP8:
     case PN_QUANT_TILED_BFP4:
     case PN_QUANT_TILED_BFP6:
     case PN_QUANT_TILED_ROWS_FP32:
     case PN_QUANT_TILED_ROWS_BFP8:
-        return pn_tiled_tile_bytes(type) / PN_TILED_DIM; /* 128 / 34 / 18 / 26: exact */
+        return pn_tiled_tile_bytes(type) / PN_TILED_DIM; /* 128 / 64 / 34 / 18 / 26 / 33: exact */
     default:                   return 0;   /* includes the deliberately unsizeable types */
     }
 }
@@ -404,6 +466,10 @@ const char *pn_gguf_quant_name(pn_gguf_quant type, char *buf, size_t buf_len) {
     case GGUF_QUANT_Q6_K:      name = "Q6_K"; break;
     case GGUF_QUANT_Q8_K:      name = "Q8_K"; break;
     case GGUF_QUANT_Q2_0_G128: name = "Q2_0_G128"; break;
+    case GGUF_QUANT_NVFP4:     name = "NVFP4"; break;
+    case PN_QUANT_TILED_BF16:  name = "TILED_BF16"; break;
+    case PN_QUANT_TILED_NVFP4_IN: name = "TILED_NVFP4_IN"; break;
+    case PN_QUANT_TILED_MXFP8: name = "TILED_MXFP8"; break;
     case PN_QUANT_TILED_FP32:  name = "TILED_FP32"; break;
     case PN_QUANT_TILED_ROWS_FP32: name = "TILED_ROWS_FP32"; break;
     case PN_QUANT_TILED_BFP8:  name = "TILED_BFP8_B"; break;

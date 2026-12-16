@@ -1,0 +1,387 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   inkling2_forward.c
+ * @brief  Inkling 2 Mini CPU reference: state, attention with relative bias and sink, routed
+ *         experts, loop controllers, one layer visit and the 48-visit (tiny: 10) token step.
+ * Follows llama.cpp's graph (src/models/inkling2.cpp, inkling2-loop.cpp at 74e7f446) op for op;
+ * fp32 everywhere, weights through pn_qmv.
+ * @status New 2026-12-15.
+ * @issues None
+ * @todo   None
+ */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../formats/gguf_dequant.h"
+#include "inkling2.h"
+
+#define MAX_BLOCKS 16
+
+static pn_ik_trace_fn g_trace;
+static void *g_trace_user;
+
+void pn_ik_set_trace(pn_ik_trace_fn fn, void *user) {
+    g_trace = fn;
+    g_trace_user = user;
+}
+
+#define TRACE(name, slot, v, n) \
+    do { \
+        if (g_trace) \
+            g_trace(name, slot, v, n, g_trace_user); \
+    } while (0)
+
+static float *zalloc(size_t n) {
+    float *p = calloc(n ? n : 1, sizeof(float));
+    if (!p)
+        abort();
+    return p;
+}
+
+pn_ik_state *pn_ik_state_new(const pn_ik_model *m, int ctx) {
+    const pn_ik_hparams *hp = &m->hp;
+    const size_t KD = (size_t)(hp->head_dim * hp->n_head_kv), E = (size_t)hp->n_embd, past = (size_t)(hp->conv - 1);
+    pn_ik_state *s = calloc(1, sizeof(*s));
+    if (!s)
+        return NULL;
+    s->ctx = ctx;
+    for (int i = 0; i < hp->n_slot; i++) {
+        s->slots[i].k = zalloc((size_t)ctx * KD);
+        s->slots[i].v = zalloc((size_t)ctx * KD);
+        s->slots[i].hk = zalloc(past * KD);
+        s->slots[i].hv = zalloc(past * KD);
+        s->slots[i].ha = zalloc(past * E);
+        s->slots[i].hf = zalloc(past * E);
+    }
+    return s;
+}
+
+void pn_ik_state_free(pn_ik_state *s) {
+    if (!s)
+        return;
+    for (int i = 0; i < PN_IK_MAX_SLOTS; i++) {
+        free(s->slots[i].k);
+        free(s->slots[i].v);
+        free(s->slots[i].hk);
+        free(s->slots[i].hv);
+        free(s->slots[i].ha);
+        free(s->slots[i].hf);
+    }
+    free(s);
+}
+
+static float sigmoidf(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+/* (1 - tanh(F d)) * cur + tanh(G d) * msg, d = Down [rms(cur); rms(msg)] */
+static void control(const pn_ik_model *m, const pn_ik_layer *L, int c, const float *cur, const float *msg,
+                    float *out) {
+    const int E = m->hp.n_embd, R = m->hp.gate_rank;
+    float *g = zalloc((size_t)(2 * E)), *d = zalloc((size_t)R), *gain = zalloc((size_t)E), *forget = zalloc((size_t)E);
+    pn_ik_rmsnorm(cur, NULL, E, 1e-6f, g);
+    pn_ik_rmsnorm(msg, NULL, E, 1e-6f, g + E);
+    pn_qmv(&L->ctrl_down[c], g, d);
+    pn_qmv(&L->ctrl_gain[c], d, gain);
+    pn_qmv(&L->ctrl_forget[c], d, forget);
+    for (int i = 0; i < E; i++)
+        out[i] = (cur[i] - tanhf(forget[i]) * cur[i]) + tanhf(gain[i]) * msg[i];
+    free(g);
+    free(d);
+    free(gain);
+    free(forget);
+}
+
+/* One query against slot `sl` positions [0, pos]: out [n_head * head_dim]. */
+static void attend(const pn_ik_model *m, const pn_ik_layer *L, int il, const pn_ik_slot *sl, int pos, const float *q,
+                   const float *r, const float *sink, float *out) {
+    const pn_ik_hparams *hp = &m->hp;
+    const int hd = hp->head_dim, KD = hd * hp->n_head_kv, group = hp->n_head / hp->n_head_kv;
+    const float scale = 1.0f / sqrtf((float)hd);
+    float *p = zalloc((size_t)pos + 1);
+    unsigned char *keep = calloc((size_t)pos + 1, 1);
+    if (!keep)
+        abort();
+    for (int h = 0; h < hp->n_head; h++) {
+        const int g = h / group;
+        float mx = 0.0f; /* the zero sink logit takes part in the max */
+        double sum = 0.0;
+        for (int j = 0; j <= pos; j++) {
+            const int dist = pos - j;
+            float bias = 0.0f, dot = 0.0f;
+            keep[j] = !(hp->is_swa[il] && dist >= hp->swa);
+            if (!keep[j])
+                continue;
+            if (dist < L->rel_rows)
+                for (int k = 0; k < hp->n_rel; k++)
+                    bias += r[h * hp->n_rel + k] * L->rel_bias[dist * hp->n_rel + k];
+            for (int i = 0; i < hd; i++)
+                dot += sl->k[(size_t)j * (size_t)KD + (size_t)(g * hd + i)] * q[h * hd + i];
+            p[j] = dot * scale + (bias - sink[h]);
+            mx = fmaxf(mx, p[j]);
+        }
+        for (int j = 0; j <= pos; j++) {
+            p[j] = keep[j] ? expf(p[j] - mx) : 0.0f;
+            sum += p[j];
+        }
+        sum += expf(0.0f - mx);
+        for (int i = 0; i < hd; i++) {
+            float acc = 0.0f;
+            for (int j = 0; j <= pos; j++)
+                acc += p[j] * sl->v[(size_t)j * (size_t)KD + (size_t)(g * hd + i)];
+            out[h * hd + i] = (float)(acc / sum);
+        }
+    }
+    free(p);
+    free(keep);
+}
+
+/* Sigmoid router with a selection bias, top-k, renormalised x scale, softcapped SwiGLU experts. */
+static void moe(const pn_ik_model *m, const pn_ik_layer *L, int slot, const float *x, float *y) {
+    const pn_ik_hparams *hp = &m->hp;
+    const int E = hp->n_embd, F = hp->expert_ff, n = hp->n_expert, k = hp->n_expert_used;
+    float *s = zalloc((size_t)n), *sel_score = zalloc((size_t)n), *gu = zalloc((size_t)(2 * F)), *act = zalloc((size_t)F),
+          *o = zalloc((size_t)E);
+    int sel[64];
+    float w[64], wsum = 0.0f;
+    pn_qmv(&L->router, x, s);
+    for (int e = 0; e < n; e++) {
+        s[e] = sigmoidf(s[e]);
+        sel_score[e] = s[e] + (L->router_bias ? L->router_bias[e] : 0.0f);
+    }
+    for (int t = 0; t < k; t++) { /* descending, lowest index on a tie */
+        int best = -1;
+        for (int e = 0; e < n; e++) {
+            int taken = 0;
+            for (int u = 0; u < t; u++)
+                taken |= sel[u] == e;
+            if (!taken && (best < 0 || sel_score[e] > sel_score[best]))
+                best = e;
+        }
+        sel[t] = best;
+        w[t] = s[best];
+        wsum += w[t];
+    }
+    if (g_trace) { /* the routing decision, rank order (expert ids as floats: exact) */
+        float ids[64];
+        for (int t = 0; t < k; t++)
+            ids[t] = (float)sel[t];
+        TRACE("ffn_route", slot, ids, k);
+    }
+    memset(y, 0, (size_t)E * sizeof(float));
+    for (int t = 0; t < k; t++) {
+        const float wt = w[t] / fmaxf(wsum, 1e-20f) * hp->route_scale;
+        pn_qmv(&L->gate_up[sel[t]], x, gu);
+        if (L->gate_up_t) /* NVFP4: the stack's second-level scale, on the matmul output */
+            for (int i = 0; i < 2 * F; i++)
+                gu[i] *= L->gate_up_t[sel[t]];
+        for (int i = 0; i < F; i++) {
+            const float g = gu[i], u = gu[F + i];
+            act[i] = (hp->situ_beta * tanhf(g / hp->situ_beta)) * sigmoidf(g) * (hp->situ_linear * tanhf(u / hp->situ_linear));
+        }
+        pn_qmv(&L->down[sel[t]], act, o);
+        if (L->down_t)
+            for (int i = 0; i < E; i++)
+                o[i] *= L->down_t[sel[t]];
+        for (int i = 0; i < E; i++)
+            y[i] += o[i] * wt;
+    }
+    free(s);
+    free(sel_score);
+    free(gu);
+    free(act);
+    free(o);
+}
+
+typedef struct {
+    float *v[MAX_BLOCKS];
+    int n;
+} block_list;
+
+static void blocks_push(block_list *b, const float *x, int n) {
+    if (b->n == MAX_BLOCKS)
+        abort();
+    b->v[b->n] = zalloc((size_t)n);
+    memcpy(b->v[b->n++], x, (size_t)n * sizeof(float));
+}
+
+static void blocks_free(block_list *b) {
+    for (int i = 0; i < b->n; i++)
+        free(b->v[i]);
+    b->n = 0;
+}
+
+static void blocks_copy(block_list *dst, const block_list *src, int from, int n_embd) {
+    blocks_free(dst);
+    for (int i = from; i < src->n; i++)
+        blocks_push(dst, src->v[i], n_embd);
+}
+
+/* The attention input of each role (q, k, v), normed. */
+static void attn_inputs(const pn_ik_model *m, const pn_ik_layer *L, int il, const float *cur, const block_list *blocks,
+                        const float *msgs, float *in[3]) {
+    const int E = m->hp.n_embd, swa = m->hp.is_swa[il];
+    float *mixed = zalloc((size_t)(3 * E));
+    for (int j = 0; j < 3; j++)
+        memcpy(in[j], cur, (size_t)E * sizeof(float));
+    if (L->attn_query) {
+        pn_ik_mix((const float *const *)blocks->v, blocks->n, cur, L->attn_query, swa ? 1 : 3, E, mixed);
+        for (int j = 0; j < 3; j++)
+            memcpy(in[j], mixed + (swa ? 0 : j) * E, (size_t)E * sizeof(float));
+    }
+    if (msgs)
+        for (int j = 0; j < 3; j++) {
+            control(m, L, j, in[j], msgs + j * E, mixed);
+            memcpy(in[j], mixed, (size_t)E * sizeof(float));
+        }
+    if (swa) {
+        for (int j = 0; j < (msgs ? 3 : 1); j++)
+            pn_ik_rmsnorm(in[j], L->attn_norm, E, m->hp.eps, in[j]);
+        if (!msgs) {
+            memcpy(in[1], in[0], (size_t)E * sizeof(float));
+            memcpy(in[2], in[0], (size_t)E * sizeof(float));
+        }
+    } else {
+        pn_ik_rmsnorm(in[0], L->q_norm, E, m->hp.eps, in[0]);
+        pn_ik_rmsnorm(in[1], L->k_norm, E, m->hp.eps, in[1]);
+        pn_ik_rmsnorm(in[2], L->v_norm, E, m->hp.eps, in[2]);
+    }
+    free(mixed);
+}
+
+/* The attention branch of one visit: returns the post-conv attention output in `a` [E]. */
+static void attention(const pn_ik_model *m, const pn_ik_layer *L, int il, int slot, pn_ik_slot *sl, int pos,
+                      float tau, float *const in[3], float *a) {
+    const pn_ik_hparams *hp = &m->hp;
+    const int E = hp->n_embd, hd = hp->head_dim, QD = hd * hp->n_head, KD = hd * hp->n_head_kv;
+    const int global = !hp->is_swa[il], NR = hp->n_rel * hp->n_head;
+    float *q = zalloc((size_t)QD), *kp = zalloc((size_t)KD), *vp = zalloc((size_t)KD), *r = zalloc((size_t)NR);
+    float *sink = zalloc((size_t)hp->n_head), *o = zalloc((size_t)QD), *gate = zalloc((size_t)QD), *wo = zalloc((size_t)E);
+    float *tk = global ? zalloc((size_t)(hp->conv * hp->n_head_kv)) : NULL, *tv = global ? zalloc((size_t)(hp->conv * hp->n_head_kv)) : NULL;
+    float *k = sl->k + (size_t)pos * (size_t)KD, *v = sl->v + (size_t)pos * (size_t)KD;
+
+    pn_qmv(&L->wq, in[0], q);
+    pn_qmv(&L->wk, in[1], kp);
+    pn_qmv(&L->wv, in[2], vp);
+    pn_qmv(&L->wrel, in[0], r);
+    if (global) {
+        pn_qmv(&L->wk_dyn, in[1], tk);
+        pn_qmv(&L->wv_dyn, in[2], tv);
+    }
+    pn_ik_conv(kp, L->k_conv, sl->hk, hp->conv, KD, tk, hp->n_head_kv, k);
+    pn_ik_conv(vp, L->v_conv, sl->hv, hp->conv, KD, tv, hp->n_head_kv, v);
+    for (int h = 0; h < hp->n_head; h++) {
+        pn_ik_clip(q + h * hd, L->q_clip + h * hd, hd, hp->qk_clip);
+        pn_ik_clip(r + h * hp->n_rel, L->rel_clip + h * hp->n_rel, hp->n_rel, hp->rel_clip);
+    }
+    for (int g = 0; g < hp->n_head_kv; g++) {
+        pn_ik_clip(k + g * hd, NULL, hd, hp->qk_clip);
+        pn_ik_rmsnorm(v + g * hd, NULL, hd, hp->eps, v + g * hd);
+    }
+    if (global) {
+        for (int i = 0; i < QD; i++)
+            q[i] *= tau;
+        for (int i = 0; i < NR; i++)
+            r[i] *= tau;
+    }
+    TRACE("Qcur", slot, q, QD);
+    TRACE("Kcur", slot, k, KD);
+    TRACE("Vcur", slot, v, KD);
+    TRACE("Rcur", slot, r, NR);
+    pn_qmv(&L->wsink, in[0], sink);
+    attend(m, L, il, sl, pos, q, r, sink, o);
+    TRACE("kqv_out", slot, o, QD);
+    pn_qmv(&L->wgate, in[0], gate);
+    for (int i = 0; i < QD; i++)
+        o[i] *= sigmoidf(gate[i]);
+    pn_qmv(&L->wo, o, wo);
+    pn_ik_conv(wo, L->post_conv, sl->ha, hp->conv, E, NULL, 0, a);
+    TRACE("attn_out", slot, a, E);
+    free(q), free(kp), free(vp), free(r), free(sink), free(o), free(gate), free(wo), free(tk), free(tv);
+}
+
+/* One layer visit: physical layer il, cache slot `slot`, position in the stack ip; msgs [4][E] or NULL. */
+static void layer_visit(const pn_ik_model *m, int il, int slot, int ip, pn_ik_state *s, float tau, float *cur,
+                        block_list *blocks, const float *msgs) {
+    const pn_ik_layer *L = &m->layers[il];
+    const int E = m->hp.n_embd;
+    float *in[3] = {zalloc((size_t)E), zalloc((size_t)E), zalloc((size_t)E)};
+    float *a = zalloc((size_t)E), *x = zalloc((size_t)E), *y = zalloc((size_t)E), *yc = zalloc((size_t)E);
+    pn_ik_slot *sl = &s->slots[slot];
+
+    attn_inputs(m, L, il, cur, blocks, msgs, in);
+    attention(m, L, il, slot, sl, s->n_pos, tau, in, a);
+    if (ip % m->hp.block == 0) {
+        blocks_push(blocks, cur, E);
+    } else {
+        for (int i = 0; i < E; i++)
+            a[i] = cur[i] + a[i];
+    }
+    TRACE("ffn_inp", slot, a, E);
+    pn_ik_mix((const float *const *)blocks->v, blocks->n, a, L->ffn_query, 1, E, x);
+    if (msgs) {
+        control(m, L, 3, x, msgs + 3 * E, y);
+        memcpy(x, y, (size_t)E * sizeof(float));
+    }
+    pn_ik_rmsnorm(x, L->ffn_norm, E, m->hp.eps, x);
+    moe(m, L, slot, x, y);
+    pn_ik_conv(y, L->ffn_conv, sl->hf, m->hp.conv, E, NULL, 0, yc);
+    TRACE("ffn_out", slot, yc, E);
+    for (int i = 0; i < E; i++)
+        cur[i] = a[i] + yc[i];
+    TRACE("l_out", slot, cur, E);
+    free(in[0]), free(in[1]), free(in[2]), free(a), free(x), free(y), free(yc);
+}
+
+static void embed_row(const pn_qweight *w, int token, float *out) {
+    pn_dequantize((const unsigned char *)w->data + (size_t)token * w->row_stride, out, (size_t)w->cols, w->type);
+}
+
+int pn_ik_step(const pn_ik_model *m, pn_ik_state *s, int token, float *logits) {
+    const pn_ik_hparams *hp = &m->hp;
+    const int E = hp->n_embd, start = hp->core_start, end = hp->core_end;
+    block_list blocks = {0}, prelude_blocks = {0}, bank = {0};
+    float *cur = zalloc((size_t)E), *prelude = zalloc((size_t)E), *bank_out = zalloc((size_t)E);
+    float *msgs = zalloc((size_t)(PN_IK_CTRL * E)), *out = zalloc((size_t)E), *full = zalloc((size_t)hp->vocab_padded);
+    float tau;
+
+    if (s->n_pos >= s->ctx || token < 0 || token >= hp->vocab_padded)
+        return -1;
+    embed_row(&m->embed, token, cur);
+    pn_ik_rmsnorm(cur, m->embed_norm, E, hp->eps, cur);
+    tau = (float)(s->n_pos + 1) * (1.0f / (float)hp->log_floor);
+    tau = hp->log_alpha * logf(fmaxf(tau, 1.0f)) + 1.0f;
+    for (int il = 0; il < start; il++)
+        layer_visit(m, il, il, il, s, tau, cur, &blocks, NULL);
+    memcpy(prelude, cur, (size_t)E * sizeof(float));
+    blocks_copy(&prelude_blocks, &blocks, 0, E);
+    for (int pass = 0; pass < hp->passes; pass++) {
+        if (pass > 0) {
+            blocks_copy(&bank, &blocks, prelude_blocks.n + 1, E);
+            memcpy(bank_out, cur, (size_t)E * sizeof(float));
+            memcpy(cur, prelude, (size_t)E * sizeof(float));
+            blocks_copy(&blocks, &prelude_blocks, 0, E);
+        }
+        for (int ip = start; ip < end; ip++) {
+            const int slot = pass == 0 ? ip : hp->n_layer + (pass - 1) * (end - start) + (ip - start);
+            if (pass > 0)
+                pn_ik_mix((const float *const *)bank.v, bank.n, bank_out, m->layers[ip].msg_query, PN_IK_CTRL, E, msgs);
+            layer_visit(m, ip, slot, ip, s, tau, cur, &blocks, pass > 0 ? msgs : NULL);
+        }
+    }
+    for (int il = end; il < hp->n_layer; il++)
+        layer_visit(m, il, il, il, s, tau, cur, &blocks, NULL);
+    pn_ik_mix((const float *const *)blocks.v, blocks.n, cur, m->out_query, 1, E, out);
+    pn_ik_rmsnorm(out, m->out_norm, E, hp->eps, out);
+    TRACE("result_norm", -1, out, E);
+    pn_qmv(&m->output, out, full);
+    for (int i = 0; i < hp->vocab; i++)
+        logits[i] = hp->softcap != 0.0f ? tanhf(full[i] * (1.0f / hp->softcap)) * hp->softcap : full[i];
+    s->n_pos++;
+    blocks_free(&blocks), blocks_free(&prelude_blocks), blocks_free(&bank);
+    free(cur), free(prelude), free(bank_out), free(msgs), free(out), free(full);
+    return 0;
+}

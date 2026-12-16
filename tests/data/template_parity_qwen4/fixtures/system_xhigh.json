@@ -1,0 +1,14 @@
+{
+ "reasoning_effort": "xhigh",
+ "messages": [
+  {
+   "role": "system",
+   "content": "You are a coding agent working in potluck/.\nBe precise.\n"
+  },
+  {
+   "role": "user",
+   "content": "Fix the failing test in potluck/rng.c.\n\nThe seed is read twice: once in init() and once in reseed().  Check both.  Also: why does `make test` print 3 warnings?"
+  }
+ ],
+ "model": "qwen4-35b-a3b"
+}

@@ -14,7 +14,12 @@
  *   - a delta .ingot decodes against its installed base; with the base missing or wrong the
  *     box downloads the whole file, and fails cleanly when that is not there either;
  *   - a part file left by an earlier run resumes the whole file when that moves fewer bytes
- *     than the .ingot, else the .ingot is fetched again.
+ *     than the .ingot, else the .ingot is fetched again;
+ *   - files[].ingot.keep: the store holds the .ingot byte for byte and no decoded file; a
+ *     corrupt one or a wrong catalog sha256 leaves nothing; a kept part from a cut run is
+ *     replayed through the decoder (a part of other bytes fails, so it is read) and resumed;
+ *     a decoded copy an older build installed counts; a sharded model's engram link names
+ *     the .ingot.
  */
 
 #include "local_test_support.h"
@@ -336,7 +341,7 @@ static pn_catalog_manifest *g_cat;
 
 static pn_download_cfg cfg_with(const pn_catalog_manifest *cat)
 {
-    pn_download_cfg c = { STORE, g_base_url, PN_CURL_PROTOCOLS_ANY, cat };
+    pn_download_cfg c = { STORE, g_base_url, PN_CURL_PROTOCOLS_ANY, cat, NULL, NULL };
     return c;
 }
 
@@ -412,6 +417,104 @@ static void test_part_choice(const fx_file *mid, const fx_file *mid_ing, const f
           installed_as(b, target), "a part with more left than the .ingot: the .ingot instead");
 }
 
+/* files[].ingot.keep (see the banner). Uses mid.gguf.ingot and bad.gguf.ingot on the server. */
+static void test_keep(const fx_file *whole, const fx_file *ing)
+{
+    char err[256], kept[1024], decoded[1024], part[1100];
+    pn_download_cfg c = cfg_with(g_cat);
+    fx_file got;
+
+    printf("keep:\n");
+    pn_cat_model *k = add_model(g_cat, "keep-a", "mid.gguf", whole, "mid.gguf.ingot", ing->size,
+                                NULL);
+    snprintf(k->files[0].role, sizeof(k->files[0].role), "extra");
+    k->files[0].ingot.keep = true;
+    pn_model_store_stored_path(STORE, k, &k->files[0], kept, sizeof(kept));
+    pn_model_store_path(STORE, k, &k->files[0], decoded, sizeof(decoded));
+    snprintf(part, sizeof(part), "%s.part", kept);
+    CHECK(strstr(kept, ".ingot") && pn_model_store_stored_size(&k->files[0]) == ing->size,
+          "a kept file's stored form is <id>-<sha12>.ingot at the .ingot's size");
+    int rc = pn_download_file(&c, k, &k->files[0], NULL, NULL, err, sizeof(err));
+    CHECK(rc == 0, rc == 0 ? "kept .ingot installed (cut once in transit)" : err);
+    file_identity(kept, &got);
+    CHECK(got.size == ing->size && strcmp(got.sha, ing->sha) == 0,
+          "the store holds the .ingot byte for byte");
+    CHECK(access(decoded, F_OK) != 0 && access(part, F_OK) != 0, "no decoded file, no part");
+    CHECK(pn_model_store_installed(STORE, k), "installed");
+    CHECK(pn_download_file(&c, k, &k->files[0], NULL, NULL, err, sizeof(err)) == 0,
+          "a second install finds it there");
+
+    /* corrupt, or the catalog's sha256 is not what it decodes to: nothing stored */
+    pn_cat_model *b = add_model(g_cat, "keep-bad", "mid.gguf", whole, "bad.gguf.ingot", ing->size,
+                                NULL);
+    b->files[0].ingot.keep = true;
+    pn_model_store_stored_path(STORE, b, &b->files[0], kept, sizeof(kept));
+    snprintf(part, sizeof(part), "%s.part", kept);
+    CHECK(pn_download_file(&c, b, &b->files[0], NULL, NULL, err, sizeof(err)) == -1 &&
+          access(kept, F_OK) != 0 && access(part, F_OK) != 0 && !pn_model_store_installed(STORE, b),
+          "a corrupt kept .ingot: refused, nothing stored");
+    fx_file wrong = *whole;
+    snprintf(wrong.sha, sizeof(wrong.sha), "%s",
+             "00000000000000000000000000000000000000000000000000000000000000ff");
+    pn_cat_model *w = add_model(g_cat, "keep-sha", "mid.gguf", &wrong, "mid.gguf.ingot",
+                                ing->size, NULL);
+    w->files[0].ingot.keep = true;
+    pn_model_store_stored_path(STORE, w, &w->files[0], kept, sizeof(kept));
+    snprintf(part, sizeof(part), "%s.part", kept);
+    CHECK(pn_download_file(&c, w, &w->files[0], NULL, NULL, err, sizeof(err)) == -1 &&
+          strstr(err, "sha256 mismatch") && access(kept, F_OK) != 0 && access(part, F_OK) != 0,
+          "a wrong catalog sha256: refused, nothing stored");
+
+    /* a cut run's part: replayed then resumed; a part of other bytes fails (it is read) */
+    pn_cat_model *r = add_model(g_cat, "keep-resume", "mid.gguf", whole, "mid.gguf.ingot",
+                                ing->size, NULL);
+    r->files[0].ingot.keep = true;
+    pn_model_store_stored_path(STORE, r, &r->files[0], kept, sizeof(kept));
+    snprintf(part, sizeof(part), "%s.part", kept);
+    write_prefix(WWW "/bad.gguf.ingot", part, ing->size * 3 / 4);
+    CHECK(pn_download_file(&c, r, &r->files[0], NULL, NULL, err, sizeof(err)) == -1 &&
+          access(part, F_OK) != 0, "a kept part of other bytes is replayed: refused, deleted");
+    write_prefix(WWW "/mid.gguf.ingot", part, 512 * 1024);
+    rc = pn_download_file(&c, r, &r->files[0], NULL, NULL, err, sizeof(err));
+    file_identity(kept, &got);
+    CHECK(rc == 0 && got.size == ing->size && strcmp(got.sha, ing->sha) == 0,
+          "a kept part of the right bytes: replayed and resumed to the whole .ingot");
+
+    /* an older build's decoded copy counts (gone.ingot is not served: nothing is fetched) */
+    pn_cat_model *o = add_model(g_cat, "keep-old", "mid.gguf", whole, "gone.ingot", ing->size,
+                                NULL);
+    o->files[0].ingot.keep = true;
+    pn_model_store_path(STORE, o, &o->files[0], decoded, sizeof(decoded));
+    copy_file(DIR "/mid.gguf", decoded);
+    CHECK(pn_model_store_installed(STORE, o) &&
+          pn_download_file(&c, o, &o->files[0], NULL, NULL, err, sizeof(err)) == 0,
+          "a decoded copy from an older build is installed");
+
+    /* a sharded model: the engram link beside the weights names the kept .ingot */
+    pn_cat_model *s = &g_cat->models[g_cat->n_models++];
+    memset(s, 0, sizeof(*s));
+    snprintf(s->id, sizeof(s->id), "keep-shard");
+    s->n_files = 2;
+    s->files[0] = k->files[0];
+    snprintf(s->files[0].role, sizeof(s->files[0].role), "weights");
+    snprintf(s->files[0].filename, sizeof(s->files[0].filename), "m-00001-of-00002.gguf");
+    memset(&s->files[0].ingot, 0, sizeof(s->files[0].ingot));
+    s->files[1] = k->files[0];
+    snprintf(s->files[1].filename, sizeof(s->files[1].filename), "m-00002-of-00002.gguf");
+    char wpath[1024], link[1100], target[1024];
+    pn_model_store_path(STORE, s, &s->files[0], wpath, sizeof(wpath));
+    copy_file(DIR "/mid.gguf", wpath);
+    pn_model_store_stored_path(STORE, s, &s->files[1], kept, sizeof(kept));
+    copy_file(WWW "/mid.gguf.ingot", kept);
+    CHECK(pn_model_store_installed(STORE, s) &&
+          pn_model_store_link_companions(STORE, s, err, sizeof(err)) == 0 &&
+          pn_model_store_engram_path(wpath, link, sizeof(link)) == 0, "the engram link is made");
+    ssize_t n = readlink(link, target, sizeof(target) - 1);
+    target[n > 0 ? n : 0] = '\0';
+    CHECK(n > 0 && strstr(target, ".ingot") && strstr(kept, target),
+          "the engram link names the kept .ingot");
+}
+
 /* ---- tests -------------------------------------------------------------------------- */
 
 static const pn_cat_model *g_big;
@@ -473,7 +576,7 @@ static void test_resume_after_cut(const fx_file *whole, const fx_file *ing)
     snprintf(url, sizeof(url), "%s/teamide/test-fixtures/resolve/" REV "/mid.gguf.ingot",
              g_base_url);
     pn_ingot_fetch_req req = { url, PN_CURL_PROTOCOLS_ANY, ing->size, NULL,
-                               DIR "/mid.part", whole->sha, whole->size };
+                               DIR "/mid.part", whole->sha, whole->size, NULL, 0 };
     CHECK(pn_ingot_fetch(&req, &st, err, sizeof(err)) == 0, err);
     CHECK(st.restarts == 1 && st.ingot_bytes == ing->size,
           "cut once at 1 MiB, restarted once, every .ingot byte read");
@@ -575,7 +678,7 @@ static void test_delta(fx_file *target_out, fx_file *ing_out, char *base_sha)
     snprintf(url, sizeof(url), "%s/teamide/test-fixtures/resolve/" REV "/target.gguf.ingot",
              g_base_url);
     pn_ingot_fetch_req req = { url, PN_CURL_PROTOCOLS_ANY, ing.size, base_path,
-                               DIR "/delta.part", target.sha, target.size };
+                               DIR "/delta.part", target.sha, target.size, NULL, 0 };
     CHECK(pn_ingot_fetch(&req, &st, err, sizeof(err)) == PN_INGOT_EBASE &&
           access(DIR "/delta.part", F_OK) != 0, "a wrong base is rejected; part deleted");
     const pn_cat_model *d4 = add_model(cat, "delta-d", "target.gguf", &target,
@@ -625,6 +728,7 @@ int main(void)
     test_corrupt(&mid_whole, &mid_ing);
     test_delta(&target, &target_ing, base_sha);
     test_part_choice(&mid_whole, &mid_ing, &target, &target_ing, base_sha);
+    test_keep(&mid_whole, &mid_ing);
     kill(httpd, SIGKILL);
     waitpid(httpd, NULL, 0);
     lt_clean_dir(DIR);

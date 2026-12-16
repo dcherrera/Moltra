@@ -92,7 +92,8 @@ tc_dialect tc_dialect_for_model(const char *name, bool is_minicpm)
 
 bool tc_dialect_grammar_models(tc_dialect dialect)
 {
-    return dialect == TC_DIALECT_QWEN_XML || dialect == TC_DIALECT_ORNITH_JSON;
+    return dialect == TC_DIALECT_QWEN_XML || dialect == TC_DIALECT_ORNITH_JSON ||
+           dialect == TC_DIALECT_QWEN4_XML;
 }
 
 /* Literal fragments of the tools system block, copied verbatim from the model's
@@ -461,8 +462,10 @@ char *tc_render_assistant_tool_calls(const jr_value *tool_calls,
         const jr_value *call = jr_array_get(tool_calls, i);
         const jr_value *fn = jr_object_get(call, "function");
         if (jr_kind(fn) != JR_OBJECT) fn = call;   /* tolerate flattened shape */
-        if (i == 0) jw_raw(&jw, content_empty ? "" : "\n\n");
-        else        jw_raw(&jw, "\n");
+        if (dialect != TC_DIALECT_QWEN4_XML) {
+            if (i == 0) jw_raw(&jw, content_empty ? "" : "\n\n");
+            else        jw_raw(&jw, "\n");
+        }
         if (dialect == TC_DIALECT_ORNITH_JSON) {
             render_one_call_ornith(&jw, fn);
         } else {

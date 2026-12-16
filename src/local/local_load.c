@@ -253,10 +253,14 @@ static int load_entry_locked(pn_local_ctx *ctx, const pn_loaded_entry *e, char *
                              size_t errlen)
 {
     ma_load_request lr;
-    char tt_spec[8];
+    char tt_spec[8], engram[1024];
 
     memset(&lr, 0, sizeof(lr));
     lr.path = e->path;
+    /* A Qwen4 install links its engram shard beside the weights (model_store.h); the engine
+     * reads it from there, not from a `-00002-of-00002` neighbour the store names differently. */
+    if (pn_model_store_engram_path(e->path, engram, sizeof(engram)) == 0)
+        lr.opts.engram_path = engram;
     lr.name = e->catalog_id;
     memcpy(lr.dies, e->units, (size_t)e->n_units * sizeof(int));
     lr.n_dies = e->n_units;

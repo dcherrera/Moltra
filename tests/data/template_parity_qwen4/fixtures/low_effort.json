@@ -1,0 +1,10 @@
+{
+ "reasoning_effort": "low",
+ "messages": [
+  {
+   "role": "user",
+   "content": "What is 84 * 3 / 2?"
+  }
+ ],
+ "model": "qwen4-35b-a3b"
+}

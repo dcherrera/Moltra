@@ -117,6 +117,13 @@ pn_chat_style pn_chat_detect_style(const char *jinja_template) {
     if (!jinja_template) return PN_CHAT_NONE;
 
     if (strstr(jinja_template, "<|im_start|>")) {
+        /* Qwen4 states the effort in a system block of its own and gives tool results
+         * a `tool` role.  Qwen3.8 also says "Reasoning effort is set to", inside one
+         * long system sentence, and keeps tool results in a user turn, so the effort
+         * sentence alone does not tell them apart. */
+        if (strstr(jinja_template, "Reasoning effort is set to") &&
+            strstr(jinja_template, "<|im_start|>tool"))
+            return PN_CHAT_QWEN4;
         /* Reasoning models (Nex-N2, Qwen3) prefill the assistant turn with
          * <think> via `add_generation_prompt`; match that for oracle parity.
          *
@@ -155,6 +162,8 @@ pn_chat_style pn_chat_style_from_arch(int arch) {
             return PN_CHAT_MISTRAL;
         case 2:  /* PN_ARCH_PHI */
             return PN_CHAT_PHI3;
+        case PN_ARCH_QWEN4EXP:
+            return PN_CHAT_QWEN4;
         default:
             return PN_CHAT_NONE;
     }
@@ -165,6 +174,7 @@ const char* pn_chat_style_name(pn_chat_style style) {
         case PN_CHAT_CHATML:       return "ChatML";
         case PN_CHAT_CHATML_THINK: return "ChatML+think";
         case PN_CHAT_CHATML_THINK_NL: return "ChatML+think\\n";
+        case PN_CHAT_QWEN4:   return "Qwen4";
         case PN_CHAT_MISTRAL: return "Mistral";
         case PN_CHAT_PHI3:    return "Phi-3";
         case PN_CHAT_NONE:    return "none";
@@ -242,6 +252,55 @@ static pn_token_seq format_chatml_turn(ft_tokenizer *tok, const char *user,
             seq_push_text(&s, tok, "\n");
     }
 
+    return seq_finish(&s);
+}
+
+/* ============================================================
+ * Qwen4 format (plain first-turn / next-turn helpers; the serve builds
+ * full conversations in serve_prompt_tokens.c)
+ *
+ * Turn 0: <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n
+ *         [<|im_start|>system\n{sys}<|im_end|>\n]
+ *         <|im_start|>user\n{user}<|im_end|>\n
+ *         <|im_start|>assistant\n<think>
+ * Each piece is encoded on its own, as the official encoder's segments are.
+ * ============================================================ */
+
+static void push_qwen4_block(seq_builder *s, ft_tokenizer *tok,
+                             const char *role, const char *text) {
+    seq_push_special(s, tok, "<|im_start|>");
+    seq_push_text(s, tok, role);
+    seq_push_text(s, tok, "\n");
+    seq_push_text(s, tok, text);
+    seq_push_special(s, tok, "<|im_end|>");
+    seq_push_text(s, tok, "\n");
+}
+
+static void push_qwen4_assistant_opener(seq_builder *s, ft_tokenizer *tok) {
+    seq_push_special(s, tok, "<|im_start|>");
+    seq_push_text(s, tok, "assistant\n");
+    seq_push_special(s, tok, "<think>");
+}
+
+static pn_token_seq format_qwen4_first(ft_tokenizer *tok,
+                                       const char *system, const char *user) {
+    seq_builder s;
+    seq_init(&s);
+    push_qwen4_block(&s, tok, "system", "Reasoning effort is set to high.");
+    if (system && *system)
+        push_qwen4_block(&s, tok, "system", system);
+    push_qwen4_block(&s, tok, "user", user);
+    push_qwen4_assistant_opener(&s, tok);
+    return seq_finish(&s);
+}
+
+static pn_token_seq format_qwen4_turn(ft_tokenizer *tok, const char *user) {
+    seq_builder s;
+    seq_init(&s);
+    seq_push_special(&s, tok, "<|im_end|>");
+    seq_push_text(&s, tok, "\n");
+    push_qwen4_block(&s, tok, "user", user);
+    push_qwen4_assistant_opener(&s, tok);
     return seq_finish(&s);
 }
 
@@ -358,6 +417,8 @@ pn_token_seq pn_chat_format_first(pn_chat_style style, ft_tokenizer *tok,
             return format_chatml_first(tok, system, user, 1);
         case PN_CHAT_CHATML_THINK_NL:
             return format_chatml_first(tok, system, user, 2);
+        case PN_CHAT_QWEN4:
+            return format_qwen4_first(tok, system, user);
         case PN_CHAT_MISTRAL:
             return format_mistral_first(tok, user);
         case PN_CHAT_PHI3:
@@ -384,6 +445,8 @@ pn_token_seq pn_chat_format_turn(pn_chat_style style, ft_tokenizer *tok,
             return format_chatml_turn(tok, user, 1);
         case PN_CHAT_CHATML_THINK_NL:
             return format_chatml_turn(tok, user, 2);
+        case PN_CHAT_QWEN4:
+            return format_qwen4_turn(tok, user);
         case PN_CHAT_MISTRAL:
             return format_mistral_turn(tok, user);
         case PN_CHAT_PHI3:

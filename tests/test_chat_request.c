@@ -74,20 +74,27 @@ bs_acquire_result bs_slot_acquire_or_wait_watched(pn_batch_sched *a, int b, int 
 /* The last OpenAI-shaped error the handler sent (status + code). */
 static int  wire_err_status = 0;
 static char wire_err_code[64];
+static char wire_err_param[64];
+static char wire_err_message[256];
 void hs_send_openai_error(int a, int b, const char *c, const char *d, const char *e,
         const char *f)
 {
-    (void)a; (void)c; (void)e; (void)f;
+    (void)a; (void)c;
     wire_err_status = b;
     snprintf(wire_err_code, sizeof(wire_err_code), "%s", d ? d : "");
+    snprintf(wire_err_param, sizeof(wire_err_param), "%s", e ? e : "");
+    snprintf(wire_err_message, sizeof(wire_err_message), "%s", f ? f : "");
 }
 int hs_begin_sse(int a) { (void)a; return 0; }
 int hs_client_alive(int a) { (void)a; return 1; }
 /* [DONE] events written (the single-[DONE] test). */
 static int wire_done_count = 0;
 int hs_end_sse(int a) { (void)a; wire_done_count++; return 0; }
+/* The last plain error the handler sent (status only). */
+static int wire_plain_err_status = 0;
 void hs_send_error(int a, int b, const char *c, const char *d) {
-    (void)a; (void)b; (void)c; (void)d;
+    (void)a; (void)c; (void)d;
+    wire_plain_err_status = b;
 }
 void hs_send_error_ex(int a, int b, const char *c, const char *d, const char *e) {
     (void)a; (void)b; (void)c; (void)d; (void)e;
@@ -880,7 +887,7 @@ static void test_think_history_props(void) {
     jw_free(&jw);
 }
 
-static void test_penalties_are_parsed_and_clamped(void) {
+static void test_penalties_are_parsed(void) {
     chat_request req;
     jr_value *root = parse_body(
         BODY_HEAD ",\"presence_penalty\":1.5,\"frequency_penalty\":-0.25}", &req);
@@ -889,15 +896,114 @@ static void test_penalties_are_parsed_and_clamped(void) {
     ASSERT_FLT_NEAR(req.gen.frequency_penalty, -0.25f, 1e-6f);
     chat_request_free(&req);
     jr_free(root);
+}
 
-    /* Out of OpenAI's documented range → clamped, never passed through raw. */
-    root = parse_body(
-        BODY_HEAD ",\"presence_penalty\":99,\"frequency_penalty\":-99}", &req);
+/* ── Per-request sampling ranges.  A request temperature of -1 used to decode
+ * greedy without a word (a day of bench numbers were greedy).  Every sampling
+ * field a request carries now obeys the per-model defaults' rules: out of range
+ * is refused with the field named, never clamped or reinterpreted. ── */
+
+/* Parse a body that must be REFUSED for `param`; the message names the field. */
+static void expect_refused(const char *body, const char *param) {
+    chat_request req;
+    const char *err = NULL;
+    jr_value *root = jr_parse(body);
     ASSERT_NOT_NULL(root);
-    ASSERT_FLT_NEAR(req.gen.presence_penalty, 2.0f, 1e-6f);
-    ASSERT_FLT_NEAR(req.gen.frequency_penalty, -2.0f, 1e-6f);
+    ASSERT_INT_EQ(parse_chat_request(root, &req, &err), -1);
+    ASSERT_NOT_NULL(req.err_param);
+    ASSERT_STR_EQ(req.err_param, param);
+    ASSERT_NOT_NULL(err);
+    ASSERT_TRUE(strstr(err, param) != NULL);
     chat_request_free(&req);
     jr_free(root);
+}
+
+/* Parse a body that must be ACCEPTED. */
+static void expect_accepted(const char *body) {
+    chat_request req;
+    jr_value *root = parse_body(body, &req);
+    ASSERT_NOT_NULL(root);
+    chat_request_free(&req);
+    jr_free(root);
+}
+
+static void test_sampling_out_of_range_is_refused(void) {
+    expect_refused(BODY_HEAD ",\"temperature\":-1}", "temperature");
+    expect_refused(BODY_HEAD ",\"temperature\":-0.001}", "temperature");
+    expect_refused(BODY_HEAD ",\"temperature\":5.5}", "temperature");
+    expect_refused(BODY_HEAD ",\"top_p\":0}", "top_p");
+    expect_refused(BODY_HEAD ",\"top_p\":1.01}", "top_p");
+    expect_refused(BODY_HEAD ",\"top_k\":-1}", "top_k");
+    expect_refused(BODY_HEAD ",\"top_k\":1001}", "top_k");
+    expect_refused(BODY_HEAD ",\"top_k\":2.5}", "top_k");
+    expect_refused(BODY_HEAD ",\"top_k\":1e300}", "top_k");
+    expect_refused(BODY_HEAD ",\"temperature\":1e400}", "temperature");   /* inf */
+    expect_refused(BODY_HEAD ",\"max_tokens\":-1e400}", "max_tokens");
+    expect_refused(BODY_HEAD ",\"min_p\":0.05}", "min_p");
+    expect_refused(BODY_HEAD ",\"presence_penalty\":99}", "presence_penalty");
+    expect_refused(BODY_HEAD ",\"frequency_penalty\":-2.5}", "frequency_penalty");
+    expect_refused(BODY_HEAD ",\"seed\":1.5}", "seed");
+    expect_refused(BODY_HEAD ",\"seed\":1e300}", "seed");
+    expect_refused(BODY_HEAD ",\"max_tokens\":0}", "max_tokens");
+    expect_refused(BODY_HEAD ",\"max_tokens\":-1}", "max_tokens");
+    expect_refused(BODY_HEAD ",\"max_tokens\":1048577}", "max_tokens");
+    expect_refused(BODY_HEAD ",\"max_tokens\":10.5}", "max_tokens");
+    expect_refused(BODY_HEAD ",\"max_completion_tokens\":0}", "max_completion_tokens");
+    /* A non-number is refused too, not taken as absent. */
+    expect_refused(BODY_HEAD ",\"temperature\":\"0.7\"}", "temperature");
+    expect_refused(BODY_HEAD ",\"max_tokens\":true}", "max_tokens");
+}
+
+static void test_sampling_edges_and_absent_are_accepted(void) {
+    expect_accepted(BODY_HEAD ",\"temperature\":0,\"top_p\":1,\"top_k\":0,\"min_p\":0,"
+                    "\"presence_penalty\":-2,\"frequency_penalty\":2,\"seed\":-7,"
+                    "\"max_tokens\":1}");
+    expect_accepted(BODY_HEAD ",\"temperature\":5,\"top_p\":0.0001,\"top_k\":1000,"
+                    "\"seed\":9007199254740992,\"max_completion_tokens\":1048576}");
+    /* null is how many SDKs spell "unset": the default applies. */
+    expect_accepted(BODY_HEAD ",\"temperature\":null,\"top_p\":null,\"max_tokens\":null,"
+                    "\"seed\":null}");
+
+    /* Absent → the serve fallback, exactly as before; temperature 0 stays 0
+     * (greedy). */
+    chat_request req;
+    jr_value *root = parse_body(BODY_HEAD "}", &req);
+    ASSERT_NOT_NULL(root);
+    ASSERT_FLT_NEAR(req.gen.temperature, PN_SAMPLING_FALLBACK_TEMPERATURE, 1e-6f);
+    ASSERT_FLT_NEAR(req.gen.top_p, PN_SAMPLING_FALLBACK_TOP_P, 1e-6f);
+    ASSERT_INT_EQ(req.gen.top_k, PN_SAMPLING_FALLBACK_TOP_K);
+    ASSERT_INT_EQ(req.gen.max_tokens, OAI_DEFAULT_MAX_TOKENS);
+    ASSERT_FLT_NEAR(req.gen.frequency_penalty, 0.0f, 0.0f);
+    ASSERT_FALSE(req.gen.seed_set);
+    chat_request_free(&req);
+    jr_free(root);
+    root = parse_body(BODY_HEAD ",\"temperature\":0,\"max_completion_tokens\":64}", &req);
+    ASSERT_NOT_NULL(root);
+    ASSERT_FLT_NEAR(req.gen.temperature, 0.0f, 0.0f);
+    ASSERT_INT_EQ(req.gen.max_tokens, 64);
+    chat_request_free(&req);
+    jr_free(root);
+}
+
+/* On the wire: the handler answers 400 in the OpenAI error shape with the field
+ * as `param`, before any model is routed.  The control body (temperature 0.7)
+ * goes on to routing, which with no model loaded answers 503 — so the refusal
+ * is the range check, not some other early exit. */
+static void test_handler_refuses_negative_temperature(void) {
+    wire_err_status = 0;
+    wire_plain_err_status = 0;
+    oai_handle_chat(-1, NULL, BODY_HEAD ",\"temperature\":0.7}", NULL, NULL);
+    ASSERT_INT_EQ(wire_err_status, 0);
+    ASSERT_INT_EQ(wire_plain_err_status, 503);
+
+    wire_err_status = 0;
+    wire_plain_err_status = 0;
+    oai_handle_chat(-1, NULL, BODY_HEAD ",\"temperature\":-1.0}", NULL, NULL);
+    ASSERT_INT_EQ(wire_err_status, 400);
+    ASSERT_INT_EQ(wire_plain_err_status, 0);
+    ASSERT_STR_EQ(wire_err_code, "invalid_value");
+    ASSERT_STR_EQ(wire_err_param, "temperature");
+    ASSERT_STR_EQ(wire_err_message, "temperature must be a number in [0,5]");
 }
 
 static void test_logit_bias_is_parsed_and_owned(void) {
@@ -2272,7 +2378,10 @@ int main(void) {
     RUN_TEST(response_format_applies_when_tool_choice_none);
     RUN_TEST(seed_is_parsed);
     RUN_TEST(enable_thinking_is_parsed);
-    RUN_TEST(penalties_are_parsed_and_clamped);
+    RUN_TEST(penalties_are_parsed);
+    RUN_TEST(sampling_out_of_range_is_refused);
+    RUN_TEST(sampling_edges_and_absent_are_accepted);
+    RUN_TEST(handler_refuses_negative_temperature);
     RUN_TEST(logit_bias_is_parsed_and_owned);
     RUN_TEST(logprobs_are_parsed);
     RUN_TEST(nonstream_reports_response_format_status);

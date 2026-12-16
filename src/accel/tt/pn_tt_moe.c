@@ -5,6 +5,7 @@
  * @brief Implementation of the routed-expert block on the card (see pn_tt_moe.h).
  *
  * @status Decode (one row): router, routed gate/up, routed down + weighted sum. Phase 5.4.
+ *         NVFP4 experts + sigmoid router (Inkling p150 plan 1.7).
  * @issues None
  * @todo None
  */
@@ -38,6 +39,9 @@
 #define PN_TT_MOE_EXPERT_PROGRAM "rtriad_bfp6"
 #define PN_TT_MOE_EXPERT_PROGRAM_RED "rtriad_bfp6_red"
 #define PN_TT_MOE_ROUTER_PROGRAM "rtriad_router"
+/** The NVFP4 expert program and its decode red (foundry tt/tests/run_inkling_moe_nvfp4.sh). */
+#define PN_TT_MOE_NVFP4_PROGRAM "rtriad_nvfp4"
+#define PN_TT_MOE_NVFP4_PROGRAM_RED "rtriad_nvfp4_lutred"
 
 /** Default cores: the router on the one core no Ornith family holds; the experts on the
  *  prefill grid's 48, which a MoE serve does not boot (the grid refuses held cores). */
@@ -53,6 +57,11 @@
 #define PN_TT_MOE_BF16_TILE 2048u
 #define PN_TT_MOE_FP32_TILE 4096u
 #define PN_TT_MOE_TILE_VALUES 1024u
+#define PN_TT_MOE_NVFP4_TILE FT_TT_NVFP4_TILE_BYTES
+#define PN_TT_MOE_MXFP8_TILE FT_TT_MXFP8_DRAM_TILE_BYTES
+/** MXFP8 rings (Bfp8_b pages): two chunks of a gate/up pass at depth 18 (NB 2) or a down block at E 36. */
+#define PN_TT_MOE_MXFP8_RING 72u
+#define PN_TT_MOE_MXFP8_GATE_UP_DEPTH 18u
 /** CB indices the resident matmul triad is built for (COMPUTE_CTARGS 0,1,16,1). */
 #define PN_TT_MOE_CB_IN0 0u
 #define PN_TT_MOE_CB_IN1 1u
@@ -96,6 +105,9 @@ struct pn_tt_moe {
     uint32_t member_core[PN_TT_MOE_MAX_MEMBERS];
     uint32_t member_scratch[PN_TT_MOE_MAX_MEMBERS];
     const char *member_program;
+    uint32_t depth;       /**< K-tiles an expert reader block carries (16; NVFP4: E) */
+    uint32_t router_depth; /**< the router's (16; else the largest divisor of Kt up to 24) */
+    uint32_t weight_tile; /**< bytes of one expert weight tile in DRAM */
     uint64_t rearms;
     /** Descriptors issued to each member since the last await. */
     uint32_t member_issued[PN_TT_MOE_MAX_MEMBERS];
@@ -108,6 +120,8 @@ struct pn_tt_moe {
     bool red_stride_off;
     bool red_pull_skip;   /**< RED moe_pull_skip: member 0 posts without pulling */
     bool red_list_shift;  /**< RED moe_list_shift: every rows-mode list entry + 1 */
+    bool red_down_offset; /**< RED moe_down_offset: the NVFP4 down reads the expert's w13 */
+    bool red_mx_stride_off; /**< RED moe_mx_stride_off: the MXFP8 stride two tiles long */
     pn_tt_moe_param_cache *cache[PN_TT_MOE_MAX_MEMBERS]; /**< NULL = PN_TT_MOE_PARAM_CACHE=0 */
     bool pull;            /**< the pull table is armed on member 0 */
     bool phase_pulled;    /**< this phase's member 0 carries the PULL: await it alone */
@@ -252,6 +266,135 @@ int pn_tt_moe_place_stack(pn_tt_device *device, const char *name, pn_tt_moe_stac
     return 0;
 }
 
+/** Write `bytes` from host `source` at (bank, address) through the bulk accessor. */
+static int moe_write_bulk(pn_tt_device *device, uint32_t bank, uint64_t address,
+                          const unsigned char *source, uint64_t bytes)
+{
+    const ft_tt_noc_access *bulk = &device->runtime.bulk_dram;
+    const uint64_t chunk = 4u << 20;
+
+    for (uint64_t at = 0; at < bytes; at += chunk) {
+        const uint64_t n = bytes - at < chunk ? bytes - at : chunk;
+
+        if (bulk->write(bulk->user, (uint16_t)device->dram[bank].x, (uint16_t)device->dram[bank].y,
+                        address + at, source + at, (uint32_t)n) != FT_TT_OK)
+            return -1;
+    }
+    return 0;
+}
+
+/** The combined w13 + w2 placer of both decoded formats: `tile` bytes a weight tile in DRAM. */
+static int moe_place_combined(pn_tt_device *device, const unsigned char *gate_up_tiles,
+                              const unsigned char *down_tiles, uint32_t experts, uint32_t gate_up_kt,
+                              uint32_t gate_up_nt, uint32_t down_kt, uint32_t down_nt, uint32_t tile,
+                              uint32_t format, pn_tt_moe_stack *gate_up, pn_tt_moe_stack *down)
+{
+    const char *what = format == PN_TT_MOE_FORMAT_MXFP8 ? "an MXFP8 expert stack" : "an NVFP4 expert stack";
+    const uint64_t w13 = (uint64_t)gate_up_kt * gate_up_nt * tile;
+    const uint64_t w2 = (uint64_t)down_kt * down_nt * tile;
+    const uint64_t stride = w13 + w2;
+    const double started = pn_tt_now_seconds();
+    uint32_t bank = 0u, address = 0u;
+
+    if (!device || !gate_up_tiles || !down_tiles || !gate_up || !down || experts <= 1u ||
+        w13 == 0u || w2 == 0u || stride * experts > 0xFFFFFFFFu)
+        return -1;
+    if ((stride & 63u) != 0u || moe_alloc(device, stride * experts, what, &bank, &address) != 0)
+        return -1;
+    for (uint32_t e = 0; e < experts; e++)
+        if (moe_write_bulk(device, bank, (uint64_t)address + e * stride, gate_up_tiles + e * w13,
+                           w13) != 0 ||
+            moe_write_bulk(device, bank, (uint64_t)address + e * stride + w13, down_tiles + e * w2,
+                           w2) != 0) {
+            fprintf(stderr, "pn_tt: upload failed for %s, expert %u\n", what, e);
+            return -1;
+        }
+    memset(gate_up, 0, sizeof(*gate_up));
+    gate_up->bank = bank;
+    gate_up->address = address;
+    gate_up->x = (uint16_t)device->dram[bank].x;
+    gate_up->y = (uint16_t)device->dram[bank].y;
+    gate_up->tile_rows = gate_up_kt;
+    gate_up->tile_cols = gate_up_nt;
+    gate_up->experts = experts;
+    gate_up->stride = (uint32_t)stride;
+    gate_up->format = format == PN_TT_MOE_FORMAT_MXFP8 ? format : 0u;
+    *down = *gate_up;
+    down->address = address + (uint32_t)w13;
+    down->tile_rows = down_kt;
+    down->tile_cols = down_nt;
+    device->resident_bytes += stride * experts;
+    device->bytes_written += stride * experts;
+    device->moe_fold_seconds += pn_tt_now_seconds() - started;
+    return 0;
+}
+
+int pn_tt_moe_place_nvfp4_experts_from(pn_tt_device *device, const unsigned char *gate_up_tiles,
+                                       const unsigned char *down_tiles, uint32_t experts,
+                                       uint32_t gate_up_kt, uint32_t gate_up_nt, uint32_t down_kt,
+                                       uint32_t down_nt, pn_tt_moe_stack *gate_up,
+                                       pn_tt_moe_stack *down)
+{
+    return moe_place_combined(device, gate_up_tiles, down_tiles, experts, gate_up_kt, gate_up_nt, down_kt,
+                              down_nt, PN_TT_MOE_NVFP4_TILE, PN_TT_MOE_FORMAT_NVFP4, gate_up, down);
+}
+
+int pn_tt_moe_place_mxfp8_experts_from(pn_tt_device *device, const unsigned char *gate_up_bytes,
+                                       const unsigned char *down_bytes, uint32_t experts,
+                                       uint32_t gate_up_kt, uint32_t gate_up_nt, uint32_t down_kt,
+                                       uint32_t down_nt, pn_tt_moe_stack *gate_up,
+                                       pn_tt_moe_stack *down)
+{
+    if ((gate_up_kt & 1u) != 0u || (down_kt & 1u) != 0u)
+        return -1;
+    return moe_place_combined(device, gate_up_bytes, down_bytes, experts, gate_up_kt, gate_up_nt, down_kt,
+                              down_nt, PN_TT_MOE_MXFP8_TILE, PN_TT_MOE_FORMAT_MXFP8, gate_up, down);
+}
+
+/** An NVFP4_IN MATMUL_IN expert entry of the artifact, or NULL with the reason on stderr. */
+static const ft_tt_artifact_entry *moe_nvfp4_entry(const pn_tt_device *device, const char *name)
+{
+    const ft_tt_artifact_entry *entry = ft_tt_fttw_find(&device->artifact, name);
+
+    if (!entry) {
+        fprintf(stderr, "pn_tt: the artifact has no %s\n", name);
+        return NULL;
+    }
+    if (entry->format != FT_TT_FORMAT_NVFP4_IN || entry->layout != FT_TT_LAYOUT_MATMUL_IN ||
+        ft_tt_fttw_expert_count(entry) <= 1u ||
+        ft_tt_fttw_expert_stride(entry) * ft_tt_fttw_expert_count(entry) != entry->byte_count ||
+        entry->data_offset + entry->byte_count > (uint64_t)device->artifact.bytes) {
+        fprintf(stderr, "pn_tt: %s is not an NVFP4_IN expert stack (format %u, layout %u, "
+                        "experts %u)\n",
+                name, entry->format, entry->layout, ft_tt_fttw_expert_count(entry));
+        return NULL;
+    }
+    return entry;
+}
+
+int pn_tt_moe_place_nvfp4_experts(pn_tt_device *device, const char *gate_up_name,
+                                  const char *down_name, pn_tt_moe_stack *gate_up,
+                                  pn_tt_moe_stack *down)
+{
+    const ft_tt_artifact_entry *a, *b;
+
+    if (!device || !gate_up_name || !down_name || !device->artifact_open)
+        return -1;
+    a = moe_nvfp4_entry(device, gate_up_name);
+    b = moe_nvfp4_entry(device, down_name);
+    if (!a || !b)
+        return -1;
+    if (ft_tt_fttw_expert_count(a) != ft_tt_fttw_expert_count(b)) {
+        fprintf(stderr, "pn_tt: %s and %s hold different expert counts\n", gate_up_name,
+                down_name);
+        return -1;
+    }
+    return pn_tt_moe_place_nvfp4_experts_from(
+        device, device->artifact.base + a->data_offset, device->artifact.base + b->data_offset,
+        ft_tt_fttw_expert_count(a), a->tile_rows, a->tile_cols, b->tile_rows, b->tile_cols, gate_up,
+        down);
+}
+
 /** bf16 bits of `value`, or false when it is not exactly representable. */
 static bool moe_bf16_exact(float value, uint16_t *out)
 {
@@ -348,17 +491,73 @@ done:
     return rc;
 }
 
+int pn_tt_moe_place_router_sigmoid_from(pn_tt_device *device, const uint16_t *tiles, uint32_t kt,
+                                        uint32_t nt, uint32_t experts, const float *bias,
+                                        const float *t2, const float *t13,
+                                        pn_tt_moe_router *out)
+{
+    const size_t b_bytes = (size_t)ftmoe_route_side_offset(kt, nt);
+    const size_t side_bytes = 3u * (size_t)experts * 4u;
+    const size_t bytes = b_bytes + ((side_bytes + 63u) & ~(size_t)63u);
+    unsigned char *image;
+    uint32_t bank = 0u, address = 0u;
+    int rc = -1;
+
+    if (!device || !tiles || !bias || !t2 || !t13 || !out || kt == 0u || experts == 0u ||
+        experts > FT_TT_MOE_ROUTE_SIDE_EXPERTS || nt * 32u < experts)
+        return -1;
+    image = calloc(1, bytes);
+    if (!image)
+        return -1;
+    memcpy(image, tiles, b_bytes);
+    memcpy(image + b_bytes, bias, (size_t)experts * 4u);
+    memcpy(image + b_bytes + (size_t)experts * 4u, t2, (size_t)experts * 4u);
+    memcpy(image + b_bytes + 2u * (size_t)experts * 4u, t13, (size_t)experts * 4u);
+    if (moe_alloc(device, bytes, "a sigmoid router", &bank, &address) == 0 &&
+        pn_tt_write_dram(device, bank, address, image, bytes) == 0) {
+        out->bank = bank;
+        out->address = address;
+        out->x = (uint16_t)device->dram[bank].x;
+        out->y = (uint16_t)device->dram[bank].y;
+        out->tile_rows = kt;
+        out->tile_cols = nt;
+        device->resident_bytes += bytes;
+        rc = 0;
+    }
+    free(image);
+    return rc;
+}
+
+int pn_tt_moe_place_router_sigmoid(pn_tt_device *device, const char *name, const float *bias,
+                                   const float *t2, const float *t13, pn_tt_moe_router *out)
+{
+    const ft_tt_artifact_entry *entry;
+
+    if (!device || !name || !device->artifact_open)
+        return -1;
+    entry = ft_tt_fttw_find(&device->artifact, name);
+    if (!entry || entry->format != FT_TT_FORMAT_BF16 || entry->layout != FT_TT_LAYOUT_MATMUL_NMAJOR ||
+        entry->byte_count != (uint64_t)entry->tile_rows * entry->tile_cols * PN_TT_MOE_BF16_TILE ||
+        entry->data_offset + entry->byte_count > (uint64_t)device->artifact.bytes) {
+        fprintf(stderr, "pn_tt: %s is missing or not a BF16 N-major router\n", name);
+        return -1;
+    }
+    return pn_tt_moe_place_router_sigmoid_from(
+        device, (const uint16_t *)(const void *)(device->artifact.base + entry->data_offset),
+        entry->tile_rows, entry->tile_cols, (uint32_t)entry->dims[1], bias, t2, t13, out);
+}
+
 /* ============================================================
  * Residencies
  * ============================================================ */
 
 /** Place the matmul CBs (and the scratch) and return the scratch's L1 address. */
-static int moe_place_cbs(pn_tt_residency *r, uint32_t in1_page, uint32_t out_page,
+static int moe_place_cbs(pn_tt_residency *r, uint32_t depth, uint32_t in1_page, uint32_t out_page,
                          uint32_t scratch_bytes, uint32_t in0_rows, uint32_t *scratch)
 {
     const ft_tt_op_cb_request requests[4] = {
-        { PN_TT_MOE_CB_IN0, PN_TT_MOE_BF16_TILE, PN_TT_MOE_DEPTH * 2u * in0_rows },
-        { PN_TT_MOE_CB_IN1, in1_page, PN_TT_MOE_DEPTH * 2u },
+        { PN_TT_MOE_CB_IN0, PN_TT_MOE_BF16_TILE, depth * 2u * in0_rows },
+        { PN_TT_MOE_CB_IN1, in1_page, depth * 2u },
         { PN_TT_MOE_CB_OUT, out_page, 2u },
         { PN_TT_MOE_CB_SCRATCH, scratch_bytes, 1u },
     };
@@ -371,6 +570,40 @@ static int moe_place_cbs(pn_tt_residency *r, uint32_t in1_page, uint32_t out_pag
     return 0;
 }
 
+/**
+ * The NVFP4 member's CBs (foundry matmul_nvfp4.cbtable): activation bf16, codes and scales rings of
+ * four K-blocks (two chunks of a column-block pass of two), the decoded-weight ring holding a whole
+ * pass (gate/up Kt x 2, down k x E), the output, the scratch.
+ */
+static int moe_place_nvfp4_cbs(pn_tt_residency *r, uint32_t depth, uint32_t pass_pages, bool mxfp8,
+                               uint32_t *scratch)
+{
+    /* The MXFP8 rings (when the block has MXFP8 stacks) sit before the output and scratch. */
+    const ft_tt_op_cb_request requests[8] = {
+        { PN_TT_MOE_CB_IN0, PN_TT_MOE_BF16_TILE, 4u * depth },
+        { PN_TT_MOE_CB_IN1, PN_TT_MOE_NVFP4_TILE, 4u * depth },
+        { FT_TT_NVFP4_CB_SCALES, PN_TT_MOE_NVFP4_TILE, 4u * depth },
+        { FT_TT_NVFP4_CB_W, PN_TT_MOE_BF16_TILE, pass_pages },
+        { FT_TT_MXFP8_CB_CODES, FT_TT_MXFP8_PAGE_BYTES, PN_TT_MOE_MXFP8_RING },
+        { FT_TT_MXFP8_CB_SCALES, FT_TT_MXFP8_PAGE_BYTES, PN_TT_MOE_MXFP8_RING },
+        { PN_TT_MOE_CB_OUT, PN_TT_MOE_BF16_TILE, 2u },
+        { PN_TT_MOE_CB_SCRATCH, FT_TT_MOE_SCRATCH_BYTES, 1u },
+    };
+    ft_tt_op_cb_request chosen[8];
+    ft_tt_launch_cb_entry placed[8];
+    uint32_t count = 0u;
+
+    for (uint32_t i = 0; i < 8u; i++)
+        if (mxfp8 || (requests[i].index != FT_TT_MXFP8_CB_CODES &&
+                      requests[i].index != FT_TT_MXFP8_CB_SCALES))
+            chosen[count++] = requests[i];
+    if (ft_tt_op_cb_place(chosen, count, placed, r->cb_buffer, sizeof(r->cb_buffer),
+                          &r->cb_mask) != FT_TT_OK || (placed[count - 1u].address & 63u) != 0u)
+        return -1;
+    *scratch = placed[count - 1u].address;
+    return 0;
+}
+
 /** Copy runtime args [ten, `count`) of `args` into data mover `mover`'s tail. */
 static void moe_set_tail(pn_tt_residency *r, uint32_t mover, const uint32_t *args,
                          uint32_t count)
@@ -378,6 +611,18 @@ static void moe_set_tail(pn_tt_residency *r, uint32_t mover, const uint32_t *arg
     r->tail_count[mover] = count - FT_TT_QUEUE_KERNEL_ARG_COUNT;
     memcpy(r->tail_args[mover], args + FT_TT_QUEUE_KERNEL_ARG_COUNT,
            r->tail_count[mover] * sizeof(uint32_t));
+}
+
+/** The router's K-depth: 16 when it divides Kt (Qwen3.6, unchanged), else the largest divisor of
+ *  Kt up to 24 (Inkling's 72: 24, foundry tests/test_inkling_router.c). */
+static uint32_t moe_router_depth(uint32_t kt)
+{
+    if (kt % PN_TT_MOE_DEPTH == 0u)
+        return PN_TT_MOE_DEPTH;
+    for (uint32_t d = 24u; d > 1u; d--)
+        if (kt % d == 0u)
+            return d;
+    return 1u;
 }
 
 static int moe_arm_router(pn_tt_device *device, struct pn_tt_moe *moe)
@@ -393,8 +638,8 @@ static int moe_arm_router(pn_tt_device *device, struct pn_tt_moe *moe)
         return -1;
     /* Rows mode (plan S1) routes up to FT_TT_MOE_ROWS_BANDS_MAX tile rows a descriptor, one
      * row block at a time (MB = 1): CB_IN0 holds two chunks of one tile row. */
-    if (moe_place_cbs(r, PN_TT_MOE_BF16_TILE, PN_TT_MOE_FP32_TILE, FT_TT_MOE_ROUTER_SCRATCH_BYTES,
-                      1u, &scratch) != 0) {
+    if (moe_place_cbs(r, moe->router_depth, PN_TT_MOE_BF16_TILE, PN_TT_MOE_FP32_TILE,
+                      FT_TT_MOE_ROUTER_SCRATCH_BYTES, 1u, &scratch) != 0) {
         pn_tt_residency_release(r);
         return -1;
     }
@@ -403,7 +648,8 @@ static int moe_arm_router(pn_tt_device *device, struct pn_tt_moe *moe)
     memset(args, 0, sizeof(args));
     moe_set_tail(r, 0u, args, kArgCoopCount);
     args[kArgRouteLogits] = shape->experts;
-    args[kArgRouteShexpColumn] = shape->experts;
+    /* No shared expert (Inkling): no logit is the shared gate's. */
+    args[kArgRouteShexpColumn] = shape->shexp_tiles != 0u ? shape->experts : 0xFFFFFFFFu;
     args[kArgRouteK] = shape->k;
     args[kArgRouteSlotX] = device->dram[moe->slot_bank].x;
     args[kArgRouteSlotY] = device->dram[moe->slot_bank].y;
@@ -415,6 +661,7 @@ static int moe_arm_router(pn_tt_device *device, struct pn_tt_moe *moe)
     args[kArgRouteShexpTiles] = shape->shexp_tiles;
     args[kArgRouteScratch] = scratch;
     args[kArgRouteRed] = moe->red_bits;
+    args[kArgRouteScale] = shape->route_scale;
     moe_set_tail(r, 1u, args, kArgRouteCount);
     return pn_tt_start_family(r) ? 0 : -1;
 }
@@ -538,6 +785,14 @@ static uint32_t moe_in0_rows(void)
     return rows == 1 || rows == 2 ? (uint32_t)rows : FT_TT_MOE_ROWS_BANDS_MAX;
 }
 
+/** Pages of the NVFP4 decoded-weight ring: the longer pass, gate/up (Kt x NB 2) or down (k x E). */
+static uint32_t moe_nvfp4_pass_pages(const pn_tt_moe_shape *shape)
+{
+    const uint32_t gate_up = 2u * shape->hidden_tiles, down = shape->k * shape->expert_tiles;
+
+    return gate_up > down ? gate_up : down;
+}
+
 static int moe_arm_member(pn_tt_device *device, struct pn_tt_moe *moe, uint32_t m,
                           uint32_t core, const char *program)
 {
@@ -550,8 +805,11 @@ static int moe_arm_member(pn_tt_device *device, struct pn_tt_moe *moe, uint32_t 
         return -1;
     /* A prefill group's descriptors carry its bands as ONE row block (MB = bands, plan S1), so
      * every weight column is read and expanded once a group: CB_IN0 holds two chunks of that. */
-    if (moe_place_cbs(r, PN_TT_MOE_BFP8_TILE, PN_TT_MOE_BF16_TILE, FT_TT_MOE_SCRATCH_BYTES,
-                      moe_in0_rows(), &scratch) != 0 ||
+    if ((moe->shape.format == PN_TT_MOE_FORMAT_NVFP4
+             ? moe_place_nvfp4_cbs(r, moe->depth, moe_nvfp4_pass_pages(&moe->shape),
+                                   moe->shape.mx_stride != 0u, &scratch)
+             : moe_place_cbs(r, PN_TT_MOE_DEPTH, PN_TT_MOE_BFP8_TILE, PN_TT_MOE_BF16_TILE,
+                             FT_TT_MOE_SCRATCH_BYTES, moe_in0_rows(), &scratch)) != 0 ||
         moe_clear_mailbox(device, r) != 0) {
         pn_tt_residency_release(r);
         return -1;
@@ -562,10 +820,13 @@ static int moe_arm_member(pn_tt_device *device, struct pn_tt_moe *moe, uint32_t 
     args[kArgMoeSlotY] = device->dram[moe->slot_bank].y;
     args[kArgMoeSlotAddress] = moe->slot_address;
     /* RED moe_stride_off: every expert read one tile past its panel. */
-    args[kArgMoeExpertStride] =
-        moe->shape.stride + (moe->red_stride_off ? PN_TT_MOE_BFP6_TILE : 0u);
+    args[kArgMoeExpertStride] = moe->shape.stride + (moe->red_stride_off ? moe->weight_tile : 0u);
     args[kArgMoeExpertCount] = moe->shape.experts;
     args[kArgMoeScratch] = scratch;
+    /* RED moe_mx_stride_off: every MXFP8 expert read two tiles past its panel (two keep it 64 B aligned). */
+    args[kArgMoeMxfp8Stride] = moe->shape.mx_stride + (moe->shape.mx_stride && moe->red_mx_stride_off
+                                                            ? 2u * PN_TT_MOE_MXFP8_TILE
+                                                            : 0u);
     moe_set_tail(r, 0u, args, kArgMoeCount);
     moe->member_scratch[m] = scratch;
     moe_cache_reset(moe, m);
@@ -609,7 +870,11 @@ static int moe_alloc_state(pn_tt_device *device, struct pn_tt_moe *moe)
      * tile row. The scale buffer is the rows-mode layout (resident_matmul_moe_protocol.h
      * "BATCHED PREFILL"), zeroed once so entries past a list only ever hold finite scales;
      * decode's strip is a view of its first k*E + S tiles. */
-    if (moe->shape.expert_tiles > FT_TT_MOE_EXPERT_TILES_MAX ||
+    /* The scale buffer is the rows-mode layout at E <= 16; an NVFP4 block (decode only) uses its
+     * first k * E tiles. */
+    if ((moe->shape.format != PN_TT_MOE_FORMAT_NVFP4 &&
+         moe->shape.expert_tiles > FT_TT_MOE_EXPERT_TILES_MAX) ||
+        scale_tiles > FT_TT_MOE_SCALE_STRIP_TILES ||
         moe->shape.experts > FT_TT_MOE_LIST_MAX ||
         pn_tt_fp32_strip_alloc(device, logit_tiles * FT_TT_MOE_ROWS_BANDS_MAX, &moe->logits) != 0 ||
         pn_tt_activation_alloc_rows(device, FT_TT_MOE_SCALE_STRIP_TILES, 1u, &moe->scale_buffer) != 0)
@@ -638,9 +903,11 @@ static void moe_read_reds(struct pn_tt_moe *moe)
     moe->red_stride_off = pn_tt_red("moe_stride_off");
     moe->red_pull_skip = pn_tt_red("moe_pull_skip");
     moe->red_list_shift = pn_tt_red("moe_list_shift");
+    moe->red_down_offset = pn_tt_red("moe_down_offset");
+    moe->red_mx_stride_off = pn_tt_red("moe_mx_stride_off");
     if (moe->red_bits || moe->red_idx_shift || moe->red_stride_off || moe->red_pull_skip ||
-        moe->red_list_shift ||
-        pn_tt_red("bfp6_expand_bit"))
+        moe->red_list_shift || moe->red_down_offset || moe->red_mx_stride_off ||
+        pn_tt_red("bfp6_expand_bit") || pn_tt_red("nvfp4_lut_bit"))
         fprintf(stderr, "pn_tt: MoE RED ARM armed — this run's tokens are WRONG on purpose\n");
 }
 
@@ -653,8 +920,25 @@ int pn_tt_moe_arm(pn_tt_device *device, const pn_tt_moe_shape *shape)
 
     if (!device || !shape || device->moe || shape->k == 0u || shape->k > PN_TT_MOE_MAX_K ||
         shape->experts == 0u || shape->experts % 32u != 0u || shape->expert_tiles == 0u ||
-        shape->expert_tiles % PN_TT_MOE_DEPTH != 0u || shape->stride == 0u)
+        shape->stride == 0u)
         return -1;
+    /* NVFP4: the depth is E, which must divide gate/up's Kt; the epilogue needs T13 from the
+     * sigmoid router's slot, and there is no shared expert. */
+    if (shape->format == PN_TT_MOE_FORMAT_NVFP4
+            ? (shape->route_scale == 0u || shape->shexp_tiles != 0u ||
+               shape->hidden_tiles % shape->expert_tiles != 0u ||
+               shape->experts > FT_TT_MOE_ROUTE_SIDE_EXPERTS || (shape->mx_stride & 63u) != 0u ||
+               (shape->mx_stride != 0u &&
+                (shape->hidden_tiles % PN_TT_MOE_MXFP8_GATE_UP_DEPTH != 0u ||
+                 PN_TT_MOE_MXFP8_RING % shape->expert_tiles != 0u)))
+            : (shape->format != PN_TT_MOE_FORMAT_BFP6 || shape->mx_stride != 0u ||
+               shape->expert_tiles % PN_TT_MOE_DEPTH != 0u)) {
+        fprintf(stderr, "pn_tt: the MoE shape is not one this block serves (format %u, E %u, "
+                        "hidden tiles %u, route scale %08x, shared tiles %u)\n",
+                shape->format, shape->expert_tiles, shape->hidden_tiles, shape->route_scale,
+                shape->shexp_tiles);
+        return -1;
+    }
     count = moe_member_cores(cores);
     if (count == 0u) {
         fprintf(stderr, "pn_tt: PN_TT_MOE_CORES / PN_TT_MOE_CORE_LIST name no usable cores "
@@ -665,16 +949,24 @@ int pn_tt_moe_arm(pn_tt_device *device, const pn_tt_moe_shape *shape)
     if (!moe)
         return -1;
     moe->shape = *shape;
+    moe->depth = shape->format == PN_TT_MOE_FORMAT_NVFP4 ? shape->expert_tiles : PN_TT_MOE_DEPTH;
+    moe->weight_tile =
+        shape->format == PN_TT_MOE_FORMAT_NVFP4 ? PN_TT_MOE_NVFP4_TILE : PN_TT_MOE_BFP6_TILE;
+    moe->router_depth = moe_router_depth(shape->hidden_tiles);
     moe_read_reds(moe);
     device->moe = moe;
     if (moe_alloc_state(device, moe) != 0 || moe_arm_router(device, moe) != 0)
         goto fail;
     /* PN_TT_MOE_EXPERT_PROGRAM names another build of the family (an A/B arm: the expander
      * on fewer workers, rtriad_bfp6_w1 / _w2); the red always takes the red build. */
-    program = pn_tt_red("bfp6_expand_bit") ? PN_TT_MOE_EXPERT_PROGRAM_RED
-              : (getenv("PN_TT_MOE_EXPERT_PROGRAM") && *getenv("PN_TT_MOE_EXPERT_PROGRAM"))
-                  ? getenv("PN_TT_MOE_EXPERT_PROGRAM")
-                  : PN_TT_MOE_EXPERT_PROGRAM;
+    if (shape->format == PN_TT_MOE_FORMAT_NVFP4)
+        program = pn_tt_red("nvfp4_lut_bit") ? PN_TT_MOE_NVFP4_PROGRAM_RED
+                                             : PN_TT_MOE_NVFP4_PROGRAM;
+    else
+        program = pn_tt_red("bfp6_expand_bit") ? PN_TT_MOE_EXPERT_PROGRAM_RED
+                  : (getenv("PN_TT_MOE_EXPERT_PROGRAM") && *getenv("PN_TT_MOE_EXPERT_PROGRAM"))
+                      ? getenv("PN_TT_MOE_EXPERT_PROGRAM")
+                      : PN_TT_MOE_EXPERT_PROGRAM;
     moe->member_program = program;
     if (pn_tt_env_u32("PN_TT_MOE_PARAM_CACHE", 1u) != 0u)
         for (m = 0; m < count; m++) {
@@ -693,10 +985,11 @@ int pn_tt_moe_arm(pn_tt_device *device, const pn_tt_moe_shape *shape)
     moe->pull_verify = pn_tt_env_u32("PN_TT_MOE_PULL_VERIFY", 0u) != 0u;
     moe->pull_delay_us = pn_tt_env_u32("PN_TT_MOE_PULL_DELAY_US", 0u);
     moe->pull_delay_phase = pn_tt_env_u32("PN_TT_MOE_PULL_DELAY_PHASE", 0u);
-    fprintf(stderr, "pn_tt: MoE block ARMED — router on core %u, %u expert residencies (%s) "
+    fprintf(stderr, "pn_tt: MoE block ARMED — router on core %u (%s), %u expert residencies (%s) "
                     "from core %u; top-%u of %u, expert ff %u, shared ff %u; parameter cache "
                     "%s, PULL completion %s%s\n",
-            moe->router.core_index, count, program, cores[0], shape->k, shape->experts,
+            moe->router.core_index, shape->route_scale ? "sigmoid" : "softmax", count, program,
+            cores[0], shape->k, shape->experts,
             shape->expert_tiles * 32u, shape->shexp_tiles * 32u, moe->cache[0] ? "on" : "OFF",
             moe->pull ? "on" : "OFF", moe->red_pull_skip ? " (RED: member 0 SKIPS the pull)" : "");
     return 0;
@@ -731,6 +1024,11 @@ bool pn_tt_moe_armed(const pn_tt_device *device)
     return device && device->moe && device->moe->member_count > 0u;
 }
 
+uint32_t pn_tt_moe_member_count(const pn_tt_device *device)
+{
+    return device && device->moe ? device->moe->member_count : 0u;
+}
+
 const pn_tt_activation *pn_tt_moe_scale_strip(const pn_tt_device *device)
 {
     return pn_tt_moe_armed(device) ? &device->moe->scale : NULL;
@@ -757,10 +1055,10 @@ const char *pn_tt_moe_core_holder(const pn_tt_device *device, uint32_t core,
  * Descriptors
  * ============================================================ */
 
-/** The sixteen words of one Mt = 1 resident matmul. */
-static void moe_words(uint32_t *w, uint32_t kt, uint32_t nt, uint16_t ax, uint16_t ay,
-                      uint32_t a, uint16_t bx, uint16_t by, uint32_t b, uint16_t cx, uint16_t cy,
-                      uint32_t c, uint32_t flags)
+/** The sixteen words of one Mt = 1 resident matmul, K-blocks of `depth` tiles. */
+static void moe_words(uint32_t *w, uint32_t depth, uint32_t kt, uint32_t nt, uint16_t ax,
+                      uint16_t ay, uint32_t a, uint16_t bx, uint16_t by, uint32_t b, uint16_t cx,
+                      uint16_t cy, uint32_t c, uint32_t flags)
 {
     memset(w, 0, FT_TT_QUEUE_PARAM_WORDS * sizeof(uint32_t));
     w[FT_TT_QUEUE_MATMUL_TILE_ROWS] = 1u;
@@ -775,7 +1073,7 @@ static void moe_words(uint32_t *w, uint32_t kt, uint32_t nt, uint16_t ax, uint16
     w[FT_TT_QUEUE_MATMUL_C_X] = cx;
     w[FT_TT_QUEUE_MATMUL_C_Y] = cy;
     w[FT_TT_QUEUE_MATMUL_C_BASE] = c;
-    w[FT_TT_QUEUE_MATMUL_DEPTH] = PN_TT_MOE_DEPTH;
+    w[FT_TT_QUEUE_MATMUL_DEPTH] = depth;
     w[FT_TT_QUEUE_MATMUL_B_N_MAJOR] = PN_TT_MOE_B_FLAGS | flags;
 }
 
@@ -911,9 +1209,10 @@ int pn_tt_moe_route(pn_tt_device *device, const pn_tt_moe_router *router,
     if (pn_tt_matvec_flush(device) != 0)
         return -1;
     moe_operand(device, normed, 0u, &ax, &ay, &a);
-    moe_words(words, router->tile_rows, router->tile_cols, ax, ay, a, router->x, router->y,
+    moe_words(words, moe->router_depth, router->tile_rows, router->tile_cols, ax, ay, a, router->x, router->y,
               router->address, (uint16_t)device->dram[moe->logits.bank].x,
-              (uint16_t)device->dram[moe->logits.bank].y, moe->logits.address, 0u);
+              (uint16_t)device->dram[moe->logits.bank].y, moe->logits.address,
+              moe->shape.route_scale != 0u ? FT_TT_MOE_FLAG_ROUTE_SIGMOID : 0u);
     if ((!moe->router.running && moe_rearm(device, moe, &moe->router) != 0) ||
         pn_tt_residency_submit(&moe->router, FT_TT_QUEUE_OP_MATMUL, words,
                                PN_TT_OP_TIMEOUT_MS) != 0) {
@@ -963,7 +1262,8 @@ int pn_tt_moe_gate_up(pn_tt_device *device, const pn_tt_moe_stack *gate,
     uint32_t count[PN_TT_MOE_MAX_MEMBERS];
     uint32_t cells, columns, m, sequence;
 
-    if (!moe || !gate || !up || !normed || !gate_out || !up_out)
+    if (!moe || !gate || !up || !normed || !gate_out || !up_out ||
+        moe->shape.format != PN_TT_MOE_FORMAT_BFP6)
         return -1;
     columns = moe->shape.expert_tiles;
     cells = moe->shape.k * columns;
@@ -989,11 +1289,11 @@ int pn_tt_moe_gate_up(pn_tt_device *device, const pn_tt_moe_stack *gate,
 
             if (count[m] + 2u > PN_TT_MOE_PHASE_MAX)
                 return -1;
-            moe_words(words[m][count[m]++], gate->tile_rows, run, ax, ay, a, gate->x, gate->y,
+            moe_words(words[m][count[m]++], moe->depth, gate->tile_rows, run, ax, ay, a, gate->x, gate->y,
                       gate->address + offset, (uint16_t)device->dram[gate_out->bank].x,
                       (uint16_t)device->dram[gate_out->bank].y, gate_out->address + c,
                       ftmoe_flags(rank));
-            moe_words(words[m][count[m]++], up->tile_rows, run, ax, ay, a, up->x, up->y,
+            moe_words(words[m][count[m]++], moe->depth, up->tile_rows, run, ax, ay, a, up->x, up->y,
                       up->address + offset, (uint16_t)device->dram[up_out->bank].x,
                       (uint16_t)device->dram[up_out->bank].y, up_out->address + c,
                       ftmoe_flags(rank));
@@ -1004,6 +1304,83 @@ int pn_tt_moe_gate_up(pn_tt_device *device, const pn_tt_moe_stack *gate,
     moe->phase_kind = 1u;
     for (m = 0; m < moe->member_count; m++)
         if (moe_issue_phase(device, moe, m, words[m], count[m], sequence) != 0)
+            return -1;
+    moe->issue_seconds += pn_tt_now_seconds() - started;
+    return 0;
+}
+
+/** Issue member `m`'s `count` descriptors of a phase through the a1 / a2 path (moe_issue_rows):
+ *  `a2[d]` is descriptor d's word a2, the pull on the last. */
+static int moe_issue_phase_a2(pn_tt_device *device, struct pn_tt_moe *moe, uint32_t m,
+                              uint32_t (*words)[FT_TT_QUEUE_PARAM_WORDS], const uint32_t *a2,
+                              uint32_t count, uint32_t sequence);
+
+int pn_tt_moe_gate_up_act(pn_tt_device *device, const pn_tt_moe_stack *gate_up,
+                          const pn_tt_activation *normed, const pn_tt_activation *act_out)
+{
+    struct pn_tt_moe *moe = device ? device->moe : NULL;
+    const double started = pn_tt_now_seconds();
+    uint32_t words[PN_TT_MOE_MAX_MEMBERS][PN_TT_MOE_PHASE_MAX][FT_TT_QUEUE_PARAM_WORDS];
+    uint32_t a2[PN_TT_MOE_PHASE_MAX];
+    uint32_t count[PN_TT_MOE_MAX_MEMBERS];
+    uint32_t cells, pairs, kt, up_offset, m, sequence;
+
+    if (!moe || !gate_up || !normed || !act_out || moe->shape.format != PN_TT_MOE_FORMAT_NVFP4)
+        return -1;
+    /* MXFP8 stack (L20-23): 1056 B a tile in per-column grouping, its own stride, K-depth 18. */
+    const bool mx = gate_up->format == PN_TT_MOE_FORMAT_MXFP8;
+    const uint32_t tile = mx ? PN_TT_MOE_MXFP8_TILE : PN_TT_MOE_NVFP4_TILE;
+    const uint32_t depth = mx ? PN_TT_MOE_MXFP8_GATE_UP_DEPTH : moe->depth;
+    const uint32_t stride = mx ? moe->shape.mx_stride : moe->shape.stride;
+    /* One cell = one expert column j of rank r: gate column j and up column E + j, one act tile. */
+    pairs = moe->shape.expert_tiles;
+    cells = moe->shape.k * pairs;
+    kt = gate_up->tile_rows;
+    up_offset = pairs * kt * tile;
+    if (gate_up->tile_cols != 2u * pairs || kt != normed->tile_count || stride == 0u ||
+        gate_up->stride != stride || act_out->tile_count < cells) {
+        fprintf(stderr, "pn_tt: %s gate/up refused: %u x %u stack (stride %u, block %u), A %u tiles, "
+                        "act %u tiles (needs %u)\n", mx ? "MXFP8" : "NVFP4", kt, gate_up->tile_cols,
+                gate_up->stride, stride, normed->tile_count, act_out->tile_count, cells);
+        return -1;
+    }
+    for (m = 0; m < moe->member_count; m++) {
+        const uint32_t first = (uint32_t)((uint64_t)cells * m / moe->member_count);
+        const uint32_t end = (uint32_t)((uint64_t)cells * (m + 1u) / moe->member_count);
+        uint16_t ax, ay;
+        uint32_t a, cell = first;
+
+        count[m] = 0u;
+        moe_operand(device, normed, m, &ax, &ay, &a);
+        while (cell < end) {
+            const uint32_t rank = cell / pairs;
+            const uint32_t column = cell % pairs;
+            const uint32_t run = (end - cell) < (pairs - column) ? (end - cell) : (pairs - column);
+            uint32_t *w;
+
+            if (count[m] + 1u > PN_TT_MOE_PHASE_MAX) {
+                fprintf(stderr, "pn_tt: NVFP4 gate/up: member %u needs more than %u descriptors\n", m,
+                        PN_TT_MOE_PHASE_MAX);
+                return -1;
+            }
+            w = words[m][count[m]++];
+            moe_words(w, depth, kt, 2u * run, ax, ay, a, gate_up->x, gate_up->y,
+                      gate_up->address + column * kt * tile,
+                      (uint16_t)device->dram[act_out->bank].x,
+                      (uint16_t)device->dram[act_out->bank].y,
+                      act_out->address + (rank * pairs + column) * PN_TT_MOE_BF16_TILE,
+                      ftmoe_flags(rank));
+            /* Column blocks of two (one pair a pass), the epilogue on. */
+            w[FT_TT_QUEUE_MATMUL_COLUMN_BLOCK] = 2u | FT_TT_NVFP4_SWIGLU | (mx ? FT_TT_MXFP8_FLAG : 0u);
+            cell += run;
+        }
+    }
+    for (uint32_t d = 0; d < PN_TT_MOE_PHASE_MAX; d++)
+        a2[d] = up_offset;
+    sequence = moe_begin_phase(moe, count);
+    moe->phase_kind = 1u;
+    for (m = 0; m < moe->member_count; m++)
+        if (moe_issue_phase_a2(device, moe, m, words[m], a2, count[m], sequence) != 0)
             return -1;
     moe->issue_seconds += pn_tt_now_seconds() - started;
     return 0;
@@ -1020,11 +1397,21 @@ int pn_tt_moe_down(pn_tt_device *device, const pn_tt_moe_stack *down,
 
     if (!moe || !down || !scaled || !out)
         return -1;
+    const bool nvfp4 = moe->shape.format == PN_TT_MOE_FORMAT_NVFP4;
+    const bool mx = nvfp4 && down->format == PN_TT_MOE_FORMAT_MXFP8;
+    const uint32_t tile = mx ? PN_TT_MOE_MXFP8_TILE : moe->weight_tile;
+    const uint32_t stride = mx ? moe->shape.mx_stride : moe->shape.stride;
     columns = down->tile_cols;
-    if (down->tile_rows != moe->shape.expert_tiles || down->stride != moe->shape.stride ||
-        scaled->tile_count < moe->shape.k * moe->shape.expert_tiles ||
+    if (down->tile_rows != moe->shape.expert_tiles || stride == 0u || down->stride != stride ||
+        (down->format != 0u && !mx) || scaled->tile_count < moe->shape.k * moe->shape.expert_tiles ||
         out->tile_count < columns || moe->shape.k > FT_TT_MOE_K_EXPERTS_MAX)
         return -1;
+    /* RED moe_down_offset: the down descriptors start at the expert's w13 tiles (the combined
+     * stack's other half) instead of its w2 tiles. */
+    const uint32_t base = down->address -
+                          (nvfp4 && moe->red_down_offset
+                               ? down->stride - down->tile_rows * down->tile_cols * tile
+                               : 0u);
     for (m = 0; m < moe->member_count; m++) {
         const uint32_t first = (uint32_t)((uint64_t)columns * m / moe->member_count);
         const uint32_t end = (uint32_t)((uint64_t)columns * (m + 1u) / moe->member_count);
@@ -1035,11 +1422,13 @@ int pn_tt_moe_down(pn_tt_device *device, const pn_tt_moe_stack *down,
         if (!count[m])
             continue;
         moe_operand(device, scaled, m, &ax, &ay, &a);
-        moe_words(words[m][0], moe->shape.k * down->tile_rows, end - first, ax, ay, a, down->x,
-                  down->y, down->address + first * down->tile_rows * PN_TT_MOE_BFP6_TILE,
+        moe_words(words[m][0], moe->depth, moe->shape.k * down->tile_rows, end - first, ax, ay, a,
+                  down->x, down->y, base + first * down->tile_rows * tile,
                   (uint16_t)device->dram[out->bank].x, (uint16_t)device->dram[out->bank].y,
                   out->address + first * PN_TT_MOE_BF16_TILE,
                   ftmoe_flags(0u) | FT_TT_MOE_FLAG_K_EXPERTS);
+        if (nvfp4)
+            words[m][0][FT_TT_QUEUE_MATMUL_COLUMN_BLOCK] = 1u | (mx ? FT_TT_MXFP8_FLAG : 0u);
     }
     sequence = moe_begin_phase(moe, count);
     moe->phase_kind = 2u;
@@ -1064,9 +1453,22 @@ static uint32_t moe_row_block_word(uint32_t bands)
 static int moe_route_rows_a4(pn_tt_device *device, const pn_tt_moe_router *router,
                              const pn_tt_activation *normed, uint32_t bands, uint32_t a4);
 
+/** Rows / concat / LIST entry points serve the Bfp6 block only (NVFP4 prefill is plan 3.13). */
+static bool moe_rows_refused(const pn_tt_device *device)
+{
+    if (device && device->moe && device->moe->shape.format != PN_TT_MOE_FORMAT_BFP6) {
+        fprintf(stderr, "pn_tt: the NVFP4 MoE block has no rows / LIST mode yet (prefill, "
+                        "inkling2_p150 plan 3.13)\n");
+        return true;
+    }
+    return false;
+}
+
 int pn_tt_moe_route_rows(pn_tt_device *device, const pn_tt_moe_router *router,
                          const pn_tt_activation *normed, uint32_t bands, uint32_t first_band)
 {
+    if (moe_rows_refused(device))
+        return -1;
     if (bands == 0u || bands > FT_TT_MOE_ROWS_BANDS_MAX ||
         first_band + bands > FT_TT_MOE_SHEXP_BANDS_MAX)
         return -1;
@@ -1078,7 +1480,7 @@ int pn_tt_moe_route_concat(pn_tt_device *device, const pn_tt_moe_router *router,
 {
     struct pn_tt_moe *moe = device ? device->moe : NULL;
 
-    if (!moe || rows == 0u || rows > FT_TT_MOE_CONCAT_ROWS_MAX ||
+    if (!moe || moe_rows_refused(device) || rows == 0u || rows > FT_TT_MOE_CONCAT_ROWS_MAX ||
         rows * moe->shape.k > FT_TT_MOE_LIST_MAX)
         return -1;
     return moe_route_rows_a4(device, router, normed, 1u, ftmoe_route_a4(0u, rows));
@@ -1099,7 +1501,7 @@ static int moe_route_rows_a4(pn_tt_device *device, const pn_tt_moe_router *route
     if (pn_tt_matvec_flush(device) != 0)
         return -1;
     moe_operand(device, normed, 0u, &ax, &ay, &a);
-    moe_words(words, router->tile_rows, router->tile_cols, ax, ay, a, router->x, router->y,
+    moe_words(words, moe->router_depth, router->tile_rows, router->tile_cols, ax, ay, a, router->x, router->y,
               router->address, (uint16_t)device->dram[moe->logits.bank].x,
               (uint16_t)device->dram[moe->logits.bank].y, moe->logits.address,
               FT_TT_MOE_FLAG_ROUTE_ROWS);
@@ -1205,6 +1607,19 @@ static int moe_issue_rows(pn_tt_device *device, struct pn_tt_moe *moe, uint32_t 
     return 0;
 }
 
+static int moe_issue_phase_a2(pn_tt_device *device, struct pn_tt_moe *moe, uint32_t m,
+                              uint32_t (*words)[FT_TT_QUEUE_PARAM_WORDS], const uint32_t *a2,
+                              uint32_t count, uint32_t sequence)
+{
+    for (uint32_t d = 0; d < count; d++)
+        if (moe_issue_rows(device, moe, m, words[d], 0u, a2[d], d + 1u == count, sequence, true) != 0) {
+            fprintf(stderr, "pn_tt: MoE member %u (core %u): descriptor %u of %u was not enqueued\n", m,
+                    moe->member[m].core_index, d, count);
+            return -1;
+        }
+    return 0;
+}
+
 int pn_tt_moe_gate_up_rows(pn_tt_device *device, const pn_tt_moe_stack *gate,
                            const pn_tt_moe_stack *up, const pn_tt_activation *normed,
                            uint32_t bands, uint32_t entries, const pn_tt_activation *gate_out,
@@ -1215,7 +1630,8 @@ int pn_tt_moe_gate_up_rows(pn_tt_device *device, const pn_tt_moe_stack *gate,
     uint32_t work[PN_TT_MOE_MAX_MEMBERS];
     uint32_t cells, columns, sequence;
 
-    if (!moe || !gate || !up || !normed || !gate_out || !up_out || bands == 0u ||
+    if (!moe || moe_rows_refused(device) || !gate || !up || !normed || !gate_out || !up_out ||
+        bands == 0u ||
         bands > FT_TT_MOE_ROWS_BANDS_MAX || bands == 3u || entries == 0u ||
         entries > FT_TT_MOE_LIST_MAX)
         return -1;
@@ -1240,7 +1656,7 @@ int pn_tt_moe_gate_up_rows(pn_tt_device *device, const pn_tt_moe_stack *gate,
         if (work[m] == 0u)
             continue;
         moe_operand(device, normed, m, &ax, &ay, &a);
-        moe_words(words, gate->tile_rows, work[m], ax, ay, a, gate->x, gate->y, gate->address,
+        moe_words(words, moe->depth, gate->tile_rows, work[m], ax, ay, a, gate->x, gate->y, gate->address,
                   (uint16_t)device->dram[gate_out->bank].x, (uint16_t)device->dram[gate_out->bank].y,
                   gate_out->address + first * PN_TT_MOE_BF16_TILE, 0u);
         words[FT_TT_QUEUE_MATMUL_TILE_ROWS] = bands;
@@ -1248,7 +1664,7 @@ int pn_tt_moe_gate_up_rows(pn_tt_device *device, const pn_tt_moe_stack *gate,
         if (moe_issue_rows(device, moe, m, words, a1, gate_out->tile_count, false, sequence,
                            cacheable) != 0)
             return -1;
-        moe_words(words, up->tile_rows, work[m], ax, ay, a, up->x, up->y, up->address,
+        moe_words(words, moe->depth, up->tile_rows, work[m], ax, ay, a, up->x, up->y, up->address,
                   (uint16_t)device->dram[up_out->bank].x, (uint16_t)device->dram[up_out->bank].y,
                   up_out->address + first * PN_TT_MOE_BF16_TILE, 0u);
         words[FT_TT_QUEUE_MATMUL_TILE_ROWS] = bands;
@@ -1271,7 +1687,8 @@ int pn_tt_moe_down_rows(pn_tt_device *device, const pn_tt_moe_stack *down,
     uint32_t columns, sequence;
     const uint32_t a1 = ftmoe_list_a1(0u, 0u, moe ? moe->shape.expert_tiles : 0u);
 
-    if (!moe || !down || !scaled || !out || bands == 0u || bands > FT_TT_MOE_ROWS_BANDS_MAX ||
+    if (!moe || moe_rows_refused(device) || !down || !scaled || !out || bands == 0u ||
+        bands > FT_TT_MOE_ROWS_BANDS_MAX ||
         bands == 3u || entries == 0u || entries > FT_TT_MOE_LIST_MAX)
         return -1;
     columns = down->tile_cols;
@@ -1292,7 +1709,7 @@ int pn_tt_moe_down_rows(pn_tt_device *device, const pn_tt_moe_stack *down,
         if (work[m] == 0u)
             continue;
         moe_operand(device, scaled, m, &ax, &ay, &a);
-        moe_words(words, entries * down->tile_rows, work[m], ax, ay, a, down->x,
+        moe_words(words, moe->depth, entries * down->tile_rows, work[m], ax, ay, a, down->x,
                   down->y, down->address + first * down->tile_rows * PN_TT_MOE_BFP6_TILE,
                   (uint16_t)device->dram[out->bank].x, (uint16_t)device->dram[out->bank].y,
                   out->address + first * PN_TT_MOE_BF16_TILE, FT_TT_MOE_FLAG_K_EXPERTS);

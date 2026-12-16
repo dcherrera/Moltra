@@ -1,0 +1,120 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   inkling2.h
+ * @brief  Inkling 2 Mini (GGUF arch `inkling2_loop`) CPU reference: hparams, weights, per-slot
+ *         state and the one-token step. fp32 activations; weights through pn_qweight.
+ * The model: layers in attention-residual blocks (each layer's input is a softmax mix of the
+ * earlier block outputs), no RoPE (a learned relative-position bias and a per-head sink), short
+ * convolutions on K, V and both residual branches, sigmoid-routed experts with a softcapped
+ * SwiGLU, and a loop: layers [core_start, core_end) run `passes` times, every pass restarting
+ * from the prelude output and taking a message from the previous pass through four gated
+ * controllers. Each layer visit (cache slot) has its own KV and convolution state.
+ * @status New 2026-12-15. Oracle: llama.cpp at 74e7f446 on the tiny model (tests/inkling2_tiny.h).
+ * @issues KV is kept for every position of every slot (no sliding ring yet): fine for the tiny
+ *         model and short real prompts, not for long contexts.
+ * @todo   None
+ */
+#ifndef PN_INKLING2_H
+#define PN_INKLING2_H
+
+#include <stdint.h>
+
+#include "../core/qweight.h"
+#include "../formats/gguf.h"
+
+#define PN_IK_MAX_LAYERS 64
+#define PN_IK_MAX_SLOTS  128
+#define PN_IK_CTRL       4 /* q, k, v, ffn */
+
+typedef struct {
+    int n_embd, n_layer, n_head, n_head_kv, head_dim;
+    int n_rel, rel_extent, swa;
+    int n_expert, n_expert_used, expert_ff, conv;
+    int vocab, vocab_padded, block;
+    int core_start, core_end, passes, gate_rank, log_floor;
+    int n_slot;
+    float eps, qk_clip, rel_clip, log_alpha, situ_beta, situ_linear, route_scale, softcap;
+    uint8_t is_swa[PN_IK_MAX_LAYERS];
+} pn_ik_hparams;
+
+typedef struct {
+    pn_qweight wq, wk, wv, wo, wgate, wrel, wsink, router;
+    pn_qweight wk_dyn, wv_dyn; /* global layers only (data NULL otherwise) */
+    float *q_clip, *rel_clip, *rel_bias, *k_conv, *v_conv, *post_conv, *ffn_conv;
+    float *attn_norm, *q_norm, *k_norm, *v_norm, *ffn_norm, *router_bias;
+    float *attn_query; /* NULL for layer 0; 1 row (SWA) or 3 rows (global) */
+    float *ffn_query;
+    pn_qweight *gate_up, *down; /* [n_expert] */
+    float *gate_up_t, *down_t;  /* [n_expert] NVFP4 second-level scales (`.scale`), applied to each
+                                 * expert matmul's output; NULL when the stack has none */
+    int rel_rows;              /* bias table length: swa (SWA layers) or rel_extent */
+    /* loop layers */
+    float *msg_query; /* [4][n_embd]: q, k, v, ffn */
+    pn_qweight ctrl_down[PN_IK_CTRL], ctrl_gain[PN_IK_CTRL], ctrl_forget[PN_IK_CTRL];
+} pn_ik_layer;
+
+typedef struct {
+    pn_ik_hparams hp;
+    pn_gguf_file *gguf;
+    pn_qweight embed, output;
+    float *embed_norm, *out_norm, *out_query;
+    pn_ik_layer layers[PN_IK_MAX_LAYERS];
+    void **owned; /* fp32 copies of the small tensors */
+    int n_owned, cap_owned;
+} pn_ik_model;
+
+/** Per cache slot: K, V for every position, the conv inputs of the last conv-1 tokens. */
+typedef struct {
+    float *k, *v;           /* [ctx][n_head_kv * head_dim] */
+    float *hk, *hv, *ha, *hf; /* [conv-1][channels]: K and V projections, attn out, ffn out */
+} pn_ik_slot;
+
+typedef struct {
+    int ctx, n_pos;
+    pn_ik_slot slots[PN_IK_MAX_SLOTS];
+} pn_ik_state;
+
+/**
+ * Load hparams and bind every tensor of an inkling2_loop GGUF (owned). NULL on failure (stderr).
+ * `PN_FTTW_ORACLE=<artifact.fttw>` attaches a release artifact (gguf_fttw_overlay.h) to a metadata
+ * GGUF first, so the matmuls, experts and T tables read the card's bytes (plan 3.3 oracle).
+ */
+pn_ik_model *pn_ik_model_load(const char *gguf_path);
+void pn_ik_model_free(pn_ik_model *m);
+
+pn_ik_state *pn_ik_state_new(const pn_ik_model *m, int ctx);
+void pn_ik_state_free(pn_ik_state *s);
+
+/** Run one token at position s->n_pos; logits [vocab] (unpadded). 0, or -1 past the context. */
+int pn_ik_step(const pn_ik_model *m, pn_ik_state *s, int token, float *logits);
+
+/**
+ * Trace hook (tests): called with llama.cpp's callback names ("Qcur", "Kcur", "Vcur", "Rcur",
+ * "kqv_out", "attn_out", "ffn_inp", "ffn_out", "l_out" with the cache slot; "result_norm" with -1)
+ * and the token's values. NULL disables it. Not thread-safe.
+ */
+typedef void (*pn_ik_trace_fn)(const char *name, int slot, const float *v, int n, void *user);
+void pn_ik_set_trace(pn_ik_trace_fn fn, void *user);
+
+/* ---- ops (inkling2_ops.c), exposed for the per-op tests ---- */
+
+/** out = x / sqrt(mean(x^2) + eps) (* w when w != NULL). out may alias x. */
+void pn_ik_rmsnorm(const float *x, const float *w, int n, float eps, float *out);
+
+/** v *= scale (when scale != NULL), then v *= thr / max(|v|, thr). */
+void pn_ik_clip(float *v, const float *scale, int n, float thr);
+
+/** Attention over the depth: rows = earlier blocks (oldest first) then cur, nq queries. */
+void pn_ik_mix(const float *const *blocks, int n_blocks, const float *cur, const float *queries, int nq, int n,
+               float *out);
+
+/**
+ * Causal short conv with residual: window = hist (conv-1 rows, oldest first) + cur; out =
+ * (cur + sum_k w[c*conv + k] x_k[c] [+ dynamic taps]) / sqrt((dyn ? 2 : 1) * conv + 1); the
+ * history shifts by one. `taps` [heads][conv] (lag 0 = cur) or NULL.
+ */
+void pn_ik_conv(const float *cur, const float *w, float *hist, int conv, int channels, const float *taps,
+                int heads, float *out);
+
+#endif /* PN_INKLING2_H */

@@ -1,0 +1,125 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "read",
+    "description": "Read a file — returns numbered lines.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "File path"
+      },
+      "offset": {
+       "type": "integer"
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "bash",
+    "description": "Run a shell command.\tTabs and \"quotes\" and a newline:\nend.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string"
+      },
+      "timeout": {
+       "type": "number"
+      }
+     },
+     "required": [
+      "command"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "todo",
+    "description": "Replace the todo list (ünïcödé ✓).",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "items": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     },
+     "required": [
+      "items"
+     ]
+    }
+   }
+  }
+ ],
+ "messages": [
+  {
+   "role": "user",
+   "content": "Read two files and run make."
+  },
+  {
+   "role": "assistant",
+   "content": "I'll look.\n",
+   "reasoning_content": "Need both files, then the build.",
+   "tool_calls": [
+    {
+     "id": "c1",
+     "type": "function",
+     "function": {
+      "name": "read",
+      "arguments": "{\"path\": \"a.c\", \"offset\": 10}"
+     }
+    },
+    {
+     "id": "c2",
+     "type": "function",
+     "function": {
+      "name": "read",
+      "arguments": "{\"path\": \"b.c\"}"
+     }
+    },
+    {
+     "id": "c3",
+     "type": "function",
+     "function": {
+      "name": "bash",
+      "arguments": "{\"command\": \"make test 2>&1 | tail -5\", \"timeout\": 30.5}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "c3",
+   "content": "3 warnings\n"
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "c1",
+   "content": "1: int main(void)"
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "c2",
+   "content": "1: #include <stdio.h>\n"
+  },
+  {
+   "role": "user",
+   "content": "Thanks, summarise."
+  }
+ ],
+ "model": "qwen4-35b-a3b"
+}

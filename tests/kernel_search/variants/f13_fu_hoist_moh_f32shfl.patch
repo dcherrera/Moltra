@@ -1,0 +1,327 @@
+# module fused_layer
+# desc f11 + f05 (F32 segment shuffle tail)
+--- a/cuda_kernels/fused_layer.cu	2026-12-13 06:07:03
++++ b/cuda_kernels/fused_layer.cu	2026-12-13 06:07:03
+@@ -641,9 +641,244 @@
+         /* kind 2: silu(gate)*up — identical to fc_moe_silu_mul / gateup. */
+         float v = (kind == 2) ? (vg / (1.0f + expf(-vg))) * vu : vg;
+         fc_fu_store(sg, row, v);
++    }
++}
++
++} /* extern "C" -- the kernel-search templates below need C++ linkage */
++
++/* ---- Kernel-search form of the super-block quant path (bit-exact with the one above).
++ *
++ * The x values a lane needs for one super-block (element 32i + lane, i = 0..7) are loaded
++ * once into registers and handed to the lane dots, and the quant type / gate+up choice is
++ * resolved ONCE per segment block instead of per super-block (the switch above sits inside
++ * the loop). FC_FU_KS_XT stages x transposed (element 32i + l of a super-block at
++ * (i >> 2) * 128 + 4l + (i & 3)) so those 8 values are two 128-bit loads. Every product,
++ * FMA and add below is the one the _acc2 functions above do, in the same order. ---- */
++
++/* Kernel search: an AND the compiler cannot re-associate, so the hoisted exponent OR stays
++ * hoisted (in C the compiler folds (w | E) & (m | E) back to (w & m) | E). */
++__device__ __forceinline__ unsigned int fc_ks_and(unsigned int a, unsigned int b) {
++    unsigned int r;
++    asm("and.b32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
++    return r;
++}
++/* Magic decodes of words whose exponent was OR'd in once (we = w | 0x4B000000): the same
++ * bits as the plain macros by (w | E) & (m | E) = (w & m) | E, one OR fewer per element. */
++#define FC_MAGIC_NIB_E(we, p, bias)                                         \
++    __fmaf_rn(__int_as_float(fc_ks_and((we), 0x4B000000u | (0xFu << (p)))),         \
++              1.0f / (float)(1u << (p)),                                    \
++              -(float)((1u << (23 - (p))) + (bias)))
++#define FC_MAGIC_BIT16_E(we, p)                                             \
++    __fmaf_rn(__int_as_float(fc_ks_and((we), 0x4B000000u | (1u << (p)))),           \
++              16.0f / (float)(1u << (p)), -(float)(1u << (27 - (p))))
++#define FC_MAGIC_BIT2X16_E(we, p)                                           \
++    __fmaf_rn(__int_as_float(fc_ks_and((we), 0x4B000000u | (3u << (p)))),           \
++              16.0f / (float)(1u << (p)), -(float)(1u << (27 - (p))))
++#define FC_KS_E 0x4B000000u
++
++__device__ __forceinline__ int fc_fu_xt_pos(int e) {
++    return (e & ~255) | (((e >> 7) & 1) << 7) | ((e & 31) << 2) | ((e >> 5) & 3);
++}
++
++template <int QT>
++__device__ __forceinline__ void fc_fu_acc2r(const unsigned char *blk0,
++                                            const unsigned char *blk1,
++                                            const float (&xs)[8], int lane,
++                                            float *p0, float *p1) {
++    if (QT == 11) {
++        unsigned int wv0 = __ldg((const unsigned int *)blk0 + lane);
++        unsigned int wv1 = __ldg((const unsigned int *)blk1 + lane);
++        float d0 = __ldg((const float *)(blk0 + 144));
++        float d1 = __ldg((const float *)(blk1 + 144));
++        uint2 sw0 = __ldg((const uint2 *)(blk0 + 128) + (lane >> 4));
++        uint2 sw1 = __ldg((const uint2 *)(blk1 + 128) + (lane >> 4));
++        unsigned int wh0 = (wv0 >> 16) | FC_KS_E, wh1 = (wv1 >> 16) | FC_KS_E;
++        wv0 |= FC_KS_E;
++        wv1 |= FC_KS_E;
++        float a0 = 0.0f, a1 = 0.0f;
++#pragma unroll
++        for (int i = 0; i < 8; i++) {
++            int qp = (i <= 4) ? 4 * i : 4 * i - 16;
++            unsigned int q0 = (i <= 4) ? wv0 : wh0;
++            unsigned int q1 = (i <= 4) ? wv1 : wh1;
++            unsigned int s0 = (i < 4) ? sw0.x : sw0.y;
++            unsigned int s1 = (i < 4) ? sw1.x : sw1.y;
++            float xv = xs[i];
++            float fq0 = FC_MAGIC_NIB_E(q0, qp, 4);
++            float fs0 = __fsub_rn(FC_CVT_BYTE(s0, i & 3), 32.0f);
++            float fq1 = FC_MAGIC_NIB_E(q1, qp, 4);
++            float fs1 = __fsub_rn(FC_CVT_BYTE(s1, i & 3), 32.0f);
++            a0 = __fmaf_rn(__fmul_rn(fs0, fq0), xv, a0);
++            a1 = __fmaf_rn(__fmul_rn(fs1, fq1), xv, a1);
++        }
++        *p0 = __fmaf_rn(d0, a0, *p0);
++        *p1 = __fmaf_rn(d1, a1, *p1);
++    } else if (QT == 12) {
++        unsigned int qw0 = __ldg((const unsigned int *)blk0 + lane);
++        unsigned int qw1 = __ldg((const unsigned int *)blk1 + lane);
++        uint2 sw0 = __ldg((const uint2 *)(blk0 + 128));
++        uint2 sw1 = __ldg((const uint2 *)(blk1 + 128));
++        uint2 mw0 = __ldg((const uint2 *)(blk0 + 136));
++        uint2 mw1 = __ldg((const uint2 *)(blk1 + 136));
++        float2 dd0 = __ldg((const float2 *)(blk0 + 144));
++        float2 dd1 = __ldg((const float2 *)(blk1 + 144));
++        unsigned int qh0 = (qw0 >> 16) | FC_KS_E, qh1 = (qw1 >> 16) | FC_KS_E;
++        qw0 |= FC_KS_E;
++        qw1 |= FC_KS_E;
++        float a0 = 0.0f, a1 = 0.0f;
++#pragma unroll
++        for (int j = 0; j < 4; j++) {
++#pragma unroll
++            for (int h = 0; h < 2; h++) {
++                int si = 2 * j + h;
++                int nbit = 8 * j + 4 * h;
++                int qp = (nbit <= 16) ? nbit : nbit - 16;
++                unsigned int q0 = (nbit <= 16) ? qw0 : qh0;
++                unsigned int q1 = (nbit <= 16) ? qw1 : qh1;
++                unsigned int s0 = (si < 4) ? sw0.x : sw0.y;
++                unsigned int s1 = (si < 4) ? sw1.x : sw1.y;
++                unsigned int m0 = (si < 4) ? mw0.x : mw0.y;
++                unsigned int m1 = (si < 4) ? mw1.x : mw1.y;
++                float xv = xs[si];
++                float t0 = __fsub_rn(
++                    __fmul_rn(__fmul_rn(dd0.x, FC_CVT_BYTE(s0, si & 3)),
++                              FC_MAGIC_NIB_E(q0, qp, 0)),
++                    __fmul_rn(dd0.y, FC_CVT_BYTE(m0, si & 3)));
++                float t1 = __fsub_rn(
++                    __fmul_rn(__fmul_rn(dd1.x, FC_CVT_BYTE(s1, si & 3)),
++                              FC_MAGIC_NIB_E(q1, qp, 0)),
++                    __fmul_rn(dd1.y, FC_CVT_BYTE(m1, si & 3)));
++                a0 = __fmaf_rn(t0, xv, a0);
++                a1 = __fmaf_rn(t1, xv, a1);
++            }
++        }
++        *p0 = __fadd_rn(*p0, a0);
++        *p1 = __fadd_rn(*p1, a1);
++    } else if (QT == 13) {
++        unsigned int qw0 = __ldg((const unsigned int *)blk0 + lane);
++        unsigned int qw1 = __ldg((const unsigned int *)blk1 + lane);
++        unsigned int qb0 = __ldg(blk0 + 128 + lane);
++        unsigned int qb1 = __ldg(blk1 + 128 + lane);
++        uint2 sw0 = __ldg((const uint2 *)(blk0 + 160));
++        uint2 sw1 = __ldg((const uint2 *)(blk1 + 160));
++        uint2 mw0 = __ldg((const uint2 *)(blk0 + 168));
++        uint2 mw1 = __ldg((const uint2 *)(blk1 + 168));
++        float2 dd0 = __ldg((const float2 *)(blk0 + 176));
++        float2 dd1 = __ldg((const float2 *)(blk1 + 176));
++        unsigned int qh0 = (qw0 >> 16) | FC_KS_E, qh1 = (qw1 >> 16) | FC_KS_E;
++        qw0 |= FC_KS_E;
++        qw1 |= FC_KS_E;
++        float a0 = 0.0f, a1 = 0.0f;
++#pragma unroll
++        for (int j = 0; j < 4; j++) {
++#pragma unroll
++            for (int h = 0; h < 2; h++) {
++                int si = 2 * j + h;
++                int nbit = 8 * j + 4 * h;
++                int qp = (nbit <= 16) ? nbit : nbit - 16;
++                unsigned int q0 = (nbit <= 16) ? qw0 : qh0;
++                unsigned int q1 = (nbit <= 16) ? qw1 : qh1;
++                unsigned int s0 = (si < 4) ? sw0.x : sw0.y;
++                unsigned int s1 = (si < 4) ? sw1.x : sw1.y;
++                unsigned int m0 = (si < 4) ? mw0.x : mw0.y;
++                unsigned int m1 = (si < 4) ? mw1.x : mw1.y;
++                float xv = xs[si];
++                float n0 = __fadd_rn(FC_MAGIC_NIB_E(q0, qp, 0),
++                                     FC_MAGIC_BIT16_E(qb0 | FC_KS_E, si));
++                float n1 = __fadd_rn(FC_MAGIC_NIB_E(q1, qp, 0),
++                                     FC_MAGIC_BIT16_E(qb1 | FC_KS_E, si));
++                float t0 = __fsub_rn(
++                    __fmul_rn(__fmul_rn(dd0.x, FC_CVT_BYTE(s0, si & 3)), n0),
++                    __fmul_rn(dd0.y, FC_CVT_BYTE(m0, si & 3)));
++                float t1 = __fsub_rn(
++                    __fmul_rn(__fmul_rn(dd1.x, FC_CVT_BYTE(s1, si & 3)), n1),
++                    __fmul_rn(dd1.y, FC_CVT_BYTE(m1, si & 3)));
++                a0 = __fmaf_rn(t0, xv, a0);
++                a1 = __fmaf_rn(t1, xv, a1);
++            }
++        }
++        *p0 = __fadd_rn(*p0, a0);
++        *p1 = __fadd_rn(*p1, a1);
++    } else {
++        unsigned int ql0 = __ldg((const unsigned int *)blk0 + lane);
++        unsigned int ql1 = __ldg((const unsigned int *)blk1 + lane);
++        unsigned int qh20 = __ldg((const unsigned short *)(blk0 + 128) + lane);
++        unsigned int qh21 = __ldg((const unsigned short *)(blk1 + 128) + lane);
++        float d0 = __ldg((const float *)(blk0 + 208));
++        float d1 = __ldg((const float *)(blk1 + 208));
++        uint2 sw0 = __ldg((const uint2 *)(blk0 + 192) + (lane >> 4));
++        uint2 sw1 = __ldg((const uint2 *)(blk1 + 192) + (lane >> 4));
++        unsigned int qlh0 = (ql0 >> 16) | FC_KS_E, qlh1 = (ql1 >> 16) | FC_KS_E;
++        ql0 |= FC_KS_E;
++        ql1 |= FC_KS_E;
++        qh20 |= FC_KS_E;
++        qh21 |= FC_KS_E;
++        float a0 = 0.0f, a1 = 0.0f;
++#pragma unroll
++        for (int half = 0; half < 2; half++) {
++#pragma unroll
++            for (int quad = 0; quad < 4; quad++) {
++                int i = 4 * half + quad;
++                int nbit = 16 * half + 8 * (quad & 1) + 4 * ((quad >> 1) & 1);
++                int hbit = 8 * half + 2 * quad;
++                int qp = (nbit <= 16) ? nbit : nbit - 16;
++                unsigned int q0 = (nbit <= 16) ? ql0 : qlh0;
++                unsigned int q1 = (nbit <= 16) ? ql1 : qlh1;
++                unsigned int s0 = (i < 4) ? sw0.x : sw0.y;
++                unsigned int s1 = (i < 4) ? sw1.x : sw1.y;
++                float xv = xs[i];
++                float fq0 = __fadd_rn(FC_MAGIC_NIB_E(q0, qp, 32),
++                                      FC_MAGIC_BIT2X16_E(qh20, hbit));
++                float fq1 = __fadd_rn(FC_MAGIC_NIB_E(q1, qp, 32),
++                                      FC_MAGIC_BIT2X16_E(qh21, hbit));
++                float fs0 = __fsub_rn(FC_CVT_BYTE(s0, i & 3), 128.0f);
++                float fs1 = __fsub_rn(FC_CVT_BYTE(s1, i & 3), 128.0f);
++                a0 = __fmaf_rn(__fmul_rn(fs0, fq0), xv, a0);
++                a1 = __fmaf_rn(__fmul_rn(fs1, fq1), xv, a1);
++            }
++        }
++        *p0 = __fmaf_rn(d0, a0, *p0);
++        *p1 = __fmaf_rn(d1, a1, *p1);
+     }
+ }
+ 
++/* One staged chunk of a quant segment: nsb super-blocks of the row pair (and of the up
++ * matrix's row pair when K2), pointers advanced in place. */
++template <int QT, bool K2, bool XT>
++__device__ __forceinline__ void fc_fu_ks_chunk(const unsigned char *&w0, const unsigned char *&w1,
++                                               const unsigned char *&u0, const unsigned char *&u1,
++                                               const float *xb, int nsb, int lane,
++                                               float &pg0, float &pg1, float &pu0, float &pu1) {
++    const int bb = QT == 13 ? FC_FU_Q5K_RB : QT == 14 ? FC_FU_Q6K_RB : FC_FU_Q3K_RB;
++    /*KS_SB_PRAGMA*/
++    for (int sb = 0; sb < nsb; sb++) {
++        float xs[8];
++        if (XT) {
++            const float4 lo = ((const float4 *)xb)[lane], hi = ((const float4 *)xb)[32 + lane];
++            xs[0] = lo.x; xs[1] = lo.y; xs[2] = lo.z; xs[3] = lo.w;
++            xs[4] = hi.x; xs[5] = hi.y; xs[6] = hi.z; xs[7] = hi.w;
++        } else {
++#pragma unroll
++            for (int i = 0; i < 8; i++)
++                xs[i] = xb[32 * i + lane];
++        }
++        fc_fu_acc2r<QT>(w0, w1, xs, lane, &pg0, &pg1);
++        if (K2)
++            fc_fu_acc2r<QT>(u0, u1, xs, lane, &pu0, &pu1);
++        w0 += bb;
++        w1 += bb;
++        if (K2) {
++            u0 += bb;
++            u1 += bb;
++        }
++        xb += 256;
++    }
++}
++
++#define FC_FU_KS_XT 0   /* kernel search: 1 = transposed x staging */
++
++extern "C" {
++
+ /*
+  * Multi-segment fused matvec. All segments read the same x[.] (each segment
+  * uses its own cols). Launch: grid = sum of per-segment blocks (kind 0/2:
+@@ -652,7 +887,7 @@
+  */
+ __global__ void fc_fused_multi(const fc_fused_seg_dev *segs, int nseg,
+                                const float *x) {
+-    extern __shared__ float sh[];
++    extern __shared__ __align__(16) float sh[];
+ 
+     /* Resolve this block's segment (block_base ascending). */
+     int s = 0;
+@@ -682,13 +917,24 @@
+                                                             * fma chain */
+         sh[tid] = partial;
+         __syncthreads();
+-        for (int t = threads / 2; t > 0; t >>= 1) {
++        /* Tree levels 128..32 in shared; 16..1 as warp shuffles. Each level adds the same
++         * pair (tid, tid + t) as before, so the sum is bit-identical, with 5 fewer
++         * barriers. (blockDim.x is 256 for every fused launch.) */
++        for (int t = threads / 2; t >= 32; t >>= 1) {
+             if (tid < t)
+                 sh[tid] += sh[tid + t];
+             __syncthreads();
+         }
+-        if (tid == 0)
+-            fc_fu_store(sg, row, sh[0]);
++        if (tid < 32) {
++            float v = sh[tid];
++            v += __shfl_down(v, 16);
++            v += __shfl_down(v, 8);
++            v += __shfl_down(v, 4);
++            v += __shfl_down(v, 2);
++            v += __shfl_down(v, 1);
++            if (tid == 0)
++                fc_fu_store(sg, row, v);
++        }
+         return;
+     }
+ 
+@@ -723,25 +969,25 @@
+         int cend = cols - cbase < 2048 ? cols - cbase : 2048;
+         __syncthreads();
+         for (int i = threadIdx.x; i < cend; i += 256)
+-            sh[i] = __ldg(x + cbase + i);
++            sh[FC_FU_KS_XT ? fc_fu_xt_pos(i) : i] = __ldg(x + cbase + i);
+         __syncthreads();
+         if (active0) {
+-            int bb = fc_fu_sb_bytes(qtype);
+             int nsb = cend >> 8;
+-            const float *xb = sh;
+-            for (int sb = 0; sb < nsb; sb++) {
+-                fc_fu_sb_acc2(qtype, w_row0, w_row1, xb, lane, &pg0, &pg1);
+-                if (kind == 2)
+-                    fc_fu_sb_acc2(qtype, u_row0, u_row1, xb, lane,
+-                                  &pu0, &pu1);
+-                w_row0 += bb;
+-                w_row1 += bb;
+-                if (kind == 2) {
+-                    u_row0 += bb;
+-                    u_row1 += bb;
+-                }
+-                xb += 256;
++            /* quant type and gate+up resolved once per chunk (uniform per block) */
++#define FC_FU_KS_CASE(QT)                                                                  \
++            if (kind == 2)                                                                 \
++                fc_fu_ks_chunk<QT, true, FC_FU_KS_XT>(w_row0, w_row1, u_row0, u_row1, sh,  \
++                                                      nsb, lane, pg0, pg1, pu0, pu1);      \
++            else                                                                           \
++                fc_fu_ks_chunk<QT, false, FC_FU_KS_XT>(w_row0, w_row1, u_row0, u_row1, sh, \
++                                                       nsb, lane, pg0, pg1, pu0, pu1);
++            switch (qtype) {
++            case 11: FC_FU_KS_CASE(11) break;
++            case 12: FC_FU_KS_CASE(12) break;
++            case 13: FC_FU_KS_CASE(13) break;
++            default: FC_FU_KS_CASE(14) break;   /* 14 */
+             }
++#undef FC_FU_KS_CASE
+         }
+     }
+ 

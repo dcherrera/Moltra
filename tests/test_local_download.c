@@ -92,7 +92,7 @@ static void test_resume_after_cut(int port)
 
     printf("resume_after_cut:\n");
     snprintf(base, sizeof(base), "http://127.0.0.1:%d", port);
-    pn_download_cfg cfg = { DIR "/store", base, PN_CURL_PROTOCOLS_ANY, NULL };
+    pn_download_cfg cfg = { DIR "/store", base, PN_CURL_PROTOCOLS_ANY, NULL, NULL, NULL };
     make_model(&m, "tiny-model", "tiny.Q8_0.gguf", g_sha);
     pn_model_store_path(cfg.store_dir, &m, &m.files[0], final, sizeof(final));
     snprintf(part, sizeof(part), "%s.part", final);
@@ -125,7 +125,7 @@ static void test_mismatch_deletes(int port)
 
     printf("mismatch_deletes:\n");
     snprintf(base, sizeof(base), "http://127.0.0.1:%d", port);
-    pn_download_cfg cfg = { DIR "/store", base, PN_CURL_PROTOCOLS_ANY, NULL };
+    pn_download_cfg cfg = { DIR "/store", base, PN_CURL_PROTOCOLS_ANY, NULL, NULL, NULL };
     snprintf(wrong, sizeof(wrong), "%s", g_sha);
     wrong[0] = wrong[0] == 'a' ? 'b' : 'a';
     make_model(&m, "poisoned", "evil.gguf", wrong);
@@ -149,7 +149,7 @@ static void test_install_worker(int port)
 
     printf("install_worker:\n");
     snprintf(base, sizeof(base), "http://127.0.0.1:%d", port);
-    pn_download_cfg cfg = { DIR "/store", base, PN_CURL_PROTOCOLS_ANY, NULL };
+    pn_download_cfg cfg = { DIR "/store", base, PN_CURL_PROTOCOLS_ANY, NULL, NULL, NULL };
     make_model(&a, "worker-model", "worker.gguf", g_sha);
     make_model(&b, "other-model", "worker.gguf", g_sha);
     pn_install_worker *w = pn_install_worker_start(&cfg);
@@ -241,6 +241,106 @@ static void test_companion_links(void)
           "an extra that would replace the weights file is refused");
 }
 
+/* Qwen4 (sharded trunk): the engram shard and the MTP file are plain "extra" files named by
+ * convention; the install links them as <id>-<w sha12>.shard00002.gguf / .mtp.gguf and the loader
+ * finds the engram there. A shard of another split, a lone first shard and unrelated files stay
+ * unlinked. */
+static void test_qwen4_shard_links(void)
+{
+    const char *w = "1111111111112222222222222222222222222222222222222222222222222222";
+    const char *he = "aaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const char *hm = "ccccccccccccdddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    const char *hs = "eeeeeeeeeeeeffffffffffffffffffffffffffffffffffffffffffffffffffff";
+    const char *st = DIR "/shard";
+    const char *names[] = { "Q4-00002-of-00002.gguf", "Q4-mtp.gguf", "Q4-00002-of-00003.gguf" };
+    char path[1024], cur[256], err[200], eng[1024];
+    pn_cat_model m;
+
+    printf("qwen4_shard_links:\n");
+    lt_make_dir(st);
+    make_model(&m, "q4", "Q4-00001-of-00002.gguf", w);
+    m.n_files = 4;   /* the manifest cap: weights, engram, mtp, one stray */
+    for (int i = 1; i < 4; i++) {
+        m.files[i] = m.files[0];
+        snprintf(m.files[i].role, sizeof(m.files[i].role), "extra");
+        snprintf(m.files[i].filename, sizeof(m.files[i].filename), "%s", names[i - 1]);
+        snprintf(m.files[i].sha256, sizeof(m.files[i].sha256), "%s", i == 2 ? hm : i == 3 ? hs : he);
+    }
+    for (int i = 0; i < m.n_files; i++) {
+        pn_model_store_path(st, &m, &m.files[i], path, sizeof(path));
+        touch_file(path);
+    }
+    pn_model_store_path(st, &m, &m.files[0], path, sizeof(path));
+    CHECK(pn_model_store_engram_path(path, eng, sizeof(eng)) != 0, "no link yet: no engram path");
+    CHECK(pn_model_store_link_companions(st, &m, err, sizeof(err)) == 0, err);
+    ssize_t n = readlink(DIR "/shard/q4-111111111111.shard00002.gguf", cur, sizeof(cur) - 1);
+    cur[n > 0 ? n : 0] = '\0';
+    CHECK(strcmp(cur, "q4-aaaaaaaaaaaa.gguf") == 0, "engram shard linked");
+    n = readlink(DIR "/shard/q4-111111111111.mtp.gguf", cur, sizeof(cur) - 1);
+    cur[n > 0 ? n : 0] = '\0';
+    CHECK(strcmp(cur, "q4-cccccccccccc.gguf") == 0, "MTP file linked");
+    CHECK(readlink(DIR "/shard/q4-111111111111.shard00003.gguf", cur, sizeof(cur)) < 0,
+          "a shard of another split is not linked");
+    CHECK(pn_model_store_engram_path(path, eng, sizeof(eng)) == 0 &&
+          strcmp(eng + strlen(eng) - strlen(".shard00002.gguf"), ".shard00002.gguf") == 0 &&
+          access(eng, R_OK) == 0, "the loader finds the engram beside the weights");
+    CHECK(pn_model_store_engram_path(path, eng, 8) != 0, "a too-small buffer is refused");
+    CHECK(pn_model_store_engram_path("m.bin", eng, sizeof(eng)) != 0, "not a .gguf");
+    {   /* a lone first shard (no engram extra): plain, and the loader asks for no engram */
+        pn_cat_model lone;
+        make_model(&lone, "q4lone", "Q4-00001-of-00002.gguf", w);
+        lt_make_dir(DIR "/shard2");
+        pn_model_store_path(DIR "/shard2", &lone, &lone.files[0], path, sizeof(path));
+        touch_file(path);
+        CHECK(pn_model_store_link_companions(DIR "/shard2", &lone, err, sizeof(err)) == 0, err);
+        CHECK(pn_model_store_engram_path(path, eng, sizeof(eng)) != 0, "no engram for a lone trunk");
+    }
+}
+
+/* Qwen4 with both files kept as .ingot: the load opens the trunk's .ingot (decoded at load) and
+ * finds the engram linked beside it, pointing at the engram's .ingot. */
+static void test_qwen4_kept_trunk(void)
+{
+    const char *w = "1111111111112222222222222222222222222222222222222222222222222222";
+    const char *he = "aaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const char *st = DIR "/kept";
+    char path[1024], want[1024], cur[256], err[200], eng[1024];
+    pn_cat_model m;
+
+    printf("qwen4_kept_trunk:\n");
+    lt_make_dir(st);
+    make_model(&m, "q4k", "Q4-00001-of-00002.gguf", w);
+    m.n_files = 2;
+    m.files[1] = m.files[0];
+    snprintf(m.files[1].role, sizeof(m.files[1].role), "extra");
+    snprintf(m.files[1].filename, sizeof(m.files[1].filename), "Q4-00002-of-00002.gguf");
+    snprintf(m.files[1].sha256, sizeof(m.files[1].sha256), "%s", he);
+    for (int i = 0; i < 2; i++) {
+        pn_cat_ingot *g = &m.files[i].ingot;
+        g->present = g->keep = true;
+        g->size = 1;
+        snprintf(g->filename, sizeof(g->filename), "%s.ingot", m.files[i].filename);
+        pn_model_store_stored_path(st, &m, &m.files[i], path, sizeof(path));
+        touch_file(path);
+    }
+    CHECK(pn_model_store_installed(st, &m), "both .ingot files installed");
+    snprintf(want, sizeof(want), "%s/q4k-111111111111.ingot", st);
+    CHECK(pn_model_store_weights_path(st, &m, path, sizeof(path)) == 0 && strcmp(path, want) == 0,
+          "the load opens the trunk's .ingot");
+    CHECK(pn_model_store_link_companions(st, &m, err, sizeof(err)) == 0, err);
+    ssize_t n = readlink(DIR "/kept/q4k-111111111111.shard00002.gguf", cur, sizeof(cur) - 1);
+    cur[n > 0 ? n : 0] = '\0';
+    CHECK(strcmp(cur, "q4k-aaaaaaaaaaaa.ingot") == 0, "engram shard linked to its .ingot");
+    CHECK(pn_model_store_engram_path(path, eng, sizeof(eng)) == 0 && access(eng, R_OK) == 0,
+          "the loader finds the engram beside the trunk's .ingot");
+    /* A decoded trunk an older build installed still loads as its GGUF. */
+    m.files[0].size = 1;
+    pn_model_store_path(st, &m, &m.files[0], want, sizeof(want));
+    touch_file(want);
+    CHECK(pn_model_store_weights_path(st, &m, path, sizeof(path)) == 0 && strcmp(path, want) == 0,
+          "an older decoded trunk loads as the GGUF");
+}
+
 /* The shipped catalog's Qwen3.6 p150 install (spec §16): the store links the trunk and
  * the MTP head beside the metadata GGUF, where pn_load / the TT backend look for them
  * (<meta store stem>.moe_bfp6.fttw, <...>.moe_bfp6.mtp.fttw). */
@@ -304,6 +404,8 @@ int main(void)
     make_blob("worker.gguf");
     test_store_naming_and_space();
     test_companion_links();
+    test_qwen4_shard_links();
+    test_qwen4_kept_trunk();
     test_qwen36_p150_links();
     if (!pn_curl_path()) {
         printf("  [SKIP] curl not installed\n");

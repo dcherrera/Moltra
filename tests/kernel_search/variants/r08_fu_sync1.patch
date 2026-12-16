@@ -1,0 +1,24 @@
+# module fused_layer
+# desc fused multi-matvec: no barrier before the first x chunk is staged (nothing reads sh yet)
+--- a/cuda_kernels/fused_layer.cu	2026-12-13 04:02:55
++++ b/cuda_kernels/fused_layer.cu	2026-12-13 04:02:55
+@@ -588,7 +588,8 @@
+ 
+     for (int cbase = 0; cbase < cols; cbase += 2048) {
+         int cend = cols - cbase < 2048 ? cols - cbase : 2048;
+-        __syncthreads();
++        if (cbase)
++            __syncthreads();
+         for (int i = threadIdx.x; i < cend; i += 256)
+             sh[i] = __ldg(x + cbase + i);
+         __syncthreads();
+@@ -721,7 +722,8 @@
+     float pg0 = 0.0f, pu0 = 0.0f, pg1 = 0.0f, pu1 = 0.0f;
+     for (int cbase = 0; cbase < cols; cbase += 2048) {
+         int cend = cols - cbase < 2048 ? cols - cbase : 2048;
+-        __syncthreads();
++        if (cbase)
++            __syncthreads();
+         for (int i = threadIdx.x; i < cend; i += 256)
+             sh[i] = __ldg(x + cbase + i);
+         __syncthreads();

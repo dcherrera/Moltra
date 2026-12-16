@@ -34,7 +34,15 @@ int pn_model_store_weights_path(const char *store_dir, const pn_cat_model *need,
 {
     const pn_cat_file *w = pn_cat_weights_file(need);
 
-    return w ? pn_model_store_path(store_dir, need, w, out, cap) : -1;
+    if (!w)
+        return -1;
+    /* A kept .ingot (the Qwen4 trunk) loads as stored and decodes at load; a decoded copy an
+     * older build installed loads as before. */
+    if (w->ingot.present && w->ingot.keep &&
+        pn_model_store_path(store_dir, need, w, out, cap) == 0 &&
+        pn_model_store_file_size(out) == w->size)
+        return 0;
+    return pn_model_store_stored_path(store_dir, need, w, out, cap);
 }
 
 uint64_t pn_model_store_file_size(const char *path)
@@ -44,13 +52,40 @@ uint64_t pn_model_store_file_size(const char *path)
     return stat(path, &sb) == 0 && S_ISREG(sb.st_mode) ? (uint64_t)sb.st_size : 0;
 }
 
+int pn_model_store_stored_path(const char *store_dir, const pn_cat_model *m,
+                               const pn_cat_file *f, char *out, size_t cap)
+{
+    if (!f->ingot.present || !f->ingot.keep)
+        return pn_model_store_path(store_dir, m, f, out, cap);
+    int n = snprintf(out, cap, "%s/%s-%.12s.ingot", store_dir, m->id, f->sha256);
+    return (n < 0 || (size_t)n >= cap) ? -1 : 0;
+}
+
+uint64_t pn_model_store_stored_size(const pn_cat_file *f)
+{
+    return f->ingot.present && f->ingot.keep ? f->ingot.size : f->size;
+}
+
+/* The complete copy of `f` in the store: its stored form, or (a kept .ingot) the decoded file an
+ * older build installed. 0 with the path, or -1 when neither is complete. */
+static int present_path(const char *store_dir, const pn_cat_model *m, const pn_cat_file *f,
+                        char *out, size_t cap)
+{
+    if (pn_model_store_stored_path(store_dir, m, f, out, cap) == 0 &&
+        pn_model_store_file_size(out) == pn_model_store_stored_size(f))
+        return 0;
+    if (f->ingot.present && f->ingot.keep && pn_model_store_path(store_dir, m, f, out, cap) == 0 &&
+        pn_model_store_file_size(out) == f->size)
+        return 0;
+    return -1;
+}
+
 bool pn_model_store_installed(const char *store_dir, const pn_cat_model *m)
 {
     char path[1024];
 
     for (int i = 0; i < m->n_files; i++)
-        if (pn_model_store_path(store_dir, m, &m->files[i], path, sizeof(path)) != 0 ||
-            pn_model_store_file_size(path) != m->files[i].size)
+        if (present_path(store_dir, m, &m->files[i], path, sizeof(path)) != 0)
             return false;
     return m->n_files > 0;
 }
@@ -93,6 +128,59 @@ static int link_atomically(const char *target, const char *link)
     return 0;
 }
 
+/* `name` = <base>-<K>-of-<N>.gguf (five digits each): fill base, k, n. 1 on a match. */
+static int shard_form(const char *name, char *base, size_t cap, int *k, int *n)
+{
+    size_t len = strlen(name);
+    const size_t tail = strlen("-00001-of-00002.gguf");
+    int kk, nn;
+
+    if (len <= tail || len - tail >= cap ||
+        sscanf(name + len - tail, "-%5d-of-%5d.gguf", &kk, &nn) != 2 ||
+        strcmp(name + len - tail + 1 + 5 + 4 + 5, ".gguf") != 0)
+        return 0;
+    memcpy(base, name, len - tail);
+    base[len - tail] = '\0';
+    *k = kk;
+    *n = nn;
+    return 1;
+}
+
+/* The link suffix of `f` as a companion of a sharded weights file (<base>-00001-of-0000N.gguf):
+ * its sibling shard K of N is ".shardKKKKK.gguf", `<base>-mtp.gguf` is ".mtp.gguf". NULL when
+ * `f` is neither (or the weights file is not a first shard). */
+static const char *shard_suffix(const char *weights, const char *file, char *buf, size_t cap)
+{
+    char wbase[160], fbase[160];
+    int wk, wn, fk, fn;
+
+    if (!shard_form(weights, wbase, sizeof(wbase), &wk, &wn) || wk != 1)
+        return NULL;
+    if (shard_form(file, fbase, sizeof(fbase), &fk, &fn) && fn == wn && fk > 1 &&
+        strcmp(fbase, wbase) == 0) {
+        snprintf(buf, cap, ".shard%05d.gguf", fk);
+        return buf;
+    }
+    snprintf(fbase, sizeof(fbase), "%s-mtp.gguf", wbase);
+    return strcmp(file, fbase) == 0 ? ".mtp.gguf" : NULL;
+}
+
+int pn_model_store_engram_path(const char *weights_path, char *out, size_t cap)
+{
+    size_t n = strlen(weights_path), ext = 0;
+    int w;
+
+    /* The weights as a GGUF, or as the kept .ingot (both `<id>-<sha12>.<ext>`). */
+    if (n > 5 && strcmp(weights_path + n - 5, ".gguf") == 0)
+        ext = 5;
+    else if (n > 6 && strcmp(weights_path + n - 6, ".ingot") == 0)
+        ext = 6;
+    if (ext == 0)
+        return -1;
+    w = snprintf(out, cap, "%.*s.shard00002.gguf", (int)(n - ext), weights_path);
+    return (w < 0 || (size_t)w >= cap || access(out, R_OK) != 0) ? -1 : 0;
+}
+
 int pn_model_store_link_companions(const char *store_dir, const pn_cat_model *m, char *err,
                                    size_t errlen)
 {
@@ -107,12 +195,20 @@ int pn_model_store_link_companions(const char *store_dir, const pn_cat_model *m,
     }
     for (int i = 0; i < m->n_files; i++) {
         const pn_cat_file *f = &m->files[i];
-        if (f == w || strncmp(f->filename, w->filename, stem) != 0 || f->filename[stem] != '.')
+        char sbuf[24];
+        const char *rest = NULL;
+        if (f == w)
             continue;
-        int n = snprintf(link, sizeof(link), "%s/%s-%.12s%s", store_dir, m->id, w->sha256,
-                         f->filename + stem);
+        if (strncmp(f->filename, w->filename, stem) == 0 && f->filename[stem] == '.')
+            rest = f->filename + stem;
+        else
+            rest = shard_suffix(w->filename, f->filename, sbuf, sizeof(sbuf));
+        if (!rest)
+            continue;
+        int n = snprintf(link, sizeof(link), "%s/%s-%.12s%s", store_dir, m->id, w->sha256, rest);
         if (n < 0 || (size_t)n >= sizeof(link) || strcmp(link, wpath) == 0 ||
-            pn_model_store_path(store_dir, m, f, fpath, sizeof(fpath)) != 0) {
+            (present_path(store_dir, m, f, fpath, sizeof(fpath)) != 0 &&
+             pn_model_store_stored_path(store_dir, m, f, fpath, sizeof(fpath)) != 0)) {
             snprintf(err, errlen, "cannot name the companion of %s", f->filename);
             return -1;
         }

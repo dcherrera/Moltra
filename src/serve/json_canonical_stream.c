@@ -129,6 +129,21 @@ static void value_complete(jcs_parser *p, const char *decoded)
     p->state = ST_AFTER;
 }
 
+/* Escape value bytes to the output, holding a UTF-8 character the feed cut in
+ * two until its last byte arrives (`final`: the string ended, so a cut one is
+ * U+FFFD) — the same bytes jw_escaped_n writes for the whole string. */
+static void escape_value_bytes(jcs_parser *p, const char *bytes, size_t n,
+                               bool final)
+{
+    char stack_buf[96];
+    size_t cap = u8_carry_repair_cap(&p->u8, n);
+    char *repaired = cap <= sizeof(stack_buf) ? stack_buf : malloc(cap);
+    if (!repaired) { p->out.oom = true; return; }
+    size_t len = u8_carry_repair(&p->u8, bytes, n, repaired, final);
+    jw_escaped_n(&p->out, repaired, len);
+    if (repaired != stack_buf) free(repaired);
+}
+
 /* Append decoded string bytes: to the decoded copy, and (for a value) escaped
  * to the output.  Nothing after a decoded NUL survives — the DOM keeps strings
  * as C strings, so jr_to_json stops there. */
@@ -136,7 +151,7 @@ static void emit_decoded(jcs_parser *p, const char *bytes, size_t n)
 {
     if (p->str_nul || n == 0) return;
     jw_raw_n(&p->decoded, bytes, n);
-    if (!p->str_is_key) jw_escaped_n(&p->out, bytes, n);
+    if (!p->str_is_key) escape_value_bytes(p, bytes, n, false);
 }
 
 /* One code point, encoded exactly as json_reader.c's append_utf8 does (the
@@ -169,6 +184,7 @@ static void begin_string(jcs_parser *p, bool is_key)
 {
     p->str_is_key = is_key;
     p->str_nul = false;
+    p->u8.len = 0;
     p->esc = ESC_NONE;
     p->decoded.len = 0;
     p->decoded.data[0] = '\0';
@@ -185,6 +201,7 @@ static void end_string(jcs_parser *p)
         p->state = ST_COLON;
         return;
     }
+    escape_value_bytes(p, "", 0, true);
     jw_raw_n(&p->out, "\"", 1);
     value_complete(p, p->decoded.data);
 }

@@ -446,6 +446,34 @@ static void test_fake_entries(void)
 
 /* ── C. the single-user path with a real model ────────────────────────────── */
 
+typedef struct {
+    mr_registry *reg;
+    const char  *body;
+    int          fd;
+} export_job;
+
+static void *export_main(void *arg)
+{
+    export_job *j = arg;
+
+    hs_set_thread_principal(DAVID, 1);
+    ma_handle_session_export(j->fd, j->reg, j->body);
+    hs_set_thread_principal(NULL, 0);
+    close(j->fd);
+    return NULL;
+}
+
+static int refs_of(mr_registry *reg, const char *name)
+{
+    mr_info info[MR_MAX_MODELS];
+    int n = mr_snapshot(reg, info, MR_MAX_MODELS);
+
+    for (int i = 0; i < n; i++)
+        if (strcmp(info[i].name, name) == 0)
+            return info[i].refs;
+    return -1;
+}
+
 static int chat_as(mr_registry *reg, const char *who, int admin, const char *sid)
 {
     char body[512];
@@ -484,6 +512,36 @@ static char *restore_body(const char *export_resp, const char *sid)
     }
     jr_free(v);
     return out;
+}
+
+/* An export whose client reads slowly (a closing host downloading its KV over WiFi,
+ * 12-12): while the reply is still being sent the export holds no reference on the
+ * model, so an unload is not kept waiting (and refused) by it. */
+static void test_export_send_holds_no_ref(mr_registry *reg)
+{
+    export_job job = { reg, "{\"name\":\"small\",\"session_id\":\"t-xs\"}", -1 };
+    drain_job drain = {0};
+    pthread_t exp, rd;
+    int sv[2], status = -1;
+
+    printf("export_send_holds_no_ref:\n");
+    CHECK(chat_as(reg, DAVID, 1, "t-xs") == 200, "david opens t-xs");
+    int before = refs_of(reg, "small");
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "a client that does not read yet");
+    job.fd = sv[1];
+    pthread_create(&exp, NULL, export_main, &job);
+    usleep(500 * 1000);                           /* the reply fills the socket and blocks */
+    CHECK(refs_of(reg, "small") == before, "mid-send, the export holds no reference on the model");
+    drain.fd = sv[0];
+    pthread_create(&rd, NULL, drain_main, &drain);
+    pthread_join(exp, NULL);
+    pthread_join(rd, NULL);
+    close(sv[0]);
+    if (drain.buf)
+        sscanf(drain.buf, "HTTP/1.1 %d", &status);
+    CHECK(status == 200 && drain.buf && strstr(drain.buf, "blob_b64"), "and the client still gets the whole blob");
+    free(drain.buf);
+    sid_call(reg, DAVID, 1, CALL_RELEASE, "t-xs", NULL);
 }
 
 /* Export with "release":true (a closing client): the owner's answer still carries
@@ -582,6 +640,7 @@ static void test_single_user_path(const char *model)
     CHECK(sid_call(&reg, NULL, 0, CALL_RELEASE, "t-plain", NULL) == 200,
           "no principal: release as before");
     test_export_with_release(&reg, e);
+    test_export_send_holds_no_ref(&reg);
     mr_release(&reg, e);
     mr_free(&reg);
 }

@@ -61,7 +61,8 @@ same parser.
 | `files[].size` | bytes, 1 … 1 TB |
 | `files[].sha256` | 64 lowercase hex; the file is refused if it does not match |
 | `files[].unit_types` | optional: the unit types that need the file (`k80-gpu`, `p150`, `cpu`), e.g. `["p150"]` for a TT-only `.fttw`. Absent = every profile needs it. An install, the `installed` check and the `size` of a catalog row, and the file a load opens, use only the files the profile's `hardware.unit_type` needs (an install without `profile_id`: the unit types the box has). Each type must be one some profile of the model uses. Older boxes ignore the key and install every file; a model with two weights files is refused whole by boxes built before per-unit-type weights. |
-| `files[].ingot` | optional: a compressed download of the file (foundry `.ingot`, v2), `{ "filename", "size", "hf_repo"?, "revision"?, "base_sha256"? }`. `filename` and `size` (bytes of the `.ingot`, 1 … 1 TB) as for a file; `hf_repo` and `revision` default to the file's and follow the same rules; `base_sha256` (64 lowercase hex) makes it a delta against that file. The file's own `size` and `sha256` stay its identity: the decoded file must match them. See **Ingot downloads**. |
+| `files[].root` | optional: the file's BEP 52 pieces root (64 lowercase hex, `tswarm record <file>`). Boxes with `--p2p` install such a file over TensorSwarm first (see **TensorSwarm downloads**). Older boxes ignore the key. |
+| `files[].ingot` | optional: a compressed download of the file (foundry `.ingot`, v2), `{ "filename", "size", "hf_repo"?, "revision"?, "base_sha256"? }`. `filename` and `size` (bytes of the `.ingot`, 1 … 1 TB) as for a file; `hf_repo` and `revision` default to the file's and follow the same rules; `base_sha256` (64 lowercase hex) makes it a delta against that file. `keep: true` (not with a delta) stores the `.ingot` as downloaded, `<model id>-<sha12>.ingot`, checked by a decode to a hash only and never decoded to disk: the Qwen4 engram (read coded) and the Qwen4 weights file (a coded GGUF, decoded layer by layer at load, `src/formats/gguf_ingot.h`). The file's own `size` and `sha256` stay its identity: the decoded file must match them. See **Ingot downloads**. |
 | `profiles` | 1–8 per model |
 | `profiles[].rank` | lower = better experience, shown first (default 100) |
 | `hardware.unit_type` | `k80-gpu`, `p150` or `cpu` |
@@ -127,3 +128,10 @@ beside the trunk as before.
 
 `GET /local/catalog` reports a row's `model.size` as the bytes its profile's install
 downloads (the files its unit type needs).
+
+**TensorSwarm downloads.** On a box started with `--p2p` (docs/local/README.md), a file
+with `root` is fetched by `tswarm get <sha256> --size <size> --root <root>` into
+`<store name>.tswarm`: pieces are checked against `root` as they arrive, the box re-checks
+`sha256` before the rename, and any failure falls back to the HF download above. The HF URL
+is a web seed unless the file's `.ingot` moves fewer bytes (then LAN peers only). Kept
+`.ingot` extras always come from HF.

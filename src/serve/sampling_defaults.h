@@ -7,8 +7,8 @@
  *         a field the request carries wins, else the model's default, else the
  *         serve fallback (0.7 / 0.95 / 40 / 0 / 0).
  *
- * @status Used by openai_chat.c (resolve), model_admin.c (load body) and the
- *         Pantheon Local profile loader.
+ * @status Used by openai_chat.c (request check + resolve), model_admin.c (load
+ *         body) and the Pantheon Local profile loader.
  * @issues min_p has no sampler support yet: a non-zero min_p default is
  *         refused at load (pn_model_sampling_validate) rather than ignored.
  * @todo   None
@@ -71,6 +71,24 @@ void pn_model_sampling_from_json(const jr_value *obj, pn_model_sampling *out);
  * Signal-safe: no
  */
 int pn_model_sampling_validate(const pn_model_sampling *d, char *err, size_t errlen);
+
+/**
+ * Range-check the sampling fields one chat request carries, on the raw JSON
+ * values, with the same rules as pn_model_sampling_validate plus
+ * frequency_penalty [-2,2], seed (an integer within +/-2^53) and
+ * max_tokens / max_completion_tokens (an integer in [1,2^20]). An absent or
+ * null field is valid (the default applies); any other non-number is not.
+ *
+ * @param obj    the request object
+ * @param param  set to the offending field's name (static string), or NULL
+ * @return 0 if valid, -1 with a message naming the field and its range in err
+ *
+ * Thread-safe: yes
+ * Reentrant:   yes
+ * Signal-safe: no
+ */
+int pn_request_sampling_validate(const jr_value *obj, const char **param, char *err,
+                                 size_t errlen);
 
 /**
  * Write the resolved temperature / top_p / top_k / presence_penalty into gen:

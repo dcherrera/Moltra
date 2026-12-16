@@ -1,0 +1,25 @@
+# module matvec_q3k
+# desc dense Q3_K n=1: fc_matvec_q3k runs the bit-exact peer-stream body RPW=2 PF=4 (float4 x staging, PF-deep weight prefetch; same grid)
+--- a/cuda_kernels/matvec_q3k.cu	2026-12-12 20:09:54
++++ b/cuda_kernels/matvec_q3k.cu	2026-12-12 20:09:54
+@@ -183,7 +183,7 @@
+  * cols:       inner dimension (must be a multiple of 256)
+  * row_stride: bytes per weight row = (cols / 256) * 152
+  */
+-__global__ void fc_matvec_q3k(const unsigned char *w, const float *x,
++__device__ void fc_matvec_q3k_stock(const unsigned char *w, const float *x,
+                               float *out, int rows, int cols, int row_stride) {
+     extern __shared__ float sh_x[];        /* [min(cols, 2048)] staged x */
+     int warp = threadIdx.x >> 5;
+@@ -588,6 +588,11 @@
+     fc_matvec_q3k_ps_body<1, 8>(w, x, out, rows, cols, row_stride);
+ }
+ 
++__global__ void fc_matvec_q3k(const unsigned char *w, const float *x, float *out,
++                              int rows, int cols, int row_stride) {
++    fc_matvec_q3k_ps_body<2, 4>(w, x, out, rows, cols, row_stride);
++}
++
+ __global__ void fc_matvec_q3k_nx(const unsigned char *w, const float *x,
+                                  float *out, int rows, int cols,
+                                  int row_stride, int n) {

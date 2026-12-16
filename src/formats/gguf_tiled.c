@@ -29,22 +29,37 @@
 #define TILED_FAST_NEON 1
 #endif
 
+#include "gguf_dequant.h"
 #include "tt/convert/ft_bfp.h"
 
 /* ft_tt_tensor_format / ft_tt_tensor_layout values written into FTTW directories. */
 #define TILED_FTTW_FORMAT_FP32 0u
+#define TILED_FTTW_FORMAT_BF16 1u
 #define TILED_FTTW_FORMAT_BFP8_B 2u
 #define TILED_FTTW_FORMAT_BFP4_B 3u
 #define TILED_FTTW_FORMAT_BFP6_B 4u
+#define TILED_FTTW_FORMAT_NVFP4_IN 6u
+#define TILED_FTTW_FORMAT_MXFP8 7u
 #define TILED_FTTW_LAYOUT_SOURCE 0u
 #define TILED_FTTW_LAYOUT_NMAJOR 1u
+#define TILED_FTTW_LAYOUT_MATMUL_IN 2u
 #define TILED_FP32_TILE_BYTES 4096u
+#define TILED_BF16_TILE_BYTES 2048u
+#define TILED_NVFP4_TILE_BYTES 576u    /* 64 e4m3 scale bytes (one a face row), 512 code bytes */
+#define TILED_MXFP8_DATA_BYTES 1024u   /* e4m3 datums, face-ordered */
+#define TILED_MXFP8_SCALE_BYTES 32u    /* ue8m0, one a tile row */
 #define TILED_FACE 16
 
 int pn_tiled_is_type(pn_gguf_quant type)
 {
     return type == PN_QUANT_TILED_FP32 || type == PN_QUANT_TILED_BFP8 || type == PN_QUANT_TILED_BFP4 ||
-           type == PN_QUANT_TILED_BFP6 || type == PN_QUANT_TILED_ROWS_FP32 || type == PN_QUANT_TILED_ROWS_BFP8;
+           type == PN_QUANT_TILED_BFP6 || type == PN_QUANT_TILED_ROWS_FP32 || type == PN_QUANT_TILED_ROWS_BFP8 ||
+           pn_tiled_is_release_type(type);
+}
+
+int pn_tiled_is_release_type(pn_gguf_quant type)
+{
+    return type == PN_QUANT_TILED_BF16 || type == PN_QUANT_TILED_NVFP4_IN || type == PN_QUANT_TILED_MXFP8;
 }
 
 static int tiled_is_rows_layout(pn_gguf_quant type)
@@ -77,6 +92,12 @@ size_t pn_tiled_tile_bytes(pn_gguf_quant type)
 
     if (type == PN_QUANT_TILED_FP32 || type == PN_QUANT_TILED_ROWS_FP32)
         return TILED_FP32_TILE_BYTES;
+    if (type == PN_QUANT_TILED_BF16)
+        return TILED_BF16_TILE_BYTES;
+    if (type == PN_QUANT_TILED_NVFP4_IN)
+        return TILED_NVFP4_TILE_BYTES;
+    if (type == PN_QUANT_TILED_MXFP8)
+        return TILED_MXFP8_DATA_BYTES + TILED_MXFP8_SCALE_BYTES;
     return tiled_bfp_format(type, &format) == 0 ? ft_bfp_tile_bytes(format) : 0u;
 }
 
@@ -84,11 +105,17 @@ pn_gguf_quant pn_tiled_type_for(uint32_t fttw_format, uint32_t fttw_layout)
 {
     int rows = fttw_layout == TILED_FTTW_LAYOUT_SOURCE;
 
+    if (fttw_layout == TILED_FTTW_LAYOUT_MATMUL_IN)
+        return fttw_format == TILED_FTTW_FORMAT_NVFP4_IN ? PN_QUANT_TILED_NVFP4_IN
+               : fttw_format == TILED_FTTW_FORMAT_MXFP8  ? PN_QUANT_TILED_MXFP8
+                                                         : (pn_gguf_quant)0;
     if (!rows && fttw_layout != TILED_FTTW_LAYOUT_NMAJOR)
         return (pn_gguf_quant)0;
     switch (fttw_format) {
     case TILED_FTTW_FORMAT_FP32:
         return rows ? PN_QUANT_TILED_ROWS_FP32 : PN_QUANT_TILED_FP32;
+    case TILED_FTTW_FORMAT_BF16:
+        return rows ? (pn_gguf_quant)0 : PN_QUANT_TILED_BF16;
     case TILED_FTTW_FORMAT_BFP8_B:
         return rows ? PN_QUANT_TILED_ROWS_BFP8 : PN_QUANT_TILED_BFP8;
     case TILED_FTTW_FORMAT_BFP4_B:
@@ -145,6 +172,86 @@ static void tiled_apply_red(float *tile)
 {
     for (int i = 0; i < PN_TILED_DIM * PN_TILED_DIM; i++)
         tile[i] *= 2.0f;
+}
+
+
+/* ---- the release types (FTTW v4): exact values, decoded by pn_nvfp4_value / pn_mxfp8_value ---- */
+
+/** Face-ordered element index of (row, col) in a 32x32 tile. */
+static size_t tiled_face_index(size_t row, size_t col)
+{
+    return ((row / TILED_FACE) * 2u + col / TILED_FACE) * TILED_FACE * TILED_FACE + (row % TILED_FACE) * TILED_FACE +
+           col % TILED_FACE;
+}
+
+/**
+ * One BF16 N-major tile (kt) into the panel: tile[face(k, n)] = W[32nt + n][32kt + k]. The red arm
+ * (first tile of a column) doubles it, as for the other tiled types.
+ */
+static void tiled_bf16_tile(const unsigned char *tile, size_t kt, int red, float *panel, size_t cols)
+{
+    for (size_t n = 0; n < PN_TILED_DIM; n++)
+        for (size_t k = 0; k < PN_TILED_DIM; k++) {
+            uint16_t h;
+            uint32_t bits;
+            float v;
+
+            memcpy(&h, tile + 2u * tiled_face_index(k, n), sizeof(h));
+            bits = (uint32_t)h << 16;
+            memcpy(&v, &bits, sizeof(v));
+            panel[n * cols + kt * PN_TILED_DIM + k] = red ? v * 2.0f : v;
+        }
+}
+
+/**
+ * One NVFP4_IN tile (kt) into the panel: face row b (face b/16, row b%16 in it) is one group, scale
+ * byte tile[b], codes in datum bytes 64 + 8b.., low nibble first; W[32nt + r][32kt + c] at (r, c).
+ * The red arm adds 1 to every scale byte of the tile (S + 1).
+ */
+static void tiled_nvfp4_tile(const unsigned char *tile, size_t kt, int red, float *panel, size_t cols)
+{
+    for (size_t b = 0; b < 64u; b++) {
+        const size_t face = b / TILED_FACE, row = (face / 2u) * TILED_FACE + b % TILED_FACE;
+        const size_t col0 = kt * PN_TILED_DIM + (face % 2u) * TILED_FACE;
+        const unsigned scale = (unsigned)tile[b] + (red ? 1u : 0u);
+
+        for (size_t i = 0; i < TILED_FACE; i++) {
+            const unsigned char byte = tile[TILED_NVFP4_TILE_BYTES - 512u + b * 8u + i / 2u];
+
+            panel[row * cols + col0 + i] = pn_nvfp4_value((i & 1u) ? byte >> 4 : byte & 15u, scale);
+        }
+    }
+}
+
+/** One MXFP8 tile (kt) of a column: datums face-ordered at (r, c), ue8m0 of tile row r in `scales`. */
+static void tiled_mxfp8_tile(const unsigned char *data, const unsigned char *scales, size_t kt, int red, float *panel,
+                             size_t cols)
+{
+    for (size_t r = 0; r < PN_TILED_DIM; r++)
+        for (size_t c = 0; c < PN_TILED_DIM; c++) {
+            float v = pn_mxfp8_value(data[tiled_face_index(r, c)], scales[r]);
+
+            panel[r * cols + kt * PN_TILED_DIM + c] = red ? v * 2.0f : v;
+        }
+}
+
+/** A release-type tile column -> panel [32 x cols], one output row per panel row. */
+static void tiled_release_column(pn_gguf_quant type, const unsigned char *column, size_t cols, float *panel)
+{
+    const size_t tiles = cols / PN_TILED_DIM;
+
+    for (size_t kt = 0; kt < tiles; kt++) {
+        const int red = kt == 0 && tiled_red();
+
+        if (type == PN_QUANT_TILED_BF16)
+            tiled_bf16_tile(column + kt * TILED_BF16_TILE_BYTES, kt, red, panel, cols);
+        else if (type == PN_QUANT_TILED_NVFP4_IN)
+            tiled_nvfp4_tile(column + kt * TILED_NVFP4_TILE_BYTES, kt, red, panel, cols);
+        else
+            tiled_mxfp8_tile(column + kt * TILED_MXFP8_DATA_BYTES,
+                             column + tiles * TILED_MXFP8_DATA_BYTES + kt * TILED_MXFP8_SCALE_BYTES, kt, red, panel,
+                             cols);
+    }
 }
 
 #ifdef TILED_FAST_NEON
@@ -292,6 +399,12 @@ int pn_tiled_decode_column(pn_gguf_quant type, const void *column_base, int cols
     const size_t tile_values = PN_TILED_DIM * PN_TILED_DIM;
     const int tiles = cols / PN_TILED_DIM;
 
+    if (pn_tiled_is_release_type(type)) {
+        if (cols <= 0 || cols % PN_TILED_DIM != 0)
+            return -1;
+        tiled_release_column(type, column_base, (size_t)cols, panel);
+        return 0;
+    }
 #ifdef TILED_FAST_NEON
     if ((type == PN_QUANT_TILED_BFP8 || type == PN_QUANT_TILED_BFP4) && cols % PN_TILED_DIM == 0) {
         tiled_fast_column(type == PN_QUANT_TILED_BFP8 ? 8 : 4, column_base, tiles, cols, panel);
@@ -387,6 +500,16 @@ int pn_tiled_decode_row(pn_gguf_quant type, const void *data, size_t row, size_t
 
     if (!tile_bytes || cols % PN_TILED_DIM != 0)
         return -1;
+    if (pn_tiled_is_release_type(type)) { /* rare (no loader reads these by row): decode the column */
+        float *panel = malloc(PN_TILED_DIM * cols * sizeof(float));
+
+        if (!panel)
+            return -1;
+        tiled_release_column(type, (const unsigned char *)data + (row / PN_TILED_DIM) * grid * tile_bytes, cols, panel);
+        memcpy(dst, panel + r * cols, cols * sizeof(float));
+        free(panel);
+        return 0;
+    }
     /* Both layouts keep a 32-row group's tiles together, `grid` of them. */
     base = (const unsigned char *)data + (row / PN_TILED_DIM) * grid * tile_bytes;
     /* The embedding: decode only the token's row of each tile, not all 32 (one embed row a token

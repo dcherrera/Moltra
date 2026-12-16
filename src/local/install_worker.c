@@ -25,9 +25,12 @@ struct pn_install_worker {
     pthread_t         thread;
     bool              stop, busy, has_job;
     char              store_dir[1024], base_url[256], protocols[64];
+    pn_tswarm_cfg     p2p;                 /* copied; p2p.tswarm "" = P2P off */
     pn_cat_model      job;
     pn_catalog_manifest *catalog;        /* the job's catalog (copy), for delta bases */
     char              part_path[1100];     /* current part file, for progress */
+    bool              bytes_known;         /* part_bytes set by the downloader (P2P) */
+    uint64_t          part_bytes;          /* bytes of the current file, when bytes_known */
     uint64_t          done_bytes;          /* finished files of the current job */
     pn_install_status history[PN_INSTALL_HISTORY];
     int               n_history, next_slot;
@@ -64,13 +67,25 @@ static void on_phase(void *user, pn_download_phase phase, const char *part)
     pn_install_status *r = row_for(w, w->job.id, true);
     r->state = phase == PN_DL_VERIFYING ? PN_INSTALL_VERIFYING : PN_INSTALL_DOWNLOADING;
     snprintf(w->part_path, sizeof(w->part_path), "%s", part);
+    w->bytes_known = false;
+    pthread_mutex_unlock(&w->lock);
+}
+
+static void on_bytes(void *user, uint64_t bytes)
+{
+    pn_install_worker *w = user;
+
+    pthread_mutex_lock(&w->lock);
+    w->bytes_known = true;
+    w->part_bytes = bytes;
     pthread_mutex_unlock(&w->lock);
 }
 
 /* Install every file of the job; returns 0 or -1 with err. */
 static int run_job(pn_install_worker *w, char *err, size_t errlen)
 {
-    pn_download_cfg cfg = { w->store_dir, w->base_url, w->protocols, w->catalog };
+    pn_download_cfg cfg = { w->store_dir, w->base_url, w->protocols, w->catalog,
+                            w->p2p.tswarm[0] ? &w->p2p : NULL, on_bytes };
 
     for (int i = 0; i < w->job.n_files; i++) {
         if (pn_download_file(&cfg, &w->job, &w->job.files[i], on_phase, w, err, errlen) != 0)
@@ -78,6 +93,7 @@ static int run_job(pn_install_worker *w, char *err, size_t errlen)
         pthread_mutex_lock(&w->lock);
         w->done_bytes += w->job.files[i].size;
         w->part_path[0] = '\0';
+        w->bytes_known = false;
         pthread_mutex_unlock(&w->lock);
     }
     return 0;
@@ -125,6 +141,8 @@ pn_install_worker *pn_install_worker_start(const pn_download_cfg *cfg)
     snprintf(w->store_dir, sizeof(w->store_dir), "%s", cfg->store_dir);
     snprintf(w->base_url, sizeof(w->base_url), "%s", cfg->base_url ? cfg->base_url : "");
     snprintf(w->protocols, sizeof(w->protocols), "%s", cfg->protocols);
+    if (cfg->p2p)
+        w->p2p = *cfg->p2p;
     if (pthread_create(&w->thread, NULL, worker_main, w) != 0) {
         pthread_cond_destroy(&w->wake);
         pthread_mutex_destroy(&w->lock);
@@ -206,8 +224,9 @@ int pn_install_worker_status(pn_install_worker *w, const char *model_id, pn_inst
         *out = *r;
         bool current = w->busy && strcmp(w->job.id, model_id) == 0;
         if (current && (r->state == PN_INSTALL_DOWNLOADING || r->state == PN_INSTALL_VERIFYING))
-            out->bytes = w->done_bytes + (w->part_path[0] ? pn_model_store_file_size(w->part_path)
-                                                          : 0);
+            out->bytes = w->done_bytes + (w->bytes_known  ? w->part_bytes
+                                          : w->part_path[0] ? pn_model_store_file_size(w->part_path)
+                                                            : 0);
         rc = 0;
     }
     pthread_mutex_unlock(&w->lock);

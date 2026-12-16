@@ -1,0 +1,12 @@
+# module moe_expert_group
+# desc MoE down (k-quant/f16, n=1): unroll 2 on the super-block loop (ff=512 -> 2 trips; same op order)
+--- a/cuda_kernels/moe_expert_group.cu	2026-12-12 20:12:32
++++ b/cuda_kernels/moe_expert_group.cu	2026-12-12 20:12:32
+@@ -984,6 +984,7 @@
+             const unsigned char *b1 = active1 ? b0 + (size_t)row_stride : b0; \
+             const float *hb = hid + (size_t)s * ff;                           \
+             float p0 = 0.0f, p1 = 0.0f;                                       \
++_Pragma("unroll 2") \
+             for (int sb = 0; sb < n_sb; sb++) {                               \
+                 SB_LANE_DOT2(b0, b1, hb, lane, &p0, &p1);                     \
+                 b0 += BLOCK_BYTES;                                            \

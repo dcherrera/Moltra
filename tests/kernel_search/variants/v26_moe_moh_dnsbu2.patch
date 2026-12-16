@@ -1,0 +1,112 @@
+# module moe_expert_group
+# desc v22 (magic-OR hoist, AND in PTX) + v10 (down super-block unroll 2)
+--- a/cuda_kernels/moe_expert_group.cu	2026-12-13 09:08:02
++++ b/cuda_kernels/moe_expert_group.cu	2026-12-13 09:08:02
+@@ -115,6 +115,23 @@
+     __fmaf_rn(__int_as_float(0x4B000000u | ((w) & (3u << (p)))),            \
+               16.0f / (float)(1u << (p)), -(float)(1u << (27 - (p))))
+ 
++/* Kernel search: an AND the compiler cannot re-associate, so the hoisted exponent OR stays
++ * hoisted (in C the compiler folds (w | E) & (m | E) back to (w & m) | E). */
++__device__ __forceinline__ unsigned int fc_ks_and(unsigned int a, unsigned int b) {
++    unsigned int r;
++    asm("and.b32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
++    return r;
++}
++/* Magic decodes of a word whose exponent was OR'd in once (we = w | 0x4B000000): same bits
++ * as the plain macros by (w | E) & (m | E) = (w & m) | E, one OR fewer per element. */
++#define FC_MAGIC_NIB_E(we, p, bias)                                         \
++    __fmaf_rn(__int_as_float(fc_ks_and((we), 0x4B000000u | (0xFu << (p)))),         \
++              1.0f / (float)(1u << (p)),                                    \
++              -(float)((1u << (23 - (p))) + (bias)))
++#define FC_MAGIC_BIT2X16_E(we, p)                                           \
++    __fmaf_rn(__int_as_float(fc_ks_and((we), 0x4B000000u | (3u << (p)))),           \
++              16.0f / (float)(1u << (p)), -(float)(1u << (27 - (p))))
++
+ /* Byte-aligned fields decode fastest through Kepler's 128/clk 8-bit cvt
+  * (single I2F.F32.U8 with byte select — cheaper than the magic FMA, which
+  * stays for the sub-byte fields). */
+@@ -160,7 +177,9 @@
+     float d1 = *(const float *)(blk1 + 144);                                  \
+     uint2 sw0 = ((const uint2 *)(blk0 + 128))[lane >> 4];                     \
+     uint2 sw1 = ((const uint2 *)(blk1 + 128))[lane >> 4];                     \
+-    unsigned int wh0 = wv0 >> 16, wh1 = wv1 >> 16;                            \
++    unsigned int wh0 = (wv0 >> 16) | 0x4B000000u, wh1 = (wv1 >> 16) | 0x4B000000u; \
++    wv0 |= 0x4B000000u;                                                       \
++    wv1 |= 0x4B000000u;                            \
+                                                                               \
+     float a0 = 0.0f, a1 = 0.0f;                                               \
+ _Pragma("unroll")                                                             \
+@@ -171,9 +190,9 @@
+         unsigned int s0 = (i < 4) ? sw0.x : sw0.y;                            \
+         unsigned int s1 = (i < 4) ? sw1.x : sw1.y;                            \
+         float xv = XLOAD(xb, 32 * i + lane);                                  \
+-        float fq0 = FC_MAGIC_NIB(q0, qp, 4);                                  \
++        float fq0 = FC_MAGIC_NIB_E(q0, qp, 4);                                  \
+         float fs0 = __fsub_rn(FC_CVT_BYTE(s0, i & 3), 32.0f);                 \
+-        float fq1 = FC_MAGIC_NIB(q1, qp, 4);                                  \
++        float fq1 = FC_MAGIC_NIB_E(q1, qp, 4);                                  \
+         float fs1 = __fsub_rn(FC_CVT_BYTE(s1, i & 3), 32.0f);                 \
+         a0 = __fmaf_rn(__fmul_rn(fs0, fq0), xv, a0);                          \
+         a1 = __fmaf_rn(__fmul_rn(fs1, fq1), xv, a1);                          \
+@@ -212,7 +231,9 @@
+     uint2 mw1 = *(const uint2 *)(blk1 + 136);                                 \
+     float2 dd0 = *(const float2 *)(blk0 + 144);                               \
+     float2 dd1 = *(const float2 *)(blk1 + 144);                               \
+-    unsigned int qh0 = qw0 >> 16, qh1 = qw1 >> 16;                            \
++    unsigned int qh0 = (qw0 >> 16) | 0x4B000000u, qh1 = (qw1 >> 16) | 0x4B000000u; \
++    qw0 |= 0x4B000000u;                                                       \
++    qw1 |= 0x4B000000u;                            \
+     float a0 = 0.0f, a1 = 0.0f;                                               \
+ _Pragma("unroll")                                                             \
+     for (int j = 0; j < 4; j++) {                                             \
+@@ -230,11 +251,11 @@
+             float xv = XLOAD(xb, 64 * j + 32 * h + lane);                     \
+             float t0 = __fsub_rn(                                             \
+                 __fmul_rn(__fmul_rn(dd0.x, FC_CVT_BYTE(s0, si & 3)),          \
+-                          FC_MAGIC_NIB(q0, qp, 0)),                           \
++                          FC_MAGIC_NIB_E(q0, qp, 0)),                           \
+                 __fmul_rn(dd0.y, FC_CVT_BYTE(m0, si & 3)));                   \
+             float t1 = __fsub_rn(                                             \
+                 __fmul_rn(__fmul_rn(dd1.x, FC_CVT_BYTE(s1, si & 3)),          \
+-                          FC_MAGIC_NIB(q1, qp, 0)),                           \
++                          FC_MAGIC_NIB_E(q1, qp, 0)),                           \
+                 __fmul_rn(dd1.y, FC_CVT_BYTE(m1, si & 3)));                   \
+             a0 = __fmaf_rn(t0, xv, a0);                                       \
+             a1 = __fmaf_rn(t1, xv, a1);                                       \
+@@ -274,7 +295,11 @@
+     float d1 = *(const float *)(blk1 + 208);                                  \
+     uint2 sw0 = ((const uint2 *)(blk0 + 192))[lane >> 4];                     \
+     uint2 sw1 = ((const uint2 *)(blk1 + 192))[lane >> 4];                     \
+-    unsigned int qlh0 = ql0 >> 16, qlh1 = ql1 >> 16;                          \
++    unsigned int qlh0 = (ql0 >> 16) | 0x4B000000u, qlh1 = (ql1 >> 16) | 0x4B000000u; \
++    ql0 |= 0x4B000000u;                                                       \
++    ql1 |= 0x4B000000u;                                                       \
++    qh20 |= 0x4B000000u;                                                      \
++    qh21 |= 0x4B000000u;                          \
+     float a0 = 0.0f, a1 = 0.0f;                                               \
+ _Pragma("unroll")                                                             \
+     for (int half = 0; half < 2; half++) {                                    \
+@@ -289,10 +314,10 @@
+             unsigned int s0 = (i < 4) ? sw0.x : sw0.y;                        \
+             unsigned int s1 = (i < 4) ? sw1.x : sw1.y;                        \
+             float xv = XLOAD(xb, 32 * i + lane);                              \
+-            float fq0 = __fadd_rn(FC_MAGIC_NIB(q0, qp, 32),                   \
+-                                  FC_MAGIC_BIT2X16(qh20, hbit));              \
+-            float fq1 = __fadd_rn(FC_MAGIC_NIB(q1, qp, 32),                   \
+-                                  FC_MAGIC_BIT2X16(qh21, hbit));              \
++            float fq0 = __fadd_rn(FC_MAGIC_NIB_E(q0, qp, 32),                   \
++                                  FC_MAGIC_BIT2X16_E(qh20, hbit));              \
++            float fq1 = __fadd_rn(FC_MAGIC_NIB_E(q1, qp, 32),                   \
++                                  FC_MAGIC_BIT2X16_E(qh21, hbit));              \
+             float fs0 = __fsub_rn(FC_CVT_BYTE(s0, i & 3), 128.0f);            \
+             float fs1 = __fsub_rn(FC_CVT_BYTE(s1, i & 3), 128.0f);            \
+             a0 = __fmaf_rn(__fmul_rn(fs0, fq0), xv, a0);                      \
+@@ -984,6 +1009,7 @@
+             const unsigned char *b1 = active1 ? b0 + (size_t)row_stride : b0; \
+             const float *hb = hid + (size_t)s * ff;                           \
+             float p0 = 0.0f, p1 = 0.0f;                                       \
++_Pragma("unroll 2") \
+             for (int sb = 0; sb < n_sb; sb++) {                               \
+                 SB_LANE_DOT2(b0, b1, hb, lane, &p0, &p1);                     \
+                 b0 += BLOCK_BYTES;                                            \

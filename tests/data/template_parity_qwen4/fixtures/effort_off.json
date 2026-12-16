@@ -1,0 +1,10 @@
+{
+ "reasoning_effort": "off",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Say hi."
+  }
+ ],
+ "model": "qwen4-35b-a3b"
+}

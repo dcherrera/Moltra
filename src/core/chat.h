@@ -22,6 +22,11 @@ typedef enum {
                               * NON-thinking serialization — as the natural greedy
                               * continuation, so the model deterministically closes
                               * the think block empty and reasoning is forfeited. */
+    PN_CHAT_QWEN4,         /* Qwen4: every conversation opens with a system block
+                              * "Reasoning effort is set to {xhigh|high|low|off}." (the tools
+                              * block rides in it); roles system/user/assistant/tool; tight
+                              * <think>..</think> with no newlines; the generation prompt is
+                              * "<think>" (+ "</think>" when the effort is off). */
 } pn_chat_style;
 
 /* Token sequence (caller frees tokens) */

@@ -151,6 +151,11 @@ typedef enum {
     SG_THINKING_DEFAULT = 0,
     SG_THINKING_ON,
     SG_THINKING_OFF,
+    /* Graded effort (Qwen4 only: its chat template states the level).  Every other
+     * style reads these as ON.  Resolved from `reasoning_effort` post-route. */
+    SG_THINKING_EFFORT_LOW,
+    SG_THINKING_EFFORT_HIGH,
+    SG_THINKING_EFFORT_XHIGH,
 } sg_thinking_mode;
 
 /* Sampling + limits for one completion. */

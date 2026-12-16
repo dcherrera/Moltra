@@ -267,9 +267,10 @@ static bool em_find_opener(const emitter *em, const char *buf, size_t len,
     return found;
 }
 
-/* Emit `n` bytes of `s` to a channel: left-trim leading whitespace until the
- * channel has real content, accumulate, and forward the delta to the callback. */
-static void em_emit(emitter *em, int is_reasoning, const char *s, size_t n)
+/* Emit `n` bytes of valid UTF-8 to a channel: left-trim leading whitespace until
+ * the channel has real content, accumulate, and forward the delta to the
+ * callback. */
+static void em_emit_repaired(emitter *em, int is_reasoning, const char *s, size_t n)
 {
     text_channel *tc = is_reasoning ? &em->reasoning : &em->content;
     bool *opened = is_reasoning ? &em->reasoning_open : &em->content_open;
@@ -299,6 +300,34 @@ static void em_emit(emitter *em, int is_reasoning, const char *s, size_t n)
             free(tmp);
         }
     }
+}
+
+/* Emit `n` bytes of `s` to a channel, holding a UTF-8 character cut at the end
+ * for the next emit on that channel; `final` (the channel's text ended) turns
+ * a held one into U+FFFD.  Ill-formed bytes always become U+FFFD. */
+static void em_emit_text(emitter *em, int is_reasoning, const char *s, size_t n,
+                         bool final)
+{
+    u8_carry *carry = is_reasoning ? &em->reasoning_u8 : &em->content_u8;
+    char *repaired = malloc(u8_carry_repair_cap(carry, n) + 1);
+    if (!repaired) return;
+    size_t len = u8_carry_repair(carry, s, n, repaired, final);
+    /* Nothing to say: every byte held, or a final call with nothing held. */
+    if (len > 0 || (n == 0 && !final))
+        em_emit_repaired(em, is_reasoning, repaired, len);
+    free(repaired);
+}
+
+static void em_emit(emitter *em, int is_reasoning, const char *s, size_t n)
+{
+    em_emit_text(em, is_reasoning, s, n, false);
+}
+
+/* The channel's text ended (</think>, a stop string, a tool call, end of turn):
+ * a character still waiting for bytes never gets them. */
+static void em_end_text(emitter *em, int is_reasoning)
+{
+    em_emit_text(em, is_reasoning, "", 0, true);
 }
 
 void em_note_token_logprob(emitter *em, const sg_token_logprob *lp)
@@ -356,9 +385,10 @@ void em_feed(emitter *em, const char *piece)
     /* Token mode: the close is a whole piece, so nothing in <think> is held back
      * and a "</think>" spelled out of ordinary tokens is reasoning text. */
     if (em->in_think && em->think_close_token) {
-        if (think_close_token_piece(piece, true))
+        if (think_close_token_piece(piece, true)) {
+            em_end_text(em, 1);
             em->in_think = 0;
-        else
+        } else
             em_emit(em, 1, piece, strlen(piece));
         return;
     }
@@ -380,6 +410,7 @@ void em_feed(emitter *em, const char *piece)
             if (marker) {
                 size_t idx = (size_t)(marker - work);
                 em_emit(em, 1, work + pos, idx - pos);
+                em_end_text(em, 1);
                 pos = idx + strlen(THINK_CLOSE_TEXT);
                 em->in_think = 0;
                 continue;
@@ -407,6 +438,7 @@ void em_feed(emitter *em, const char *piece)
                 size_t idx = pos + open_at;   /* offset of the opener in `work` */
                 (void)open_len;
                 em_emit(em, 0, work + pos, idx - pos);
+                em_end_text(em, 0);
                 em_tool_append(em, work + idx, wlen - idx);
                 em->in_tool = 1;
                 em->carry_len = 0;   /* tail is now inside `work`; don't re-prepend */
@@ -415,6 +447,7 @@ void em_feed(emitter *em, const char *piece)
             }
             if (has_stop) {
                 em_emit(em, 0, work + pos, at);
+                em_end_text(em, 0);
                 em->stopped = true;
                 em->carry_len = 0;
                 pos = wlen;
@@ -464,7 +497,11 @@ void em_feed(emitter *em, const char *piece)
 
 void em_flush(emitter *em)
 {
-    if (em->stopped || em->carry_len == 0) return;
-    em_emit(em, em->in_think ? 1 : 0, em->carry, em->carry_len);
-    em->carry_len = 0;
+    if (em->stopped) return;
+    if (em->carry_len > 0) {
+        em_emit(em, em->in_think ? 1 : 0, em->carry, em->carry_len);
+        em->carry_len = 0;
+    }
+    em_end_text(em, 1);
+    em_end_text(em, 0);
 }

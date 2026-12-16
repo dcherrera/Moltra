@@ -183,7 +183,7 @@ static int refuse_mtp_without_head(mr_registry *reg, const ma_load_request *lr, 
         snprintf(err, errlen, "--mtp needs the model on a GPU; this load runs on the CPU");
     else
         snprintf(err, errlen, "--mtp: no MTP head on this model (needs a CUDA build and a "
-                              "qwen35 GGUF with a NextN block)");
+                              "qwen35 GGUF with a NextN block, or for qwen4exp --mtp-file)");
     return -1;
 }
 
@@ -544,9 +544,13 @@ void ma_handle_session_export(int client_fd, mr_registry *reg, const char *body)
         fprintf(stderr, "[session_export] released sid=%s model=%s after its snapshot "
                 "(%d tokens)\n", sid, entry->name, n_tok);
     }
+    /* The reply needs only host copies (snapshot, tokens, arch), so the model goes
+     * back BEFORE the slow send: a big session over WiFi takes tens of seconds, and
+     * an unload waits out every reference, then refuses ("live turn(s) did not
+     * stop"), while a closing client is still downloading its own KV (12-12). */
+    mr_release(reg, entry);
     session_export_reply(client_fd, arch, snap, weights_version, sid, n_tok,
                          tokens);
-    mr_release(reg, entry);
     jr_free(root);
 }
 

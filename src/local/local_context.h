@@ -19,6 +19,7 @@
 
 #include "../serve/model_registry.h"
 #include "local_file_io.h"
+#include "tswarm_runner.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -48,6 +49,7 @@ typedef struct pn_loaded_set        pn_loaded_set;
 typedef struct pn_reg               pn_reg;
 typedef struct pn_hub               pn_hub;
 typedef struct pn_box_identity      pn_box_identity;
+typedef struct pn_tswarm_seeder     pn_tswarm_seeder;
 
 typedef struct {
     char               state_dir[PN_LOCAL_PATH_MAX];  /* keys.json, pair_code, ... */
@@ -61,6 +63,8 @@ typedef struct {
     int                allow_http;       /* --allow-http: curl may use http/file
                                           * (local mirrors, tests); integrity is
                                           * still the signature + sha256 */
+    int                p2p_on;           /* --p2p: TensorSwarm downloads (off by default) */
+    pn_tswarm_cfg      p2p;              /* P2P settings (--p2p-*); p2p.tswarm "" = off */
     time_t             started;
     char               card_summary[32]; /* "k80x8", set when listening */
     char               build[64];        /* Pantheon build commit */
@@ -76,6 +80,7 @@ typedef struct {
     pn_mdns_responder *mdns;
     pn_catalog        *catalog;
     pn_install_worker *installer;
+    pn_tswarm_seeder  *seeder;           /* seeds installed files; NULL = off */
     pn_loaded_set     *loaded;
     pn_reg            *registry;         /* sessions.json (people registry §3.4) */
     pn_hub            *hub;              /* held host waits (§6.3) */

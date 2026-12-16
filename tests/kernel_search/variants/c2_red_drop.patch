@@ -1,0 +1,12 @@
+# module matvec_q3k
+# desc control RED: dense Q3_K row-pair dot drops element i=7 (dropped term)
+--- a/cuda_kernels/matvec_q3k.cu	2026-12-12 20:07:02
++++ b/cuda_kernels/matvec_q3k.cu	2026-12-12 20:07:02
+@@ -156,6 +156,7 @@
+         unsigned int q1 = (i <= 4) ? wv1 : wh1;
+         unsigned int s0 = (i < 4) ? sw0.x : sw0.y;
+         unsigned int s1 = (i < 4) ? sw1.x : sw1.y;
++        if (i == 7) continue;
+         float xv = xb[32 * i + lane];
+         float fq0 = FC_MAGIC_NIB(q0, qp, 4);
+         float fs0 = __fsub_rn(FC_CVT_BYTE(s0, i & 3), 32.0f);

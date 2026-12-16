@@ -242,8 +242,13 @@ typedef struct {
                                          * MiniCPM5's attribute tool dialect.
                                          * /v1/models resolves the dialect from
                                          * this + the name (tc_dialect_for_model). */
+    bool     reasoning_efforts;         /* the model's template reads
+                                         * `reasoning_effort` (Qwen4: xhigh, high,
+                                         * low, off). /v1/models lists the levels
+                                         * only for such a model, so a client sends
+                                         * the field only where it is honoured. */
     int      refs;                      /* live (in-flight) references */
-    int      watch_refs;                /* open /session/watch pins */
+    int      watch_refs;               /* open /session/watch pins */
     int      replica;                   /* copy number among its name (mr_entry) */
     int      sessions_used;             /* session families holding a seat
                                          * on this replica now (ms_sessions_used:

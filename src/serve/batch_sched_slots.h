@@ -6,7 +6,7 @@
  *        architecture: the ONLY place batch_sched.c reaches a model family's
  *        session storage.
  *
- * Two storage kinds exist:
+ * Three storage kinds exist:
  *
  *   CARD_BLOCK  qwen35moe / bonsai. Each session owns a block carved on the
  *               model's dies at load (a ctx_cap KV ring row per attention layer
@@ -21,6 +21,16 @@
  *               each into its own state. The per-session cost is HOST RAM
  *               (pn_session_host_bytes: fp32 KV ring + arena, eager), so the
  *               load-time fit check is against host memory.
+ *
+ *   ENGINE_SEQ  Qwen4 (qwen4exp). The engine holds one sequence per slot beside its one copy
+ *               of the weights (KV, QSA indexer state, GDN state, PLE ring, on the K80 dies;
+ *               CPU-reference sessions without CUDA); slot i's state holds sequence i. The
+ *               precheck grows the engine to the slot count (refused when the sequences do not
+ *               fit the dies: that is the fit check), and a step is one batched pass over the
+ *               active slots (pn_qwen4exp_decode_slots), or on the multi-stage K80 forward a
+ *               pipelined call with two groups in flight across the stages (bs_slots_pipe).
+ *               Nothing else to save or restore: a sequence lives in its row until the slot
+ *               resets it.
  *
  * Until 2026-10-27 the scheduler only knew CARD_BLOCK: for a llama-arch model
  * the carve's arch guard returned -1 and every --max-sessions was refused
@@ -49,6 +59,7 @@ typedef enum {
     BS_SLOT_STORE_NONE = 0,     /* the scheduler cannot hold this arch's sessions */
     BS_SLOT_STORE_CARD_BLOCK,   /* per-session block carved on the dies */
     BS_SLOT_STORE_HOST_KV,      /* the slot's own pn_state host KV cache */
+    BS_SLOT_STORE_ENGINE_SEQ,   /* one engine sequence per slot (qwen4exp) */
 } bs_slot_store;
 
 struct pn_batch_sched_s;
@@ -66,6 +77,16 @@ bool bs_slots_supported(const pn_model *model);
  */
 int bs_slots_precheck(const pn_model *model, int n_slots, const char *model_name);
 
+/**
+ * ENGINE_SEQ, BEFORE the slot states are made: the engine lets every sequence go
+ * (the registry's state holds nothing from here on) and holds `n_slots` free
+ * ones, or as many as fit its dies (pn_qwen4exp_engine_seqs keeps a reserve),
+ * so the slot states made next take sequences 0 .. n-1. Returns the slot count
+ * to serve (n_slots for every other store; fewer, logged, when fewer fit), or -1
+ * when not one fits.
+ */
+int bs_slots_reserve(pn_model *model, int n_slots, const char *model_name);
+
 /** Carve the scheduler's session storage at load. 0, or -1 after logging. */
 int bs_slots_carve(struct pn_batch_sched_s *sched);
 
@@ -82,6 +103,23 @@ int bs_slots_bind(struct pn_batch_sched_s *sched, pn_state *state, int row);
  */
 int bs_slots_step(struct pn_batch_sched_s *sched, const uint32_t *tokens,
                   pn_state **states, const int *rows, int n,
+                  float **logits_out);
+
+/**
+ * Does this scheduler's decode pipeline (bs_slots_pipe)? ENGINE_SEQ on a multi-stage
+ * K80 forward, unless PN_QWEN4_SERVE_PIPE=0 (read once).
+ */
+bool bs_slots_pipe_ok(const struct pn_batch_sched_s *sched);
+
+/**
+ * Pipelined decode step (pn_qwen4exp_decode_pipe): finish the group in flight and
+ * start `n` sessions (token u into states[u]); the finished group's states into
+ * done[0 .. *n_done) and their logits into logits_out (valid until that row's
+ * next step). n = 0 only drains. Until a drain every other engine call refuses,
+ * so the caller keeps the GPU turn while a group is in flight. 0 or -1.
+ */
+int bs_slots_pipe(struct pn_batch_sched_s *sched, const uint32_t *tokens,
+                  pn_state **states, int n, pn_state **done, int *n_done,
                   float **logits_out);
 
 /**
@@ -130,8 +168,8 @@ int bs_slots_live_resumable(struct pn_batch_sched_s *sched, pn_state *state,
 
 /**
  * Save `state`'s live image (just prefilled to state->pos) as card checkpoint
- * `ck` (slot i: turn checkpoint i, divergence checkpoint cap + i; CARD_BLOCK
- * only; HOST_KV has none). 0 or -1.
+ * `ck` (slot i: turn checkpoint i, divergence checkpoint cap + i; CARD_BLOCK, or
+ * ENGINE_SEQ: a host checkpoint of the slot's sequence; HOST_KV has none). 0 or -1.
  */
 int bs_slots_checkpoint_save(struct pn_batch_sched_s *sched, pn_state *state,
                              int ck);

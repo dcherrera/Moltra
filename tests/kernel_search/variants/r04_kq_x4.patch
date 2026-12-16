@@ -1,0 +1,16 @@
+# module matvec_kquants
+# desc k-quant single-column (Q6_K head, Q4/5/6_K direct): x staged with float4 __ldg when aligned
+--- a/cuda_kernels/matvec_kquants.cu	2026-12-13 04:00:53
++++ b/cuda_kernels/matvec_kquants.cu	2026-12-13 04:00:53
+@@ -93,6 +93,11 @@
+ /* Single-column x staging: a plain read-only copy of one chunk. */
+ __device__ __forceinline__ void fc_kq_stage_single(float *sx, const float *x, int cbase,
+                                                    int cend) {
++    if (((cend & 3) == 0) && ((((size_t)(x + cbase)) & 15u) == 0) && ((((size_t)sx) & 15u) == 0)) {
++        for (int i = threadIdx.x; i < (cend >> 2); i += FC_KQ_THREADS)
++            ((float4 *)sx)[i] = __ldg((const float4 *)(x + cbase) + i);
++        return;
++    }
+     for (int i = threadIdx.x; i < cend; i += FC_KQ_THREADS)
+         sx[i] = __ldg(x + cbase + i);
+ }

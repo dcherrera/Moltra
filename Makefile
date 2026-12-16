@@ -117,6 +117,18 @@ ifdef USE_CUDA
   # MMIO slot via bs_acquire/bs_release. On a single-die host it is harmless
   # (only the 2-die path calls it, gated by a configured split layer).
   CUDA_SRC = $(FOUNDRY)/cuda/fc_cuda.c $(FOUNDRY)/barswap/barswap.c
+  # Foundry's checked-in cuda/fc_cuda_ptx.h can lag its kernels. Qwen4: a header without the
+  # Q8_0 HC entry points widens the HC mixers to F32 (474 MiB more per trunk die), so
+  # 4 x 256k Q8W no longer fits. A CUDA build therefore regenerates the header from
+  # $(FOUNDRY)/cuda_kernels with nvcc into build/ptx (the foundry checkout is not touched)
+  # and compiles against that copy: -iquote is searched before -I$(FOUNDRY). PN_PTX_REGEN=0
+  # builds against foundry's checked-in header (red arms; a host without nvcc).
+  PN_PTX_REGEN ?= 1
+  ifeq ($(PN_PTX_REGEN),1)
+    PN_PTX_DIR    := build/ptx
+    PN_PTX_HEADER := $(PN_PTX_DIR)/cuda/fc_cuda_ptx.h
+    CFLAGS += -iquote $(PN_PTX_DIR)
+  endif
 else
   LDFLAGS_CUDA =
   CUDA_SRC =
@@ -371,11 +383,14 @@ PN_SRC = \
 	src/accel/tt/pn_tt_topk_tail.c \
 	src/accel/tt/pn_tt_topk_rows.c \
 	src/formats/gguf.c \
+	src/formats/gguf_ingot.c \
 	src/formats/gguf_dequant.c \
 	src/formats/gguf_tiled.c \
 	src/formats/gguf_fttw_overlay.c \
 	src/formats/gguf_fttw_repack.c \
 	src/formats/gguf_layer_bytes.c \
+	src/formats/gguf_kv_write.c \
+	src/formats/gguf_encode.c \
 	src/models/llama.c \
 	src/models/llama_state_snapshot.c \
 	src/models/llama_attention_trace.c \
@@ -389,6 +404,29 @@ PN_SRC = \
 	src/models/gpu_graph_capture_tracker.c \
 	src/models/qwen35moe_mtp_ring.c \
 	src/models/qwen35moe.c \
+	src/models/qwen4exp_load.c \
+	src/models/qwen4exp_ple.c \
+	src/models/qwen4exp_hc.c \
+	src/models/qwen4exp_gdn.c \
+	src/models/qwen4exp_qsa.c \
+	src/models/qwen4exp_replay.c \
+	src/models/qwen4exp_forward.c \
+	src/models/qwen4exp_moe.c \
+	src/models/qwen4exp_mtp.c \
+	src/models/qwen4exp_cuda_weights.c \
+	src/models/qwen4exp_cuda_blocks.c \
+	src/models/qwen4exp_cuda_layer_weights.c \
+	src/models/qwen4exp_cuda_tp.c \
+	src/models/qwen4exp_cuda_side.c \
+	src/models/qwen4exp_cuda_ledger.c \
+	src/models/qwen4exp_cuda_steplog.c \
+	src/models/qwen4exp_forward_cuda.c \
+	src/models/qwen4exp_cuda_slots.c \
+	src/models/qwen4exp_cuda_verify.c \
+	src/models/qwen4exp_cuda_mtp.c \
+	src/models/qwen4exp_cuda_snapshot.c \
+	src/models/qwen4exp_snapshot.c \
+	src/models/qwen4exp_serve.c \
 	src/models/qwen35moe_die_projection.c \
 	src/models/qwen35moe_attn.c \
 	src/models/qwen35moe_ssm.c \
@@ -425,6 +463,23 @@ PN_SRC = \
 	src/models/qwen35moe_metal_coverage.c \
 	src/models/qwen35moe_state_snapshot.c \
 	src/models/bonsai_forward.c
+
+# Oracle numerics (src/oracle/, the qwen4exp oracle blocks): llama.cpp's CPU rounding, bit for
+# bit. An archive with its own flags — never -ffast-math, no FP contraction (a fused multiply-add
+# or a reassociated sum changes the bits) — listed last in PN_SRC so every link resolves it.
+# Switching build configs needs `rm -rf build`, as for libpantheon.a.
+ORACLE_OBJDIR = build/oracle
+ORACLE_LIB    = $(ORACLE_OBJDIR)/libpn_oracle.a
+ORACLE_SRC    = $(wildcard src/oracle/*.c) $(wildcard src/models/qwen4exp_oracle*.c)
+ORACLE_OBJS   = $(addprefix $(ORACLE_OBJDIR)/,$(notdir $(ORACLE_SRC:.c=.o)))
+ORACLE_CFLAGS = -std=c11 -O2 -Wall -Wextra -fno-fast-math -ffp-contract=off -I$(FOUNDRY) -I.
+PN_SRC += $(ORACLE_LIB)
+# The qwen4exp engram may be an .ingot (row access rows decoded at use): the Ingot archive
+# (INGOT_LIB, below) last in PN_SRC too; safetensors.c comes from FOUNDRY_SRC.
+PN_SRC += $(INGOT_LIB)
+# Binaries that run the oracle are linked without -ffast-math: gcc then links crtfastmath.o,
+# which sets FTZ / DAZ at startup on x86, and the oracle refuses such a process.
+ORACLE_LINK_CFLAGS = $(filter-out -ffast-math -Ofast,$(CFLAGS))
 
 # OpenAI-compatible HTTP serving layer (pantheon serve). Pure C + POSIX
 # sockets; no extra link deps. Compiled into the CLI and the static library.
@@ -502,6 +557,11 @@ INGOT_LIB    = $(INGOT_OBJDIR)/libpn_ingot.a
 # Every codec source foundry's ingot/ has (a new foundry file links without a Makefile change).
 INGOT_SRC = $(wildcard $(FOUNDRY)/ingot/core/*.c $(FOUNDRY)/ingot/codec/*.c \
 	$(FOUNDRY)/ingot/container/*.c) $(FOUNDRY)/tt/convert/ft_sha256.c
+# CUDA: a coded Qwen4 trunk decodes on the dies at load (ingot_fc_decode through fc_cuda; the
+# kernels are embedded in the regenerated PTX header).
+ifdef USE_CUDA
+  INGOT_SRC += $(FOUNDRY)/ingot/cuda/ingot_cuda_image.c $(FOUNDRY)/ingot/cuda/ingot_cuda_fc.c
+endif
 INGOT_OBJS = $(addprefix $(INGOT_OBJDIR)/,$(notdir $(INGOT_SRC:.c=.o)))
 INGOT_HDR  = $(wildcard $(FOUNDRY)/ingot/*/*.h) $(FOUNDRY)/tt/convert/ft_sha256.h \
 	$(FOUNDRY)/safetensors/safetensors.h
@@ -547,7 +607,27 @@ endif
 # ============================================================
 PN_HDR      := $(shell find -L src include cli tests -name '*.h' 2>/dev/null)
 FOUNDRY_HDR := $(shell find -L $(FOUNDRY) -name '.git' -prune -o -name '*.h' -print 2>/dev/null)
-ALL_HDR     := $(PN_HDR) $(FOUNDRY_HDR)
+ALL_HDR     := $(PN_HDR) $(FOUNDRY_HDR) $(PN_PTX_HEADER)
+
+# The regenerated PTX header (USE_CUDA=1, PN_PTX_REGEN on; see the CUDA block). A copy of
+# foundry's cuda_kernels is built with foundry's own Makefile, which writes ../cuda/fc_cuda_ptx.h,
+# i.e. $(PN_PTX_HEADER). Fails the build when nvcc is missing or the Qwen4 kernels are absent.
+ifneq ($(PN_PTX_HEADER),)
+$(PN_PTX_HEADER): $(wildcard $(FOUNDRY)/cuda_kernels/*.cu $(FOUNDRY)/cuda_kernels/*.cuh) \
+		$(wildcard $(FOUNDRY)/ingot/cuda/*.cu $(FOUNDRY)/ingot/cuda/*.h) \
+		$(FOUNDRY)/cuda_kernels/Makefile
+	rm -rf $(PN_PTX_DIR)
+	mkdir -p $(PN_PTX_DIR)/cuda $(PN_PTX_DIR)/ingot
+	cp -R $(FOUNDRY)/cuda_kernels $(PN_PTX_DIR)/cuda_kernels
+	cp -R $(FOUNDRY)/ingot/cuda $(PN_PTX_DIR)/ingot/cuda
+	rm -f $(PN_PTX_DIR)/cuda_kernels/*.ptx
+	$(MAKE) -C $(PN_PTX_DIR)/cuda_kernels > $(PN_PTX_DIR)/regen.log 2>&1 || \
+		{ tail -20 $(PN_PTX_DIR)/regen.log; rm -f $@; exit 1; }
+	@for k in fc_hc_down_q80 fc_hc_down_nx_q80 fc_hc_up_mix_q80 fc_moe_gateup_q80 ingot_cuda_q8; do \
+		grep -q "entry $$k" $@ || { echo "regenerated PTX lacks $$k" >&2; rm -f $@; exit 1; }; \
+	done
+	@echo "regenerated $@ from $(FOUNDRY)/cuda_kernels"
+endif
 
 # ============================================================
 # PER-BACKEND OUTPUT NAMES — the three builds are three programs
@@ -610,7 +690,7 @@ all: pantheon
 # CLI binary, named for its backend.  PHONY (as `pantheon` always was): make
 # cannot see a flag change, so a rebuild is the only thing that keeps
 # USE_CUDA=1 from silently reusing a CPU object graph.
-$(PN_BIN): cli/main.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC)
+$(PN_BIN): cli/main.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(PN_PTX_HEADER)
 	$(CC) $(CFLAGS) -o $@ cli/main.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 	@echo "built $@ (backend $(PN_BACKEND_SUFFIX:-%=%), commit $(PN_BUILD_COMMIT)$(PN_BUILD_DIRTY))"
@@ -650,8 +730,8 @@ LIB_OBJS   = $(patsubst %,$(LIB_OBJDIR)/%.o,$(LIB_C_ONLY))
 ifdef USE_METAL
 LIB_OBJS  += $(patsubst %,$(LIB_OBJDIR)/%.o,$(METAL_SRC))
 endif
-# The Ingot objects (safetensors comes from FOUNDRY_SRC).
-LIB_OBJS  += $(INGOT_OBJS)
+# The Ingot objects (safetensors comes from FOUNDRY_SRC), and the oracle objects.
+LIB_OBJS  += $(INGOT_OBJS) $(ORACLE_OBJS)
 LIB_DEPS   = $(LIB_OBJS:.o=.d)
 
 # Real depfiles: these are the only separately-compiled objects in the build,
@@ -687,6 +767,18 @@ $(INGOT_LIB): $(INGOT_OBJS)
 	@rm -f $@
 	ar rcs $@ $(INGOT_OBJS)
 
+# The oracle archive (ORACLE_SRC above), with its strict FP flags.
+define ORACLE_OBJ_RULE
+$(ORACLE_OBJDIR)/$(notdir $(1:.c=.o)): $(1) $(ALL_HDR)
+	@mkdir -p $(ORACLE_OBJDIR)
+	$$(CC) $$(ORACLE_CFLAGS) -c $(1) -o $$@
+endef
+$(foreach s,$(ORACLE_SRC),$(eval $(call ORACLE_OBJ_RULE,$(s))))
+
+$(ORACLE_LIB): $(ORACLE_OBJS)
+	@rm -f $@
+	ar rcs $@ $(ORACLE_OBJS)
+
 # Pantheon Local tests, defined before test: so its prerequisite list sees them
 # (a rule's prerequisites expand when the rule is read).
 LOCAL_TESTS_FULL = tests/test_local_empty_start tests/test_local_hw_report tests/test_local_keys \
@@ -703,6 +795,9 @@ LOCAL_TESTS = tests/test_sampling_defaults tests/test_local_unit_place tests/tes
 	tests/test_local_attach_ticket tests/test_local_hub_relays $(LOCAL_TESTS_FULL)
 # Ingot Phase 1b: .ingot catalog downloads.
 LOCAL_TESTS += tests/test_local_ingot
+# TensorSwarm Phase 7: P2P downloads + seeding (fake tswarm), two boxes over the LAN (real tswarm).
+LOCAL_TESTS += tests/test_local_p2p_unit
+LOCAL_TESTS_FULL += tests/test_local_p2p
 # Box identity key + signed challenge.
 LOCAL_TESTS_FULL += tests/test_local_box_identity
 # People registry P5: loads, keys and seats by person.
@@ -710,7 +805,7 @@ LOCAL_TESTS_FULL += tests/test_local_loads_by_person tests/test_local_serve_prin
 	tests/test_local_seats
 
 # Build + run tests
-test: tests/test_backend_guard tests/test_build tests/test_gguf tests/test_gguf_layer_bytes tests/test_admission_reserve tests/test_context_budget tests/test_reasoning_budget tests/test_host_admission tests/test_host_admit_serve tests/test_serve_nonstream_disconnect tests/test_die_scratch_ctx tests/test_qwen35_die_projection tests/test_die_layer_split tests/test_tp_head_split_flags tests/test_arena tests/test_qmv tests/test_tiled_fast_decode tests/test_simd tests/test_simd_props tests/test_chat tests/test_tool_calling tests/test_tool_call_defects tests/test_tool_call_truncation tests/test_empty_argument tests/test_frame_capture tests/test_json_value_grammar tests/test_tool_grammar tests/test_tool_grammar_json tests/test_tool_grammar_reasoned tests/test_tool_grammar_json_reasoned tests/test_field_pattern tests/test_tool_grammar_field_patterns tests/test_tool_grammar_json_field_patterns tests/test_tool_grammar_no_repeat_keys tests/test_field_pattern_steer tests/test_tool_grammar_forced_close_call tests/test_grammar_spec_chooser tests/test_grammar_mask_shortlist tests/test_grammar_topn_sampler tests/test_grammar_repeat_penalty tests/test_topn_surgery tests/test_grammar_exact_bound tests/test_grammar_dense_shortlist tests/test_grammar_select_shortlist tests/test_sampler_margin_draw tests/test_sampler_short_row tests/test_response_format_grammar tests/test_sampling_modifiers tests/test_chat_request tests/test_serve_emitter tests/test_tool_call_stream tests/test_repetition_loop_detector tests/test_serve_spec_lookup tests/test_registry tests/test_base64 tests/test_embeddings_request tests/test_gateway_mode tests/test_prefix_cache_sys tests/test_host_heap_churn tests/test_sampler_thread_scratch tests/test_llama_state_snapshot tests/test_prefix_projection tests/test_think_history_as_sent tests/test_think_history_drop_last tests/test_template_parity_qwen tests/test_session_watch tests/test_session_affinity tests/test_bs_load tests/test_bs_finalize_yield tests/test_bs_retire_waits_step tests/test_request_timing_line tests/test_bs_prefill_share tests/test_bs_pd_budget tests/test_decode_watchdog tests/test_think_flip_backlog tests/test_bpe_pretokenize tests/test_pretok_props tests/test_dequant_props tests/test_rwkvx tests/test_qwen35moe tests/test_qwen35_prefill_causality tests/test_qwen35moe_metal_coverage tests/test_qwen35moe_metal_coverage_fake tests/test_die_manager tests/test_model_registry tests/test_model_unload_reclaim tests/test_unload_closes_watch tests/test_embed_row tests/test_embed_model tests/test_tt_column_runs tests/test_qwen35_ckpt_band tests/test_tt_name_list tests/test_tt_core_list tests/test_tt_q38_decode_defaults tests/test_tt_gdn_state_slices tests/test_tt_gdn_ckpt_gate tests/test_tt_gdn_round tests/test_tt_eltwise_split tests/test_tt_norm_schedule tests/test_tt_norm_role tests/test_tt_role_table tests/test_tt_descriptor_census tests/test_tt_timeline tests/test_tt_timeline_e2e tests/test_tt_idle_window tests/test_tt_q38_mixw_fit tests/test_tt_q38_fit_banks tests/test_tt_q38_fit_levers tests/test_tt_weight_view tests/test_tt_gate_tables tests/test_tt_reader_runs tests/test_tt_grid_msplit tests/test_tt_grid_amc tests/test_tt_grid_marks tests/test_tt_grid_idle tests/test_qwen35_ov_plan tests/test_qwen35_prefill_embed tests/test_tt_attn_splitk tests/test_tt_dispatch_shape_key tests/test_tt_attn_fast tests/test_tt_attn_deep tests/test_tt_lend_ledger tests/test_tt_dispatch_hoist tests/test_tt_precondition tests/test_tt_gdn_conv_split tests/test_tt_kv_rows tests/test_tt_matmul_rows tests/test_tt_stage_pipeline tests/test_graph_capture_retry tests/test_attn_ring_retry tests/test_mtp_ring_clear tests/test_serve_shutdown tests/test_spec_depth tests/test_spec_draft_aim tests/test_spec_sampling_rule tests/test_spec_rule_grammar tests/test_spec_mtp_couple tests/test_spec_grammar_draw tests/test_spec_grammar_draw_short tests/test_mtp_tool_defaults tests/test_qwen35_tp_forget tests/test_qwen35_pcie_stage tests/test_qwen35_tp_restore_sync tests/test_load_env_scope tests/test_qwen35_decode_split $(LOCAL_TESTS)
+test: tests/test_backend_guard tests/test_build tests/test_gguf tests/test_gguf_layer_bytes tests/test_admission_reserve tests/test_context_budget tests/test_reasoning_budget tests/test_host_admission tests/test_host_admit_serve tests/test_serve_nonstream_disconnect tests/test_die_scratch_ctx tests/test_qwen35_die_projection tests/test_die_layer_split tests/test_tp_head_split_flags tests/test_arena tests/test_qmv tests/test_tiled_fast_decode tests/test_simd tests/test_simd_props tests/test_chat tests/test_tool_calling tests/test_tool_call_defects tests/test_tool_call_truncation tests/test_empty_argument tests/test_frame_capture tests/test_json_value_grammar tests/test_tool_grammar tests/test_tool_grammar_json tests/test_tool_grammar_reasoned tests/test_tool_grammar_json_reasoned tests/test_field_pattern tests/test_tool_grammar_field_patterns tests/test_tool_grammar_json_field_patterns tests/test_tool_grammar_no_repeat_keys tests/test_field_pattern_steer tests/test_tool_grammar_forced_close_call tests/test_grammar_spec_chooser tests/test_grammar_mask_shortlist tests/test_grammar_topn_sampler tests/test_grammar_repeat_penalty tests/test_topn_surgery tests/test_grammar_exact_bound tests/test_grammar_dense_shortlist tests/test_grammar_select_shortlist tests/test_sampler_margin_draw tests/test_sampler_short_row tests/test_response_format_grammar tests/test_sampling_modifiers tests/test_chat_request tests/test_serve_emitter tests/test_serve_utf8_json tests/test_tool_call_stream tests/test_repetition_loop_detector tests/test_serve_spec_lookup tests/test_registry tests/test_base64 tests/test_embeddings_request tests/test_gateway_mode tests/test_prefix_cache_sys tests/test_host_heap_churn tests/test_sampler_thread_scratch tests/test_llama_state_snapshot tests/test_prefix_projection tests/test_think_history_as_sent tests/test_think_history_drop_last tests/test_template_parity_qwen tests/test_template_parity_qwen4 tests/test_session_watch tests/test_session_affinity tests/test_bs_load tests/test_bs_finalize_yield tests/test_bs_retire_waits_step tests/test_request_timing_line tests/test_bs_prefill_share tests/test_bs_prefill_rr tests/test_decode_budget tests/test_bs_pd_budget tests/test_decode_watchdog tests/test_think_flip_backlog tests/test_bpe_pretokenize tests/test_pretok_props tests/test_dequant_props tests/test_rwkvx tests/test_qwen35moe tests/test_qwen35_prefill_causality tests/test_qwen35moe_metal_coverage tests/test_qwen35moe_metal_coverage_fake tests/test_die_manager tests/test_model_registry tests/test_model_unload_reclaim tests/test_unload_closes_watch tests/test_embed_row tests/test_embed_model tests/test_tt_column_runs tests/test_qwen35_ckpt_band tests/test_tt_name_list tests/test_tt_core_list tests/test_tt_q38_decode_defaults tests/test_tt_gdn_state_slices tests/test_tt_gdn_ckpt_gate tests/test_tt_gdn_round tests/test_tt_eltwise_split tests/test_tt_norm_schedule tests/test_tt_norm_role tests/test_tt_role_table tests/test_tt_descriptor_census tests/test_tt_timeline tests/test_tt_timeline_e2e tests/test_tt_idle_window tests/test_tt_q38_mixw_fit tests/test_tt_q38_fit_banks tests/test_tt_q38_fit_levers tests/test_tt_weight_view tests/test_tt_gate_tables tests/test_tt_reader_runs tests/test_tt_grid_msplit tests/test_tt_grid_amc tests/test_tt_grid_marks tests/test_tt_grid_idle tests/test_qwen35_ov_plan tests/test_qwen35_prefill_embed tests/test_tt_attn_splitk tests/test_tt_dispatch_shape_key tests/test_tt_attn_fast tests/test_tt_attn_deep tests/test_tt_lend_ledger tests/test_tt_dispatch_hoist tests/test_tt_precondition tests/test_tt_gdn_conv_split tests/test_tt_kv_rows tests/test_tt_matmul_rows tests/test_tt_stage_pipeline tests/test_graph_capture_retry tests/test_attn_ring_retry tests/test_mtp_ring_clear tests/test_serve_shutdown tests/test_spec_depth tests/test_spec_draft_aim tests/test_spec_sampling_rule tests/test_spec_rule_grammar tests/test_spec_mtp_couple tests/test_spec_grammar_draw tests/test_spec_grammar_draw_short tests/test_mtp_tool_defaults tests/test_qwen35_tp_forget tests/test_qwen35_pcie_stage tests/test_qwen35_tp_restore_sync tests/test_load_env_scope tests/test_qwen35_decode_split tests/test_qwen4exp_hparams tests/test_qwen4exp_names tests/test_qwen4exp_engram tests/test_qwen4exp_engram_ingot tests/test_gguf_ingot tests/test_qwen4exp_tokenizer tests/test_qwen4exp_ple tests/test_qwen4exp_hc tests/test_qwen4exp_layouts tests/test_qwen4exp_idx_f16 tests/test_qwen4exp_replay tests/test_qwen4exp_kv tests/test_qwen4exp_engine tests/test_qwen4exp_slots tests/test_qwen4exp_prefix tests/test_qwen4exp_prefill tests/test_qwen4exp_finite tests/test_qwen4exp_sigmoid tests/test_oracle_matvec_pool $(LOCAL_TESTS)
 	./tests/test_backend_guard
 	./tests/test_build
 	./tests/test_gguf
@@ -775,6 +870,7 @@ test: tests/test_backend_guard tests/test_build tests/test_gguf tests/test_gguf_
 	./tests/test_sampling_modifiers
 	./tests/test_chat_request
 	./tests/test_serve_emitter
+	./tests/test_serve_utf8_json
 	./tests/test_tool_call_stream
 	./tests/test_repetition_loop_detector
 	./tests/test_spec_depth
@@ -809,6 +905,7 @@ test: tests/test_backend_guard tests/test_build tests/test_gguf tests/test_gguf_
 	./tests/test_think_history_as_sent
 	./tests/test_think_history_drop_last
 	./tests/test_template_parity_qwen
+	./tests/test_template_parity_qwen4
 	./tests/test_session_watch
 	./tests/test_session_affinity
 	./tests/test_bs_load
@@ -816,6 +913,11 @@ test: tests/test_backend_guard tests/test_build tests/test_gguf tests/test_gguf_
 	./tests/test_bs_retire_waits_step
 	./tests/test_request_timing_line
 	./tests/test_bs_prefill_share
+	./tests/test_decode_budget
+	QWEN35_BS_TURN_SHORTEST=0 ./tests/test_bs_prefill_rr
+	QWEN35_BS_TURN_SHORTEST=0 QWEN35_BS_PREFILL_RR_MS=50 ./tests/test_bs_prefill_rr
+	./tests/test_bs_prefill_rr
+	QWEN35_BS_PREFILL_RR_MS=50 ./tests/test_bs_prefill_rr
 	./tests/test_bs_pd_budget
 	./tests/test_decode_watchdog
 	./tests/test_think_flip_backlog
@@ -825,6 +927,25 @@ test: tests/test_backend_guard tests/test_build tests/test_gguf tests/test_gguf_
 	./tests/test_dequant_props
 	./tests/test_rwkvx
 	./tests/test_qwen35moe
+	./tests/test_qwen4exp_hparams
+	./tests/test_qwen4exp_names
+	./tests/test_qwen4exp_engram
+	./tests/test_qwen4exp_engram_ingot
+	./tests/test_gguf_ingot
+	./tests/test_qwen4exp_tokenizer
+	./tests/test_qwen4exp_ple
+	./tests/test_qwen4exp_hc
+	./tests/test_qwen4exp_layouts
+	./tests/test_qwen4exp_idx_f16
+	./tests/test_qwen4exp_replay
+	./tests/test_qwen4exp_kv
+	./tests/test_qwen4exp_engine
+	./tests/test_qwen4exp_slots
+	./tests/test_qwen4exp_prefix
+	./tests/test_qwen4exp_prefill
+	./tests/test_qwen4exp_finite
+	./tests/test_qwen4exp_sigmoid
+	./tests/test_oracle_matvec_pool
 	./tests/test_qwen35_prefill_causality
 	./tests/test_qwen35moe_metal_coverage
 	./tests/test_qwen35moe_metal_coverage_fake
@@ -1103,6 +1224,13 @@ tests/test_serve_emitter: tests/test_serve_emitter.c src/serve/serve_emitter.c $
 	$(CC) $(CFLAGS) -o $@ tests/test_serve_emitter.c src/serve/serve_emitter.c \
 		-lm $(LDFLAGS)
 
+# Valid UTF-8 in every JSON string the serve writes: byte-fallback tokens that
+# split a character across stream chunks, never complete it, or encode it
+# ill-formed (overlong/surrogate).  libc-only — emitter, writer, reader, parser.
+tests/test_serve_utf8_json: tests/test_serve_utf8_json.c src/serve/serve_emitter.c src/serve/json_canonical_stream.c src/serve/json_reader.c src/serve/json_writer.c $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_serve_utf8_json.c src/serve/serve_emitter.c src/serve/json_canonical_stream.c src/serve/json_reader.c src/serve/json_writer.c \
+		-lm $(LDFLAGS)
+
 # Incremental tool-call streaming (tool_call_stream.c + json_canonical_stream.c):
 # the streamed argument fragments must concatenate to exactly the arguments the
 # end-of-turn parse returns.  libc-only — the emitter, the streamer and the
@@ -1201,14 +1329,14 @@ tests/test_mtp_ring_clear: tests/test_mtp_ring_clear.c src/models/qwen35moe_mtp_
 # the test hand-builds the tm_tensors so it links only the snapshot unit and the
 # arch dispatcher. Byte comparison throughout; PCC would be blind to every
 # failure this format can have.
-tests/test_llama_state_snapshot: tests/test_llama_state_snapshot.c src/models/llama_state_snapshot.c src/models/qwen35moe_state_snapshot.c src/core/session_snapshot.c $(ALL_HDR)
+tests/test_llama_state_snapshot: tests/test_llama_state_snapshot.c src/models/llama_state_snapshot.c src/models/qwen35moe_state_snapshot.c src/core/session_snapshot.c src/models/qwen4exp_snapshot.c tests/qwen4exp_snapshot_link_stubs.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_llama_state_snapshot.c \
 		src/models/llama_state_snapshot.c src/models/qwen35moe_state_snapshot.c \
-		src/core/session_snapshot.c \
+		src/core/session_snapshot.c src/models/qwen4exp_snapshot.c tests/qwen4exp_snapshot_link_stubs.c \
 		$(HOST_ADMIT_SRC) -lm $(LDFLAGS)
 
-tests/test_prefix_cache_sys: tests/test_prefix_cache_sys.c tests/tt_prefix_cache_link_stubs.c src/core/prefix_cache.c src/core/session_snapshot.c src/models/qwen35moe_state_snapshot.c src/models/llama_state_snapshot.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/request_profile.c $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_prefix_cache_sys.c tests/tt_prefix_cache_link_stubs.c \
+tests/test_prefix_cache_sys: tests/test_prefix_cache_sys.c tests/tt_prefix_cache_link_stubs.c src/models/qwen4exp_snapshot.c tests/qwen4exp_snapshot_link_stubs.c src/core/prefix_cache.c src/core/session_snapshot.c src/models/qwen35moe_state_snapshot.c src/models/llama_state_snapshot.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/request_profile.c $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_prefix_cache_sys.c tests/tt_prefix_cache_link_stubs.c src/models/qwen4exp_snapshot.c tests/qwen4exp_snapshot_link_stubs.c \
 		src/core/prefix_cache.c src/core/session_snapshot.c \
 		src/models/qwen35moe_state_snapshot.c src/models/llama_state_snapshot.c \
 		src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/request_profile.c \
@@ -1216,7 +1344,7 @@ tests/test_prefix_cache_sys: tests/test_prefix_cache_sys.c tests/tt_prefix_cache
 
 # think_history as_sent / drop_last on the batched ladder and the single-user cache: same
 # hand-built-state harness as test_prefix_cache_sys (tests/think_history_ladder_harness.h).
-THINK_HISTORY_LADDER_SRC = tests/tt_prefix_cache_link_stubs.c src/core/prefix_cache.c \
+THINK_HISTORY_LADDER_SRC = tests/tt_prefix_cache_link_stubs.c src/models/qwen4exp_snapshot.c tests/qwen4exp_snapshot_link_stubs.c src/core/prefix_cache.c \
 	src/core/session_snapshot.c src/models/qwen35moe_state_snapshot.c \
 	src/models/llama_state_snapshot.c src/serve/batch_sched.c \
 	src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c \
@@ -1235,8 +1363,8 @@ tests/test_think_history_drop_last: tests/test_think_history_drop_last.c \
 # + snapshot machinery + http_server (hs_client_alive); mr_acquire/mr_release +
 # pn_state_* are test stubs. Host-side, deterministic (manual manager + sweep
 # hooks), no engine/model/CUDA.
-tests/test_session_watch: tests/test_session_watch.c tests/tt_prefix_cache_link_stubs.c src/serve/session_watch.c src/core/prefix_cache.c src/core/session_snapshot.c src/models/qwen35moe_state_snapshot.c src/models/llama_state_snapshot.c src/serve/http_server.c src/serve/model_session.c src/serve/replica_affinity.c $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_session_watch.c tests/tt_prefix_cache_link_stubs.c src/serve/replica_affinity.c \
+tests/test_session_watch: tests/test_session_watch.c tests/tt_prefix_cache_link_stubs.c src/models/qwen4exp_snapshot.c tests/qwen4exp_snapshot_link_stubs.c src/serve/session_watch.c src/core/prefix_cache.c src/core/session_snapshot.c src/models/qwen35moe_state_snapshot.c src/models/llama_state_snapshot.c src/serve/http_server.c src/serve/model_session.c src/serve/replica_affinity.c $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_session_watch.c tests/tt_prefix_cache_link_stubs.c src/models/qwen4exp_snapshot.c tests/qwen4exp_snapshot_link_stubs.c src/serve/replica_affinity.c \
 		src/serve/session_watch.c src/core/prefix_cache.c src/core/session_snapshot.c \
 		src/models/qwen35moe_state_snapshot.c src/models/llama_state_snapshot.c \
 		src/serve/http_server.c \
@@ -1348,6 +1476,15 @@ tests/test_tt_q38_fit: tests/test_tt_q38_fit.c $(PN_SRC) $(FOUNDRY_SRC) $(TT_Q38
 tests/test_tt_mixw_arm: tests/test_tt_mixw_arm.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_tt_mixw_arm.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Inkling p150 plan 1.7: pn_tt_moe in NVFP4 + sigmoid mode on 1 / 8 / 48 / 64 expert members (route ==
+# the host's bit for bit, member split byte-identical, fp64 sanity, reds); plan 1.3: an MXFP8 layer on the
+# same members. Needs USE_TT=1 and a card; tests/run_tt_inkling_moe.sh builds the programs and runs it. No
+# model: one random NVFP4 + one MXFP8 layer (~1.7 GB host).
+tests/test_tt_inkling_moe: tests/test_tt_inkling_moe.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -Wno-attributes -o $@ tests/test_tt_inkling_moe.c \
+		$(PN_SRC) $(FOUNDRY_SRC) \
+		$(FOUNDRY)/tt/convert/ft_nvfp4.c $(FOUNDRY)/tt/convert/ft_mxfp8.c -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # K4H (pn_tt_kv_rotate.h): H exact in every weight tile format, the matmul view emulated
 # against a per-head rotation, q.k invariance, the state-file round trip, knob + catalog.
@@ -1763,6 +1900,14 @@ tests/test_template_parity_qwen: tests/test_template_parity_qwen.c \
 	$(CC) $(CFLAGS) -o $@ tests/test_template_parity_qwen.c $(TEMPLATE_PARITY_SERVE_SRC) \
 		$(PN_SRC) $(FOUNDRY_SRC) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# Qwen4 prompt ids vs the official encoder's (fixtures + ids from
+# tests/host/render_qwen4_encoder_goldens.py); the id gate needs a Qwen4 vocab GGUF,
+# see tests/host/qwen4_template_gate.sh.
+tests/test_template_parity_qwen4: tests/test_template_parity_qwen4.c tests/openai_chat_link_stubs.h \
+		src/serve/openai_chat.c $(TEMPLATE_PARITY_SERVE_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_template_parity_qwen4.c $(TEMPLATE_PARITY_SERVE_SRC) \
+		$(PN_SRC) $(FOUNDRY_SRC) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 tests/test_bpe_pretokenize: tests/test_bpe_pretokenize.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_bpe_pretokenize.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
@@ -1784,6 +1929,306 @@ tests/test_rwkvx: tests/test_rwkvx.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 
 tests/test_qwen35moe: tests/test_qwen35moe.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen35moe.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Qwen4 HF BF16 checkpoint -> GGUF converter (plan 0.3). Standalone: the converter, the GGUF
+# writers / dequant, the JSON reader and foundry's safetensors reader + sha256.
+QWEN4EXP_CONVERT_SRC = $(wildcard src/convert/*.c) src/formats/gguf_stream_write.c \
+	src/formats/gguf_kv_write.c src/formats/gguf_encode.c src/formats/gguf.c src/formats/gguf_dequant.c \
+	$(TILED_SRC) $(HOST_ADMIT_SRC) src/serve/json_reader.c src/serve/json_writer.c \
+	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c \
+	$(FOUNDRY)/tt/convert/ft_gguf_write.c
+# -fno-fast-math -ffp-contract=off: the Q8_0 rounding must equal ggml's reference quantizer
+# bit for bit (fast-math rewrites x * (1/d) and changes half-way cases).
+tools/qwen4exp_convert: tools/qwen4exp_convert.c $(QWEN4EXP_CONVERT_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tools/qwen4exp_convert.c \
+		$(QWEN4EXP_CONVERT_SRC) -lm
+
+# -fno-fast-math -ffp-contract=off: bf16 mode re-quantizes the reference to Q8_0 bit for bit.
+tests/qwen4exp_gguf_diff: tests/qwen4exp_gguf_diff.c
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -D_FILE_OFFSET_BITS=64 -o $@ tests/qwen4exp_gguf_diff.c -lm
+
+tests/qwen4_tiny_hf: tests/qwen4_tiny_hf.c $(FOUNDRY)/safetensors/safetensors.c
+	$(CC) $(CFLAGS) -o $@ tests/qwen4_tiny_hf.c $(FOUNDRY)/safetensors/safetensors.c -lm
+
+tests/qwen4exp_load_check: tests/qwen4exp_load_check.c $(QWEN4EXP_LOAD_TEST_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_load_check.c $(QWEN4EXP_LOAD_TEST_SRC) -lm
+
+# Qwen4 (qwen4exp) phase 1: hparams, name map in both layouts, engram shard. The tiny model is
+# written by tests/qwen4exp_tiny*.c under build/test_qwen4exp/.
+QWEN4EXP_TINY_SRC = tests/qwen4exp_tiny.c tests/qwen4exp_tiny_meta.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
+QWEN4EXP_LOAD_TEST_SRC = $(QWEN4EXP_TINY_SRC) src/models/qwen4exp_load.c src/formats/gguf.c \
+	src/formats/gguf_dequant.c src/formats/gguf_kv_write.c src/formats/gguf_encode.c \
+	$(TILED_SRC) $(HOST_ADMIT_SRC) $(INGOT_LIB) $(FOUNDRY)/safetensors/safetensors.c
+# Inkling 2 Mini CPU reference: the tiny inkling2_loop model (tests/inkling2_tiny.h).
+INKLING2_TINY_SRC = tests/inkling2_tiny.c tests/qwen4exp_tiny_meta.c $(FOUNDRY)/tt/convert/ft_gguf_write.c \
+	src/formats/gguf_kv_write.c src/formats/gguf_encode.c src/formats/gguf_dequant.c src/formats/gguf.c \
+	$(TILED_SRC) $(HOST_ADMIT_SRC) $(INGOT_LIB) $(FOUNDRY)/safetensors/safetensors.c
+tests/gen_inkling2_tiny: tests/gen_inkling2_tiny.c $(INKLING2_TINY_SRC) tests/inkling2_tiny.h $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/gen_inkling2_tiny.c $(INKLING2_TINY_SRC) -lm
+
+tests/inkling2_logits_diff: tests/inkling2_logits_diff.c
+	$(CC) $(CFLAGS) -o $@ tests/inkling2_logits_diff.c -lm
+INKLING2_SRC = src/models/inkling2_load.c src/models/inkling2_ops.c src/models/inkling2_forward.c
+tests/inkling2_tiny_gate: tests/inkling2_tiny_gate.c $(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/inkling2_tiny_gate.c $(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(LDFLAGS)
+
+# Plan 3.3 (Inkling 2 Mini on p150): the CPU forward over the release GGUF == over metadata GGUF + FTTW artifact.
+# Tiny: `make test-inkling2-release` (the gate, then its decode red). Real model: the same binary with paths.
+INKLING2_RELEASE_FOUNDRY = $(FOUNDRY)/tt/convert/ft_tt_release_convert.c $(FOUNDRY)/tt/convert/ft_tt_release_names.c \
+	$(FOUNDRY)/tt/convert/ft_tt_release_gguf.c $(FOUNDRY)/tt/convert/ft_nvfp4.c $(FOUNDRY)/tt/convert/ft_mxfp8.c \
+	$(FOUNDRY)/tt/ft_tt_tilize.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(FOUNDRY)/tt/convert/ft_gguf_map.c \
+	$(FOUNDRY)/tt/convert/ft_gguf_dequant.c $(FOUNDRY)/tt/convert/ft_float_convert.c
+INKLING2_RELEASE_SRC = tests/inkling2_release_tiny.c tests/inkling2_tiny.c tests/qwen4exp_tiny_meta.c \
+	$(filter-out $(PN_SRC) $(FOUNDRY_SRC),$(INKLING2_RELEASE_FOUNDRY))
+tests/inkling2_release_gate: tests/inkling2_release_gate.c $(INKLING2_RELEASE_SRC) $(INKLING2_SRC) $(PN_SRC) \
+		$(FOUNDRY_SRC) $(ALL_HDR) tests/inkling2_release_tiny.h tests/inkling2_tiny.h
+	$(CC) $(CFLAGS) -I$(FOUNDRY)/tt -o $@ tests/inkling2_release_gate.c $(INKLING2_RELEASE_SRC) $(INKLING2_SRC) $(PN_SRC) \
+		$(FOUNDRY_SRC) $(LDFLAGS) -lm
+# Plan 2.1: the routing census dump (CPU forward over a token file; every visit's top-k).
+tests/inkling2_route_dump: tests/inkling2_route_dump.c $(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/inkling2_route_dump.c $(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(LDFLAGS) -lm
+test-inkling2-release: tests/inkling2_release_gate
+	./tests/inkling2_release_gate
+	! PN_TILED_RED=1 ./tests/inkling2_release_gate
+
+tests/qwen4_ple_hash_ref: tests/qwen4_ple_hash_ref.c
+	$(CC) $(CFLAGS) -o $@ tests/qwen4_ple_hash_ref.c
+
+tests/qwen4_ple_rows: tests/qwen4_ple_rows.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen4_ple_rows.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+tests/qwen4exp_tiny_gate: tests/qwen4exp_tiny_gate.c tests/qwen4exp_dump.h $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_tiny_gate.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Oracle mode (3.6b): GGML_CPU forward vs llama.cpp graph dumps, every tapped node bit for bit.
+tests/qwen4exp_oracle_gate: tests/qwen4exp_oracle_gate.c tests/qwen4exp_dump.h $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(ORACLE_LINK_CFLAGS) -o $@ tests/qwen4exp_oracle_gate.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# MTP block (3.7) + oracle decode: tiny MTP rows and greedy decode vs llama.cpp's draft-mtp dumps.
+tests/qwen4exp_mtp_gate: tests/qwen4exp_mtp_gate.c tests/qwen4exp_dump.h $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(ORACLE_LINK_CFLAGS) -o $@ tests/qwen4exp_mtp_gate.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Plan 4.1 (G1 / G1s on the real Q8_0, run on the G5 against llama.cpp's jobs).
+tests/qwen4exp_g1: tests/qwen4exp_g1.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(ORACLE_LINK_CFLAGS) -o $@ tests/qwen4exp_g1.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+tests/test_qwen4exp_hc: tests/test_qwen4exp_hc.c src/models/qwen4exp_hc.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_hc.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+tests/test_oracle_matvec_pool: tests/test_oracle_matvec_pool.c $(ORACLE_LIB) $(ALL_HDR)
+	$(CC) $(ORACLE_LINK_CFLAGS) -o $@ tests/test_oracle_matvec_pool.c $(ORACLE_LIB) -lm $(LDFLAGS)
+
+tests/test_qwen4exp_ple: tests/test_qwen4exp_ple.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_ple.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Gate G2 (plan 5b): foundry's PLE / engram kernels vs the CPU reference on the tiny model.
+# Needs USE_CUDA=1 and one K80 die; not part of `make test`.
+tests/test_qwen4exp_ple_cuda: tests/test_qwen4exp_ple_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_ple_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Qwen4 plan 5a, gate G2: the foundry hyper-connection kernels vs the CPU reference on the
+# tiny model. ONE K80 die and USE_CUDA=1, so not in `test`.
+tests/test_qwen4exp_hc_cuda: tests/test_qwen4exp_hc_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_hc_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Qwen4 plan 6.1, gate G3 on the tiny model: the single-stage K80 forward vs the CPU
+# reference (fp32). ONE K80 die and USE_CUDA=1, so not in `test`. Red proof:
+# tests/host/qwen4exp_forward_cuda_red.sh.
+tests/test_qwen4exp_forward_cuda: tests/test_qwen4exp_forward_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_forward_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The CPU reference forward on the tiny model's two layouts (merged / split pairs): identical.
+# The CPU reference's f16 indexer keys (the K80's idx_f16 = 1) on the tiny model.
+tests/test_qwen4exp_idx_f16: tests/test_qwen4exp_idx_f16.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_idx_f16.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# G3 amended rule (port spec §6.9): the replay hooks on the tiny model (dump / replay / forced difference) and the
+# near-tie compare tools on synthetic dumps, red cases included. The tools are built first (the test runs them).
+tests/qwen4exp_idx_dump_compare: tests/qwen4exp_idx_dump_compare.c
+	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_idx_dump_compare.c -lm
+tests/qwen4exp_router_dump_compare: tests/qwen4exp_router_dump_compare.c
+	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_router_dump_compare.c -lm
+tests/test_qwen4exp_replay: tests/test_qwen4exp_replay.c tests/qwen4exp_idx_dump_compare tests/qwen4exp_router_dump_compare $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_replay.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Qwen4's f16 / Q8_0 KV formats on the CPU reference (the K80's opts.kv_type) + load options.
+tests/test_qwen4exp_kv: tests/test_qwen4exp_kv.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(TT_Q38_FIT_LOCAL_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_kv.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(TT_Q38_FIT_LOCAL_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The engine's qwen4exp seam on the tiny model (CPU reference): pn_load_ex, one sequence, forward.
+tests/test_qwen4exp_engine: tests/test_qwen4exp_engine.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_engine.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Qwen4 sequences + batched decode on the CPU reference: three conversations decoded together
+# = each alone, bit for bit; bind / refusals. Red: tests/host/qwen4exp_slots_red.sh.
+# The whole serve (as the serve-scheduler tests link it): a CUDA build of batch_sched_slots.c reaches the
+# scheduler, which reaches the serve's speculation and generation code.
+tests/test_qwen4exp_slots: tests/test_qwen4exp_slots.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_slots.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Qwen4 multi-turn: prefix reuse (checkpoint rewind, the prefix cache turn tier) and session
+# images, bit for bit on the tiny model (CPU). Red proof: tests/host/qwen4exp_prefix_red.sh.
+tests/test_qwen4exp_prefix: tests/test_qwen4exp_prefix.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_prefix.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Qwen4 prefill on the CPU reference: chunked = one-token steps, bit for bit (every chunk
+# schedule across the dense-shortcut edge; the engine seam). Red: tests/host/qwen4exp_prefill_red.sh.
+tests/test_qwen4exp_prefill: tests/test_qwen4exp_prefill.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_prefill.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Qwen4 batched decode on the K80 forward (tiny model): several sequences stepped together = each
+# alone, bit for bit, on one die and on 2 TP2 stages + 2 engram dies. Red:
+# tests/host/qwen4exp_slots_cuda_red.sh. A bank job (tests/host/qwen4exp_slots_k80.sh MODE=gate).
+tests/test_qwen4exp_slots_cuda: tests/test_qwen4exp_slots_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_slots_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Qwen4 MTP speculative decoding on the K80 forward (tiny model): verify rows = steps bit for bit,
+# the state digest after every commit = the steps', MTP drafts vs the CPU block, greedy decode by
+# draft + verify = plain greedy. Red: tests/host/qwen4exp_mtp_cuda_red.sh.
+tests/test_qwen4exp_mtp_cuda: tests/test_qwen4exp_mtp_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_mtp_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Qwen4 MTP on the K80, real model: greedy decode by draft + verify vs plain (LOSSLESS), accepted
+# length, aggregate tok/s at N seats and draft depth d. A bank job (Nex-n2 qwen4/mtp/jobs).
+tests/qwen4exp_mtp_k80: tests/qwen4exp_mtp_k80.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_mtp_k80.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Qwen4 batched decode on the K80, real model: each slot's ids vs that conversation alone, and
+# aggregate / per-slot decode tok/s at N slots. A bank job (tests/host/qwen4exp_slots_k80.sh).
+tests/qwen4exp_slots_k80: tests/qwen4exp_slots_k80.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_slots_k80.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Qwen4 prefill on the K80 forward (tiny model): chunked passes vs one-token steps and the CPU
+# reference, over layouts. USE_CUDA=1 and K80 dies, so not in `test`. Red:
+# tests/host/qwen4exp_prefill_cuda_red.sh.
+tests/test_qwen4exp_prefill_cuda: tests/test_qwen4exp_prefill_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_prefill_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Qwen4 prefill on the real model, six K80 dies: prefill tok/s at 8k / 32k / 128k and the ids
+# vs the one-token path. A bank job (tests/host/qwen4exp_prefill_k80.sh).
+tests/qwen4exp_prefill_k80: tests/qwen4exp_prefill_k80.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_prefill_k80.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Qwen4 prefix reuse + session images on the K80 forward (CUDA host; tests/host/qwen4exp_prefix_k80.sh).
+tests/qwen4exp_prefix_k80: tests/qwen4exp_prefix_k80.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_prefix_k80.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Qwen4 KV formats on the real model, six K80 dies: max cap per format, prefill / decode tok/s and
+# the drift per context length against the most precise format that holds it (tests/host/qwen4exp_kv_k80.sh).
+tests/qwen4exp_kv_long: tests/qwen4exp_kv_long.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_kv_long.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+tests/test_qwen4exp_layouts: tests/test_qwen4exp_layouts.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_layouts.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Qwen4 plan 6.1, gate G3 on the real model: the K80 forward (any layout) vs llama.cpp's greedy
+# ids or the CPU reference, and decode tok/s. USE_CUDA=1; a bank job.
+# G3 on the real model: K80 logprobs vs the fp32 CPU table (no model needed; host-side).
+tests/qwen4exp_g3_compare: tests/qwen4exp_g3_compare.c
+	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_g3_compare.c -lm
+
+# Qwen4 KV formats on the real model: one K80 run's log-probs against another's (f16 / Q8_0 vs fp32).
+tests/qwen4exp_kv_compare: tests/qwen4exp_kv_compare.c
+	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_kv_compare.c -lm
+
+tests/qwen4exp_g3: tests/qwen4exp_g3.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_g3.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The engram .ingot vs its GGUF, every row decoded on the dies (CUDA host).
+tests/qwen4exp_engram_check: tests/qwen4exp_engram_check.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_engram_check.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The K80 engine test: the engine path (pn_load_on, one state, reset) on six dies, run by tests/host/qwen4exp_engine_k80.sh.
+tests/qwen4exp_engine_k80: tests/qwen4exp_engine_k80.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_engine_k80.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The G3 non-finite guard (fast-math build on purpose: a float compare would call NaN a tie).
+tests/test_qwen4exp_finite: tests/test_qwen4exp_finite.c tests/qwen4exp_finite.h
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_finite.c -lm
+
+# CPU forward sigmoid / SiLU: finite and accurate under -ffast-math. The _old build is the red proof
+# (the pre-fix formula; fails on x86 gcc, run by tests/host/qwen4exp_numdiff_g5.sh, not by `make test`).
+tests/test_qwen4exp_sigmoid: tests/test_qwen4exp_sigmoid.c src/models/qwen4exp.h tests/qwen4exp_finite.h
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_sigmoid.c -lm
+
+tests/test_qwen4exp_sigmoid_old: tests/test_qwen4exp_sigmoid.c src/models/qwen4exp.h tests/qwen4exp_finite.h
+	$(CC) $(CFLAGS) -DOLD_SIGMOID -o $@ tests/test_qwen4exp_sigmoid.c -lm
+
+# Plan 6.1: why the K80 differs from llama.cpp on the real model (a CPU job on the G5). The oracle
+# build has no fast-math (the ggml session refuses a flushing process); the _fm build is the fp32
+# session as G3's CPU reference is built (-F only).
+tests/qwen4exp_numdiff: tests/qwen4exp_numdiff.c tests/qwen4exp_finite.h $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(ORACLE_LINK_CFLAGS) -g -rdynamic -o $@ tests/qwen4exp_numdiff.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+tests/qwen4exp_numdiff_fm: tests/qwen4exp_numdiff.c tests/qwen4exp_finite.h $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_numdiff.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# ASan + UBSan build of the numdiff tool at -O3 (both sessions): finds the oracle's real-model crash (-O1 ASan ran clean).
+tests/qwen4exp_numdiff_asan: tests/qwen4exp_numdiff.c tests/qwen4exp_finite.h $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(filter-out -O3 -ffast-math -Ofast,$(CFLAGS)) -O3 -g -fno-omit-frame-pointer -fsanitize=address,undefined -o $@ tests/qwen4exp_numdiff.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+tests/test_qwen4exp_hparams: tests/test_qwen4exp_hparams.c $(QWEN4EXP_LOAD_TEST_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_hparams.c $(QWEN4EXP_LOAD_TEST_SRC) -lm
+
+tests/test_qwen4exp_names: tests/test_qwen4exp_names.c $(QWEN4EXP_LOAD_TEST_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_names.c $(QWEN4EXP_LOAD_TEST_SRC) -lm
+
+tests/gen_qwen4exp_tiny: tests/gen_qwen4exp_tiny.c $(QWEN4EXP_LOAD_TEST_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/gen_qwen4exp_tiny.c $(QWEN4EXP_LOAD_TEST_SRC) -lm
+
+tests/qwen4_tokenize_lines: tests/qwen4_tokenize_lines.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen4_tokenize_lines.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+tests/test_qwen4exp_tokenizer: tests/test_qwen4exp_tokenizer.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_tokenizer.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+tests/test_qwen4exp_engram: tests/test_qwen4exp_engram.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_engram.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The engram from an .ingot file (row access) against its GGUF: same rows, same logits (tiny).
+tests/test_qwen4exp_engram_ingot: tests/test_qwen4exp_engram_ingot.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_engram_ingot.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The trunk as a coded GGUF (.ingot, decoded at load) against its GGUF: same bytes, same logits (tiny).
+tests/test_gguf_ingot: tests/test_gguf_ingot.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_gguf_ingot.c $(QWEN4EXP_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Batched-prefill causality (reference-free) on every qwen35 batched path the build has:
@@ -1944,6 +2389,16 @@ tests/test_bs_retire_waits_step: tests/test_bs_retire_waits_step.c src/serve/bat
 
 tests/test_bs_finalize_yield: tests/test_bs_finalize_yield.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_bs_finalize_yield.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c \
+		$(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+tests/test_decode_budget: tests/test_decode_budget.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_decode_budget.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c \
+		$(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+tests/test_bs_prefill_rr: tests/test_bs_prefill_rr.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_bs_prefill_rr.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c \
 		$(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
@@ -2361,6 +2816,7 @@ clean:
 	rm -f *.o src/core/*.o src/formats/*.o src/models/*.o src/memory/*.o src/accel/*.o
 	rm -rf $(LIB_OBJDIR)
 	rm -rf $(INGOT_OBJDIR)
+	rm -rf build/ptx
 
 # ============================================================
 # Pantheon Local tests (tests/test_local_*.c, tests/test_sampling_defaults.c).
@@ -2399,7 +2855,7 @@ tests/test_local_catalog: tests/test_local_catalog.c $(LOCAL_CATALOG_TEST_SRC) $
 
 LOCAL_DOWNLOAD_TEST_SRC = src/local/downloader.c src/local/install_worker.c src/local/model_store.c \
 	src/local/curl_runner.c src/local/sha256.c src/local/catalog_manifest.c src/local/unit_place.c \
-	src/local/ingot_fetch.c src/serve/sampling_defaults.c src/serve/json_reader.c \
+	src/local/ingot_fetch.c src/local/tswarm_runner.c src/serve/sampling_defaults.c src/serve/json_reader.c \
 	src/serve/json_writer.c $(FOUNDRY)/safetensors/safetensors.c $(INGOT_LIB)
 tests/test_local_download: tests/test_local_download.c tests/local_fixture_httpd.h $(LOCAL_DOWNLOAD_TEST_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_download.c $(LOCAL_DOWNLOAD_TEST_SRC) -lm $(LDFLAGS)
@@ -2408,6 +2864,13 @@ tests/test_local_download: tests/test_local_download.c tests/local_fixture_httpd
 # resume after a cut, corrupt / delta base refusals).
 tests/test_local_ingot: tests/test_local_ingot.c tests/local_fixture_httpd.h $(LOCAL_DOWNLOAD_TEST_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_ingot.c $(LOCAL_DOWNLOAD_TEST_SRC) -lm $(LDFLAGS)
+# TensorSwarm Phase 7: P2P downloads and the seeder against tests/local/fake_tswarm.sh.
+tests/test_local_p2p_unit: tests/test_local_p2p_unit.c tests/local_fixture_httpd.h src/local/tswarm_seeder.c \
+	$(LOCAL_DOWNLOAD_TEST_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_local_p2p_unit.c src/local/tswarm_seeder.c $(LOCAL_DOWNLOAD_TEST_SRC) -lm $(LDFLAGS)
+# One kept .ingot install on the box (tests/host/qwen4exp_catalog_k80.sh MODE=keep); not in `test`.
+tests/local_keep_fetch: tests/local_keep_fetch.c $(LOCAL_DOWNLOAD_TEST_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/local_keep_fetch.c $(LOCAL_DOWNLOAD_TEST_SRC) -lm $(LDFLAGS)
 
 # H2m: store listing + uninstall by catalog id.
 tests/test_local_store_cleanup: tests/test_local_store_cleanup.c src/local/model_store_cleanup.c $(ALL_HDR)
@@ -2483,3 +2946,8 @@ tests/test_local_pairing_devices tests/test_local_people_routes tests/test_local
 # The Mac end-to-end flow trusts the TEST ONLY catalog key (this binary only).
 tests/test_local_flow: CFLAGS += -DPN_LOCAL_TEST_CATALOG_KEY
 tests/test_local_unit_types: CFLAGS += -DPN_LOCAL_TEST_CATALOG_KEY
+tests/test_local_p2p: CFLAGS += -DPN_LOCAL_TEST_CATALOG_KEY
+
+# Regenerate src/core/bpe_unicode_classes.h (UCD=path to UnicodeData.txt, UCD_VERSION=16.0.0)
+tools/gen_bpe_unicode_classes: tools/gen_bpe_unicode_classes.c
+	$(CC) -std=c11 -O2 -Wall -Wextra -o $@ tools/gen_bpe_unicode_classes.c

@@ -1,0 +1,13 @@
+# module matvec_q3k
+# desc control: comment-only edit (PTX must be identical -> G0)
+--- a/cuda_kernels/matvec_q3k.cu	2026-12-12 20:07:01
++++ b/cuda_kernels/matvec_q3k.cu	2026-12-12 20:07:01
+@@ -54,7 +54,7 @@
+  *                         variants: bit-exact, more loads in flight — see
+  *                         "PEER-STREAM variants" below)
+  *
+- * Grid/block layout: WARP-PER-ROW-PAIR — grid = ceil(rows/16), block = 256
++ * Grid/block layout: WARP-PER-ROW-PAIR (kernel-search null edit) — grid = ceil(rows/16), block = 256
+  * (8 warps), warp w handles rows blockIdx.x*16 + w*2 + {0,1}, __shfl_down
+  * reduction per row, shared = min(cols, 2048) * sizeof(float) staged x.
+  *

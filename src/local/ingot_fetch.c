@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "ingot/container/ingot_base.h"
@@ -36,6 +37,10 @@
 typedef struct {
     const pn_ingot_fetch_req *req;
     pn_curl_stream            curl;
+    int                       keep_fd;        /* keep mode: the stored .ingot (append), else -1 */
+    int                       replay_fd;      /* keep mode: its bytes from a cut run, else -1 */
+    uint64_t                  replay_left;
+    int                       keep_errno;
     uint64_t                  consumed;       /* bytes handed to the decoder */
     uint64_t                  attempt_from;   /* `consumed` when the current curl started */
     int                       restarts, stalls, curl_rc;
@@ -43,7 +48,8 @@ typedef struct {
     char                      why[256];       /* curl's stderr, or why it did not start */
 } ingot_feed;
 
-/* The decoded file's destination: the part file, never past the catalog size. */
+/* The decoded file's destination: the part file, never past the catalog size (keep mode:
+ * fd -1, the bytes are only counted; the decoder hashes them). */
 typedef struct {
     int      fd;
     uint64_t bytes, limit;
@@ -77,7 +83,25 @@ static int feed_restart(ingot_feed *f, bool read_failed)
     return 0;
 }
 
-/* ingot_read_fn: the next bytes of the .ingot; *got = 0 only at its catalog size. */
+/* Append the bytes curl brought to the stored .ingot (keep mode). 0 or -1 */
+static int keep_append(ingot_feed *f, const char *p, size_t n)
+{
+    while (n > 0) {
+        ssize_t w = write(f->keep_fd, p, n);
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0) {
+            f->keep_errno = w < 0 ? errno : EIO;
+            return -1;
+        }
+        p += w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+/* ingot_read_fn: the next bytes of the .ingot; *got = 0 only at its catalog size. A kept
+ * part's bytes come first, then curl's from where they end. */
 static int feed_read(void *ctx, void *buf, size_t n, size_t *got)
 {
     ingot_feed *f = ctx;
@@ -88,6 +112,15 @@ static int feed_read(void *ctx, void *buf, size_t n, size_t *got)
         return 0;
     if (n > left)
         n = (size_t)left;
+    if (f->replay_left > 0) {
+        ssize_t r = read(f->replay_fd, buf, n < f->replay_left ? n : (size_t)f->replay_left);
+        if (r <= 0)
+            return -INGOT_EIO;
+        f->replay_left -= (uint64_t)r;
+        f->consumed += (uint64_t)r;
+        *got = (size_t)r;
+        return 0;
+    }
     for (;;) {
         if (f->curl.pid <= 0) {
             f->attempt_from = f->consumed;
@@ -98,6 +131,8 @@ static int feed_read(void *ctx, void *buf, size_t n, size_t *got)
             }
         }
         ssize_t r = read(f->curl.body_fd, buf, n);
+        if (r > 0 && f->keep_fd >= 0 && keep_append(f, buf, (size_t)r) != 0)
+            return -INGOT_EIO;
         if (r > 0) {
             f->consumed += (uint64_t)r;
             *got = (size_t)r;
@@ -120,6 +155,10 @@ static int sink_write(void *ctx, const void *buf, size_t n)
     if (n > s->limit - s->bytes) {
         s->too_big = true;
         return -INGOT_ECORRUPT;
+    }
+    if (s->fd < 0) {   /* keep mode: hashed by the decoder, never written */
+        s->bytes += (uint64_t)n;
+        return 0;
     }
     while (n > 0) {
         ssize_t w = write(s->fd, p, n);
@@ -172,6 +211,8 @@ static void describe(int rc, const pn_ingot_fetch_req *req, const ingot_feed *fe
     else if (rc == -INGOT_EBASE)
         snprintf(err, errlen, "%s: base %s missing or not the one it was coded against", name,
                  req->base_path ? req->base_path : "(none)");
+    else if (feed->keep_errno)
+        snprintf(err, errlen, "cannot write %s: %s", req->keep_path, strerror(feed->keep_errno));
     else if (sink->write_errno)
         snprintf(err, errlen, "cannot write %s: %s", req->part_path, strerror(sink->write_errno));
     else if (sink->too_big)
@@ -206,23 +247,57 @@ static int check_result(const pn_ingot_fetch_req *req, const ingot_feed *feed,
                  base_name(req->url), hex, req->sha256);
         return -1;
     }
+    struct stat st;
+    if (req->keep_path && (fstat(feed->keep_fd, &st) != 0 || (uint64_t)st.st_size != req->ingot_size)) {
+        snprintf(err, errlen, "%s: the stored .ingot is not %llu bytes: deleted",
+                 base_name(req->url), (unsigned long long)req->ingot_size);
+        return -1;
+    }
+    return 0;
+}
+
+/* Keep mode: the stored .ingot opened for append at keep_have bytes (cut back to that), and
+ * a reader over those bytes. 0 or -1 with err. */
+static int keep_open(const pn_ingot_fetch_req *req, ingot_feed *f, char *err, size_t errlen)
+{
+    uint64_t have = req->keep_have <= req->ingot_size ? req->keep_have : 0;
+
+    f->keep_fd = open(req->keep_path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (f->keep_fd < 0 || ftruncate(f->keep_fd, (off_t)have) != 0 ||
+        lseek(f->keep_fd, 0, SEEK_END) != (off_t)have) {
+        snprintf(err, errlen, "cannot create %s: %s", req->keep_path, strerror(errno));
+        return -1;
+    }
+    if (have > 0 && (f->replay_fd = open(req->keep_path, O_RDONLY | O_CLOEXEC)) < 0) {
+        snprintf(err, errlen, "cannot read %s: %s", req->keep_path, strerror(errno));
+        return -1;
+    }
+    f->replay_left = have;
     return 0;
 }
 
 int pn_ingot_fetch(const pn_ingot_fetch_req *req, pn_ingot_fetch_stats *stats, char *err,
                    size_t errlen)
 {
-    ingot_feed feed = { .req = req };
-    part_sink sink = { .limit = req->size };
+    ingot_feed feed = { .req = req, .keep_fd = -1, .replay_fd = -1 };
+    part_sink sink = { .fd = -1, .limit = req->size };
     ingot_stream_result res;
     int rc = 0;
 
     memset(&res, 0, sizeof(res));
     feed.curl.body_fd = feed.curl.err_fd = -1;
-    sink.fd = open(req->part_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (sink.fd < 0) {
-        snprintf(err, errlen, "cannot create %s: %s", req->part_path, strerror(errno));
-        return -1;
+    if (req->keep_path) {
+        if (keep_open(req, &feed, err, errlen) != 0) {
+            if (feed.keep_fd >= 0)
+                close(feed.keep_fd);
+            return -1;
+        }
+    } else {
+        sink.fd = open(req->part_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (sink.fd < 0) {
+            snprintf(err, errlen, "cannot create %s: %s", req->part_path, strerror(errno));
+            return -1;
+        }
     }
     int drc = decode(req, &feed, &sink, &res);
     if (drc != 0) {
@@ -231,11 +306,21 @@ int pn_ingot_fetch(const pn_ingot_fetch_req *req, pn_ingot_fetch_stats *stats, c
     } else {
         rc = check_result(req, &feed, &sink, &res, err, errlen);
     }
-    if (close(sink.fd) != 0 && rc == 0) {
+    if (sink.fd >= 0 && close(sink.fd) != 0 && rc == 0) {
         snprintf(err, errlen, "cannot write %s: %s", req->part_path, strerror(errno));
         rc = -1;
     }
-    if (rc != 0)
+    if (feed.replay_fd >= 0)
+        close(feed.replay_fd);
+    if (feed.keep_fd >= 0 && close(feed.keep_fd) != 0 && rc == 0) {
+        snprintf(err, errlen, "cannot write %s: %s", req->keep_path, strerror(errno));
+        rc = -1;
+    }
+    /* A kept transfer that gave up keeps its bytes (they were read from the server in order)
+     * for the next run to replay and resume; anything else that failed is deleted. */
+    if (rc != 0 && req->keep_path && !(feed.gave_up || feed.start_failed))
+        unlink(req->keep_path);
+    if (rc != 0 && !req->keep_path)
         unlink(req->part_path);
     if (stats) {
         stats->ingot_bytes = feed.consumed;

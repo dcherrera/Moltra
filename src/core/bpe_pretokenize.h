@@ -29,18 +29,20 @@ typedef enum {
     PN_BPE_PRE_QWEN35 = 0,   /**< qwen35 / GPT-2 style split (single digits). */
     PN_BPE_PRE_LLAMA3 = 1,   /**< llama-bpe split (digit groups of up to 3). */
     PN_BPE_PRE_UNKNOWN = 2,  /**< Unrecognised name; encodes as qwen35 with a warning. */
+    PN_BPE_PRE_QWEN4 = 3,    /**< qwen35 split + ignore_merges (a vocab pre-token is emitted whole). */
 } pn_bpe_pre;
 
 /**
  * Map a `tokenizer.ggml.pre` string to a pn_bpe_pre value (exact, case-sensitive).
- * NULL, "qwen35", "qwen2", "gpt-2", "default" -> QWEN35;
+ * NULL, "qwen35", "qwen2", "gpt-2", "default" -> QWEN35; "qwen4" -> QWEN4;
  * "llama-bpe", "llama3", "llama-v3" -> LLAMA3; anything else -> UNKNOWN.
  */
 int pn_bpe_pre_from_name(const char *pre);
 
 /**
  * Encode `text` with the pre-tokenizer selected by ft_get_pre_type(tok)
- * (QWEN35 when tok is NULL). LLAMA3 -> pn_bpe_encode_llama3. UNKNOWN prints a
+ * (QWEN35 when tok is NULL). LLAMA3 -> pn_bpe_encode_llama3, QWEN4 ->
+ * pn_bpe_encode_qwen4. UNKNOWN prints a
  * one-line warning to stderr on the first such call in the process, then encodes
  * as qwen35. Any other value encodes as qwen35 silently.
  */
@@ -52,6 +54,12 @@ int *pn_bpe_encode(ft_tokenizer *tok, const char *text, int *length);
  * a 1-int zeroed buffer when the result is empty or tok/text is NULL; NULL on failure.
  */
 int *pn_bpe_encode_qwen35(ft_tokenizer *tok, const char *text, int *length);
+
+/**
+ * As pn_bpe_encode_qwen35, with ignore_merges: a pre-token whose GPT-2 encoding is a vocab
+ * entry is emitted as that one id, whatever the merges would build.
+ */
+int *pn_bpe_encode_qwen4(ft_tokenizer *tok, const char *text, int *length);
 
 /** As pn_bpe_encode_qwen35, with the llama-bpe split. */
 int *pn_bpe_encode_llama3(ft_tokenizer *tok, const char *text, int *length);

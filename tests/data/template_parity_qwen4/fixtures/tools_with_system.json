@@ -1,0 +1,87 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "read",
+    "description": "Read a file — returns numbered lines.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "File path"
+      },
+      "offset": {
+       "type": "integer"
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "bash",
+    "description": "Run a shell command.\tTabs and \"quotes\" and a newline:\nend.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string"
+      },
+      "timeout": {
+       "type": "number"
+      }
+     },
+     "required": [
+      "command"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "todo",
+    "description": "Replace the todo list (ünïcödé ✓).",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "items": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     },
+     "required": [
+      "items"
+     ]
+    }
+   }
+  },
+  {
+   "name": "ping",
+   "description": "Ping.",
+   "parameters": {
+    "type": "object",
+    "properties": {}
+   }
+  }
+ ],
+ "messages": [
+  {
+   "role": "system",
+   "content": "You are a coding agent."
+  },
+  {
+   "role": "user",
+   "content": "Read rng.c and run the tests."
+  }
+ ],
+ "model": "qwen4-35b-a3b"
+}

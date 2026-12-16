@@ -41,6 +41,7 @@ tests/test_grammar_topn_sampler
 tests/test_grammar_exact_bound
 tests/test_grammar_dense_shortlist
 tests/test_serve_emitter
+tests/test_serve_utf8_json
 tests/test_tool_call_stream
 tests/test_repetition_loop_detector
 tests/test_registry
@@ -88,6 +89,42 @@ argus.log
 
 # qwen35moe test binaries (sources tracked, binaries not)
 tests/test_qwen35moe
+tests/test_qwen4exp_hparams
+tests/test_qwen4exp_names
+tests/test_qwen4exp_engram
+tests/test_qwen4exp_tokenizer
+tests/qwen4_tokenize_lines
+tests/test_qwen4exp_ple
+tests/test_qwen4exp_ple_cuda
+tests/test_qwen4exp_hc
+tests/test_oracle_matvec_pool
+tests/test_qwen4exp_hc_cuda
+tests/qwen4exp_tiny_gate
+tests/qwen4exp_oracle_gate
+tests/qwen4exp_g3
+tests/qwen4exp_engine_k80
+tests/qwen4exp_prefill_k80
+tests/qwen4exp_prefix_k80
+tests/test_qwen4exp_prefill
+tests/test_qwen4exp_prefill_cuda
+tests/test_qwen4exp_kv
+tests/qwen4exp_g3_compare
+tests/qwen4exp_idx_dump_compare
+tests/qwen4exp_router_dump_compare
+tests/test_qwen4exp_replay
+tests/qwen4exp_kv_compare
+tests/qwen4exp_kv_long
+tests/qwen4exp_numdiff
+tests/qwen4exp_numdiff_fm
+tests/qwen4exp_numdiff_asan
+tests/test_qwen4exp_finite
+tests/test_qwen4exp_sigmoid
+tests/test_qwen4exp_sigmoid_old
+tests/qwen4exp_mtp_gate
+tests/qwen4exp_g1
+tests/qwen4_ple_rows
+tests/qwen4_ple_hash_ref
+tests/gen_qwen4exp_tiny
 tests/test_qwen35moe_metal_coverage
 tests/test_qwen35moe_metal_coverage_fake
 
@@ -210,3 +247,22 @@ tests/bench_field_pattern_mask
 tests/mut/build/
 tests/test_sampler_margin_draw
 tests/test_qwen35_decode_split
+tools/gen_bpe_unicode_classes
+tools/qwen4exp_convert
+tests/qwen4exp_load_check
+tests/qwen4_tiny_hf
+tests/qwen4exp_gguf_diff
+serve_root/
+argus_build/
+argus_build.log
+build_65.log
+tests/test_qwen4exp_slots
+tests/qwen4exp_slots_k80
+tests/test_qwen4exp_slots_cuda
+
+# Inkling 2 Mini CPU reference test binaries
+tests/gen_inkling2_tiny
+tests/inkling2_tiny_gate
+tests/inkling2_logits_diff
+tests/inkling2_release_gate
+tests/inkling2_route_dump

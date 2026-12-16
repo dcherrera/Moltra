@@ -17,6 +17,7 @@
 #include "../core/spec_mtp.h"
 #include "../models/qwen35moe.h"
 #include "../models/qwen35moe_pcie_stage.h"
+#include "../models/qwen4exp_serve.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -152,8 +153,10 @@ void bs_spec_after_plain_step(pn_batch_sched *sched, bs_slot *sl, uint32_t token
     sl->mtp.ms_plain += ms;
     pn_spec_depth_observe_plain(&sl->mtp.depth, sl->state->pos - 1, ms);
     /* The step's output row joins the head's backlog, so the next cycle drafts from an
-     * unbroken history instead of restarting it (a failure only costs drafts). */
-    if (pn_qwen35moe_mtp_push_rows(sched->model, sl->state, &token, 1) != 0)
+     * unbroken history instead of restarting it (a failure only costs drafts). Qwen4's engine
+     * feeds its head on every step itself. */
+    if (!pn_qwen4exp_owns_state(sched->model) &&
+        pn_qwen35moe_mtp_push_rows(sched->model, sl->state, &token, 1) != 0)
         sl->mtp.plain_feed_misses++;
 }
 
@@ -203,7 +206,8 @@ void bs_spec_shadow_step(pn_batch_sched *sched, bs_slot *sl)
     float confs[PN_SPEC_DEPTH_MAX];
 
     bs_spec_shadow_drain(sl, false);
-    if (!sl->ring || sl->ring_w < 1 || mtp->shadow_n >= SG_MTP_SHADOW_PENDING)
+    if (!sl->ring || sl->ring_w < 1 || mtp->shadow_n >= SG_MTP_SHADOW_PENDING ||
+        pn_qwen4exp_owns_state(sched->model))   /* the probe drafts with the qwen35 head */
         return;
     sg_mtp_shadow_draft *q = &mtp->shadow[mtp->shadow_n];
     const double t0 = sg_mtp_cuda_now_ms();
@@ -313,6 +317,17 @@ int bs_spec_cycle_gpu(pn_batch_sched *sched, bs_slot *sl, int gpu_row, uint32_t 
 {
     pn_state *st = sl->state;
 
+    if (pn_qwen4exp_owns_state(sched->model)) {   /* Qwen4: the state holds its own sequence */
+        const pn_tool_grammar_hook *tgh = sp->tool_grammar;
+        if (bs_spec_grammar_draws(tgh))
+            return bs_spec_cycle_grammar(sched, sl, seed, depth, cap, sp, n_recent, emit);
+        sp->tool_grammar = NULL;   /* every row outside the mask: drawn hook-free */
+        const int ne = sg_mtp_cuda_cycle(&sl->mtp, sched->model, st, seed, depth, cap, sched->eos_id,
+                                         sched->im_end_id, tgh ? bs_spec_grammar_cut : NULL,
+                                         (void *)tgh, sp, sl->mtp.recent, n_recent, emit);
+        sp->tool_grammar = tgh;
+        return ne;
+    }
     /* The shared buffers hold this state only up to its last cycle; plain steps since then
      * advanced the slot's block instead. The recurrent image re-seeds from the block; the
      * shared KV ring keeps its rows and tops up only the plain-stepped ones (D2D). A slot

@@ -19,8 +19,10 @@
 
 static bool arch_state_is_dense(pn_arch arch)
 {
+    /* Qwen4's sequence state lives on its dies (or in the engine's own CPU reference);
+     * it never takes a host KV ring, so a serve of it charges the host nothing. */
     return arch != PN_ARCH_RWKVX && arch != PN_ARCH_QWEN35MOE &&
-           arch != PN_ARCH_BONSAI;
+           arch != PN_ARCH_BONSAI && arch != PN_ARCH_QWEN4EXP;
 }
 
 uint64_t pn_session_host_bytes(const pn_config *cfg)

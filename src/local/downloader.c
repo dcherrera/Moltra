@@ -68,6 +68,83 @@ static bool ingot_wanted(const pn_download_cfg *cfg, const pn_cat_file *f, uint6
     return false;
 }
 
+/* Progress of a `tswarm get`, forwarded to the caller's on_bytes. */
+typedef struct {
+    const pn_download_cfg *cfg;
+    void                  *user;
+} p2p_progress;
+
+static void forward_p2p_bytes(void *ctx, uint64_t bytes)
+{
+    p2p_progress *p = ctx;
+    if (p->cfg->on_bytes)
+        p->cfg->on_bytes(p->user, bytes);
+}
+
+static bool p2p_on(const pn_download_cfg *cfg, const pn_cat_file *f)
+{
+    return cfg->p2p && cfg->p2p->tswarm[0] && f->root[0];
+}
+
+/* What a failed `tswarm get` left: dropped, so the fallback download has the disk. */
+static void drop_p2p_parts(const char *out)
+{
+    char path[1200];
+
+    snprintf(path, sizeof(path), "%s.part", out);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s.part.state", out);
+    unlink(path);
+    unlink(out);
+}
+
+/* `tswarm get` into <final>.tswarm (the HF URL as web seed unless peers_only), re-hashed
+ * here (the child is not trusted for the final check), then moved into place.
+ * @return 0, or -1 when the caller should fall back (nothing of the attempt is left) */
+static int fetch_p2p(const pn_download_cfg *cfg, const pn_cat_file *f, const char *final,
+                     bool peers_only, pn_download_phase_fn on_phase, void *user)
+{
+    char out[1100], part[1200], url[1024], err[1200] = "";
+    pn_tswarm_report rep;
+    p2p_progress progress = { cfg, user };
+
+    if (snprintf(out, sizeof(out), "%s.tswarm", final) >= (int)sizeof(out) ||
+        pn_cat_file_url(cfg->base_url, f, url, sizeof(url)) != 0)
+        return -1;
+    snprintf(part, sizeof(part), "%s.part", out);
+    if (pn_model_store_file_size(part) == 0 &&   /* else tswarm resumes it */
+        pn_model_store_check_space(cfg->store_dir, f->size, err, sizeof(err)) != 0) {
+        fprintf(stderr, "local: %s: %s\n", f->filename, err);
+        return -1;
+    }
+    if (on_phase)
+        on_phase(user, PN_DL_DOWNLOADING, part);
+    if (cfg->on_bytes)
+        cfg->on_bytes(user, 0);
+    if (pn_tswarm_get(cfg->p2p, f, peers_only ? NULL : url, cfg->protocols, out,
+                      forward_p2p_bytes, &progress, &rep, err, sizeof(err)) != 0) {
+        fprintf(stderr, "local: %s; %s\n", err,
+                peers_only ? "no LAN peer: the .ingot from HF" : "falling back to HF");
+        drop_p2p_parts(out);
+        return -1;
+    }
+    fprintf(stderr, "local: %s: tensorswarm: %llu bytes from peers, %llu from web seeds\n",
+            f->filename, (unsigned long long)rep.from_peers, (unsigned long long)rep.from_web);
+    if (on_phase)
+        on_phase(user, PN_DL_VERIFYING, out);
+    if (pn_model_store_file_size(out) != f->size || verify_part(out, f, err, sizeof(err)) != 0) {
+        fprintf(stderr, "local: %s: tswarm output refused: %s; falling back to HF\n",
+                f->filename, err[0] ? err : "wrong size");
+        drop_p2p_parts(out);
+        return -1;
+    }
+    if (move_into_place(out, final, err, sizeof(err)) != 0) {
+        drop_p2p_parts(out);
+        return -1;
+    }
+    return 0;
+}
+
 /* Fetch + decode the .ingot into the part file, then move it into place.
  * @return 0, PN_INGOT_EBASE (the caller downloads the whole file), or -1 */
 static int fetch_ingot(const pn_download_cfg *cfg, const pn_cat_file *f, const char *base,
@@ -83,11 +160,38 @@ static int fetch_ingot(const pn_download_cfg *cfg, const pn_cat_file *f, const c
     if (pn_model_store_check_space(cfg->store_dir, f->size - have, err, errlen) != 0)
         return -1;
     pn_ingot_fetch_req req = { url, cfg->protocols, f->ingot.size, base[0] ? base : NULL, part,
-                               f->sha256, f->size };
+                               f->sha256, f->size, NULL, 0 };
     if (on_phase)
         on_phase(user, PN_DL_DOWNLOADING, part);
     int rc = pn_ingot_fetch(&req, NULL, err, errlen);
     return rc != 0 ? rc : move_into_place(part, final, err, errlen);
+}
+
+/* files[].ingot.keep: the .ingot into its part (resumed from a cut run's bytes), checked by
+ * decoding it in flight to a hash only, then moved to its stored name. No decoded copy. */
+static int fetch_kept(const pn_download_cfg *cfg, const pn_cat_model *m, const pn_cat_file *f,
+                      pn_download_phase_fn on_phase, void *user, char *err, size_t errlen)
+{
+    char final[1024], part[1100], url[1024];
+
+    if (pn_model_store_stored_path(cfg->store_dir, m, f, final, sizeof(final)) != 0 ||
+        pn_cat_ingot_url(cfg->base_url, f, url, sizeof(url)) != 0) {
+        snprintf(err, errlen, "path too long");
+        return -1;
+    }
+    if (pn_model_store_file_size(final) == f->ingot.size)
+        return 0;
+    snprintf(part, sizeof(part), "%s.part", final);
+    uint64_t have = pn_model_store_file_size(part);
+    have = have <= f->ingot.size ? have : 0;
+    if (pn_model_store_check_space(cfg->store_dir, f->ingot.size - have, err, errlen) != 0)
+        return -1;
+    pn_ingot_fetch_req req = { url, cfg->protocols, f->ingot.size, NULL, NULL, f->sha256, f->size,
+                               part, have };
+    if (on_phase)
+        on_phase(user, PN_DL_DOWNLOADING, part);
+    int rc = pn_ingot_fetch(&req, NULL, err, errlen);
+    return rc != 0 ? -1 : move_into_place(part, final, err, errlen);
 }
 
 /* The whole file: curl into the part file (resumed from `have`), size check, hash, move. */
@@ -137,14 +241,21 @@ int pn_download_file(const pn_download_cfg *cfg, const pn_cat_model *m, const pn
         return -1;
     }
     if (pn_model_store_file_size(final) == f->size)
-        return 0;
+        return 0;   /* also a kept file's decoded copy from an older build */
+    if (f->ingot.present && f->ingot.keep)
+        return fetch_kept(cfg, m, f, on_phase, user, err, errlen);
     snprintf(part, sizeof(part), "%s.part", final);
     uint64_t have = pn_model_store_file_size(part);
     if (have > f->size) {
         unlink(part);
         have = 0;
     }
-    if (ingot_wanted(cfg, f, have, base, sizeof(base))) {
+    bool use_ingot = ingot_wanted(cfg, f, have, base, sizeof(base));
+    /* P2P first: LAN peers, plus HF as a web seed unless the .ingot moves fewer bytes. A
+     * whole-file part of an earlier curl run resumes with curl instead. */
+    if (have == 0 && p2p_on(cfg, f) && fetch_p2p(cfg, f, final, use_ingot, on_phase, user) == 0)
+        return 0;
+    if (use_ingot) {
         int rc = fetch_ingot(cfg, f, base, part, final, have, on_phase, user, err, errlen);
         if (rc != PN_INGOT_EBASE)
             return rc;

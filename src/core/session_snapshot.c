@@ -19,12 +19,15 @@
 
 #include "../models/llama.h"
 #include "../models/qwen35moe.h"
+#include "../models/qwen4exp_serve.h"
+#include "../models/qwen4exp_snapshot.h"
 
 /* Which snapshot implementation owns this architecture. */
 typedef enum {
     SNAP_FAMILY_NONE = 0,
     SNAP_FAMILY_LLAMA_KV,      /* pure causal attention, fp32 KV only */
     SNAP_FAMILY_QWEN35_DUAL,   /* SSM recurrent state + attention KV */
+    SNAP_FAMILY_QWEN4,         /* GDN / PLE recurrent state + QSA rows (qwen4exp_snapshot.h) */
 } snap_family;
 
 /* The llama-family list is deliberately ENUMERATED rather than expressed as
@@ -48,6 +51,8 @@ static snap_family family_for(pn_arch arch)
     case PN_ARCH_QWEN35MOE:
     case PN_ARCH_BONSAI:
         return SNAP_FAMILY_QWEN35_DUAL;
+    case PN_ARCH_QWEN4EXP:
+        return SNAP_FAMILY_QWEN4;
     default:
         return SNAP_FAMILY_NONE;   /* RWKVX and anything unknown */
     }
@@ -58,25 +63,29 @@ int pn_session_snapshot_supported(pn_arch arch)
     return family_for(arch) != SNAP_FAMILY_NONE;
 }
 
-void *pn_session_snapshot_capture(pn_arch arch, const void *kv_cache, int pos)
+void *pn_session_snapshot_capture(pn_arch arch, const pn_state *state, int pos)
 {
     switch (family_for(arch)) {
     case SNAP_FAMILY_LLAMA_KV:
-        return pn_llama_kv_snapshot(kv_cache, pos);
+        return state ? pn_llama_kv_snapshot(state->kv_cache, pos) : NULL;
     case SNAP_FAMILY_QWEN35_DUAL:
-        return pn_qwen35moe_state_snapshot(kv_cache, pos);
+        return state ? pn_qwen35moe_state_snapshot(state->kv_cache, pos) : NULL;
+    case SNAP_FAMILY_QWEN4:
+        return pn_qwen4exp_state_snapshot(state, pos, 1);
     default:
         return NULL;
     }
 }
 
-int pn_session_snapshot_restore(pn_arch arch, void *kv_cache, const void *snap)
+int pn_session_snapshot_restore(pn_arch arch, pn_state *state, const void *snap)
 {
     switch (family_for(arch)) {
     case SNAP_FAMILY_LLAMA_KV:
-        return pn_llama_kv_restore(kv_cache, snap);
+        return state ? pn_llama_kv_restore(state->kv_cache, snap) : -1;
     case SNAP_FAMILY_QWEN35_DUAL:
-        return pn_qwen35moe_state_restore(kv_cache, snap);
+        return state ? pn_qwen35moe_state_restore(state->kv_cache, snap) : -1;
+    case SNAP_FAMILY_QWEN4:
+        return pn_qwen4exp_state_restore(state, snap);
     default:
         return -1;
     }
@@ -89,6 +98,8 @@ int pn_session_snapshot_pos(pn_arch arch, const void *snap)
         return pn_llama_kv_snapshot_pos(snap);
     case SNAP_FAMILY_QWEN35_DUAL:
         return pn_qwen35moe_state_snapshot_pos(snap);
+    case SNAP_FAMILY_QWEN4:
+        return pn_qwen4exp_snap_pos(snap);
     default:
         return -1;
     }
@@ -102,6 +113,9 @@ void pn_session_snapshot_free(pn_arch arch, void *snap)
         return;
     case SNAP_FAMILY_QWEN35_DUAL:
         pn_qwen35moe_state_snapshot_free(snap);
+        return;
+    case SNAP_FAMILY_QWEN4:
+        pn_qwen4exp_snap_free(snap);
         return;
     default:
         return;
@@ -119,6 +133,8 @@ int pn_session_snapshot_serialize(pn_arch arch, const void *snap,
     case SNAP_FAMILY_QWEN35_DUAL:
         return pn_qwen35moe_snap_serialize(snap, weights_version, bytes_out,
                                            len_out);
+    case SNAP_FAMILY_QWEN4:
+        return pn_qwen4exp_snap_serialize(snap, weights_version, bytes_out, len_out);
     default:
         return -1;
     }
@@ -132,6 +148,8 @@ void *pn_session_snapshot_deserialize(pn_arch arch, const unsigned char *bytes,
         return pn_llama_kv_snap_deserialize(bytes, len, weights_version_out);
     case SNAP_FAMILY_QWEN35_DUAL:
         return pn_qwen35moe_snap_deserialize(bytes, len, weights_version_out);
+    case SNAP_FAMILY_QWEN4:
+        return pn_qwen4exp_snap_deserialize(bytes, len, weights_version_out);
     default:
         return NULL;
     }

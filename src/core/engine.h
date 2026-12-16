@@ -10,6 +10,7 @@
 #include "../models/gpu_graph_capture_tracker.h"
 #include "tensor/tensor.h"
 #include "tokenizer/tokenizer.h"
+#include "../formats/gguf.h"
 
 /*
  * Internal engine types — not part of public API.
@@ -32,6 +33,7 @@ typedef enum {
     PN_ARCH_QWEN35MOE,
     PN_ARCH_QWEN3,        /* appended to keep existing enum values stable */
     PN_ARCH_BONSAI,       /* PrismML Bonsai-27B: qwen35-family hybrid, dense SwiGLU FFN + native ternary (own forward entry, shares qwen35moe blocks) */
+    PN_ARCH_QWEN4EXP,     /* Qwen4 (GGUF arch "qwen4exp"): hyper-connection streams, sparse attention, n-gram engram */
     PN_ARCH_UNKNOWN,
 } pn_arch;
 
@@ -223,6 +225,9 @@ typedef enum {
     PN_KV_FORMAT_DEFAULT = 0,   /* QWEN35_KV_Q4 (default Q4 on qwen35); ladder may tighten */
     PN_KV_FORMAT_FP32    = 1,   /* fp32 KV, never switched */
     PN_KV_FORMAT_Q4      = 2,   /* TurboQuant Q4 KV */
+    PN_KV_FORMAT_F16     = 3,   /* f16 KV rows (qwen4exp only) */
+    PN_KV_FORMAT_Q8      = 4,   /* Q8_0 KV rows (qwen4exp only) */
+    PN_KV_FORMAT_Q8W     = 5,   /* Q8_0 rows + Q4's fp16 sink / window shadow (qwen4exp only) */
 } pn_kv_format;
 
 /* Load options for pn_load_ex() */
@@ -248,6 +253,11 @@ typedef struct {
                                * new cache to Q4; an explicit FP32 / Q4 is never
                                * changed (a pressure that would switch FP32 refuses
                                * the cache instead). */
+    const char *engram_path;  /* qwen4exp: a second GGUF holding per_layer_token_embd
+                               * (shard 2 of a two-shard split). NULL = the table is
+                               * in the model file. */
+    const char *mtp_path;     /* qwen4exp: the MTP block's GGUF or .ingot (serve --mtp-file):
+                               * the K80 forward drafts with it. NULL = no head. */
 } pn_load_opts;
 
 /* Extended model loading with options (safetensors + GGUF) */
@@ -268,6 +278,16 @@ pn_model* pn_load_on(const char *path, const pn_load_opts *opts,
 
 /* GPT-2 byte encoding/decoding (used by chat module for BPE models) */
 char* gpt2_bytes_encode(const char *input);
+
+/**
+ * Build the BPE / SentencePiece tokenizer a GGUF's tokenizer.ggml.* keys describe, with its
+ * pre-tokenizer selected from tokenizer.ggml.pre.
+ *
+ * @return  New tokenizer (free with ft_free), or NULL with a stderr line
+ *
+ * Thread-safe: yes (reads only). Reentrant: yes. Signal-safe: no
+ */
+ft_tokenizer *pn_tokenizer_from_gguf(pn_gguf_file *gguf);
 char* gpt2_bytes_decode(const char *input);
 
 /* ============================================================

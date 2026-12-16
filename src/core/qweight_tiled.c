@@ -53,6 +53,25 @@ static float tiled_round_bf16(float value)
     return value;
 }
 
+/**
+ * Row i of a decoded release-type panel against `vec`, ONE input row: the dot its release GGUF type
+ * runs in pn_qmv — BF16 (TILED_BF16, and TILED_MXFP8 whose values the release GGUF stores as exact
+ * BF16) through pn_qdot's BF16 row dot, NVFP4 through pn_dot_f32 (pn_qdot's NVFP4 dot) — so a CPU
+ * forward over the artifact and over the release GGUF agree bit for bit.
+ */
+static float release_row_dot(pn_gguf_quant type, const float *row, const float *vec, int cols, uint16_t *bf16)
+{
+    if (type == PN_QUANT_TILED_NVFP4_IN)
+        return pn_dot_f32(row, vec, cols);
+    for (int k = 0; k < cols; k++) {
+        uint32_t bits;
+
+        memcpy(&bits, &row[k], sizeof(bits));
+        bf16[k] = (uint16_t)(bits >> 16); /* exact: the values are bf16 */
+    }
+    return pn_qdot(bf16, vec, cols, GGUF_QUANT_BF16);
+}
+
 /** Tile columns [start, end): decode each, then every row of it against every input row. */
 static void tiled_columns(int start, int end, void *arg)
 {
@@ -60,6 +79,7 @@ static void tiled_columns(int start, int end, void *arg)
     const pn_qweight *w = t->w;
     float dots[PN_TILED_DIM];
     float *panel, *scratch;
+    const int release = t->B == 1 && pn_tiled_is_release_type(w->type);
 
     /* One input row on a fused type: dot each column straight from its tiles (no panel). */
     if (t->B == 1 && start < end &&
@@ -96,7 +116,10 @@ static void tiled_columns(int start, int end, void *arg)
         for (int i = 0; i < valid; i++)
             for (int b = 0; b < t->B; b++)
                 t->out[(size_t)b * (size_t)w->rows + (size_t)(r0 + i)] =
-                    pn_dot_f32(panel + (size_t)i * (size_t)w->cols, t->acts + (size_t)b * (size_t)w->cols, w->cols);
+                    release ? release_row_dot(w->type, panel + (size_t)i * (size_t)w->cols, t->acts, w->cols,
+                                              (uint16_t *)scratch)
+                            : pn_dot_f32(panel + (size_t)i * (size_t)w->cols, t->acts + (size_t)b * (size_t)w->cols,
+                                         w->cols);
     }
     free(panel);
     free(scratch);

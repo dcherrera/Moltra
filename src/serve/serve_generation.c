@@ -72,6 +72,8 @@
 #include "../core/mem/pn_memwatch.h"
 #include "batch_sched.h"
 #include "batch_sched_watchdog.h"
+#include "decode_budget.h"
+#include "batch_sched_prefill_rr.h"
 #include "reasoning_budget.h"
 #include "repetition_loop_detector.h"
 #include "serve_emitter.h"
@@ -93,6 +95,7 @@
  * (pn_qwen35moe_state_set_full_logits) is needed in every build, not only the
  * CUDA one — the flag is simply never read when there is no device top-k. */
 #include "../models/qwen35moe.h"   /* pn_qwen35moe_forward_batch_cuda (L1) */
+#include "../models/qwen4exp_serve.h"   /* pn_qwen4exp_prefill */
 #include "../models/llama.h"       /* pn_llama_prefill_tt (Phase 7.8b) */
 
 /* ============================================================
@@ -1795,38 +1798,72 @@ static int sg_prefill_wide_ready(pn_model *model)
 }
 
 /* Adapter: the model layer polls abort through a plain int(*)(void*), which is
- * what sg_should_abort_fn already is — but only when the caller supplied one. */
+ * what sg_should_abort_fn already is. It is called once per pipeline step,
+ * before that step's chunk goes in, so it doubles as the round-robin pause
+ * (QWEN35_BS_PREFILL_RR_MS, or a clearly shorter prefill waiting,
+ * QWEN35_BS_TURN_SHORTEST): stopping injection drains what is in flight and
+ * leaves the state whole at a chunk boundary. A pause is only taken while a
+ * chunk is left to inject (n_chunks is a lower bound on the pipeline's count:
+ * the model may shrink the chunk, never grow it), so the range never ends in
+ * a pause, which would skip the head. */
 typedef struct {
     sg_should_abort_fn fn;
     void              *ud;
+    pn_batch_sched    *rr_sched;   /* NULL: never pause */
+    int                steps;      /* polls so far == pipeline steps issued */
+    int                n_chunks;
+    int                chunk;
+    int                paused;
 } sg_wide_abort;
 
 static int sg_wide_abort_poll(void *p)
 {
     sg_wide_abort *a = (sg_wide_abort *)p;
-    return (a && a->fn) ? a->fn(a->ud) : 0;
+    if (!a)
+        return 0;
+    if (a->fn && a->fn(a->ud))
+        return 1;
+    const int step = a->steps++;
+    if (a->rr_sched && bs_prefill_rr_pause_ok(step, a->n_chunks) &&
+        (bs_prefill_rr_due(a->rr_sched) ||
+         bs_prefill_shorter_due(a->rr_sched, (a->n_chunks - step) * a->chunk))) {
+        a->paused = 1;
+        return 1;
+    }
+    return 0;
 }
 
 /* Returns 1 if the wide pipeline ran the range (out_logits set to the last
  * position's logits, or NULL on abort), 0 if it refused and the caller must run
- * the ordinary chunked loop. */
-static int sg_prefill_range_wide(pn_model *model, pn_state *state,
-                                 const uint32_t *prompt, int from, int to,
-                                 sg_should_abort_fn should_abort, void *ud,
-                                 tm_tensor **out_logits)
+ * the ordinary chunked loop. With rr_sched set it may instead pause for
+ * another session's prefill: 1 with NULL logits and *paused set, the state
+ * advanced past every chunk that cleared and at least one chunk left. */
+static int sg_prefill_range_wide_rr(pn_model *model, pn_state *state,
+                                    const uint32_t *prompt, int from, int to,
+                                    sg_should_abort_fn should_abort, void *ud,
+                                    pn_batch_sched *rr_sched, int *paused,
+                                    tm_tensor **out_logits)
 {
 #ifdef USE_CUDA
     *out_logits = NULL;
+    if (paused)
+        *paused = 0;
     if (!sg_prefill_wide_ready(model))
         return 0;
     int chunk = sg_prefill_chunk();
     if (chunk <= 0) chunk = to - from;
-    sg_wide_abort abort_ctx = { should_abort, ud };
+    sg_wide_abort abort_ctx = { should_abort, ud, paused ? rr_sched : NULL, 0,
+                                (to - from + chunk - 1) / chunk, chunk, 0 };
     int rc = pn_qwen35moe_prefill_range_pipelined_cuda(
         model, prompt + from, to - from, state, chunk,
-        should_abort ? sg_wide_abort_poll : NULL, &abort_ctx, out_logits);
+        should_abort || abort_ctx.rr_sched ? sg_wide_abort_poll : NULL, &abort_ctx,
+        out_logits);
     if (rc < 0)
         return 0;                        /* refused — nothing advanced */
+    if (rc == 1 && abort_ctx.paused) {
+        *paused = 1;
+        return 1;
+    }
     if (rc == 1) {
         fprintf(stderr, "[prefill_pipeline_wide] aborted and drained\n");
         return 1;                        /* *out_logits stays NULL */
@@ -1839,10 +1876,21 @@ static int sg_prefill_range_wide(pn_model *model, pn_state *state,
     return 1;
 #else
     (void)model; (void)state; (void)prompt; (void)from; (void)to;
-    (void)should_abort; (void)ud;
+    (void)should_abort; (void)ud; (void)rr_sched;
+    if (paused)
+        *paused = 0;
     *out_logits = NULL;
     return 0;
 #endif
+}
+
+static int sg_prefill_range_wide(pn_model *model, pn_state *state,
+                                 const uint32_t *prompt, int from, int to,
+                                 sg_should_abort_fn should_abort, void *ud,
+                                 tm_tensor **out_logits)
+{
+    return sg_prefill_range_wide_rr(model, state, prompt, from, to, should_abort, ud,
+                                    NULL, NULL, out_logits);
 }
 
 /* ── Partial overlap: QWEN35_PREFILL_PIPELINE_DUTY, default 100 (= today).
@@ -1937,9 +1985,13 @@ static int sg_prefill_duty_overlap(sg_prefill_duty *duty)
  * free when off; it is a diagnostic, not a code path.
  *
  * Also prints prefilled-token count + n_vocab so a hash can never be compared
- * across two different amounts of work by accident. */
+ * across two different amounts of work by accident, and an FNV-1a over the
+ * whole prompt's token ids plus the session id and the prefill's wall time,
+ * so the same prompt is found again in another run (seats prefilling
+ * together vs alone). */
 static void sg_prefill_logits_hash(const tm_tensor *logits, int prefill_tokens,
-                                   int pos)
+                                   int pos, const uint32_t *prompt, int n_prompt,
+                                   const char *sid, double prefill_ms)
 {
     static int on = -1;
     if (on < 0) {
@@ -1957,8 +2009,14 @@ static void sg_prefill_logits_hash(const tm_tensor *logits, int prefill_tokens,
         h ^= (uint64_t)p[i];
         h *= 1099511628211ULL;
     }
-    fprintf(stderr, "[prefill_hash] tokens=%d pos=%d nfloat=%zu fnv1a=%016llx\n",
-            prefill_tokens, pos, n / sizeof(float), (unsigned long long)h);
+    uint64_t hp = 1469598103934665603ULL;
+    for (int i = 0; prompt && i < n_prompt; i++)
+        for (int b = 0; b < 4; b++)
+            hp = (hp ^ ((prompt[i] >> (8 * b)) & 0xffu)) * 1099511628211ULL;
+    fprintf(stderr, "[prefill_hash] tokens=%d pos=%d nfloat=%zu fnv1a=%016llx "
+            "prompt_n=%d prompt_fnv=%016llx sid=%s prefill_ms=%.0f\n", prefill_tokens, pos,
+            n / sizeof(float), (unsigned long long)h, n_prompt, (unsigned long long)hp,
+            sid && sid[0] ? sid : "-", prefill_ms);
 }
 
 /* The 9b sentinel.  A gate that reads green because the flag was never picked
@@ -2024,6 +2082,10 @@ static tm_tensor *sg_prompt_chunk(pn_model *model, pn_state *state,
             return batched;
     }
 #endif
+    /* Qwen4 holds one sequence beside its forward (K80 or CPU reference) and prefills it in
+     * batched passes; a NULL here means the sequence refused or broke, so no per-token replay. */
+    if (n > 1 && model->forward == pn_qwen4exp_forward)
+        return pn_qwen4exp_prefill(model, toks, n, state);
     tm_tensor *logits = NULL;
     for (int i = 0; i < n; i++) {
         if (logits) tm_free(logits);
@@ -2046,7 +2108,7 @@ static void sg_mtp_feed_chunk(pn_model *model, pn_state *state, const uint32_t *
 #ifdef USE_CUDA
     static int warned;
 
-    if (!sg_mtp_cuda_available(model) ||
+    if (!sg_mtp_cuda_available(model) || pn_qwen4exp_owns_state(model) ||   /* Qwen4: the engine feeds it */
         pn_qwen35moe_mtp_push_rows(model, state, toks, n) == 0 || warned)
         return;
     warned = 1;
@@ -2055,6 +2117,28 @@ static void sg_mtp_feed_chunk(pn_model *model, pn_state *state, const uint32_t *
 #else
     (void)model; (void)state; (void)toks; (void)n;
 #endif
+}
+
+/* PN_QWEN4_PREFILL_SUB=<tokens> (default 1024; 0 = the ordinary chunk): Qwen4 overlaps its
+ * pipeline stages across the passes of ONE prefill call (qwen4exp_forward_cuda.c), and a
+ * 128-token chunk is one pass, so its trunk dies would each sit idle half the time. Its chunk
+ * loops hand the engine sub-ranges of this many tokens instead; the abort check and, batched, the
+ * decode yield stay between them. Bit-exact at any size (the batched prefill is). Process-constant. */
+#define SG_QWEN4_PREFILL_SUB_DEFAULT 1024
+
+static int sg_prefill_chunk_for(pn_model *model)
+{
+    static int sub = -1;
+    const int chunk = sg_prefill_chunk();
+    if (!model || model->forward != pn_qwen4exp_forward || chunk <= 0)
+        return chunk;
+    if (sub < 0) {
+        const char *e = getenv("PN_QWEN4_PREFILL_SUB");
+        sub = e ? atoi(e) : SG_QWEN4_PREFILL_SUB_DEFAULT;
+        if (sub < 0)
+            sub = 0;
+    }
+    return sub > chunk ? sub : chunk;
 }
 
 static tm_tensor *sg_prefill_range(pn_model *model, pn_state *state,
@@ -2068,7 +2152,7 @@ static tm_tensor *sg_prefill_range(pn_model *model, pn_state *state,
     if (sg_prefill_range_wide(model, state, prompt, from, to, should_abort, ud,
                               &logits))
         return logits;
-    int chunk = sg_prefill_chunk();
+    int chunk = sg_prefill_chunk_for(model);
     if (chunk <= 0) chunk = to - from;
 #ifdef USE_TT
     /* The Tenstorrent qwen35 batched prefill starts at position 0 or at a restored checkpoint
@@ -2165,6 +2249,7 @@ static int sg_prefill_range_wide_yielding(pn_model *model, pn_batch_sched *sched
             return 1;
         }
         tm_free(logits);
+        bs_prefill_note_left(sched, slot, to - end);
         bs_prefill_yield(sched, slot);
     }
     return 1;
@@ -2201,7 +2286,7 @@ static int sg_prefill_range_overlap(pn_model *model, pn_batch_sched *sched, int 
         pn_qwen35moe_pd_begin_cuda(model, state, prompt + from, to - from, chunk);
     if (!cur)
         return 0;
-    int cycles = 0, alone = 0, yields = 0, held = 0;
+    int cycles = 0, alone = 0, yields = 0, rr_yields = 0, held = 0;
     while (!pn_qwen35moe_pd_issued_all(cur)) {
         if (should_abort && should_abort(ud)) {
             (void)pn_qwen35moe_pd_abort_cuda(cur);
@@ -2209,14 +2294,17 @@ static int sg_prefill_range_overlap(pn_model *model, pn_batch_sched *sched, int 
             return 1;
         }
         const int finalizers = bs_pd_finalize_waiting(sched);
-        const bool shorter = finalizers == 0 &&
-            bs_pd_shorter_waiting(sched, pn_qwen35moe_pd_remaining(cur));
-        if (bs_pd_may_yield(pn_qwen35moe_pd_injected_all(cur), finalizers, shorter)) {
+        const int left = pn_qwen35moe_pd_remaining(cur);
+        const bool shorter = finalizers == 0 && bs_pd_shorter_waiting(sched, left);
+        const bool rr = finalizers == 0 && !shorter && bs_prefill_rr_due(sched);
+        if (bs_pd_may_yield(pn_qwen35moe_pd_injected_all(cur), finalizers, shorter || rr)) {
             if (pn_qwen35moe_pd_quiesce_cuda(cur) < 0)
                 break;
+            bs_prefill_note_left(sched, slot, left);
             bs_pd_yield(sched, slot);
             yields++;
-        } else if (finalizers > 0 || shorter) {
+            rr_yields += rr;
+        } else if (finalizers > 0 || shorter || rr) {
             held++;   /* last chunk in: the range ends under this turn */
         }
         int r = bs_pd_cycle(sched, cur);
@@ -2237,8 +2325,8 @@ static int sg_prefill_range_overlap(pn_model *model, pn_batch_sched *sched, int 
         return 1;
     }
     fprintf(stderr, "[prefill_overlap] ON: %d tokens in %d-token chunks, %d overlap "
-            "cycles, %d chunks alone, %d yields, %d tail cycles held\n", to - from, chunk,
-            cycles, alone, yields, held);
+            "cycles, %d chunks alone, %d yields (%d round-robin), %d tail cycles held\n",
+            to - from, chunk, cycles, alone, yields, rr_yields, held);
     return 1;
 #else
     (void)model; (void)sched; (void)slot; (void)state; (void)prompt; (void)from; (void)to;
@@ -2268,14 +2356,28 @@ static tm_tensor *sg_prefill_range_sched(pn_model *model,
      * yield windows the loop below opens between chunks. That is only
      * acceptable when this slot is the ONLY active one — with anyone else on
      * the model, a long range would freeze their decode for its whole
-     * duration, which is exactly what L2 exists to prevent. */
+     * duration, which is exactly what L2 exists to prevent. A session that
+     * arrives meanwhile gets the turn at the round-robin quantum: the range
+     * pauses at a chunk boundary, yields, and the rest runs by the load then. */
     bs_load load = {0};
-    if (sched)
-        bs_get_load(sched, &load);
-    if (load.active_slots <= 1 &&
-        sg_prefill_range_wide(model, state, prompt, from, to, should_abort, ud,
-                              &logits))
-        return logits;
+    for (;;) {
+        if (sched)
+            bs_get_load(sched, &load);
+        if (load.active_slots > 1)
+            break;
+        const int pos0 = state->pos;
+        int paused = 0;
+        if (!sg_prefill_range_wide_rr(model, state, prompt, from, to, should_abort, ud,
+                                      sched, &paused, &logits))
+            break;
+        if (!paused)
+            return logits;
+        fprintf(stderr, "[prefill_pipeline_wide] round-robin pause slot=%d at %d of "
+                "[%d, %d)\n", slot, from + state->pos - pos0, from, to);
+        from += state->pos - pos0;
+        bs_prefill_note_left(sched, slot, to - from);
+        bs_prefill_yield(sched, slot);
+    }
     if (sched && load.active_slots > 1 && to - from >= SG_PD_OVERLAP_MIN_TOKENS &&
         bs_pd_overlap_on(sched) &&
         sg_prefill_range_overlap(model, sched, slot, state, prompt, from, to, should_abort,
@@ -2286,7 +2388,7 @@ static tm_tensor *sg_prefill_range_sched(pn_model *model,
                                        sg_prefill_wide_sub(), should_abort, ud,
                                        &logits))
         return logits;
-    int chunk = sg_prefill_chunk();
+    int chunk = sg_prefill_chunk_for(model);
     if (chunk <= 0) chunk = to - from;
     int pipeline = sg_prefill_pipeline_ready(model);
     sg_prefill_duty duty;
@@ -2318,6 +2420,7 @@ static tm_tensor *sg_prefill_range_sched(pn_model *model,
                 sg_mtp_feed_chunk(model, state, prompt + off, m);
                 if (!sg_prefill_duty_overlap(&duty))
                     sg_prefill_pipeline_drain(model);
+                bs_prefill_note_left(sched, slot, to - (off + m));
                 bs_prefill_yield(sched, slot);
                 continue;
             }
@@ -2328,8 +2431,10 @@ static tm_tensor *sg_prefill_range_sched(pn_model *model,
             return NULL;
         }
         sg_mtp_feed_chunk(model, state, prompt + off, m);
-        if (off + m < to)
+        if (off + m < to) {
+            bs_prefill_note_left(sched, slot, to - (off + m));
             bs_prefill_yield(sched, slot);   /* L2: let decode interleave */
+        }
     }
     sg_prefill_pipeline_report(&duty, to - from);
     return logits;
@@ -3157,10 +3262,13 @@ static bool sg_spec_cycle(sg_spec *sp, pn_model *model, pn_state *state, uint32_
  * drop_last), or -1. Only a request that carries think_history pays for it
  * (an SSM-image D2H + host copy per turn): a client that sends drop_last sends
  * the flag on the turns before it too. QWEN35_TURN_CHECKPOINT=0 turns it off
- * with the batched checkpoints. */
+ * with the batched checkpoints. Qwen4 saves one every turn (its next prompt
+ * re-renders this reply, so the turn start is where it resumes). */
 static int sg_turn_snapshot_cut(const sg_prefix_ctx *pc,
                                 const sg_gen_params *params, int turn_start)
 {
+    if (pn_prefix_cache_turn_snapshot_always(pc->cache))
+        return turn_start;
     if (params->think_history == PN_THINK_HISTORY_KEEP ||
         !bs_turn_ckpt_enabled() ||
         !pn_prefix_cache_turn_snapshot_supported(pc->cache))
@@ -3227,10 +3335,11 @@ int sg_run_completion(pn_model *model, pn_state *state,
     int sys_len = 0;
     pn_reqprof_phase_start(PN_REQ_TOKENIZE);
     sg_prompt_bounds bounds;
-    uint32_t *prompt = sg_build_prompt_tokens_bounded(model, messages,
-                                                      n_messages,
-                                                      params->thinking,
-                                                      &n_prompt, &bounds);
+    const sg_prompt_opts prompt_opts = { .thinking = params->thinking,
+                                         .tools = params->tools };
+    uint32_t *prompt = sg_build_prompt_tokens_ex(model, messages, n_messages,
+                                                 &prompt_opts, &n_prompt,
+                                                 &bounds);
     sys_len = bounds.sys_len;
     int think_prefill_len = bounds.think_prefill;
     pn_reqprof_phase_end(PN_REQ_TOKENIZE);
@@ -3428,7 +3537,8 @@ int sg_run_completion(pn_model *model, pn_state *state,
     if (logits)
         sg_prefill_rate_record(prefill_tokens, result->prefill_ms);
     pn_reqprof_phase_end(PN_REQ_PREFILL);
-    sg_prefill_logits_hash(logits, prefill_tokens, state->pos);
+    sg_prefill_logits_hash(logits, prefill_tokens, state->pos, prompt, n_prompt,
+                           NULL, result->prefill_ms);
     pn_reqprof_phase_start(PN_REQ_DECODE);
     if (!logits) {
         /* Distinguish a client-disconnect abort from a real prefill error: the
@@ -4022,10 +4132,11 @@ int sg_run_completion_batched(pn_model *model, pn_batch_sched *sched,
     int n_prompt = 0;
     sg_prompt_bounds bounds;
     pn_reqprof_phase_start(PN_REQ_TOKENIZE);
-    uint32_t *prompt = sg_build_prompt_tokens_bounded(model, messages,
-                                                      n_messages,
-                                                      params->thinking,
-                                                      &n_prompt, &bounds);
+    const sg_prompt_opts prompt_opts = { .thinking = params->thinking,
+                                         .tools = params->tools };
+    uint32_t *prompt = sg_build_prompt_tokens_ex(model, messages, n_messages,
+                                                 &prompt_opts, &n_prompt,
+                                                 &bounds);
     pn_reqprof_phase_end(PN_REQ_TOKENIZE);
     int sys_len = bounds.sys_len;
     int think_prefill_len = bounds.think_prefill;
@@ -4193,7 +4304,8 @@ int sg_run_completion_batched(pn_model *model, pn_batch_sched *sched,
     const double batched_decode_t0 = sg_prefill_now_ms();
     result->prefill_ms = batched_decode_t0 - batched_prefill_t0;
     pn_reqprof_phase_end(PN_REQ_PREFILL);
-    sg_prefill_logits_hash(logits, n_prompt - delta_start, state->pos);
+    sg_prefill_logits_hash(logits, n_prompt - delta_start, state->pos, prompt, n_prompt,
+                           sid, result->prefill_ms);
     if (!logits) {
         /* Distinguish a client-disconnect abort from a real prefill error (the
          * check is idempotent — a closed socket stays closed), exactly as the
@@ -4234,6 +4346,7 @@ int sg_run_completion_batched(pn_model *model, pn_batch_sched *sched,
     /* ── 6. Sample first decode token from prefill logits ── */
     pn_reqprof_phase_start(PN_REQ_FIRST_SAMPLE);
     sg_short_row_handoff(model, state, (const float *)logits->data);
+    pn_qwen4exp_arm_sampler(model, state, &sp, (float *)logits->data);   /* top-k rows */
     uint32_t next = pn_sample_next_token((float *)logits->data,
                                          model->config.n_vocab,
                                          &sp, recent, n_recent);
@@ -4316,9 +4429,11 @@ int sg_run_completion_batched(pn_model *model, pn_batch_sched *sched,
          * tail; the driver appends each stepped token (starting with
          * `next`) before sampling — exactly the legacy owner order, so
          * streams are bit-identical at temp 0.  Budget = max_tokens - 1
-         * (this thread already holds token #1 = `next`). */
+         * (this thread already holds token #1 = `next`), cut at the context
+         * cap so no step writes past the session's KV row (decode_budget.h);
+         * a cut turn ends "length". */
         if (bs_slot_bind_ex(sched, slot, next, &sp, recent, n_recent,
-                            max_tokens - 1,
+                            sg_decode_budget(max_tokens, ctx_cap, state->pos),
                             use_cache ? sid : NULL,
                             use_cache ? prompt : NULL,
                             use_cache ? n_prompt : 0) != 0) {
@@ -4403,7 +4518,10 @@ int sg_run_completion_batched(pn_model *model, pn_batch_sched *sched,
                 stalled = true;
                 break;
             }
-            if (prc < 0) { finish = "stop"; break; }  /* gone, step error, shutdown */
+            if (prc < 0) {   /* gone, step error, shutdown: a failed step says so */
+                finish = bs_slot_step_failed(sched, slot) ? "error" : "stop";
+                break;
+            }
             if (prc == BS_POP_FINISHED) {
                 /* The driver finishes a slot on EOS, on budget exhaustion, AND
                  * on grammar completion.  Only the middle one is "length" — a

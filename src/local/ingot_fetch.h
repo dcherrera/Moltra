@@ -9,7 +9,9 @@
  *         coded blocks; the .ingot is never stored. A cut transfer restarts curl
  *         at the .ingot bytes already read and keeps feeding the same decoder.
  *         The decoder's SHA-256 of the rebuilt file is the integrity check (no
- *         second hashing pass).
+ *         second hashing pass). Keep mode (keep_path): the .ingot bytes are what is
+ *         stored, the decoded bytes are only hashed (no decoded file anywhere); a kept
+ *         part left by a cut run is replayed through the decoder, then curl resumes.
  *
  * @status None
  * @issues None
@@ -35,9 +37,13 @@ typedef struct {
     const char *protocols;    /* curl --proto value (PN_CURL_PROTOCOLS_*) */
     uint64_t    ingot_size;   /* bytes of the .ingot (catalog) */
     const char *base_path;    /* installed base file of a delta .ingot, or NULL */
-    const char *part_path;    /* output: created or truncated, deleted on failure */
+    const char *part_path;    /* output: created or truncated, deleted on failure (unused
+                               * in keep mode: NULL) */
     const char *sha256;       /* 64 lowercase hex: the decoded file's (catalog) */
     uint64_t    size;         /* bytes of the decoded file (catalog) */
+    const char *keep_path;    /* keep mode: the .ingot is stored here (its first keep_have
+                               * bytes already are, from a cut run); NULL = decode to part */
+    uint64_t    keep_have;
 } pn_ingot_fetch_req;
 
 typedef struct {
@@ -49,7 +55,9 @@ typedef struct {
  * Fetch req->url and decode it into req->part_path. On success the part file
  * holds exactly req->size bytes whose SHA-256 is req->sha256 (checked by the
  * decoder), and every .ingot byte was read. On any failure the part file is
- * deleted.
+ * deleted. Keep mode: on success keep_path holds the req->ingot_size .ingot bytes
+ * and their decoded form had req->size bytes and req->sha256; a transfer that
+ * gives up leaves keep_path to resume from, any other failure deletes it.
  *
  * @param stats  may be NULL
  * @param err    the reason on failure (curl's message for a failed transfer)

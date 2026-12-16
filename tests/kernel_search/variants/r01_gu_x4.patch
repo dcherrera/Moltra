@@ -1,0 +1,20 @@
+# module moe_expert_group
+# desc MoE gate+up (n=1 + _nx): x staged with float4 __ldg when aligned (same values, same shared slots)
+--- a/cuda_kernels/moe_expert_group.cu	2026-12-13 04:00:39
++++ b/cuda_kernels/moe_expert_group.cu	2026-12-13 04:00:39
+@@ -791,8 +791,13 @@
+     for (int cbase = 0; cbase < cols; cbase += 2048) {                        \
+         int cend = cols - cbase < 2048 ? cols - cbase : 2048;                 \
+         __syncthreads();                                                      \
+-        for (int i = threadIdx.x; i < cend; i += 256)                         \
+-            sh_x[i] = __ldg((XPTR) + cbase + i);                              \
++        if (((cend & 3) == 0) && ((((size_t)((XPTR) + cbase)) & 15u) == 0) &&     \
++            ((((size_t)sh_x) & 15u) == 0))                                     \
++            for (int i = threadIdx.x; i < (cend >> 2); i += 256)              \
++                ((float4 *)sh_x)[i] = __ldg((const float4 *)((XPTR) + cbase) + i); \
++        else                                                                  \
++            for (int i = threadIdx.x; i < cend; i += 256)                     \
++                sh_x[i] = __ldg((XPTR) + cbase + i);                          \
+         __syncthreads();                                                      \
+         if (active) {                                                         \
+             int nsb = cend >> 8;                                              \

@@ -10,7 +10,7 @@
  *                            + users * (per_session + ctx * kv_per_token),
  *         device bytes per unit, from the profile's measured memory model. An
  *         option fits when free units of the profile's type (and card rule) each
- *         have need + PN_LOAD_FIT_MARGIN_BYTES of device memory free. A unit's
+ *         have need + the margin (pn_load_option_margin) of device memory free. A unit's
  *         device free = its reported mem_free + hw->die_reserve (mem_free is the
  *         die budget, total - reserve, minus placements).
  *
@@ -40,7 +40,8 @@ extern "C" {
 #endif
 
 #define PN_LOAD_OPTIONS_MAX      64
-/* Device headroom kept above the measured model on every unit. */
+/* Device headroom kept above the measured model on every unit, unless the profile names its
+ * own (options.mem.margin; pn_load_option_margin). */
 #define PN_LOAD_FIT_MARGIN_BYTES ((uint64_t)256 << 20)
 
 typedef struct {
@@ -57,6 +58,14 @@ typedef struct {
  * Thread-safe: yes. Reentrant: yes. Signal-safe: yes
  */
 uint64_t pn_load_option_need(const pn_cat_load_options *o, int ctx, int sessions);
+
+/**
+ * Device bytes kept free above the need on every unit: the profile's options.mem.margin when
+ * given, else PN_LOAD_FIT_MARGIN_BYTES.
+ *
+ * Thread-safe: yes. Reentrant: yes. Signal-safe: yes
+ */
+uint64_t pn_load_option_margin(const pn_cat_load_options *o);
 
 /**
  * The profile's choices (fits/recommended false), sorted by context then users.

@@ -98,7 +98,7 @@ int pn_model_store_scan(const char *store_dir, pn_store_group *out, int max)
         if (!g)
             continue;
         g->n_files++;
-        g->n_partial += ends_with(de->d_name, ".part");
+        g->n_partial += ends_with(de->d_name, ".part") || ends_with(de->d_name, ".part.state");
         if (S_ISREG(sb.st_mode))
             g->bytes += (uint64_t)sb.st_size;
     }

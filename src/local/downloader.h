@@ -10,6 +10,10 @@
  *         (files[].ingot) is fetched as the .ingot and decoded into the part file
  *         (ingot_fetch.h) when that moves fewer bytes; a delta .ingot only when
  *         its base is installed, else (or when the base is rejected) the whole file.
+ *         With P2P on and a files[].root, the file is first fetched by `tswarm get`
+ *         (tswarm_runner.h) into <final>.tswarm: from LAN peers plus the HF URL as a web
+ *         seed, or from peers only when its .ingot would move fewer bytes; the box re-hashes
+ *         it before the rename. A P2P failure falls back to the paths above.
  *
  * @status None
  * @issues None
@@ -23,6 +27,7 @@
 #include <stdint.h>
 
 #include "catalog_manifest.h"
+#include "tswarm_runner.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,6 +39,11 @@ typedef struct {
     const char *protocols;      /* curl --proto value */
     const pn_catalog_manifest *catalog;   /* optional: finds the installed base of a delta
                                            * .ingot; NULL = such files download whole */
+    const pn_tswarm_cfg *p2p;   /* optional: TensorSwarm settings; NULL or no tswarm = P2P off */
+    void (*on_bytes)(void *user, uint64_t bytes);   /* optional: bytes of the current file so far,
+                                                     * when the part file size does not say
+                                                     * (P2P preallocates it); same user as
+                                                     * the phase callback */
 } pn_download_cfg;
 
 /* Progress phases, for the install status. */
@@ -49,8 +59,12 @@ typedef void (*pn_download_phase_fn)(void *user, pn_download_phase phase, const 
  * Make one file of a model present and verified in the store. A file already
  * at its final name is taken as verified (it got there only through this path).
  *
+ * A files[].ingot.keep file is stored as its .ingot (pn_model_store_stored_path), checked
+ * by a decode in flight that only hashes; never decoded to disk.
+ *
  * @return 0, or -1 with a reason in err (a whole-file part is kept for a resume
- *         unless the hash was wrong; a failed .ingot decode deletes its part)
+ *         unless the hash was wrong; a failed .ingot decode deletes its part; a kept
+ *         .ingot's part survives a transfer that gave up, for the next run)
  *
  * Thread-safe: yes (one call per file at a time). Reentrant: yes. Signal-safe: no
  */

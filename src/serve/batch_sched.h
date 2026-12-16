@@ -510,6 +510,11 @@ typedef struct {
      * holding the turn hands it over to a clearly shorter one (bs_pd_cycle's
      * caller, shortest-prefill-first). Under mu. */
     int              pf_wait_est;
+    /* What this slot's prefill had left to prefill when it last handed the
+     * turn over or checked for a shorter waiter (bs_prefill_note_left; 0 =
+     * unknown): a fresh prefill moves ahead of it only when clearly shorter
+     * (batch_sched_turn_order.h). Under mu. */
+    int              pf_left;
     /* PN_HOST_TIMING: this request's driver-side stage times (driver-only under mu;
      * reset at bind, copied out at release). */
     pn_host_timing   host;
@@ -557,6 +562,11 @@ typedef struct pn_batch_sched_s {
      * are bounded) — deadlock-free by construction. ── */
     uint64_t        gpu_ticket_next;    /* next ticket to hand out */
     uint64_t        gpu_ticket_serving; /* ticket currently owning the GPU */
+    struct bs_turn_waiter *turn_waiters; /* every queued owner's ticket record
+                                          * (unordered list): a release lets
+                                          * the shortest fresh prefill take
+                                          * the earliest prefill ticket
+                                          * (batch_sched_turn_order.h) */
     pthread_cond_t  cv_gpu;             /* turnstile wakeup (serving advanced) */
     double          gpu_turn_t0_ms;     /* when the current turn owner got the
                                          * turn (bs_now_ms): a yielding
@@ -566,6 +576,10 @@ typedef struct pn_batch_sched_s {
                                          * bs_slot_finalize: a finished reply
                                          * held there makes bs_prefill_yield
                                          * hand the turn over between chunks */
+    int             n_prefill_waiting;  /* prefills queued for the turn (first
+                                         * acquire or a yield's re-acquire):
+                                         * QWEN35_BS_PREFILL_RR_MS hands the
+                                         * turn to them (under mu) */
     bs_pd_budget    pd_budget;          /* QWEN35_BS_PD_OVERLAP pieces per
                                          * cycle, plain-step EMA (under mu) */
 
@@ -1260,18 +1274,37 @@ void bs_prefill_begin(pn_batch_sched *sched, int idx);
 
 /**
  * L2 — chunk-boundary yield: give the driver a decode step in the middle of
- * a long prefill.  If there is a step to run (gate open), or a finished slot
- * is queued in bs_slot_finalize (its reply waits on it), saves the prefill
+ * a long prefill.  If there is a step to run (gate open), a finished slot
+ * is queued in bs_slot_finalize (its reply waits on it), or another prefill
+ * waits past the round-robin quantum (bs_prefill_rr_due), or a waiting
+ * prefill is clearly shorter than what this one has left (bs_prefill_note_left,
+ * QWEN35_BS_TURN_SHORTEST), saves the prefill
  * so far into the slot's own block on the card (eager mode: the host
  * mirror), so any interleaved forward can safely claim the live GPU buffers
  * and the next chunk re-seeds from the block; releases the GPU turn, and
- * re-acquires it FIFO behind the driver (and any earlier waiter).  No-op when
+ * re-acquires it FIFO behind the driver (and any earlier waiter; a shorter
+ * fresh prefill moves ahead of the prefills, batch_sched_turn_order.h).  No-op when
  * there is nothing to interleave, or if the save fails (keeping the turn is
  * always safe).  Call ONLY between bs_prefill_begin and bs_slot_bind/abort, never
  * after the final chunk (the bind must directly follow the last prefill
  * token under the same turn).
  */
 void bs_prefill_yield(pn_batch_sched *sched, int idx);
+
+/**
+ * Record how many tokens slot `idx`'s prefill has left (call before
+ * bs_prefill_yield / bs_pd_yield). It decides whether a waiting prefill is
+ * clearly shorter (then bs_prefill_yield hands the turn over and the short
+ * one takes it first) and where this prefill queues after a yield.
+ */
+void bs_prefill_note_left(pn_batch_sched *sched, int idx, int left);
+
+/**
+ * QWEN35_BS_TURN_SHORTEST (on unless =0): does a waiting fresh prefill have at
+ * least BS_PD_SRPT_MARGIN tokens fewer than `left`? The holder then hands the
+ * turn over at its next quiet point and that prefill takes it first.
+ */
+bool bs_prefill_shorter_due(pn_batch_sched *sched, int left);
 
 /**
  * QWEN35_BS_PD_OVERLAP: is the stage-alternating overlap on for this
@@ -1305,8 +1338,32 @@ void bs_pd_yield(pn_batch_sched *sched, int idx);
  */
 bool bs_pd_shorter_waiting(pn_batch_sched *sched, int remaining);
 
+/**
+ * Did a decode step fail for this slot this turn (the driver errored it)? Read
+ * by the owner before it releases the slot, so its turn reports finish=error
+ * instead of a clean stop.
+ *
+ * Thread-safe: yes (takes mu)
+ * Reentrant:   yes
+ * Signal-safe: no
+ */
+bool bs_slot_step_failed(pn_batch_sched *sched, int idx);
+
 /** Owners queued in bs_slot_finalize for the GPU turn (racy read is fine). */
 int bs_pd_finalize_waiting(pn_batch_sched *sched);
+
+/**
+ * Round-robin prefill (QWEN35_BS_PREFILL_RR_MS, batch_sched_prefill_rr.h): has
+ * the prefill holding the GPU turn held it for the quantum while another
+ * session's prefill waits for it? Always false with the quantum off. The
+ * caller hands the turn over at its next quiet point (bs_prefill_yield,
+ * bs_pd_yield, or a paused wide pipeline followed by bs_prefill_yield).
+ *
+ * Thread-safe: yes (takes mu)
+ * Reentrant:   yes
+ * Signal-safe: no
+ */
+bool bs_prefill_rr_due(pn_batch_sched *sched);
 
 /**
  * Abort a prefill started with bs_prefill_begin: releases the GPU turn and

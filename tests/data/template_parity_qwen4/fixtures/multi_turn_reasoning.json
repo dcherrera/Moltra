@@ -1,0 +1,18 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Is 91 prime?"
+  },
+  {
+   "role": "assistant",
+   "reasoning_content": "\n91 = 7 * 13.\nSo not prime.\n",
+   "content": "No: 91 = 7 × 13.\n"
+  },
+  {
+   "role": "user",
+   "content": "And 97?"
+  }
+ ],
+ "model": "qwen4-35b-a3b"
+}

@@ -401,11 +401,17 @@ static void test_dispatcher(void)
     fill_cache(src, H, S, D);
     poison_cache(dst, H, S, D);
 
-    void *snap = pn_session_snapshot_capture(PN_ARCH_LLAMA, src, POS);
+    pn_state src_st, dst_st;   /* the seam takes the session's pn_state */
+    memset(&src_st, 0, sizeof(src_st));
+    memset(&dst_st, 0, sizeof(dst_st));
+    src_st.kv_cache = src;
+    dst_st.kv_cache = dst;
+
+    void *snap = pn_session_snapshot_capture(PN_ARCH_LLAMA, &src_st, POS);
     CHECK(snap != NULL, "dispatcher captured a llama session");
     CHECK(pn_session_snapshot_pos(PN_ARCH_LLAMA, snap) == POS,
           "dispatcher reports pos");
-    CHECK(pn_session_snapshot_restore(PN_ARCH_LLAMA, dst, snap) == 0,
+    CHECK(pn_session_snapshot_restore(PN_ARCH_LLAMA, &dst_st, snap) == 0,
           "dispatcher restored it");
     int diff = 0;
     for (int l = 0; l < L; l++)
@@ -428,9 +434,9 @@ static void test_dispatcher(void)
      * unsupported arch must refuse everything rather than guess a family. */
     CHECK(pn_session_snapshot_deserialize(PN_ARCH_QWEN35MOE, blob, blen, NULL) == NULL,
           "a llama 'PNLK' blob is refused by the qwen35 parser");
-    CHECK(pn_session_snapshot_capture(PN_ARCH_RWKVX, src, POS) == NULL,
+    CHECK(pn_session_snapshot_capture(PN_ARCH_RWKVX, &src_st, POS) == NULL,
           "capture on an unsupported arch refused");
-    CHECK(pn_session_snapshot_restore(PN_ARCH_RWKVX, dst, snap) != 0,
+    CHECK(pn_session_snapshot_restore(PN_ARCH_RWKVX, &dst_st, snap) != 0,
           "restore on an unsupported arch refused");
     CHECK(pn_session_snapshot_deserialize(PN_ARCH_RWKVX, blob, blen, NULL) == NULL,
           "deserialize on an unsupported arch refused");

@@ -120,8 +120,11 @@ static int parse_file_ingot(parse_ctx *pc, const jr_value *o, pn_cat_file *f, co
     get_str(pc, io, "base_sha256", g->base_sha256, sizeof(g->base_sha256), CHARS_HEX, false,
             where);
     double size = get_num(io, "size", 0);
+    g->keep = jr_as_bool(jr_object_get(io, "keep"), false);
     if (pc->failed)
         return -1;
+    if (g->keep && g->base_sha256[0])
+        return bad(pc, where, "files[].ingot.keep: not a delta");
     if (!g->hf_repo[0])
         snprintf(g->hf_repo, sizeof(g->hf_repo), "%s", f->hf_repo);
     if (!g->revision[0])
@@ -145,6 +148,7 @@ static int parse_file(parse_ctx *pc, const jr_value *o, pn_cat_file *f, const ch
     get_str(pc, o, "revision", f->revision, sizeof(f->revision), CHARS_HEX, true, where);
     get_str(pc, o, "filename", f->filename, sizeof(f->filename), CHARS_NAME, true, where);
     get_str(pc, o, "sha256", f->sha256, sizeof(f->sha256), CHARS_HEX, true, where);
+    get_str(pc, o, "root", f->root, sizeof(f->root), CHARS_HEX, false, where);
     double size = get_num(o, "size", 0);
     if (pc->failed)
         return -1;
@@ -156,6 +160,8 @@ static int parse_file(parse_ctx *pc, const jr_value *o, pn_cat_file *f, const ch
         return bad(pc, where, "revision must be a pinned 40-hex commit");
     if (strlen(f->sha256) != 64)
         return bad(pc, where, "sha256 must be 64 hex");
+    if (f->root[0] && strlen(f->root) != 64)
+        return bad(pc, where, "root must be 64 hex");
     if (!(size >= 1) || size > (double)MAX_FILE_BYTES)
         return bad(pc, where, "size");
     f->size = (uint64_t)size;
@@ -219,8 +225,8 @@ static int parse_options(parse_ctx *pc, const jr_value *o, pn_cat_profile *p, co
     if (!pn_cat_kv_type_allowed(p->hardware.unit_type, op->kv_type))
         return bad(pc, where, PN_LOCAL_KV_FP32_ONLY
                    ? "options.kv_type must be fp32 or bf16 (Q4 KV is not allowed)"
-                   : "options.kv_type must be fp32, bf16 or q4 (a p150 also: bfp8, bfp4, "
-                     "k8v4, k16v4, k4v16, k16v8, k4h)");
+                   : "options.kv_type must be fp32, bf16, q4, f16, q8 or q8w (a p150: fp32, bf16, "
+                     "q4, bfp8, bfp4, k8v4, k16v4, k4v16, k16v8, k4h)");
     /* Optional: a p150 KV type for long contexts only (the TT fit decides at load). */
     if (jr_object_get(o, "kv_long")) {
         get_str(pc, o, "kv_long", op->kv_long, sizeof(op->kv_long), CHARS_ID, true, where);
@@ -237,12 +243,17 @@ static int parse_options(parse_ctx *pc, const jr_value *o, pn_cat_profile *p, co
     op->mem_per_session = (uint64_t)get_num(mem, "per_session", 0);
     op->mem_kv_per_token = (uint64_t)get_num(mem, "kv_per_token", 0);
     op->mem_ctx_per_token = (uint64_t)get_num(mem, "ctx_per_token", 0);
+    op->mem_margin_set = jr_object_get(mem, "margin") != NULL;
+    double margin = get_num(mem, "margin", -1);
     if (op->ctx_min < 1024 || op->ctx_max < op->ctx_min || op->ctx_max > (1 << 20))
         return bad(pc, where, "options.ctx_min/ctx_max");
     if (op->sessions_max < 1 || op->sessions_max > 64)
         return bad(pc, where, "options.sessions_max");
     if (op->mem_fixed == 0 || op->mem_kv_per_token == 0)
         return bad(pc, where, "options.mem needs fixed and kv_per_token (measured)");
+    if (op->mem_margin_set && (!(margin >= 0) || margin > (double)((uint64_t)1 << 32)))
+        return bad(pc, where, "options.mem.margin must be 0 .. 4 GiB");
+    op->mem_margin = op->mem_margin_set ? (uint64_t)margin : 0;
     if (p->ctx_cap < op->ctx_min || p->ctx_cap > op->ctx_max || sessions > op->sessions_max)
         return bad(pc, where, "load.ctx_cap / max_sessions must lie inside options");
     return 0;
@@ -439,6 +450,10 @@ bool pn_cat_kv_type_allowed(const char *unit_type, const char *kv_type)
     if (PN_LOCAL_KV_FP32_ONLY)
         return false;   /* full precision only: no Q4, no block-float KV */
     if (strcmp(kv_type, "q4") == 0)
+        return true;
+    /* Qwen4's f16 / Q8_0 / Q8_0 + shadow caches (the K80 forward and the CPU reference) */
+    if ((strcmp(kv_type, "f16") == 0 || strcmp(kv_type, "q8") == 0 || strcmp(kv_type, "q8w") == 0) &&
+        (!unit_type || strcmp(unit_type, "p150") != 0))
         return true;
     for (size_t i = 0; unit_type && strcmp(unit_type, "p150") == 0 &&
                        i < sizeof(p150_types) / sizeof(p150_types[0]); i++)

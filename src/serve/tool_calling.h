@@ -54,6 +54,9 @@ typedef enum {
     TC_DIALECT_QWEN_XML = 0,
     TC_DIALECT_MINICPM_XML,
     TC_DIALECT_ORNITH_JSON,
+    TC_DIALECT_QWEN4_XML,   /* Qwen4: the QWEN_XML call text, but a history turn writes its calls
+                             * straight after the content and after each other (no "\n\n", no
+                             * "\n" between calls), as the model's encoder does. */
 } tc_dialect;
 
 /* One tool call parsed out of model output (owned strings). `arguments` is a

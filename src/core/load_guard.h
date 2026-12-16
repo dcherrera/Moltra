@@ -122,6 +122,14 @@ int pn_load_guard_cpu_host_fit(const char *path);
  */
 void pn_load_guard_refuse_accel(const char *path, const int *dies, int n_dies);
 
+/**
+ * Refuse a load for a reason the model's own loader gave ("<file> not loaded: <why>"): logs
+ * it and makes it the thread's load refusal, which the registry reports to the client.
+ *
+ * Thread-safe: yes. Reentrant: no. Signal-safe: no.
+ */
+void pn_load_guard_refuse(const char *path, const char *why);
+
 /* --- Test hook (unit tests only) --- */
 
 /**

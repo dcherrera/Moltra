@@ -10,6 +10,7 @@
 #include "load_guard.h"
 #include "../formats/gguf.h"
 #include "../formats/gguf_fttw_overlay.h"
+#include "../formats/gguf_ingot.h"
 #include "../formats/gguf_fttw_repack.h"
 #include "../formats/gguf_dequant.h"
 #include "../models/llama.h"
@@ -20,6 +21,8 @@
 #include "spec_draft_aim.h"
 #include "spec_sampling_chooser.h"
 #include "../models/bonsai.h"
+#include "../models/qwen4exp.h"
+#include "../models/qwen4exp_serve.h"
 #include "../models/pixtral_vision.h"
 #include "../memory/arena.h"
 #include "mem/pn_admission.h"
@@ -243,6 +246,7 @@ pn_forward_fn pn_get_forward_fn(pn_arch arch) {
         case PN_ARCH_PHI:     return pn_phi3_forward;
         case PN_ARCH_QWEN35MOE: return pn_qwen35moe_forward;
         case PN_ARCH_BONSAI:  return pn_bonsai_forward;
+        case PN_ARCH_QWEN4EXP: return pn_qwen4exp_forward;
         default:              return NULL;
     }
 }
@@ -292,6 +296,7 @@ static pn_arch detect_arch_from_gguf(pn_gguf_file *gguf) {
     if (strcmp(arch, "qwen35") == 0)
         return pn_bonsai_is_bonsai_gguf(gguf) ? PN_ARCH_BONSAI
                                               : PN_ARCH_QWEN35MOE;
+    if (strcmp(arch, "qwen4exp") == 0) return PN_ARCH_QWEN4EXP;
 
     fprintf(stderr, "engine: unknown architecture '%s'\n", arch);
     return PN_ARCH_UNKNOWN;
@@ -301,7 +306,7 @@ static pn_arch detect_arch_from_gguf(pn_gguf_file *gguf) {
  * BPE tokenizer extraction from GGUF
  * ============================================================ */
 
-static ft_tokenizer* build_tokenizer_from_gguf(pn_gguf_file *gguf) {
+ft_tokenizer *pn_tokenizer_from_gguf(pn_gguf_file *gguf) {
     pn_gguf_arr *tokens_arr = pn_gguf_get_arr(gguf, "tokenizer.ggml.tokens");
     if (!tokens_arr) {
         fprintf(stderr, "engine: no tokenizer.ggml.tokens in GGUF\n");
@@ -536,6 +541,10 @@ bool pn_model_on_accelerator(const pn_model *model) {
                   model->forward == pn_llama_forward_cuda))
         return true;
 #endif
+    /* Qwen4: the engine handle says whether its forward is on the K80 dies. */
+    if (model && model->forward == pn_qwen4exp_forward && model->weights &&
+        pn_qwen4exp_engine_on_cuda((const pn_qwen4exp_engine *)model->weights))
+        return true;
 #ifdef USE_TT
     /* The Tenstorrent forward is equally accelerator-resident: its weights live in the
      * card's GDDR6 and never come back. Leaving it out here is the same defect the comment
@@ -572,6 +581,9 @@ static bool pn_admit_gpu_resident(const pn_model *model) {
  * no drift possible. */
 static int pn_admit_max_window(const pn_model *model) {
     int cap = PN_QWEN35MOE_MAX_SEQ_CAP;
+    /* Qwen4 holds exactly the sequence cap it was opened with. */
+    if (model && model->config.arch == PN_ARCH_QWEN4EXP && model->weights)
+        return pn_qwen4exp_engine_cap((const pn_qwen4exp_engine *)model->weights);
     bool hybrid = model && (model->config.arch == PN_ARCH_QWEN35MOE ||
                             model->config.arch == PN_ARCH_BONSAI);
     /* Dense arches: pn_dense_session_max_seq IS the ring (pn_state_new sizes the KV
@@ -1191,12 +1203,13 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
     }
 
     /* ---- GGUF path (Llama, Phi, Qwen, Mistral, Mixtral) ---- */
-    if (!pn_is_gguf(path)) {
+    /* A coded GGUF (a .ingot Pantheon Local keeps) opens as its GGUF; Qwen4 decodes it at load. */
+    if (!pn_is_gguf(path) && pn_gguf_ingot_probe(path) != 1) {
         fprintf(stderr, "pn_load: unrecognized file format: %s\n", path);
         return NULL;
     }
 
-    pn_gguf_file *gguf = pn_gguf_open(path);
+    pn_gguf_file *gguf = pn_gguf_open_any(path);
     if (!gguf) return NULL;
     /* The card-format oracle: the CPU forward over the FTTW
      * artifact's own tiles instead of the GGUF's weights. Refused loudly, never skipped. */
@@ -1231,6 +1244,13 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         fprintf(stderr, "engine: no architecture detected, trying llama\n");
         arch = PN_ARCH_LLAMA;
     }
+    /* Only the Qwen4 loader decodes a coded GGUF's tensors (layer by layer at upload); every other
+     * loader reads the mapping directly, whose coded bytes fault. */
+    if (pn_gguf_is_coded(gguf) && arch != PN_ARCH_QWEN4EXP) {
+        pn_load_guard_refuse(path, "a .ingot weights file loads only for Qwen4 (decoded at load)");
+        pn_gguf_close(gguf);
+        return NULL;
+    }
 
     pn_model *model = calloc(1, sizeof(pn_model));
     if (!model) {
@@ -1255,7 +1275,35 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
     if (opts && opts->ctx_cap > 0)
         model->config.ctx_cap = opts->ctx_cap;
 
-    if (arch == PN_ARCH_PHI) {
+    if (arch == PN_ARCH_QWEN4EXP) {
+        /* Qwen4: one sequence on the K80 forward (six dies) or the CPU reference.  The engine
+         * owns the GGUF from here, so a failed open has already closed it. */
+#ifdef USE_CUDA
+        const bool use_cuda = accel_ok;
+#else
+        const bool use_cuda = false;
+#endif
+        const int cap = model->config.ctx_cap > 0 ? model->config.ctx_cap : 8192;
+        const int kv_type = pn_qwen4exp_kv_type_of(opts ? opts->kv_format : PN_KV_FORMAT_DEFAULT);
+        pn_qwen4exp_engine *q4 = NULL;
+        if (kv_type < 0)
+            pn_gguf_close(gguf);
+        else
+            q4 = pn_qwen4exp_engine_open(gguf, path, opts ? opts->engram_path : NULL,
+                                         opts ? opts->mtp_path : NULL, cap, kv_type,
+                                         model->gpu_dies, model->n_gpu_dies, use_cuda,
+                                         &model->config);
+        if (!q4) {
+            /* A reason the engine noted (a build without the Q8_0 kernels) reaches the client. */
+            if (pn_accel_refusal_last()[0])
+                pn_load_guard_refuse(path, pn_accel_refusal_last());
+            pn_model_free(model);
+            return NULL;
+        }
+        model->config.arch = arch;
+        model->weights = q4;
+        model->forward = pn_qwen4exp_forward;
+    } else if (arch == PN_ARCH_PHI) {
         /* Phi-3: fused QKV + fused gate+up layout */
         pn_phi3_qweights *qw = pn_phi3_load_gguf_quantized(gguf, &model->config);
         if (qw) {
@@ -1268,7 +1316,17 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
             return NULL;
         }
     } else if (arch == PN_ARCH_QWEN35MOE) {
-        /* Qwen3.5-MoE: hybrid SSM + full-attention + shared-expert MoE */
+        /* Qwen3.5-MoE: hybrid SSM + full-attention + shared-expert MoE. f16 / Q8_0 rows are
+         * the qwen4exp caches' formats, not this arch's. */
+        if (opts && (opts->kv_format == PN_KV_FORMAT_F16 || opts->kv_format == PN_KV_FORMAT_Q8 ||
+                     opts->kv_format == PN_KV_FORMAT_Q8W)) {
+            fprintf(stderr, "engine: KV %s is a Qwen4 cache format; this model takes fp32 or q4\n",
+                    opts->kv_format == PN_KV_FORMAT_F16 ? "f16"
+                    : opts->kv_format == PN_KV_FORMAT_Q8 ? "q8" : "q8w");
+            pn_model_free(model);
+            pn_gguf_close(gguf);
+            return NULL;
+        }
         pn_qwen35moe_model *qw = pn_qwen35moe_load(gguf, &model->config);
         if (qw) {
             model->weights = qw;
@@ -1449,7 +1507,7 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         return NULL;
     }
 
-    model->tokenizer = build_tokenizer_from_gguf(gguf);
+    model->tokenizer = pn_tokenizer_from_gguf(gguf);
     if (!model->tokenizer) {
         fprintf(stderr, "pn_load: failed to build tokenizer\n");
         pn_model_free(model);
@@ -1550,6 +1608,8 @@ void pn_model_free(pn_model *model) {
             pn_gguf_file *gguf = pn_qwen35moe_gguf(qw);
             pn_qwen35moe_free(qw);
             if (gguf) pn_gguf_close(gguf);
+        } else if (model->config.arch == PN_ARCH_QWEN4EXP) {
+            pn_qwen4exp_engine_close((pn_qwen4exp_engine *)model->weights);
         } else if (model->config.arch == PN_ARCH_BONSAI) {
             void *bw = model->weights;
             pn_gguf_file *gguf = pn_bonsai_gguf(bw);
@@ -1618,6 +1678,16 @@ pn_state* pn_state_new(pn_model *model) {
         state->kv_cache = pn_qwen35moe_state_new(model->weights);
         state->arena = NULL;
         if (!state->kv_cache) {
+            free(state);
+            return NULL;
+        }
+        return state;
+    }
+
+    /* Qwen4: the loaded model holds one sequence; this state takes it (or the call fails). */
+    if (model->config.arch == PN_ARCH_QWEN4EXP) {
+        state->arena = NULL;
+        if (pn_qwen4exp_state_attach((pn_qwen4exp_engine *)model->weights, state) != 0) {
             free(state);
             return NULL;
         }
@@ -1709,6 +1779,11 @@ void pn_state_free(pn_state *state) {
         free(state);
         return;
     }
+    if (state->config && state->config->arch == PN_ARCH_QWEN4EXP) {
+        pn_qwen4exp_state_release(state);
+        free(state);
+        return;
+    }
     if (state->kv_cache) {
         pn_llama_kv_cache_free((pn_llama_kv_cache *)state->kv_cache);
     }
@@ -1734,6 +1809,10 @@ void pn_state_reset(pn_state *state) {
     if (state->config && state->config->arch == PN_ARCH_BONSAI) {
         pn_bonsai_state_reset(state->kv_cache);
         state->pos = 0;
+        return;
+    }
+    if (state->config && state->config->arch == PN_ARCH_QWEN4EXP) {
+        pn_qwen4exp_state_reset(state);
         return;
     }
     state->pos = 0;

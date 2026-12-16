@@ -1,0 +1,195 @@
+# module moe_expert_group
+# desc MoE k-quant _nx: gate+up writes hid transposed, down (Q3_K/Q4_K/Q6_K) reads it with 2 LDG.128 instead of 8 LDG.32 per super-block (same values/order)
+--- a/cuda_kernels/moe_expert_group.cu	2026-12-12 20:21:07
++++ b/cuda_kernels/moe_expert_group.cu	2026-12-12 20:21:07
+@@ -304,8 +304,145 @@
+ }
+ 
+ FC_DEF_Q6K_GRP2(fc_q6k_sb_lane_grp2, FC_XLOAD_LDG)     /* down: global hid */
++
++/* Kernel search: TRANSPOSED hid between the k-quant _nx gate+up (writer) and _nx down
++ * (reader). Within each 256-element super-block of a slot's ff row range, element 32i + l
++ * is stored at (i >> 2) * 128 + 4l + (i & 3), so a down lane reads its 8 hid values with
++ * two 128-bit __ldg instead of eight 32-bit ones. Same values, same FMA order. */
++__device__ __forceinline__ int fc_moe_hid_xt(int e) {
++    return (e & ~255) | (((e >> 7) & 1) << 7) | ((e & 31) << 2) | ((e >> 5) & 3);
++}
++
++__device__ __forceinline__ void fc_moe_hid_load8(const float *hb, int lane, float (&xs)[8]) {
++    const float4 lo = __ldg((const float4 *)hb + lane), hi = __ldg((const float4 *)hb + 32 + lane);
++    xs[0] = lo.x; xs[1] = lo.y; xs[2] = lo.z; xs[3] = lo.w;
++    xs[4] = hi.x; xs[5] = hi.y; xs[6] = hi.z; xs[7] = hi.w;
++}
+ 
++__device__ __forceinline__ void fc_q3k_sb_lane_grp2h(const unsigned char *blk0,
++                                                     const unsigned char *blk1,
++                                                     const float *xb, int lane,
++                                                     float *p0, float *p1) {
++    unsigned int wv0 = ((const unsigned int *)blk0)[lane];
++    unsigned int wv1 = ((const unsigned int *)blk1)[lane];
++    float d0 = *(const float *)(blk0 + 144);
++    float d1 = *(const float *)(blk1 + 144);
++    uint2 sw0 = ((const uint2 *)(blk0 + 128))[lane >> 4];
++    uint2 sw1 = ((const uint2 *)(blk1 + 128))[lane >> 4];
++    unsigned int wh0 = wv0 >> 16, wh1 = wv1 >> 16;
++    float xs[8];
++    fc_moe_hid_load8(xb, lane, xs);
+ 
++    float a0 = 0.0f, a1 = 0.0f;
++#pragma unroll
++    for (int i = 0; i < 8; i++) {
++        int qp = (i <= 4) ? 4 * i : 4 * i - 16;
++        unsigned int q0 = (i <= 4) ? wv0 : wh0;
++        unsigned int q1 = (i <= 4) ? wv1 : wh1;
++        unsigned int s0 = (i < 4) ? sw0.x : sw0.y;
++        unsigned int s1 = (i < 4) ? sw1.x : sw1.y;
++        float xv = xs[i];
++        float fq0 = FC_MAGIC_NIB(q0, qp, 4);
++        float fs0 = __fsub_rn(FC_CVT_BYTE(s0, i & 3), 32.0f);
++        float fq1 = FC_MAGIC_NIB(q1, qp, 4);
++        float fs1 = __fsub_rn(FC_CVT_BYTE(s1, i & 3), 32.0f);
++        a0 = __fmaf_rn(__fmul_rn(fs0, fq0), xv, a0);
++        a1 = __fmaf_rn(__fmul_rn(fs1, fq1), xv, a1);
++    }
++    *p0 += d0 * a0;
++    *p1 += d1 * a1;
++}
++
++__device__ __forceinline__ void fc_q4k_sb_lane_grp2h(const unsigned char *blk0,
++                                                     const unsigned char *blk1,
++                                                     const float *xb, int lane,
++                                                     float *p0, float *p1) {
++    unsigned int qw0 = ((const unsigned int *)blk0)[lane];
++    unsigned int qw1 = ((const unsigned int *)blk1)[lane];
++    uint2 sw0 = *(const uint2 *)(blk0 + 128);
++    uint2 sw1 = *(const uint2 *)(blk1 + 128);
++    uint2 mw0 = *(const uint2 *)(blk0 + 136);
++    uint2 mw1 = *(const uint2 *)(blk1 + 136);
++    float2 dd0 = *(const float2 *)(blk0 + 144);
++    float2 dd1 = *(const float2 *)(blk1 + 144);
++    unsigned int qh0 = qw0 >> 16, qh1 = qw1 >> 16;
++    float xs[8];
++    fc_moe_hid_load8(xb, lane, xs);
++    float a0 = 0.0f, a1 = 0.0f;
++#pragma unroll
++    for (int j = 0; j < 4; j++) {
++#pragma unroll
++        for (int h = 0; h < 2; h++) {
++            int si = 2 * j + h;
++            int nbit = 8 * j + 4 * h;
++            int qp = (nbit <= 16) ? nbit : nbit - 16;
++            unsigned int q0 = (nbit <= 16) ? qw0 : qh0;
++            unsigned int q1 = (nbit <= 16) ? qw1 : qh1;
++            unsigned int s0 = (si < 4) ? sw0.x : sw0.y;
++            unsigned int s1 = (si < 4) ? sw1.x : sw1.y;
++            unsigned int m0 = (si < 4) ? mw0.x : mw0.y;
++            unsigned int m1 = (si < 4) ? mw1.x : mw1.y;
++            float xv = xs[si];
++            float t0 = __fsub_rn(
++                __fmul_rn(__fmul_rn(dd0.x, FC_CVT_BYTE(s0, si & 3)),
++                          FC_MAGIC_NIB(q0, qp, 0)),
++                __fmul_rn(dd0.y, FC_CVT_BYTE(m0, si & 3)));
++            float t1 = __fsub_rn(
++                __fmul_rn(__fmul_rn(dd1.x, FC_CVT_BYTE(s1, si & 3)),
++                          FC_MAGIC_NIB(q1, qp, 0)),
++                __fmul_rn(dd1.y, FC_CVT_BYTE(m1, si & 3)));
++            a0 = __fmaf_rn(t0, xv, a0);
++            a1 = __fmaf_rn(t1, xv, a1);
++        }
++    }
++    *p0 += a0;
++    *p1 += a1;
++}
++
++__device__ __forceinline__ void fc_q6k_sb_lane_grp2h(const unsigned char *blk0,
++                                                     const unsigned char *blk1,
++                                                     const float *xb, int lane,
++                                                     float *p0, float *p1) {
++    unsigned int ql0 = ((const unsigned int *)blk0)[lane];
++    unsigned int ql1 = ((const unsigned int *)blk1)[lane];
++    unsigned int qh20 = ((const unsigned short *)(blk0 + 128))[lane];
++    unsigned int qh21 = ((const unsigned short *)(blk1 + 128))[lane];
++    float d0 = *(const float *)(blk0 + 208);
++    float d1 = *(const float *)(blk1 + 208);
++    uint2 sw0 = ((const uint2 *)(blk0 + 192))[lane >> 4];
++    uint2 sw1 = ((const uint2 *)(blk1 + 192))[lane >> 4];
++    unsigned int qlh0 = ql0 >> 16, qlh1 = ql1 >> 16;
++    float xs[8];
++    fc_moe_hid_load8(xb, lane, xs);
++    float a0 = 0.0f, a1 = 0.0f;
++#pragma unroll
++    for (int half = 0; half < 2; half++) {
++#pragma unroll
++        for (int quad = 0; quad < 4; quad++) {
++            int i = 4 * half + quad;
++            int nbit = 16 * half + 8 * (quad & 1) + 4 * ((quad >> 1) & 1);
++            int hbit = 8 * half + 2 * quad;
++            int qp = (nbit <= 16) ? nbit : nbit - 16;
++            unsigned int q0 = (nbit <= 16) ? ql0 : qlh0;
++            unsigned int q1 = (nbit <= 16) ? ql1 : qlh1;
++            unsigned int s0 = (i < 4) ? sw0.x : sw0.y;
++            unsigned int s1 = (i < 4) ? sw1.x : sw1.y;
++            float xv = xs[i];
++            float fq0 = __fadd_rn(FC_MAGIC_NIB(q0, qp, 32),
++                                  FC_MAGIC_BIT2X16(qh20, hbit));
++            float fq1 = __fadd_rn(FC_MAGIC_NIB(q1, qp, 32),
++                                  FC_MAGIC_BIT2X16(qh21, hbit));
++            float fs0 = __fsub_rn(FC_CVT_BYTE(s0, i & 3), 128.0f);
++            float fs1 = __fsub_rn(FC_CVT_BYTE(s1, i & 3), 128.0f);
++            a0 = __fmaf_rn(__fmul_rn(fs0, fq0), xv, a0);
++            a1 = __fmaf_rn(__fmul_rn(fs1, fq1), xv, a1);
++        }
++    }
++    *p0 = __fmaf_rn(d0, a0, *p0);
++    *p1 = __fmaf_rn(d1, a1, *p1);
++}
++
++
+ /*
+  * Interleaved ROW-PAIR F16 lane dot — gguf type 1, the TOP of this hardware's
+  * precision ladder (F32 storage does not fit: 35B x 4 B = 140 GB against 97.6
+@@ -1203,7 +1340,7 @@
+                                      int row_stride) {
+     extern __shared__ float sh_x[];
+     FC_MOE_GATEUP_NX_PROLOGUE
+-    FC_MOE_GATEUP_BODY(xt, ((size_t)tok * k + slot) * ff + row,
++    FC_MOE_GATEUP_BODY(xt, ((size_t)tok * k + slot) * ff + fc_moe_hid_xt(row),
+                        FC_Q3K_RBLOCK_BYTES, fc_q3k_sb_lane_grp2s)
+ }
+ 
+@@ -1217,7 +1354,7 @@
+                                      int row_stride) {
+     extern __shared__ float sh_x[];
+     FC_MOE_GATEUP_NX_PROLOGUE
+-    FC_MOE_GATEUP_BODY(xt, ((size_t)tok * k + slot) * ff + row,
++    FC_MOE_GATEUP_BODY(xt, ((size_t)tok * k + slot) * ff + fc_moe_hid_xt(row),
+                        FC_Q4K_RBLOCK_BYTES, fc_q4k_sb_lane_grp2s)
+ }
+ 
+@@ -1319,7 +1456,7 @@
+                                    const float *top_wt, float *out, int k,
+                                    int rows, int ff, int row_stride, int wpp) {
+     FC_MOE_DOWN_NX_PROLOGUE
+-    FC_MOE_DOWN_BODY(FC_Q3K_RBLOCK_BYTES, fc_q3k_sb_lane_grp2)
++    FC_MOE_DOWN_BODY(FC_Q3K_RBLOCK_BYTES, fc_q3k_sb_lane_grp2h)
+ }
+ 
+ FC_MOE_OTHER void fc_moe_down_q4k_nx(const unsigned char *down_all,
+@@ -1327,7 +1464,7 @@
+                                    const float *top_wt, float *out, int k,
+                                    int rows, int ff, int row_stride, int wpp) {
+     FC_MOE_DOWN_NX_PROLOGUE
+-    FC_MOE_DOWN_BODY(FC_Q4K_RBLOCK_BYTES, fc_q4k_sb_lane_grp2)
++    FC_MOE_DOWN_BODY(FC_Q4K_RBLOCK_BYTES, fc_q4k_sb_lane_grp2h)
+ }
+ 
+ FC_MOE_OTHER void fc_moe_down_q6k_nx(const unsigned char *down_all,
+@@ -1335,7 +1472,7 @@
+                                    const float *top_wt, float *out, int k,
+                                    int rows, int ff, int row_stride, int wpp) {
+     FC_MOE_DOWN_NX_PROLOGUE
+-    FC_MOE_DOWN_BODY(FC_Q6K_RBLOCK_BYTES, fc_q6k_sb_lane_grp2)
++    FC_MOE_DOWN_BODY(FC_Q6K_RBLOCK_BYTES, fc_q6k_sb_lane_grp2h)
+ }
+ 
+ FC_MOE_OTHER void fc_moe_down_f16_nx(const unsigned char *down_all,

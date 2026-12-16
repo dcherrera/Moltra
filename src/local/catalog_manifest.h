@@ -43,7 +43,9 @@ extern "C" {
 
 /* Optional compressed download of a file (files[].ingot): a foundry .ingot that decodes to the
  * exact file (its sha256 and size stay the file's identity). A delta .ingot names the file it
- * was coded against (base_sha256); it decodes only when that file is installed. */
+ * was coded against (base_sha256); it decodes only when that file is installed. With `keep`
+ * the store holds the .ingot itself (<id>-<sha12>.ingot), checked by decoding it once in
+ * flight to a hash only. */
 typedef struct {
     bool     present;
     char     hf_repo[128];             /* default: the file's */
@@ -51,6 +53,9 @@ typedef struct {
     char     filename[128];            /* [A-Za-z0-9._-]+ */
     uint64_t size;                     /* bytes of the .ingot */
     char     base_sha256[65];          /* 64 lowercase hex, or "" (not a delta) */
+    bool     keep;                     /* store the .ingot as downloaded, never a decoded copy:
+                                        * a file the engine reads coded (the Qwen4 engram) or
+                                        * decodes at load (the Qwen4 trunk); not a delta */
 } pn_cat_ingot;
 
 typedef struct {
@@ -60,6 +65,8 @@ typedef struct {
     char     filename[128];            /* [A-Za-z0-9._-]+ */
     uint64_t size;
     char     sha256[65];               /* 64 lowercase hex */
+    char     root[65];                 /* optional BEP 52 pieces root of the file, 64 lowercase hex,
+                                        * or "" (TensorSwarm downloads need it, tswarm_runner.h) */
     unsigned unit_types;               /* PN_CAT_UNIT_* bits that need it; 0 = every unit type */
     pn_cat_ingot ingot;                /* optional .ingot download */
 } pn_cat_file;
@@ -79,8 +86,9 @@ typedef struct {
  * Absent (`present` false): the profile loads with its fixed `load` settings. */
 typedef struct {
     bool     present;
-    char     kv_type[8];              /* "fp32", "bf16", "q4" when local_kv_policy.h allows, or
-                                       * on a p150 a PN_TT_KV_TYPE value (pn_cat_kv_type_allowed) */
+    char     kv_type[8];              /* "fp32", "bf16", "q4" when local_kv_policy.h allows,
+                                       * "f16" / "q8" / "q8w" off the p150 (Qwen4's caches), or on a
+                                       * p150 a PN_TT_KV_TYPE value (pn_cat_kv_type_allowed) */
     char     kv_long[8];              /* p150 only, optional: the PN_TT_KV_TYPE the TT fit may
                                        * switch to when the chosen ctx needs it ("k4h");
                                        * "" = kv_type at every ctx */
@@ -90,6 +98,10 @@ typedef struct {
     uint64_t mem_per_session;         /* per session, independent of ctx */
     uint64_t mem_kv_per_token;        /* per token per session, per unit */
     uint64_t mem_ctx_per_token;       /* per token once per load (ctx-sized scratch) */
+    bool     mem_margin_set;          /* optional mem.margin given: device bytes kept free above */
+    uint64_t mem_margin;              /* need at the fit check (else PN_LOAD_FIT_MARGIN_BYTES); 0
+                                       * for an engine that checks its own headroom after it
+                                       * allocates (Qwen4 on the K80 keeps 64 MiB per die) */
 } pn_cat_load_options;
 
 typedef struct {
@@ -163,8 +175,9 @@ unsigned pn_cat_unit_type_bit(const char *unit_type);
 
 /**
  * Whether a profile on `unit_type` may name `kv_type` in options.kv_type: "fp32" and
- * "bf16" anywhere; unless local_kv_policy.h pins fp32, also "q4" anywhere and, on a p150,
- * the other PN_TT_KV_TYPE values (bfp8, bfp4, k8v4, k16v4, k4v16, k16v8; pn_tt_kv_format.h).
+ * "bf16" anywhere; unless local_kv_policy.h pins fp32, also "q4" anywhere, "f16" / "q8" / "q8w" (the
+ * Qwen4 caches) off the p150 and, on a p150, the other PN_TT_KV_TYPE values (bfp8, bfp4, k8v4,
+ * k16v4, k4v16, k16v8; pn_tt_kv_format.h).
  *
  * Thread-safe: yes. Reentrant: yes. Signal-safe: yes
  */

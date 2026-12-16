@@ -1,0 +1,27 @@
+# module fused_layer
+# desc fused multi-matvec: the 8-super-block chunk fully unrolled (quant type still per sb), other trip counts unchanged
+--- a/cuda_kernels/fused_layer.cu	2026-12-13 04:02:55
++++ b/cuda_kernels/fused_layer.cu	2026-12-13 04:02:55
+@@ -729,6 +729,22 @@
+             int bb = fc_fu_sb_bytes(qtype);
+             int nsb = cend >> 8;
+             const float *xb = sh;
++            if (nsb == 8) {
++            #pragma unroll
++            for (int sb = 0; sb < 8; sb++) {
++                fc_fu_sb_acc2(qtype, w_row0, w_row1, xb, lane, &pg0, &pg1);
++                if (kind == 2)
++                    fc_fu_sb_acc2(qtype, u_row0, u_row1, xb, lane,
++                                  &pu0, &pu1);
++                w_row0 += bb;
++                w_row1 += bb;
++                if (kind == 2) {
++                    u_row0 += bb;
++                    u_row1 += bb;
++                }
++                xb += 256;
++            }
++            } else
+             for (int sb = 0; sb < nsb; sb++) {
+                 fc_fu_sb_acc2(qtype, w_row0, w_row1, xb, lane, &pg0, &pg1);
+                 if (kind == 2)

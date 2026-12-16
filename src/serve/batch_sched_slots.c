@@ -8,7 +8,8 @@
  * CARD_BLOCK forwards one-to-one to the pn_qwen35moe_* slot API (the code the
  * scheduler called directly before this file existed). HOST_KV is the llama
  * family: its session is the slot's own pn_state, so most operations are
- * no-ops and a step is one model->forward per active slot.
+ * no-ops and a step is one model->forward per active slot. ENGINE_SEQ is Qwen4:
+ * the slot's sequence lives in the engine, a step is one batched pass.
  *
  * @status Complete
  * @issues None
@@ -25,6 +26,7 @@
 #include "../core/mem/pn_session_host_fit.h"
 #include "../core/session_snapshot.h"
 #include "../models/qwen35moe.h"
+#include "../models/qwen4exp_serve.h"
 #include "tensor/tensor.h"
 
 bs_slot_store bs_slot_store_for(const pn_model *model)
@@ -33,6 +35,8 @@ bs_slot_store bs_slot_store_for(const pn_model *model)
         return BS_SLOT_STORE_NONE;
     if (pn_qwen35moe_owns_state(model))
         return BS_SLOT_STORE_CARD_BLOCK;
+    if (pn_qwen4exp_owns_state(model))
+        return BS_SLOT_STORE_ENGINE_SEQ;
     /* The snapshot family list is the enumerated "whole per-session state is
      * a plain causal KV cache" list (session_snapshot.c) — exactly the archs
      * whose pn_state is a pn_llama_kv_cache. */
@@ -58,11 +62,36 @@ int bs_slots_precheck(const pn_model *model, int n_slots, const char *model_name
     return -1;
 }
 
+int bs_slots_reserve(pn_model *model, int n_slots, const char *model_name)
+{
+    if (bs_slot_store_for(model) != BS_SLOT_STORE_ENGINE_SEQ)
+        return n_slots;
+    const char *name = model_name && model_name[0] ? model_name : "?";
+    pn_qwen4exp_engine *e = model->weights;
+    if (pn_qwen4exp_engine_reserve_slots(e, n_slots) == 0)
+        return n_slots;
+    const int fit = pn_qwen4exp_engine_n_seq(e);
+    if (fit < 1) {
+        fprintf(stderr, "[batch_sched] '%s': not one sequence fits its dies - lower "
+                "--ctx-cap\n", name);
+        return -1;
+    }
+    fprintf(stderr, "[batch_sched] '%s': %d of %d sequences fit at ctx %d; serving %d "
+            "concurrent slots (lower --ctx-cap for more)\n", name, fit, n_slots,
+            pn_qwen4exp_engine_cap(e), fit);
+    return fit;
+}
+
 #ifdef USE_CUDA
 
 static bool host_kv(const pn_batch_sched *sched)
 {
     return sched->slot_store == BS_SLOT_STORE_HOST_KV;
+}
+
+static bool engine_seq(const pn_batch_sched *sched)
+{
+    return sched->slot_store == BS_SLOT_STORE_ENGINE_SEQ;
 }
 
 /* HOST_KV carve: one logits row per slot (the KV already lives in each slot's
@@ -91,6 +120,12 @@ int bs_slots_carve(pn_batch_sched *sched)
 {
     if (host_kv(sched))
         return host_kv_carve(sched);
+    if (engine_seq(sched)) {   /* the precheck reserved the sequences */
+        fprintf(stderr, "[batch_sched] session blocks for '%s': %d engine sequences\n",
+                sched->model_name[0] ? sched->model_name : "?",
+                pn_qwen4exp_engine_n_seq(sched->model->weights));
+        return 0;
+    }
     if (pn_qwen35moe_decode_slots_carve(sched->model, sched->slots[0].state,
                                         sched->cap) != 0)
         return -1;
@@ -124,6 +159,8 @@ int bs_slots_bind(pn_batch_sched *sched, pn_state *state, int row)
 {
     if (host_kv(sched))
         return 0;   /* the slot's pn_state IS its storage */
+    if (engine_seq(sched))
+        return pn_qwen4exp_state_bind(state, row);
     return pn_qwen35moe_decode_slot_bind(sched->model, state, row, sched->cap);
 }
 
@@ -156,15 +193,36 @@ int bs_slots_step(pn_batch_sched *sched, const uint32_t *tokens,
 {
     if (host_kv(sched))
         return host_kv_step(sched, tokens, states, rows, n, logits_out);
+    if (engine_seq(sched))   /* each state holds its row's sequence */
+        return pn_qwen4exp_decode_slots(sched->model, tokens, states, n, logits_out);
     return pn_qwen35moe_decode_slots_rows(sched->model, tokens, states, rows, n,
                                           logits_out);
+}
+
+bool bs_slots_pipe_ok(const pn_batch_sched *sched)
+{
+    static int env = -1;
+    if (env < 0) {
+        const char *v = getenv("PN_QWEN4_SERVE_PIPE");
+        env = (v && v[0] == '0') ? 0 : 1;
+    }
+    return env && engine_seq(sched) && pn_qwen4exp_pipe_capable(sched->model);
+}
+
+int bs_slots_pipe(pn_batch_sched *sched, const uint32_t *tokens, pn_state **states,
+                  int n, pn_state **done, int *n_done, float **logits_out)
+{
+    if (!engine_seq(sched))
+        return -1;
+    return pn_qwen4exp_decode_pipe(sched->model, tokens, states, n, done, n_done,
+                                   logits_out);
 }
 
 int bs_slots_pd_cycle(pn_batch_sched *sched, void *cursor, const uint32_t *tokens,
                       pn_state **states, const int *rows, int n, float **logits_out,
                       int pieces)
 {
-    if (host_kv(sched))
+    if (host_kv(sched) || engine_seq(sched))
         return -1;   /* the overlap exists only for the card-resident path */
     return pn_qwen35moe_pd_cycle_cuda(sched->model, (pn_qwen35moe_pd_cursor *)cursor, tokens,
                                       states, rows, n, logits_out, pieces);
@@ -177,39 +235,41 @@ void bs_slots_pd_phase_ms(void *cursor, double *ms)
 
 int bs_slots_state_to_host(pn_batch_sched *sched, pn_state *state)
 {
-    if (host_kv(sched))
-        return 0;   /* the host KV is the only copy */
+    if (host_kv(sched) || engine_seq(sched))
+        return 0;   /* the host KV / the engine's sequence is the only copy */
     return pn_qwen35moe_gpu_state_to_host(sched->model, state);
 }
 
 int bs_slots_row_holds_state(pn_batch_sched *sched, int row, pn_state *state)
 {
-    if (host_kv(sched))
-        return 1;   /* nothing but this slot ever writes its pn_state */
+    if (host_kv(sched) || engine_seq(sched))
+        return 1;   /* nothing but this slot ever writes its pn_state / sequence */
     return pn_qwen35moe_slot_holds_state(sched->model, row, state);
 }
 
 int bs_slots_row_ssm_to_host(pn_batch_sched *sched, int row, pn_state *state)
 {
-    if (host_kv(sched))
-        return 0;   /* no recurrent image */
+    if (host_kv(sched) || engine_seq(sched))
+        return 0;   /* no recurrent image apart from the sequence itself */
     return pn_qwen35moe_decode_slot_ssm_to_host(sched->model, row, state);
 }
 
 void bs_slots_forget(pn_batch_sched *sched, pn_state *state)
 {
-    if (!host_kv(sched))
+    if (!host_kv(sched) && !engine_seq(sched))
         pn_qwen35moe_gpu_forget_state(sched->model, state);
 }
 
 void bs_slots_prefill_drain(pn_batch_sched *sched)
 {
-    if (!host_kv(sched))
+    if (!host_kv(sched) && !engine_seq(sched))
         pn_qwen35moe_prefill_drain_cuda(sched->model);
 }
 
 int bs_slots_save_live(pn_batch_sched *sched, pn_state *state, int row)
 {
+    if (engine_seq(sched))
+        return 0;   /* the prefill so far stays in the slot's own sequence */
     bs_slots_prefill_drain(sched);
     return pn_qwen35moe_host_kv_mirror_eager()
         ? bs_slots_state_to_host(sched, state)
@@ -218,6 +278,8 @@ int bs_slots_save_live(pn_batch_sched *sched, pn_state *state, int row)
 
 int bs_slots_live_resumable(pn_batch_sched *sched, pn_state *state, int row)
 {
+    if (engine_seq(sched))
+        return bs_slots_row_holds_state(sched, row, state);
     if (pn_qwen35moe_host_kv_mirror_eager())
         return bs_slots_state_to_host(sched, state) == 0;
     return bs_slots_row_holds_state(sched, row, state);
@@ -227,6 +289,8 @@ int bs_slots_checkpoint_save(pn_batch_sched *sched, pn_state *state, int ck)
 {
     if (host_kv(sched))
         return -1;   /* no recurrent image, no card block */
+    if (engine_seq(sched))   /* a host checkpoint of the slot's engine sequence */
+        return pn_qwen4exp_checkpoint_save(state, ck);
     return pn_qwen35moe_slot_checkpoint_save_at(sched->model, state, ck);
 }
 
@@ -235,13 +299,15 @@ int bs_slots_checkpoint_restore(pn_batch_sched *sched, pn_state *state,
 {
     if (host_kv(sched))
         return -1;
+    if (engine_seq(sched))   /* valid only while the slot still holds that sequence */
+        return pn_qwen4exp_checkpoint_restore(state, ck, pos);
     return pn_qwen35moe_slot_checkpoint_restore_from(sched->model, state, row,
                                                      ck, pos);
 }
 
 void bs_slots_mtp_rewind(pn_batch_sched *sched, pn_state *state)
 {
-    if (host_kv(sched) || !sched->mtp)
+    if (host_kv(sched) || engine_seq(sched) || !sched->mtp)
         return;
     (void)pn_qwen35moe_mtp_rewind(sched->model, state);
 }

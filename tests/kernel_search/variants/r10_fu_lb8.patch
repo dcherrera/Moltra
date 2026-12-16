@@ -1,0 +1,13 @@
+# module fused_layer
+# desc fused multi-matvec: __launch_bounds__(256, 8) (<= 64 regs: 8 blocks/SM instead of 7)
+--- a/cuda_kernels/fused_layer.cu	2026-12-13 04:02:55
++++ b/cuda_kernels/fused_layer.cu	2026-12-13 04:02:55
+@@ -650,7 +650,7 @@
+  * ceil(rows/16), 16 rows per block; kind 1: rows), block = 256, shared =
+  * max over segments (kind 0/2: min(cols,2048)*4; kind 1: 1024).
+  */
+-__global__ void fc_fused_multi(const fc_fused_seg_dev *segs, int nseg,
++__global__ void __launch_bounds__(256, 8) fc_fused_multi(const fc_fused_seg_dev *segs, int nseg,
+                                const float *x) {
+     extern __shared__ float sh[];
+ 

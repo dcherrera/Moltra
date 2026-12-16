@@ -122,8 +122,13 @@ void pn_qwen35moe_gated_norm(const pn_qwen35moe_ssm_layer *layer,
         const float *zh = z + (size_t)h * S;
         float *gh = gated + (size_t)h * S;
         pn_vrms_norm_f32(yh, layer->ssm_norm, gh, S, eps);
-        for (int d = 0; d < S; d++)
-            gh[d] *= ssm_silu(zh[d]);
+        if (cfg->ssm_gate_sigmoid) {
+            for (int d = 0; d < S; d++)
+                gh[d] *= 1.0f / (1.0f + expf(-zh[d]));
+        } else {
+            for (int d = 0; d < S; d++)
+                gh[d] *= ssm_silu(zh[d]);
+        }
     }
 }
 

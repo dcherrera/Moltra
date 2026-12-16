@@ -1,0 +1,68 @@
+# module matvec_kquants
+# desc dense Q6_K transposed staging (v16) + super-block loop unroll 2 for every k-quant body (v14)
+--- a/cuda_kernels/matvec_kquants.cu	2026-12-12 20:14:33
++++ b/cuda_kernels/matvec_kquants.cu	2026-12-12 20:14:33
+@@ -95,6 +95,18 @@
+                                                    int cend) {
+     for (int i = threadIdx.x; i < cend; i += FC_KQ_THREADS)
+         sx[i] = __ldg(x + cbase + i);
++}
++
++/* Transposed single-column staging: element 32i + l of a super-block goes to
++ * (i >> 2) * 128 + 4l + (i & 3), so a lane's 8 values are two float4s. */
++__device__ __forceinline__ int fc_kq_xt_pos(int e) {
++    return (e & ~255) | (((e >> 7) & 1) << 7) | ((e & 31) << 2) | ((e >> 5) & 3);
++}
++
++__device__ __forceinline__ void fc_kq_stage_single_xt(float *sx, const float *x, int cbase,
++                                                      int cend) {
++    for (int i = threadIdx.x; i < cend; i += FC_KQ_THREADS)
++        sx[fc_kq_xt_pos(i)] = __ldg(x + cbase + i);
+ }
+ 
+ /* Stage one chunk of NC columns; the single-column form when CHUNK is the 2048 chunk. */
+@@ -303,6 +315,15 @@
+     const uint2 sc0 = __ldg((const uint2 *)(b0 + 192 + 8 * (lane >> 4)));
+     const uint2 sc1 = __ldg((const uint2 *)(b1 + 192 + 8 * (lane >> 4)));
+     float a0[NC], a1[NC];
++    /* Single column: x is staged transposed (fc_kq_xt_pos), so the lane's 8 values come in
++     * two 128-bit loads; same values, same FMA order. */
++    const bool xt = NC == 1 && CHUNK == FC_KQ_SINGLE_CHUNK;
++    float xs8[8];
++    if (xt) {
++        const float4 xlo = ((const float4 *)sx)[lane], xhi = ((const float4 *)sx)[32 + lane];
++        xs8[0] = xlo.x; xs8[1] = xlo.y; xs8[2] = xlo.z; xs8[3] = xlo.w;
++        xs8[4] = xhi.x; xs8[5] = xhi.y; xs8[6] = xhi.z; xs8[7] = xhi.w;
++    }
+ 
+     #pragma unroll
+     for (int c = 0; c < NC; c++)
+@@ -320,7 +341,7 @@
+             const float t1 = __fmul_rn(fc_kq_byte(sc1, i) - 128.0f, fq1);
+             #pragma unroll
+             for (int c = 0; c < NC; c++) {
+-                const float xv = sx[c * CHUNK + 32 * i + lane];
++                const float xv = xt ? xs8[i] : sx[c * CHUNK + 32 * i + lane];
+                 a0[c] = __fmaf_rn(t0, xv, a0[c]);
+                 a1[c] = __fmaf_rn(t1, xv, a1[c]);
+             }
+@@ -374,7 +395,10 @@
+     for (int cbase = 0; cbase < cols; cbase += CHUNK) {
+         const int cend = min(CHUNK, cols - cbase);
+         __syncthreads();
+-        fc_kq_stage<NC, CHUNK>(sx, x, col0, nc, cols, cbase, cend);
++        if (KIND == FC_KQ_KIND_Q6K && NC == 1 && CHUNK == FC_KQ_SINGLE_CHUNK)
++            fc_kq_stage_single_xt(sx, x, cbase, cend);   /* read by fc_q6k_superblock's xt */
++        else
++            fc_kq_stage<NC, CHUNK>(sx, x, col0, nc, cols, cbase, cend);
+         __syncthreads();
+         if (KIND == FC_KQ_KIND_Q4K) {
+             fc_q4k_xsums<NC, CHUNK>(xs, sx, cend);
+@@ -386,6 +410,7 @@
+         if (KIND == FC_KQ_KIND_Q4K)
+             fc_q4k_min_half<NC, CHUNK>(b0, b1, xs, nsb, cbase, lane, m0, m1);
+         const float *xb = sx;
++        #pragma unroll 2
+         for (int sb = 0; sb < nsb; sb++) {
+             fc_kq_superblock<KIND, NC, CHUNK>(b0, b1, xb, lane, p0, p1);
+             b0 += block_bytes;

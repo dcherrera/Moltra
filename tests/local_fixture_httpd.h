@@ -3,9 +3,10 @@
 /*
  * local_fixture_httpd.h — a tiny static HTTP/1.1 file server for the Pantheon
  * Local download tests (and tests/local/fixture_httpd.c for the on-hardware
- * scripts). GET only, `Range: bytes=N-` resume (206), and an optional cut: the
- * first GET of each file closes the connection after `cut_after` body bytes,
- * like a dropped download. One connection at a time; runs until killed.
+ * scripts). GET only, `Range: bytes=N-` resume and `bytes=A-B` ranges (206), and
+ * an optional cut: the first GET of each file closes the connection after
+ * `cut_after` body bytes, like a dropped download. One connection at a time;
+ * runs until killed.
  */
 
 #ifndef PN_LOCAL_FIXTURE_HTTPD_H
@@ -56,15 +57,18 @@ static inline void fx_serve_one(int cfd, const char *root, long cut_after,
         if (f) fclose(f);
         return;
     }
-    long start = 0;
+    long size = (long)sb.st_size, start = 0, end = size - 1;
     const char *range = strstr(req, "Range: bytes=");
-    if (range) start = atol(range + 13);
-    long size = (long)sb.st_size, len = size - start;
+    if (range && sscanf(range + 13, "%ld-%ld", &start, &end) < 2)
+        end = size - 1;   /* bytes=N- */
+    if (end >= size)
+        end = size - 1;
+    long len = end - start + 1;
     char head[512];
     int hn = range
         ? snprintf(head, sizeof(head), "HTTP/1.1 206 Partial Content\r\nContent-Length: %ld\r\n"
                    "Content-Range: bytes %ld-%ld/%ld\r\nConnection: close\r\n\r\n",
-                   len, start, size - 1, size)
+                   len, start, end, size)
         : snprintf(head, sizeof(head), "HTTP/1.1 200 OK\r\nContent-Length: %ld\r\n"
                    "Accept-Ranges: bytes\r\nConnection: close\r\n\r\n", size);
     fx_send_all(cfd, head, (size_t)hn);

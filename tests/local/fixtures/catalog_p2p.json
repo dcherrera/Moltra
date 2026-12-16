@@ -1,0 +1,79 @@
+{
+ "schema": 1,
+ "version": 1,
+ "published": "2026-12-10",
+ "models": [
+  {
+   "id": "p2p-mini",
+   "name": "P2P mini (TEST ONLY TensorSwarm fixture)",
+   "family": "qwen3",
+   "description": "TEST ONLY: generated files; both files carry a root",
+   "licence": {
+    "id": "apache-2.0",
+    "url": "https://huggingface.co/Qwen/Qwen3-0.6B"
+   },
+   "capabilities": [
+    "chat"
+   ],
+   "files": [
+    {
+     "role": "weights",
+     "hf_repo": "teamide/test-fixtures",
+     "revision": "0123456789abcdef0123456789abcdef01234567",
+     "filename": "p2p-mini.gguf",
+     "size": 9437307,
+     "sha256": "c6131e2eb9425802d6c57607bf89cb7e8d595653dd20e77d93c122031182c7f4",
+     "root": "d6b4eff6276f1144ad07e4a3fe2d1158578d7aa13f8d8d9caa1cc34f32bf7e14"
+    },
+    {
+     "role": "extra",
+     "hf_repo": "teamide/test-fixtures",
+     "revision": "0123456789abcdef0123456789abcdef01234567",
+     "filename": "p2p-mini.extra.json",
+     "size": 4096,
+     "sha256": "c66ca6f3c38779295f3d132e409d821524c8a9f1265de6a3102cf226f6b9195e",
+     "root": "c66ca6f3c38779295f3d132e409d821524c8a9f1265de6a3102cf226f6b9195e"
+    }
+   ],
+   "profiles": [
+    {
+     "id": "cpu",
+     "rank": 1,
+     "hardware": {
+      "unit_type": "cpu",
+      "count": 1,
+      "same_card": false,
+      "min_mem_per_unit": 0,
+      "min_host_ram": 0
+     },
+     "load": {
+      "ctx_cap": 4096,
+      "max_sessions": 1,
+      "max_concurrent": 1,
+      "reasoning_budget": 0,
+      "mtp": false
+     },
+     "sampling": {
+      "temperature": 0.6,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0,
+      "presence_penalty": 0
+     },
+     "measured": {
+      "decode_tok_s": {
+       "8k": 1.0,
+       "14k": 0,
+       "32k": 0
+      },
+      "ttft": {
+       "prompt_tokens": 100,
+       "seconds": 1.0
+      },
+      "context_window": 4096
+     }
+    }
+   ]
+  }
+ ]
+}

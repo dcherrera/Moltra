@@ -43,14 +43,18 @@ void jw_printf(json_writer *jw, const char *fmt, ...)
 /**
  * Append a JSON string literal: a leading '"', the escaped contents of `text`,
  * and a trailing '"'. Escapes control chars, quotes and backslashes per RFC
- * 8259. `text` may be NULL (emits an empty string literal).
+ * 8259, and writes each ill-formed or incomplete UTF-8 sequence as U+FFFD
+ * (utf8_repair.h), so the output is always valid UTF-8 JSON. `text` may be NULL
+ * (emits an empty string literal).
  */
 void jw_string(json_writer *jw, const char *text);
 
 /**
  * Append the ESCAPED contents of `len` bytes with no surrounding quotes — the
- * body jw_string_n writes between its two '"'.  Escaping is per byte, so a
- * string written in pieces produces the same bytes as one jw_string_n call.
+ * body jw_string_n writes between its two '"'.  A string written in pieces
+ * produces the same bytes as one jw_string_n call as long as no piece ends
+ * inside a UTF-8 character (a cut one becomes U+FFFD): a stream holds the cut
+ * bytes back with a u8_carry (utf8_repair.h).
  */
 void jw_escaped_n(json_writer *jw, const char *text, size_t len);
 

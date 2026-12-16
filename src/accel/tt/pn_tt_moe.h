@@ -34,7 +34,32 @@
  * moe_stride_off (member stride one tile long), bfp6_expand_bit (the `rtriad_bfp6_red`
  * program: expander off by one bit).
  *
- * @status Decode (one row) built: Phase 5.4.
+ * ---------------------------------------------------------------------------
+ * NVFP4 EXPERTS + SIGMOID ROUTING (Inkling-2-Mini, Nex-n2 inkling2_p150 plan 1.7)
+ * ---------------------------------------------------------------------------
+ * `shape.format = PN_TT_MOE_FORMAT_NVFP4` arms `rtriad_nvfp4` members (576 B NVFP4_IN tiles, decoded
+ * on the core, foundry resident_matmul_moe_protocol.h) and `shape.route_scale` (fp32 bits, nonzero)
+ * puts the router in SIGMOID mode: sigmoid + fp32 bias top-k, renormalised x the scale, T2 folded
+ * into the weight, T13 published in the slot. The router's side block (bias, T2, T13) sits right
+ * after its B tiles (pn_tt_moe_place_router_sigmoid). One token:
+ *   route; gate/up PAIRS (pn_tt_moe_gate_up_act: the epilogue applies T13 and the softcapped SwiGLU,
+ *   one act tile per expert column), await; the caller's act x scale strip; down, await.
+ * ONE STRIDE FOR BOTH STACKS: the reader's expert stride is one runtime arg a residency, and gate/up
+ * (Kt x 2E tiles) and down (E x hidden tiles) differ, so an expert's w13 and w2 sit back to back,
+ * `base + e * stride` and `base + e * stride + w13 bytes` (pn_tt_moe_place_nvfp4_experts); stride is
+ * their sum. The K-depth a descriptor carries is E (one down expert's Kt; it divides gate/up's Kt).
+ * Decode only: the rows / concat / LIST entry points refuse an NVFP4 block (prefill is plan 3.13).
+ * Red arms: moe_down_offset (down reads the expert's w13 tiles), nvfp4_lut_bit (the
+ * `rtriad_nvfp4_lutred` program), and the ones above.
+ *
+ * MXFP8 STACKS IN AN NVFP4 BLOCK (Inkling L20-23, plan 1.3): `shape.mx_stride` nonzero makes every member
+ * place rtriad_nvfp4's MXFP8 rings (cb 4 / 5, 72 Bfp8_b pages each) and pass the MXFP8 stride; a stack with
+ * `format = PN_TT_MOE_FORMAT_MXFP8` (pn_tt_moe_place_mxfp8_experts_from: 1056 B a tile, per-column grouping)
+ * is then read in MXFP8 mode by pn_tt_moe_gate_up_act and pn_tt_moe_down (the descriptor's FT_TT_MXFP8_FLAG,
+ * gate/up at K-depth 18 so two chunks fit the rings, down at E). Red moe_mx_stride_off: the MXFP8 stride two
+ * tiles long.
+ *
+ * @status Decode (one row) built: Phase 5.4. NVFP4 + sigmoid decode: plan 1.7. MXFP8 stacks: plan 1.3.
  * @issues The expander is the reader's scalar loop (~3.4 us a tile a core, spec §13 P5.1).
  * @todo None
  */
@@ -54,6 +79,13 @@
 /** Most experts a token routes to (the slot and the writer's ceiling). */
 #define PN_TT_MOE_MAX_K 8u
 
+/** Expert weight format of a block (`pn_tt_moe_shape.format`). */
+#define PN_TT_MOE_FORMAT_BFP6 0u  /**< Qwen3.6: Bfp6_b, expanded on the reader (rtriad_bfp6) */
+#define PN_TT_MOE_FORMAT_NVFP4 1u /**< Inkling: NVFP4_IN, decoded on the core (rtriad_nvfp4) */
+/** A STACK's format only (`pn_tt_moe_stack.format`): MXFP8 experts inside an NVFP4 block (Inkling L20-23),
+ *  read by rtriad_nvfp4's MXFP8 mode at `pn_tt_moe_shape.mx_stride`. */
+#define PN_TT_MOE_FORMAT_MXFP8 2u
+
 /** A routed-expert stack resident whole in one DRAM bank: expert e's N-major K x N panel at
  *  `address + e * stride`. */
 typedef struct pn_tt_moe_stack {
@@ -64,6 +96,7 @@ typedef struct pn_tt_moe_stack {
     uint32_t tile_cols;  /**< one expert's Nt */
     uint32_t experts;
     uint32_t stride;     /**< bytes from one expert to the next */
+    uint32_t format;     /**< PN_TT_MOE_FORMAT_MXFP8 for an MXFP8 stack, else 0 (the block's format) */
 } pn_tt_moe_stack;
 
 /** The router weight as the card holds it: bf16 tiles of [hidden x (experts + 32)], N-major,
@@ -84,6 +117,9 @@ typedef struct pn_tt_moe_shape {
     uint32_t expert_tiles; /**< expert ff / 32 (16) */
     uint32_t shexp_tiles;  /**< shared-expert ff / 32 (16) */
     uint32_t stride;       /**< the expert stride every stack shares */
+    uint32_t format;       /**< PN_TT_MOE_FORMAT_* (0 = BFP6) */
+    uint32_t route_scale;  /**< fp32 bits of the sigmoid route scale (Inkling 8.0); 0 = softmax */
+    uint32_t mx_stride;    /**< NVFP4 blocks: the MXFP8 stacks' shared stride; 0 = none (no MXFP8 rings) */
 } pn_tt_moe_shape;
 
 /**
@@ -113,6 +149,54 @@ int pn_tt_moe_place_router(pn_tt_device *device, const char *name, const float *
                            pn_tt_moe_router *out);
 
 /**
+ * Upload an MXFP8 layer's two expert stacks (Inkling L20-23) from host bytes in the artifact's per-column
+ * grouping (foundry convert/ft_mxfp8.h: a column of Kt tiles is Kt x 1024 B of e4m3 datums, then Kt x 32 B of
+ * ue8m0 scales; an expert is its Nt columns), combined as the NVFP4 placer does: expert e's w13 at
+ * `base + e * stride`, its w2 right after, stride = w13 + w2 bytes (the block's `mx_stride`). Both stacks get
+ * format PN_TT_MOE_FORMAT_MXFP8. Kt must be even (each column stays 64 B aligned).
+ * @return 0, or -1 (bad shape, DRAM full, upload failed)
+ */
+int pn_tt_moe_place_mxfp8_experts_from(pn_tt_device *device, const unsigned char *gate_up_bytes,
+                                       const unsigned char *down_bytes, uint32_t experts,
+                                       uint32_t gate_up_kt, uint32_t gate_up_nt, uint32_t down_kt,
+                                       uint32_t down_nt, pn_tt_moe_stack *gate_up,
+                                       pn_tt_moe_stack *down);
+
+/**
+ * Upload an NVFP4 model layer's two expert stacks (artifact entries `gate_up_name`, NVFP4_IN
+ * MATMUL_IN, Kt x 2E per expert, and `down_name`, E x hidden) as ONE combined stack in one bank:
+ * expert e's w13 tiles at `base + e * stride`, its w2 tiles right after (see the file note).
+ * `gate_up` and `down` share the stride; `down->address` is `base + w13 bytes`.
+ * @return 0, or -1 with the reason on stderr
+ */
+int pn_tt_moe_place_nvfp4_experts(pn_tt_device *device, const char *gate_up_name,
+                                  const char *down_name, pn_tt_moe_stack *gate_up,
+                                  pn_tt_moe_stack *down);
+
+/** The same from host bytes: `experts` x (gate_up_kt x gate_up_nt) tiles and `experts` x
+ *  (down_kt x down_nt) tiles of 576 B, expert-major. */
+int pn_tt_moe_place_nvfp4_experts_from(pn_tt_device *device, const unsigned char *gate_up_tiles,
+                                       const unsigned char *down_tiles, uint32_t experts,
+                                       uint32_t gate_up_kt, uint32_t gate_up_nt, uint32_t down_kt,
+                                       uint32_t down_nt, pn_tt_moe_stack *gate_up,
+                                       pn_tt_moe_stack *down);
+
+/**
+ * Upload a SIGMOID router: the artifact's BF16 N-major entry `name` ([hidden x experts], no
+ * shared-expert column), then its side block, fp32 bias[experts], T2[experts], T13[experts]
+ * (T = 1.0 where a layer has none).
+ * @return 0, or -1 with the reason on stderr
+ */
+int pn_tt_moe_place_router_sigmoid(pn_tt_device *device, const char *name, const float *bias,
+                                   const float *t2, const float *t13, pn_tt_moe_router *out);
+
+/** The same from host bf16 tiles (`kt` x `nt`, N-major, face-ordered). */
+int pn_tt_moe_place_router_sigmoid_from(pn_tt_device *device, const uint16_t *tiles, uint32_t kt,
+                                        uint32_t nt, uint32_t experts, const float *bias,
+                                        const float *t2, const float *t13,
+                                        pn_tt_moe_router *out);
+
+/**
  * Boot the router residency (core `PN_TT_MOE_ROUTER_CORE`, default 87) and the expert
  * residencies (`PN_TT_MOE_CORES` of them, default 48, from `PN_TT_MOE_CORE_FIRST`, default
  * 0), and allocate the routing slot, the logits and the scale strip.
@@ -128,6 +212,9 @@ double pn_tt_moe_fold_seconds(const pn_tt_device *device);
 
 /** Is the block armed? */
 bool pn_tt_moe_armed(const pn_tt_device *device);
+
+/** Expert residencies the armed block holds (0 if none). */
+uint32_t pn_tt_moe_member_count(const pn_tt_device *device);
 
 /** The scale strip the router writes (k * expert_tiles + shexp_tiles bf16 tiles). */
 const pn_tt_activation *pn_tt_moe_scale_strip(const pn_tt_device *device);
@@ -147,6 +234,13 @@ int pn_tt_moe_route(pn_tt_device *device, const pn_tt_moe_router *router,
 int pn_tt_moe_gate_up(pn_tt_device *device, const pn_tt_moe_stack *gate,
                       const pn_tt_moe_stack *up, const pn_tt_activation *normed,
                       const pn_tt_activation *gate_out, const pn_tt_activation *up_out);
+
+/**
+ * NVFP4 block: ISSUE the routed gate/up PAIRS over `normed`: tile r * E + j of `act_out` receives
+ * act_j of rank r's expert (T13 applied, softcapped SwiGLU, bf16). Not awaited.
+ */
+int pn_tt_moe_gate_up_act(pn_tt_device *device, const pn_tt_moe_stack *gate_up,
+                          const pn_tt_activation *normed, const pn_tt_activation *act_out);
 
 /**
  * ISSUE the routed down projection + weighted sum: `scaled` holds the rank-ordered

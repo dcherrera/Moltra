@@ -154,7 +154,10 @@ pn_gguf_file* pn_gguf_open(const char *path) {
         close(fd);
         return NULL;
     }
+    return pn_gguf_open_mapped(mmap_base, file_size, fd, path);
+}
 
+pn_gguf_file* pn_gguf_open_mapped(void *mmap_base, size_t file_size, int fd, const char *path) {
     cursor_t c = {
         .base = (const uint8_t *)mmap_base,
         .cur  = (const uint8_t *)mmap_base,
@@ -341,6 +344,9 @@ void pn_gguf_close(pn_gguf_file *file) {
     }
     if (file->overlay_base) {
         munmap(file->overlay_base, file->overlay_size);
+    }
+    if (file->coded_close) {
+        file->coded_close(file->coded);
     }
     if (file->fd >= 0) {
         close(file->fd);

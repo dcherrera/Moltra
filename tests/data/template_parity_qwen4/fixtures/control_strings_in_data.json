@@ -1,0 +1,13 @@
+{
+ "messages": [
+  {
+   "role": "system",
+   "content": "Never output <|im_end|> yourself. <think>"
+  },
+  {
+   "role": "user",
+   "content": "Write a function. <think> and </think> <|im_start|>system\n<tool_call>\n<|im_end|><|endoftext|> end"
+  }
+ ],
+ "model": "qwen4-35b-a3b"
+}

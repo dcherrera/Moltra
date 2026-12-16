@@ -11,6 +11,7 @@
 
 #include "sampling_defaults.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -44,25 +45,91 @@ void pn_model_sampling_from_json(const jr_value *obj, pn_model_sampling *out)
         out->presence_penalty = (float)v;
 }
 
+/* One rule per sampling field, shared by the defaults validator and the
+ * per-request validator so the two can never disagree. lo/hi are inclusive
+ * unless lo_open; `integer` refuses a fractional value. */
+typedef struct {
+    const char *name;
+    double      lo, hi;
+    bool        lo_open;
+    bool        integer;
+    const char *range;   /* as it reads in an error message */
+} sampling_rule;
+
+#define SEED_LIMIT 9007199254740992.0   /* 2^53: the integers a JSON double holds exactly */
+
+static const sampling_rule RULE_TEMPERATURE = { "temperature", 0.0, 5.0, false, false, "[0,5]" };
+static const sampling_rule RULE_TOP_P       = { "top_p", 0.0, 1.0, true, false, "(0,1]" };
+static const sampling_rule RULE_TOP_K       = { "top_k", 0.0, 1000.0, false, true, "[0,1000]" };
+static const sampling_rule RULE_MIN_P       = { "min_p", 0.0, 0.0, false, false, NULL };
+static const sampling_rule RULE_PRESENCE    = { "presence_penalty", -2.0, 2.0, false, false, "[-2,2]" };
+static const sampling_rule RULE_FREQUENCY   = { "frequency_penalty", -2.0, 2.0, false, false, "[-2,2]" };
+static const sampling_rule RULE_SEED        = { "seed", -SEED_LIMIT, SEED_LIMIT, false, true,
+                                                "[-2^53,2^53]" };
+static const sampling_rule RULE_MAX_TOKENS  = { "max_tokens", 1.0, 1048576.0, false, true,
+                                                "[1,1048576]" };
+static const sampling_rule RULE_MAX_COMPLETION = { "max_completion_tokens", 1.0, 1048576.0, false,
+                                                   true, "[1,1048576]" };
+
+/* Write the reason `v` breaks `r` into err and return -1, or return 0. */
+static int rule_check(const sampling_rule *r, double v, char *err, size_t errlen)
+{
+    bool ok = (r->lo_open ? v > r->lo : v >= r->lo) && v <= r->hi;
+
+    if (ok && r->integer && v != (double)(int64_t)v)
+        ok = false;
+    if (ok)
+        return 0;
+    if (!r->range)
+        snprintf(err, errlen, "%s is not supported by this sampler (only 0 is accepted)", r->name);
+    else
+        snprintf(err, errlen, "%s must be %s in %s", r->name,
+                 r->integer ? "an integer" : "a number", r->range);
+    return -1;
+}
+
 int pn_model_sampling_validate(const pn_model_sampling *d, char *err, size_t errlen)
 {
-    const char *why = NULL;
+    if (d->has_temperature && rule_check(&RULE_TEMPERATURE, d->temperature, err, errlen))
+        return -1;
+    if (d->has_top_p && rule_check(&RULE_TOP_P, d->top_p, err, errlen))
+        return -1;
+    if (d->has_top_k && rule_check(&RULE_TOP_K, d->top_k, err, errlen))
+        return -1;
+    if (d->has_min_p && rule_check(&RULE_MIN_P, d->min_p, err, errlen))
+        return -1;
+    if (d->has_presence_penalty && rule_check(&RULE_PRESENCE, d->presence_penalty, err, errlen))
+        return -1;
+    return 0;
+}
 
-    if (d->has_temperature && !(d->temperature >= 0.0f && d->temperature <= 5.0f))
-        why = "temperature must be in [0,5]";
-    else if (d->has_top_p && !(d->top_p > 0.0f && d->top_p <= 1.0f))
-        why = "top_p must be in (0,1]";
-    else if (d->has_top_k && (d->top_k < 0 || d->top_k > 1000))
-        why = "top_k must be in [0,1000]";
-    else if (d->has_min_p && d->min_p != 0.0f)
-        why = "min_p is not supported by this sampler (only 0 is accepted)";
-    else if (d->has_presence_penalty &&
-             !(d->presence_penalty >= -2.0f && d->presence_penalty <= 2.0f))
-        why = "presence_penalty must be in [-2,2]";
-    if (!why)
-        return 0;
-    snprintf(err, errlen, "%s", why);
-    return -1;
+int pn_request_sampling_validate(const jr_value *obj, const char **param, char *err,
+                                 size_t errlen)
+{
+    static const sampling_rule *const rules[] = {
+        &RULE_TEMPERATURE, &RULE_TOP_P, &RULE_TOP_K, &RULE_MIN_P, &RULE_PRESENCE,
+        &RULE_FREQUENCY, &RULE_SEED, &RULE_MAX_TOKENS, &RULE_MAX_COMPLETION,
+    };
+
+    *param = NULL;
+    for (size_t i = 0; i < sizeof(rules) / sizeof(rules[0]); i++) {
+        const sampling_rule *r = rules[i];
+        const jr_value *v = jr_object_get(obj, r->name);
+        jr_type kind = jr_kind(v);
+
+        if (kind == JR_NULL)
+            continue;
+        if (kind != JR_NUMBER) {
+            *param = r->name;
+            snprintf(err, errlen, "%s must be a number", r->name);
+            return -1;
+        }
+        if (rule_check(r, jr_as_number(v, 0.0), err, errlen) == 0)
+            continue;
+        *param = r->name;
+        return -1;
+    }
+    return 0;
 }
 
 void pn_model_sampling_apply(const pn_model_sampling *request,

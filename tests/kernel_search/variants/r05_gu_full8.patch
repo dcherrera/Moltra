@@ -1,0 +1,21 @@
+# module moe_expert_group
+# desc MoE gate+up: the 8-super-block chunk (cols 2048) fully unrolled, other trip counts unchanged
+--- a/cuda_kernels/moe_expert_group.cu	2026-12-13 04:02:43
++++ b/cuda_kernels/moe_expert_group.cu	2026-12-13 04:02:43
+@@ -797,6 +797,16 @@
+         if (active) {                                                         \
+             int nsb = cend >> 8;                                              \
+             const float *xb = sh_x;                                           \
++            if (nsb == 8) {                                                \
++            _Pragma("unroll")                                                \
++            for (int sb = 0; sb < 8; sb++) {                                  \
++                /* gate/up element-interleaved: two independent chains */     \
++                SB_LANE_DOT2S(gb, ub, xb, lane, &pg, &pu);                    \
++                gb += BLOCK_BYTES;                                            \
++                ub += BLOCK_BYTES;                                            \
++                xb += 256;                                                    \
++            }                                                                 \
++            } else                                                            \
+             for (int sb = 0; sb < nsb; sb++) {                                \
+                 /* gate/up element-interleaved: two independent chains */     \
+                 SB_LANE_DOT2S(gb, ub, xb, lane, &pg, &pu);                    \

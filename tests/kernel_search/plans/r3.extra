@@ -1,0 +1,6 @@
+# Round 3: confirmation of the round-2 leader (x4, run twice) and two more combinations with f15
+# in place of f11. Run with BASE_EVERY=1 so every candidate has its own base pair.
+cand x4_rep1 fused_layer,matvec_kquants,moe_expert_group,matvec_q3k build/ks/var/f11_fu_hoist_moh_asm/fused_layer.ptx,build/ks/var/v24_kq_moh_sbu4/matvec_kquants.ptx,build/ks/var/v26_moe_moh_dnsbu2/moe_expert_group.ptx,build/ks/var/v25_q3k_moh_u2/matvec_q3k.ptx c5833dabd577
+cand x6_f15_unr fused_layer,matvec_kquants,moe_expert_group,matvec_q3k build/ks/var/f15_fu_hoist_moh_sync1/fused_layer.ptx,build/ks/var/v24_kq_moh_sbu4/matvec_kquants.ptx,build/ks/var/v26_moe_moh_dnsbu2/moe_expert_group.ptx,build/ks/var/v25_q3k_moh_u2/matvec_q3k.ptx 9a7498077334
+cand x7_f15_v22 fused_layer,matvec_kquants,moe_expert_group,matvec_q3k build/ks/var/f15_fu_hoist_moh_sync1/fused_layer.ptx,build/ks/var/v24_kq_moh_sbu4/matvec_kquants.ptx,build/ks/var/v22_moe_moh_asm/moe_expert_group.ptx,build/ks/var/v25_q3k_moh_u2/matvec_q3k.ptx 54c2ded68396
+cand x4_rep2 fused_layer,matvec_kquants,moe_expert_group,matvec_q3k build/ks/var/f11_fu_hoist_moh_asm/fused_layer.ptx,build/ks/var/v24_kq_moh_sbu4/matvec_kquants.ptx,build/ks/var/v26_moe_moh_dnsbu2/moe_expert_group.ptx,build/ks/var/v25_q3k_moh_u2/matvec_q3k.ptx c5833dabd577

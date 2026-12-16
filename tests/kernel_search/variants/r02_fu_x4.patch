@@ -1,0 +1,34 @@
+# module fused_layer
+# desc fused multi-matvec: x staged with float4 __ldg when aligned (same values, same shared slots)
+--- a/cuda_kernels/fused_layer.cu	2026-12-13 04:00:53
++++ b/cuda_kernels/fused_layer.cu	2026-12-13 04:00:53
+@@ -589,8 +589,12 @@
+     for (int cbase = 0; cbase < cols; cbase += 2048) {
+         int cend = cols - cbase < 2048 ? cols - cbase : 2048;
+         __syncthreads();
+-        for (int i = threadIdx.x; i < cend; i += 256)
+-            sh[i] = __ldg(x + cbase + i);
++        if (((cend & 3) == 0) && ((((size_t)(x + cbase)) & 15u) == 0) && ((((size_t)sh) & 15u) == 0))
++            for (int i = threadIdx.x; i < (cend >> 2); i += 256)
++                ((float4 *)sh)[i] = __ldg((const float4 *)(x + cbase) + i);
++        else
++            for (int i = threadIdx.x; i < cend; i += 256)
++                sh[i] = __ldg(x + cbase + i);
+         __syncthreads();
+         if (!active)
+             continue;
+@@ -722,8 +726,12 @@
+     for (int cbase = 0; cbase < cols; cbase += 2048) {
+         int cend = cols - cbase < 2048 ? cols - cbase : 2048;
+         __syncthreads();
+-        for (int i = threadIdx.x; i < cend; i += 256)
+-            sh[i] = __ldg(x + cbase + i);
++        if (((cend & 3) == 0) && ((((size_t)(x + cbase)) & 15u) == 0) && ((((size_t)sh) & 15u) == 0))
++            for (int i = threadIdx.x; i < (cend >> 2); i += 256)
++                ((float4 *)sh)[i] = __ldg((const float4 *)(x + cbase) + i);
++        else
++            for (int i = threadIdx.x; i < cend; i += 256)
++                sh[i] = __ldg(x + cbase + i);
+         __syncthreads();
+         if (active0) {
+             int bb = fc_fu_sb_bytes(qtype);

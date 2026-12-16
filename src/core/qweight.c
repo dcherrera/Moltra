@@ -106,6 +106,40 @@ static float dot_row_f16(const void *row, const float *vec, int n) {
     return sum;
 }
 
+/* BF16 is the top half of an fp32: widening is a shift, no rounding. */
+static float bf16_to_float(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static float dot_row_bf16(const void *row, const float *vec, int n) {
+    const uint16_t *src16 = (const uint16_t *)row;
+    float sum = 0.0f;
+    for (int i = 0; i < n; i++)
+        sum += bf16_to_float(src16[i]) * vec[i];
+    return sum;
+}
+
+/* NVFP4: the row dequantized to fp32 (exact), then pn_dot_f32 — the dot an FTTW NVFP4_IN tile
+ * column runs (qweight_tiled.c), so the release GGUF and its artifact agree bit for bit. */
+#define QWEIGHT_NVFP4_STACK_COLS 8192
+static float dot_row_nvfp4(const uint8_t *row, const float *vec, int n) {
+    float stack[QWEIGHT_NVFP4_STACK_COLS];
+    float *values = n <= QWEIGHT_NVFP4_STACK_COLS ? stack : malloc((size_t)n * sizeof(float));
+    float sum;
+
+    if (!values)
+        return 0.0f;
+    for (int i = 0; i < n / 64; i++)
+        pn_dequantize_block_nvfp4(row + (size_t)i * 36, values + 64 * i);
+    sum = pn_dot_f32(values, vec, n / 64 * 64);
+    if (values != stack)
+        free(values);
+    return sum;
+}
+
 static float dot_row_q4_0(const uint8_t *row, const float *vec, int n) {
     int nb = n / 32;
     float sum = 0.0f;
@@ -376,6 +410,8 @@ float pn_qdot(const void *row_data, const float *vec, int n, pn_gguf_quant type)
         return pn_dot_f32((const float *)row_data, vec, n);
     case GGUF_QUANT_F16:
         return dot_row_f16(row_data, vec, n);
+    case GGUF_QUANT_BF16:
+        return dot_row_bf16(row_data, vec, n);
     case GGUF_QUANT_Q4_0:
         return dot_row_q4_0(row, vec, n);
     case GGUF_QUANT_Q8_0:
@@ -390,6 +426,8 @@ float pn_qdot(const void *row_data, const float *vec, int n, pn_gguf_quant type)
         return dot_row_q6_k(row, vec, n);
     case GGUF_QUANT_Q2_0_G128:
         return dot_row_q2_0_g128(row, vec, n);
+    case GGUF_QUANT_NVFP4:
+        return dot_row_nvfp4(row, vec, n);
     default:
         fprintf(stderr, "pn_qdot: unsupported type %d\n", (int)type);
         return 0.0f;
@@ -691,6 +729,12 @@ static int dequant_row(const uint8_t *row, pn_gguf_quant type, int cols, float *
             out[i] = pn_half_to_float(src16[i]);
         return 0;
     }
+    case GGUF_QUANT_BF16: {
+        const uint16_t *src16 = (const uint16_t *)row;
+        for (int i = 0; i < cols; i++)
+            out[i] = bf16_to_float(src16[i]);
+        return 0;
+    }
     case GGUF_QUANT_Q4_0:
         for (int i = 0; i < cols / 32; i++)
             pn_dequantize_block_q4_0(row + (size_t)i * 18, out + 32 * i);
@@ -714,6 +758,10 @@ static int dequant_row(const uint8_t *row, pn_gguf_quant type, int cols, float *
     case GGUF_QUANT_Q6_K:
         for (int i = 0; i < cols / 256; i++)
             pn_dequantize_block_q6_k(row + (size_t)i * 210, out + 256 * i);
+        return 0;
+    case GGUF_QUANT_NVFP4:
+        for (int i = 0; i < cols / 64; i++)
+            pn_dequantize_block_nvfp4(row + (size_t)i * 36, out + 64 * i);
         return 0;
     default:
         return -1;

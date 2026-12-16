@@ -16,6 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "utf8_repair.h"
+
 /* Ensure at least `extra` more bytes (plus the trailing NUL) fit. */
 static bool jw_reserve(json_writer *jw, size_t extra)
 {
@@ -93,8 +95,17 @@ void jw_escaped_n(json_writer *jw, const char *text, size_t len)
             default:
                 if (c < 0x20) {
                     jw_printf(jw, "\\u%04x", c);
-                } else {
+                } else if (c < 0x80) {
                     jw_raw_n(jw, (const char *)&c, 1);
+                } else {
+                    /* JSON text is UTF-8: an ill-formed or cut-off sequence
+                     * (a byte-fallback token) goes out as U+FFFD. */
+                    size_t seq;
+                    if (u8_classify(text + i, len - i, &seq) == U8_SEQ_VALID)
+                        jw_raw_n(jw, text + i, seq);
+                    else
+                        jw_raw_n(jw, U8_REPLACEMENT, U8_REPLACEMENT_LEN);
+                    i += seq - 1;
                 }
                 break;
         }

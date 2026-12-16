@@ -1,0 +1,23 @@
+{
+ "reasoning_effort": "high",
+ "messages": [
+  {
+   "role": "developer",
+   "content": "  Keep answers short.  "
+  },
+  {
+   "role": "user",
+   "content": "  hello  \n"
+  },
+  {
+   "role": "assistant",
+   "reasoning": "   thinking aloud 　\n",
+   "content": "  \n Short answer.\n\n "
+  },
+  {
+   "role": "user",
+   "content": "ok"
+  }
+ ],
+ "model": "qwen4-35b-a3b"
+}

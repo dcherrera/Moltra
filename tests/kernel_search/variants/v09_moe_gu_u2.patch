@@ -1,0 +1,12 @@
+# module moe_expert_group
+# desc MoE gate+up (all quants, n=1 and _nx): unroll 2 on the super-block loop (same op order)
+--- a/cuda_kernels/moe_expert_group.cu	2026-12-12 20:12:13
++++ b/cuda_kernels/moe_expert_group.cu	2026-12-12 20:12:13
+@@ -797,6 +797,7 @@
+         if (active) {                                                         \
+             int nsb = cend >> 8;                                              \
+             const float *xb = sh_x;                                           \
++_Pragma("unroll 2") \
+             for (int sb = 0; sb < nsb; sb++) {                                \
+                 /* gate/up element-interleaved: two independent chains */     \
+                 SB_LANE_DOT2S(gb, ub, xb, lane, &pg, &pu);                    \

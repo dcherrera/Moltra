@@ -1,0 +1,12 @@
+# module moe_expert_group
+# desc MoE down (k-quant/f16, n=1): unroll 4 on the per-warp slot loop (k=8, wpp=2 -> 4 trips; same chain order)
+--- a/cuda_kernels/moe_expert_group.cu	2026-12-12 20:12:32
++++ b/cuda_kernels/moe_expert_group.cu	2026-12-12 20:12:32
+@@ -976,6 +976,7 @@
+     int n_sb = ff >> 8;                                                       \
+     float t0 = 0.0f, t1 = 0.0f;                                               \
+     if (active0) {                                                            \
++_Pragma("unroll 4") \
+         for (int s = wk; s < k; s += wpp) {                                   \
+             int e = __ldg(top_idx + s);                                       \
+             const unsigned char *b0 = down_all + (size_t)e * expert_stride +  \

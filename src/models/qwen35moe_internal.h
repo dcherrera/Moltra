@@ -79,6 +79,8 @@ typedef struct {
     int expert_ff;               /* expert_feed_forward_length (512) */
     int shared_ff;               /* expert_shared_feed_forward_length (512) */
     float expert_weights_scale;  /* expert_weights_scale (routed weight scale, default 1.0) */
+    const int *forced_top;       /* G3 router replay (qwen4exp): route to these k experts, weighted by their
+                                    own soft-max probabilities; NULL = the router's top k */
     /* Dense-FFN variant (PrismML Bonsai-27B): general.architecture=qwen35, no
      * MoE. When dense_ffn is set the per-layer FFN is a single SwiGLU
      * (ffn_gate/up/down, dim = ffn_length) loaded into the shared-expert slots;
@@ -92,6 +94,7 @@ typedef struct {
     int ssm_d_inner;             /* ssm.inner_size (4096) */
     int ssm_conv;                /* ssm.conv_kernel (4) */
     int conv_dim;                /* derived: key*2 + value = 8192 */
+    int ssm_gate_sigmoid;        /* GDN output gate: 0 = silu(z) (Qwen3.5/3.6), 1 = sigmoid(z) (Qwen4) */
     int n_vocab;                 /* from token_embd shape */
     int n_ctx;                   /* context_length */
     int ctx_cap;                 /* KV Phase 1: per-model per-session context cap

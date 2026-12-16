@@ -13,13 +13,18 @@ sign test_catalog.key catalog_v2.json catalog_v2.json.minisig
 sign test_catalog.key catalog_e2e.json catalog_e2e.json.minisig
 sign test_catalog.key catalog_unit_types.json catalog_unit_types.json.minisig
 sign test_catalog.key catalog_q38_tier.json catalog_q38_tier.json.minisig
+sign test_catalog.key catalog_p2p.json catalog_p2p.json.minisig
+# The shipped catalog itself, for the K80 product-path jobs (tests/host/qwen4exp_catalog_k80.sh);
+# re-run after every catalog/catalog.json change.
+sign test_catalog.key ../../../catalog/catalog.json catalog_shipped.minisig
 sign test_catalog_backup.key catalog_v2.json catalog_v2.backup.minisig
 minisign -S -l -s test_catalog.key -m catalog_v1.json -x catalog_v1.legacy.minisig \
     -t "pantheon local TEST ONLY legacy" < /dev/null
 sign test_untrusted.key catalog_v1.json catalog_v1.untrusted.minisig
 cp catalog_v2.json.minisig catalog_v2_tampered.json.minisig
-for f in catalog_v1.json catalog_v2.json catalog_e2e.json catalog_unit_types.json catalog_q38_tier.json; do
+for f in catalog_v1.json catalog_v2.json catalog_e2e.json catalog_unit_types.json catalog_q38_tier.json catalog_p2p.json; do
     minisign -V -p test_catalog.pub -m "$f" -x "$f.minisig" > /dev/null
 done
 minisign -V -p test_catalog_backup.pub -m catalog_v2.json -x catalog_v2.backup.minisig > /dev/null
+minisign -V -p test_catalog.pub -m ../../../catalog/catalog.json -x catalog_shipped.minisig > /dev/null
 echo "fixtures signed"

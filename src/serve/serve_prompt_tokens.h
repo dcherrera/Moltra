@@ -155,6 +155,48 @@ uint32_t *sg_build_prompt_tokens_bounded(struct pn_model *model,
                                          sg_thinking_mode thinking, int *n_out,
                                          sg_prompt_bounds *bounds);
 
+/** What a prompt build needs besides the messages. */
+typedef struct {
+    sg_thinking_mode thinking;  /* the request's thinking control / effort */
+    const void *tools;          /* borrowed request `tools` (jr_value*), or NULL.  Only a
+                                 * Qwen4 prompt reads it (its tools block rides in the
+                                 * first system block); other styles get their tools
+                                 * through messages[0]. */
+} sg_prompt_opts;
+
+/**
+ * sg_build_prompt_tokens_bounded with the full option set; the serve's own entry.
+ * sg_build_prompt_tokens_bounded is this with tools NULL.
+ *
+ * Thread-safe: yes
+ */
+uint32_t *sg_build_prompt_tokens_ex(struct pn_model *model,
+                                    const sg_message *messages, int n_messages,
+                                    const sg_prompt_opts *opts, int *n_out,
+                                    sg_prompt_bounds *bounds);
+
+/**
+ * Resolve a Qwen4 request's `enable_thinking` and `reasoning_effort` to one
+ * sg_thinking_mode, by the official encoder's table: no effort and no switch =
+ * DEFAULT (high, or off under PANTHEON_NO_THINK); `none` is `off`;
+ * enable_thinking=false means off; a conflict or an unknown word is refused.
+ *
+ * @param enable_thinking  SG_THINKING_DEFAULT (absent), ON or OFF
+ * @param effort           the request's reasoning_effort, or NULL
+ * @param resolved         receives the mode on success
+ * @param error            receives a static message on failure
+ * @return 0, or -1 (the request is a 400)
+ *
+ * Thread-safe: yes
+ */
+int sg_resolve_qwen4_effort(sg_thinking_mode enable_thinking, const char *effort,
+                            sg_thinking_mode *resolved, const char **error);
+
+/* The `reasoning_effort` words a Qwen4 model takes, as the JSON array /v1/models
+ * lists under `reasoning_efforts`. One source for the listing and for the test
+ * that every word resolves; `none` is an accepted alias of `off`, not listed. */
+#define SG_QWEN4_EFFORTS_JSON "[\"xhigh\",\"high\",\"low\",\"off\"]"
+
 /**
  * Encode the think block of a HISTORY assistant turn as the prompt builder will
  * render it next turn when the client resends this turn's `reasoning_content`:

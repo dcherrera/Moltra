@@ -37,6 +37,7 @@
 #include "people_store.h"
 #include "rate_limit.h"
 #include "session_registry.h"
+#include "tswarm_seeder.h"
 
 /* TXT for _pantheon._tcp (spec §11.6): build, port, card summary, backend,
  * and whether the box still needs pairing (no device key yet). */
@@ -106,6 +107,8 @@ static void local_on_shutdown(void *user)
     pn_mdns_stop(ctx->mdns);
     ctx->mdns = NULL;
     pn_hw_mem_poller_stop();
+    pn_tswarm_seeder_stop(ctx->seeder);   /* before the catalog it reads */
+    ctx->seeder = NULL;
     pn_install_worker_stop(ctx->installer);
     ctx->installer = NULL;
     pn_pairing_stop(ctx->pairing);
@@ -195,13 +198,19 @@ static int open_registry(pn_local_ctx *ctx)
     return ctx->hub ? 0 : -1;
 }
 
-/* Catalog, loaded set, install worker. */
+/* The seeder's view of the accepted catalog. */
+static pn_catalog_manifest *catalog_snapshot(void *catalog)
+{
+    return pn_catalog_snapshot(catalog);
+}
+
+/* Catalog, loaded set, install worker, P2P seeder. */
 static int open_models(pn_local_ctx *ctx)
 {
     char path[PN_LOCAL_PATH_MAX];
     pn_download_cfg cfg = { ctx->store_dir, ctx->hf_base_url,
                             ctx->allow_http ? PN_CURL_PROTOCOLS_ANY : PN_CURL_PROTOCOLS_HTTPS,
-                            NULL };
+                            NULL, ctx->p2p.tswarm[0] ? &ctx->p2p : NULL, NULL };
 
     ctx->catalog = pn_catalog_open(ctx->state_dir, NULL, 0);
     if (!ctx->catalog || pn_local_path_join(path, sizeof(path), ctx->state_dir, "loaded.json") != 0)
@@ -210,6 +219,8 @@ static int open_models(pn_local_ctx *ctx)
     if (ctx->loaded && pn_local_loads_claim_unowned(ctx) != 0)
         fprintf(stderr, "local: loaded.json not saved after giving old entries to person 1\n");
     ctx->installer = pn_install_worker_start(&cfg);
+    ctx->seeder = pn_tswarm_seeder_start(&ctx->p2p, ctx->store_dir, catalog_snapshot,
+                                         ctx->catalog);
     return ctx->loaded && ctx->installer ? 0 : -1;
 }
 

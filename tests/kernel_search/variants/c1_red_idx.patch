@@ -1,0 +1,13 @@
+# module matvec_q3k
+# desc control RED: dense Q3_K row-pair dot reads x of the neighbour lane (wrong index)
+--- a/cuda_kernels/matvec_q3k.cu	2026-12-12 20:07:01
++++ b/cuda_kernels/matvec_q3k.cu	2026-12-12 20:07:01
+@@ -156,7 +156,7 @@
+         unsigned int q1 = (i <= 4) ? wv1 : wh1;
+         unsigned int s0 = (i < 4) ? sw0.x : sw0.y;
+         unsigned int s1 = (i < 4) ? sw1.x : sw1.y;
+-        float xv = xb[32 * i + lane];
++        float xv = xb[32 * i + (lane ^ 1)];
+         float fq0 = FC_MAGIC_NIB(q0, qp, 4);
+         float fs0 = __fsub_rn(FC_CVT_BYTE(s0, i & 3), 32.0f);
+         float fq1 = FC_MAGIC_NIB(q1, qp, 4);

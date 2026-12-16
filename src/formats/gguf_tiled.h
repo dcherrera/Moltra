@@ -19,6 +19,15 @@
  *       rt (rows [32rt, 32rt+32)) is Ct = cols/32 tiles; decoded value [r*32 + c].
  *   PN_QUANT_TILED_FP32 / _ROWS_FP32  the same two layouts in fp32 tiles (face-ordered on
  *       disk), the exact-values arm the oracle is checked against the GGUF with.
+ *   PN_QUANT_TILED_BF16  a release's BF16 matmul weight: N-major and transposed like BFP8, bf16
+ *       tiles face-ordered (2048 B); value bits unchanged.
+ *   PN_QUANT_TILED_NVFP4_IN / _MXFP8  a release's expert stacks (FTTW v4 layout MATMUL_IN): NOT
+ *       transposed, tile (kt, nt) holds W[32nt + r][32kt + c] at (r, c), same N-major tile order.
+ *       NVFP4_IN: 576 B tiles, scale byte of face row b at byte b, codes from byte 64, T out (the
+ *       model applies its `.scale`). MXFP8: a tile column is its Kt 1024 B face-ordered e4m3 tiles
+ *       then their Kt x 32 ue8m0 bytes (row_stride = Kt * 1056 / 32). Values through
+ *       pn_nvfp4_value / pn_mxfp8_value (gguf_dequant.h), the decode a release GGUF's rows use.
+ *       The red arm on NVFP4_IN adds 1 to every scale byte of the first tile (S + 1).
  * cols (K) must be whole tiles. rows (N) of a plain 2-D weight may end in a partial tile: the
  * converter zero-pads the last strip and the matvec keeps the valid rows (the overlay refuses
  * every other shape).
@@ -46,7 +55,11 @@ extern "C" {
 /** 1 for a PN_QUANT_TILED_* type. */
 int pn_tiled_is_type(pn_gguf_quant type);
 
-/** Bytes of one 32x32 tile of `type` (1088 / 576 / 832), or 0 for a non-tiled type. */
+/** 1 for the release types (TILED_BF16 / _NVFP4_IN / _MXFP8): exact values whose one-row dot is
+ *  their release GGUF type's dot (qweight_tiled.c). */
+int pn_tiled_is_release_type(pn_gguf_quant type);
+
+/** Bytes of one 32x32 tile of `type` (1088 / 576 / 832 / 2048 / 1056 with its scales), or 0. */
 size_t pn_tiled_tile_bytes(pn_gguf_quant type);
 
 /** The PN_QUANT_TILED_* type for an FTTW (format, layout) pair, or 0 for one not modelled. */

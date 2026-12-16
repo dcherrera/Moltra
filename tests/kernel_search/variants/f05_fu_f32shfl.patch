@@ -1,0 +1,32 @@
+# module fused_layer
+# desc fused F32 segments (block per row, e.g. router/scalar gate): last 5 tree levels as warp shuffles, 5 fewer barriers (same pairs, same bits)
+--- a/cuda_kernels/fused_layer.cu	2026-12-12 20:19:31
++++ b/cuda_kernels/fused_layer.cu	2026-12-12 20:19:31
+@@ -682,13 +682,24 @@
+                                                             * fma chain */
+         sh[tid] = partial;
+         __syncthreads();
+-        for (int t = threads / 2; t > 0; t >>= 1) {
++        /* Tree levels 128..32 in shared; 16..1 as warp shuffles. Each level adds the same
++         * pair (tid, tid + t) as before, so the sum is bit-identical, with 5 fewer
++         * barriers. (blockDim.x is 256 for every fused launch.) */
++        for (int t = threads / 2; t >= 32; t >>= 1) {
+             if (tid < t)
+                 sh[tid] += sh[tid + t];
+             __syncthreads();
+         }
+-        if (tid == 0)
+-            fc_fu_store(sg, row, sh[0]);
++        if (tid < 32) {
++            float v = sh[tid];
++            v += __shfl_down(v, 16);
++            v += __shfl_down(v, 8);
++            v += __shfl_down(v, 4);
++            v += __shfl_down(v, 2);
++            v += __shfl_down(v, 1);
++            if (tid == 0)
++                fc_fu_store(sg, row, v);
++        }
+         return;
+     }
+ 

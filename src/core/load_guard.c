@@ -137,6 +137,13 @@ void pn_load_guard_refuse_accel(const char *path, const int *dies, int n_dies)
     set_load_refusal(msg);
 }
 
+void pn_load_guard_refuse(const char *path, const char *why)
+{
+    char msg[PN_LOAD_REFUSAL_LEN];
+    snprintf(msg, sizeof(msg), "%s not loaded: %s", base_name(path), why);
+    set_load_refusal(msg);
+}
+
 void pn_load_guard_test_fake_accel(const char *reason)
 {
     g_fake_accel_reason = reason;

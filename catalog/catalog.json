@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "version": 11,
-  "published": "2026-11-30",
+  "version": 13,
+  "published": "2026-12-12",
   "models": [
     {
       "id": "qwen3.6-35b-a3b-q3km",
@@ -726,6 +726,308 @@
               "seconds": 899.6
             },
             "context_window": 32768
+          }
+        }
+      ]
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "name": "Qwen4 35B-A3B (Q8_0)",
+      "family": "qwen4",
+      "description": "Qwen's 35B mixture-of-experts reasoning model (3B active) from Q8_0 weights, on three whole Tesla K80 boards (6 GPUs: a two-stage tensor-parallel trunk plus two engram GPUs).",
+      "licence": {
+        "id": "apache-2.0",
+        "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/LICENSE"
+      },
+      "capabilities": [
+        "chat",
+        "tools",
+        "reasoning"
+      ],
+      "files": [
+        {
+          "role": "weights",
+          "hf_repo": "TeamIDE/Qwen4-35B-A3B-Pantheon-K80",
+          "revision": "d8742c32d24939a06bb3a7d312d0696e1b4b4f9e",
+          "filename": "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+          "size": 37305351424,
+          "sha256": "cb6a31b58cb2ac2bf1298bcb8ff36f0d93fdd52cd7d284d59bbb9bce52296ed0",
+          "unit_types": ["k80-gpu"],
+          "ingot": {
+            "filename": "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf.ingot",
+            "size": 34414186928,
+            "keep": true
+          }
+        },
+        {
+          "role": "extra",
+          "hf_repo": "TeamIDE/Qwen4-35B-A3B-Pantheon-K80",
+          "revision": "d8742c32d24939a06bb3a7d312d0696e1b4b4f9e",
+          "filename": "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+          "size": 21760487616,
+          "sha256": "ea47f4a372a415f16d3ffb635448ac7c1195679dcb6e95e9295246a7cf5cf5c3",
+          "unit_types": ["k80-gpu"],
+          "ingot": {
+            "filename": "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf.ingot",
+            "size": 20266162760,
+            "keep": true
+          }
+        }
+      ],
+      "profiles": [
+        {
+          "id": "k80-three-boards",
+          "rank": 1,
+          "hardware": {
+            "unit_type": "k80-gpu",
+            "count": 6,
+            "same_card": false,
+            "per_card": 2,
+            "min_mem_per_unit": 10737418240,
+            "min_host_ram": 7000000000
+          },
+          "load": {
+            "ctx_cap": 147456,
+            "max_sessions": 4,
+            "max_concurrent": 0,
+            "reasoning_budget": 0,
+            "mtp": false
+          },
+          "options": {
+            "kv_type": "f16",
+            "ctx_min": 147456,
+            "ctx_max": 147456,
+            "sessions_max": 4,
+            "mem": {
+              "fixed": 9479127040,
+              "ctx_per_token": 0,
+              "per_session": 16777216,
+              "kv_per_token": 5439,
+              "margin": 0
+            }
+          },
+          "sampling": {
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0,
+            "presence_penalty": 0
+          },
+          "measured": {
+            "decode_tok_s": {
+              "8k": 20.4,
+              "14k": 0,
+              "32k": 0
+            },
+            "ttft": {
+              "prompt_tokens": 10423,
+              "seconds": 139.0
+            },
+            "context_window": 147456
+          }
+        },
+        {
+          "id": "k80-three-boards-2x288k",
+          "rank": 2,
+          "hardware": {
+            "unit_type": "k80-gpu",
+            "count": 6,
+            "same_card": false,
+            "per_card": 2,
+            "min_mem_per_unit": 10737418240,
+            "min_host_ram": 7000000000
+          },
+          "load": {
+            "ctx_cap": 294912,
+            "max_sessions": 2,
+            "max_concurrent": 0,
+            "reasoning_budget": 0,
+            "mtp": false
+          },
+          "options": {
+            "kv_type": "f16",
+            "ctx_min": 294912,
+            "ctx_max": 294912,
+            "sessions_max": 2,
+            "mem": {
+              "fixed": 9479127040,
+              "ctx_per_token": 0,
+              "per_session": 16777216,
+              "kv_per_token": 5439,
+              "margin": 0
+            }
+          },
+          "sampling": {
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0,
+            "presence_penalty": 0
+          },
+          "measured": {
+            "decode_tok_s": {
+              "8k": 20.2,
+              "14k": 0,
+              "32k": 0
+            },
+            "ttft": {
+              "prompt_tokens": 10423,
+              "seconds": 139.8
+            },
+            "context_window": 294912
+          }
+        },
+        {
+          "id": "k80-three-boards-576k",
+          "rank": 2,
+          "hardware": {
+            "unit_type": "k80-gpu",
+            "count": 6,
+            "same_card": false,
+            "per_card": 2,
+            "min_mem_per_unit": 10737418240,
+            "min_host_ram": 7000000000
+          },
+          "load": {
+            "ctx_cap": 589824,
+            "max_sessions": 1,
+            "max_concurrent": 0,
+            "reasoning_budget": 0,
+            "mtp": false
+          },
+          "options": {
+            "kv_type": "f16",
+            "ctx_min": 589824,
+            "ctx_max": 589824,
+            "sessions_max": 1,
+            "mem": {
+              "fixed": 9479127040,
+              "ctx_per_token": 0,
+              "per_session": 16777216,
+              "kv_per_token": 5439,
+              "margin": 0
+            }
+          },
+          "sampling": {
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0,
+            "presence_penalty": 0
+          },
+          "measured": {
+            "decode_tok_s": {
+              "8k": 20.7,
+              "14k": 0,
+              "32k": 0
+            },
+            "ttft": {
+              "prompt_tokens": 10423,
+              "seconds": 141.3
+            },
+            "context_window": 589824
+          }
+        },
+        {
+          "id": "k80-three-boards-1m",
+          "rank": 2,
+          "hardware": {
+            "unit_type": "k80-gpu",
+            "count": 6,
+            "same_card": false,
+            "per_card": 2,
+            "min_mem_per_unit": 10737418240,
+            "min_host_ram": 7000000000
+          },
+          "load": {
+            "ctx_cap": 1048576,
+            "max_sessions": 1,
+            "max_concurrent": 0,
+            "reasoning_budget": 0,
+            "mtp": false
+          },
+          "options": {
+            "kv_type": "q8w",
+            "ctx_min": 1048576,
+            "ctx_max": 1048576,
+            "sessions_max": 1,
+            "mem": {
+              "fixed": 9450815488,
+              "ctx_per_token": 0,
+              "per_session": 17825792,
+              "kv_per_token": 3040,
+              "margin": 0
+            }
+          },
+          "sampling": {
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0,
+            "presence_penalty": 0
+          },
+          "measured": {
+            "decode_tok_s": {
+              "8k": 20.6,
+              "14k": 0,
+              "32k": 0
+            },
+            "ttft": {
+              "prompt_tokens": 10423,
+              "seconds": 145.4
+            },
+            "context_window": 1048576
+          }
+        },
+        {
+          "id": "k80-three-boards-4x256k",
+          "rank": 2,
+          "hardware": {
+            "unit_type": "k80-gpu",
+            "count": 6,
+            "same_card": false,
+            "per_card": 2,
+            "min_mem_per_unit": 10737418240,
+            "min_host_ram": 7000000000
+          },
+          "load": {
+            "ctx_cap": 262144,
+            "max_sessions": 4,
+            "max_concurrent": 0,
+            "reasoning_budget": 0,
+            "mtp": false
+          },
+          "options": {
+            "kv_type": "q8w",
+            "ctx_min": 262144,
+            "ctx_max": 262144,
+            "sessions_max": 4,
+            "mem": {
+              "fixed": 9450815488,
+              "ctx_per_token": 0,
+              "per_session": 17825792,
+              "kv_per_token": 3040,
+              "margin": 0
+            }
+          },
+          "sampling": {
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0,
+            "presence_penalty": 0
+          },
+          "measured": {
+            "decode_tok_s": {
+              "8k": 20.4,
+              "14k": 0,
+              "32k": 0
+            },
+            "ttft": {
+              "prompt_tokens": 10423,
+              "seconds": 142.5
+            },
+            "context_window": 262144
           }
         }
       ]

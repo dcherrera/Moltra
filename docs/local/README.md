@@ -104,6 +104,25 @@ installing. `GET /local/catalog` lists models whose files are in the store but t
 the catalog no longer offers under `"store_only":[{"catalog_id","bytes","files"}]`;
 remove them the same way.
 
+## Peer-to-peer installs (TensorSwarm)
+
+Off by default. With `pantheon local --p2p` and `tswarm` (TensorSwarm,
+github.com/dcherrera/tensorswarm) on PATH or given by `--tswarm <path>`, a catalog file
+that carries a `root` is installed by a `tswarm get` child: from other boxes on the LAN
+(BEP 14 local discovery) plus the HF URL as a web seed, or from LAN boxes only when its
+`.ingot` moves fewer bytes. The box checks the sha256 itself before the file enters the
+store; any P2P failure falls back to the HF path. The box seeds its installed catalog files
+to other boxes (a `tswarm seed` child at low CPU priority; log in
+`<state>/tensorswarm/seed.log`).
+
+| Flag | Default |
+|---|---|
+| `--p2p` | off |
+| `--p2p-public` | LAN only; adds the public Mainline DHT (anyone looking a file up sees this box's IP) |
+| `--no-p2p-seed` | seeding on |
+| `--p2p-port <n>` | 6881 (TCP + UDP) |
+| `--p2p-max-upload-rate`, `--p2p-max-download-rate`, `--p2p-monthly-upload`, `--p2p-seed-hours` | unlimited |
+
 ## Chat
 
 The box is OpenAI-compatible at `$BOX/v1` with any key:

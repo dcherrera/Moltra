@@ -155,6 +155,20 @@ static void test_mtp_on_cpu_load(mr_registry *reg)
     CHECK(mr_count(reg) == 0, "and unloads it");
 }
 
+/* A model loader's own reason (qwen4exp: a build without the Q8_0 kernels) becomes the load
+ * refusal the registry reports. */
+static void test_loader_reason(void)
+{
+    uint64_t refusals = pn_load_thread_refusals();
+
+    printf("loader_reason:\n");
+    pn_load_guard_refuse("/m/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", "no Q8_0 HC kernels");
+    CHECK(pn_load_thread_refusals() == refusals + 1, "counted as a load refusal");
+    CHECK(strcmp(pn_load_refusal_last(),
+                 "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf not loaded: no Q8_0 HC kernels") == 0,
+          "names the file and carries the loader's reason");
+}
+
 int main(void)
 {
     mr_registry reg;
@@ -165,12 +179,13 @@ int main(void)
     printf("  SKIP: accelerator build (the real refusal is checked on hardware)\n");
     return 0;
 #endif
+    test_loader_reason();
     g_model = getenv("PN_TEST_MODEL");
     if (!g_model || !*g_model)
         g_model = "models/qwen3-0.6b-Q8_0.gguf";
     if (access(g_model, R_OK) != 0) {
         printf("  SKIP: %s not found\n", g_model);
-        return 0;
+        return lt_report("test_load_guard");
     }
     CHECK(pn_dm_init_logical(2, GIB(11)) == 0, "two logical dies");
     CHECK(mr_init(&reg) == 0, "registry");

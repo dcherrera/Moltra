@@ -41,6 +41,8 @@
  *      logits per user and prints one digest per user, so two BUILDS (or two
  *      batch widths) can be diffed for bit-exactness at depth (costs a host
  *      pass over the logits per step; leave it off for timing arms).
+ *      QWEN35_DEPTH_DIGEST_PASSES=<n> digests only the first n timed passes (the
+ *      QWEN35_DEPTH_KS list), so later passes of the same process time clean.
  *      QWEN35_DEPTH_FULL="0,1,4" times each width once per listed count f:
  *      users [0,f) carry full_logits (the serve's tool-grammar row, every
  *      step), the rest the top-k row. Prices the constrained slots' fallback
@@ -175,7 +177,10 @@ static double time_decode(pn_model *model, pn_state **sts, uint32_t *toks,
 {
     float *logits[USERS_MAX];
     uint64_t dg[USERS_MAX];
-    int want_digest = getenv("QWEN35_DEPTH_DIGEST") != NULL;
+    static int pass;
+    const char *dp = getenv("QWEN35_DEPTH_DIGEST_PASSES");
+    int want_digest = getenv("QWEN35_DEPTH_DIGEST") != NULL && (!dp || pass < atoi(dp));
+    pass++;
     for (int u = 0; u < k; u++)
         dg[u] = 1469598103934665603ULL;
     profiler_mark(k, 1);

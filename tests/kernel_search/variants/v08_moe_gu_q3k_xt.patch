@@ -1,0 +1,133 @@
+# module moe_expert_group
+# desc MoE gate+up Q3_K (n=1 kernel AND the _nx kernel the decode-slots path runs): transposed x staging, 2 LDS.128 per super-block per lane (same values/order)
+--- a/cuda_kernels/moe_expert_group.cu	2026-12-12 20:16:06
++++ b/cuda_kernels/moe_expert_group.cu	2026-12-12 20:16:06
+@@ -184,6 +184,48 @@
+ 
+ FC_DEF_Q3K_GRP2(fc_q3k_sb_lane_grp2, FC_XLOAD_LDG)     /* down: global hid */
+ FC_DEF_Q3K_GRP2(fc_q3k_sb_lane_grp2s, FC_XLOAD_PLAIN)  /* gateup: shared x */
++
++/* Transposed staging for the Q3_K gate+up lane dot: element 32i + l of a super-block sits at
++ * (i >> 2) * 128 + 4l + (i & 3), so lane l reads its 8 x values with two 128-bit LDS instead
++ * of eight 32-bit ones. Same values, same i = 0..7 FMA order -> bit-identical to
++ * fc_q3k_sb_lane_grp2s. */
++__device__ __forceinline__ int fc_q3k_xt_pos(int e) {
++    return (e & ~255) | (((e >> 7) & 1) << 7) | ((e & 31) << 2) | ((e >> 5) & 3);
++}
++
++__device__ __forceinline__ void fc_q3k_sb_lane_grp2t(const unsigned char *blk0,
++                                                     const unsigned char *blk1,
++                                                     const float *xb, int lane,
++                                                     float *p0, float *p1) {
++    unsigned int wv0 = ((const unsigned int *)blk0)[lane];
++    unsigned int wv1 = ((const unsigned int *)blk1)[lane];
++    float d0 = *(const float *)(blk0 + 144);
++    float d1 = *(const float *)(blk1 + 144);
++    uint2 sw0 = ((const uint2 *)(blk0 + 128))[lane >> 4];
++    uint2 sw1 = ((const uint2 *)(blk1 + 128))[lane >> 4];
++    unsigned int wh0 = wv0 >> 16, wh1 = wv1 >> 16;
++    float4 xlo = ((const float4 *)xb)[lane], xhi = ((const float4 *)xb)[32 + lane];
++    float xs[8] = { xlo.x, xlo.y, xlo.z, xlo.w, xhi.x, xhi.y, xhi.z, xhi.w };
++
++    float a0 = 0.0f, a1 = 0.0f;
++#pragma unroll
++    for (int i = 0; i < 8; i++) {
++        int qp = (i <= 4) ? 4 * i : 4 * i - 16;
++        unsigned int q0 = (i <= 4) ? wv0 : wh0;
++        unsigned int q1 = (i <= 4) ? wv1 : wh1;
++        unsigned int s0 = (i < 4) ? sw0.x : sw0.y;
++        unsigned int s1 = (i < 4) ? sw1.x : sw1.y;
++        float xv = xs[i];
++        float fq0 = FC_MAGIC_NIB(q0, qp, 4);
++        float fs0 = __fsub_rn(FC_CVT_BYTE(s0, i & 3), 32.0f);
++        float fq1 = FC_MAGIC_NIB(q1, qp, 4);
++        float fs1 = __fsub_rn(FC_CVT_BYTE(s1, i & 3), 32.0f);
++        a0 = __fmaf_rn(__fmul_rn(fs0, fq0), xv, a0);
++        a1 = __fmaf_rn(__fmul_rn(fs1, fq1), xv, a1);
++    }
++    *p0 += d0 * a0;
++    *p1 += d1 * a1;
++}
+ 
+ 
+ /* Interleaved ROW-PAIR Q4_K lane dot: both rows' chains advance per element
+@@ -826,10 +868,36 @@
+                                   const float *x, const int *top_idx,
+                                   float *hid, int ff, int cols,
+                                   int row_stride) {
+-    extern __shared__ float sh_x[];        /* [min(cols, 2048)] staged x */
++    extern __shared__ float4 sh_xq4[];     /* [min(cols, 2048)] staged x, transposed */
++    float *sh_xt = (float *)sh_xq4;
+     FC_MOE_GATEUP_PROLOGUE
+-    FC_MOE_GATEUP_BODY(x, (size_t)slot * ff + row, FC_Q3K_RBLOCK_BYTES,
+-                       fc_q3k_sb_lane_grp2s)
++    size_t expert_stride = (size_t)ff * (size_t)row_stride;
++    const unsigned char *gb = gate_all + (size_t)e * expert_stride +
++                              (size_t)row * (size_t)row_stride;
++    const unsigned char *ub = up_all + (size_t)e * expert_stride +
++                              (size_t)row * (size_t)row_stride;
++    float pg = 0.0f, pu = 0.0f;
++    for (int cbase = 0; cbase < cols; cbase += 2048) {
++        int cend = cols - cbase < 2048 ? cols - cbase : 2048;
++        __syncthreads();
++        for (int i = threadIdx.x; i < cend; i += 256)
++            sh_xt[fc_q3k_xt_pos(i)] = __ldg(x + cbase + i);
++        __syncthreads();
++        if (active) {
++            int nsb = cend >> 8;
++            const float *xb = sh_xt;
++            for (int sb = 0; sb < nsb; sb++) {
++                fc_q3k_sb_lane_grp2t(gb, ub, xb, lane, &pg, &pu);
++                gb += FC_Q3K_RBLOCK_BYTES;
++                ub += FC_Q3K_RBLOCK_BYTES;
++                xb += 256;
++            }
++        }
++    }
++    pg = fc_warp_sum_grp(pg);
++    pu = fc_warp_sum_grp(pu);
++    if (active && lane == 0)
++        hid[(size_t)slot * ff + row] = (pg / (1.0f + expf(-pg))) * pu;
+ }
+ 
+ /*
+@@ -1201,10 +1269,36 @@
+                                      const float *x, const int *top_idx,
+                                      float *hid, int k, int ff, int cols,
+                                      int row_stride) {
+-    extern __shared__ float sh_x[];
++    extern __shared__ float4 sh_xq4[];     /* staged x, transposed (fc_q3k_xt_pos) */
++    float *sh_xt = (float *)sh_xq4;
+     FC_MOE_GATEUP_NX_PROLOGUE
+-    FC_MOE_GATEUP_BODY(xt, ((size_t)tok * k + slot) * ff + row,
+-                       FC_Q3K_RBLOCK_BYTES, fc_q3k_sb_lane_grp2s)
++    size_t expert_stride = (size_t)ff * (size_t)row_stride;
++    const unsigned char *gb = gate_all + (size_t)e * expert_stride +
++                              (size_t)row * (size_t)row_stride;
++    const unsigned char *ub = up_all + (size_t)e * expert_stride +
++                              (size_t)row * (size_t)row_stride;
++    float pg = 0.0f, pu = 0.0f;
++    for (int cbase = 0; cbase < cols; cbase += 2048) {
++        int cend = cols - cbase < 2048 ? cols - cbase : 2048;
++        __syncthreads();
++        for (int i = threadIdx.x; i < cend; i += 256)
++            sh_xt[fc_q3k_xt_pos(i)] = __ldg(xt + cbase + i);
++        __syncthreads();
++        if (active) {
++            int nsb = cend >> 8;
++            const float *xb = sh_xt;
++            for (int sb = 0; sb < nsb; sb++) {
++                fc_q3k_sb_lane_grp2t(gb, ub, xb, lane, &pg, &pu);
++                gb += FC_Q3K_RBLOCK_BYTES;
++                ub += FC_Q3K_RBLOCK_BYTES;
++                xb += 256;
++            }
++        }
++    }
++    pg = fc_warp_sum_grp(pg);
++    pu = fc_warp_sum_grp(pu);
++    if (active && lane == 0)
++        hid[((size_t)tok * k + slot) * ff + row] = (pg / (1.0f + expf(-pg))) * pu;
+ }
+ 
+ /* Batched (prefill / multi-user decode) Q4_K gate+up — fc_moe_gateup_q4k with

@@ -111,6 +111,13 @@ void pn_dequantize_block_q3_k(const void *block, float *out);      /* 256 floats
 void pn_dequantize_block_q4_k(const void *block, float *out);      /* 256 floats */
 void pn_dequantize_block_q5_k(const void *block, float *out);      /* 256 floats */
 void pn_dequantize_block_q6_k(const void *block, float *out);      /* 256 floats */
+void pn_dequantize_block_nvfp4(const void *block, float *out);     /* 64 floats  */
+
+/** One NVFP4 value: e2m1 `code` (low 4 bits; 0x8 = -0) x e4m3 `scale` byte, exact in fp32. */
+float pn_nvfp4_value(unsigned code, unsigned scale);
+
+/** One MXFP8 value: e4m3 `byte` x 2^(`scale` - 127) (ue8m0 1..254), exact in fp32 for in-range values. */
+float pn_mxfp8_value(unsigned byte, unsigned scale);
 
 /** Exact binary16 -> binary32 widening (subnormals normalised, NaN payload kept). */
 float pn_half_to_float(uint16_t h);

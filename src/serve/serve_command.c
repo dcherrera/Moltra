@@ -110,9 +110,14 @@ typedef struct {
     int         ctx_cap;                /* --ctx-cap; per-session context cap in
                                          * tokens (KV ring window). 0 = engine
                                          * default (QWEN35_MAX_SEQ / fallback). */
+    int         kv_format;              /* --kv-type; pn_kv_format, DEFAULT = absent */
     bool        mtp;                    /* --mtp; load the MTP head, decode with
                                          * exact MTP speculation (single-user) */
+    const char *mtp_file;               /* --mtp-file; qwen4exp: the MTP block's GGUF / .ingot
+                                         * (implies --mtp) */
     bool        cpu;                    /* --cpu; the host CPU forward, asked for */
+    pn_model_sampling sampling;         /* --sampling T,top_p,top_k: per-model defaults (as a
+                                         * Local profile sets them); absent = serve fallback */
 } serve_model_arg;
 
 /* Shared, read-mostly server context handed to every connection thread: the
@@ -145,11 +150,13 @@ static int serve_load_model(mr_registry *reg, const serve_model_arg *spec,
     memcpy(lr.dies, spec->dies, sizeof(lr.dies));
     lr.n_dies = spec->n_dies;
     lr.opts = *opts;
+    lr.opts.mtp_path = spec->mtp_file;
     lr.reasoning_budget = spec->reasoning_budget;
     lr.reasoning_reserve = spec->reasoning_reserve;
     lr.max_sessions = spec->max_sessions;
     lr.max_concurrent = spec->max_concurrent;
     lr.mtp = spec->mtp;
+    lr.sampling = spec->sampling;
     return ma_load_model(reg, &lr, err, errlen);
 }
 
@@ -208,12 +215,18 @@ static void print_serve_usage(void)
     printf("                        the KV ring window. A prompt past it is refused with\n");
     printf("                        context_over_budget (client compacts + retries) — no\n");
     printf("                        silent drop-oldest. 0/absent = engine default.\n");
+    printf("  --kv-type <t>         KV cache format for this model: fp32 or q4 (qwen35),\n");
+    printf("                        fp32, f16, q8, q4 or q8w (qwen4exp). Absent = the engine default.\n");
     printf("  --mtp                 Exact MTP speculative decoding for this model (CUDA\n");
     printf("                        qwen35moe with an MTP head): loads the head; a request\n");
     printf("                        decoding alone speculates (batched path: while it is\n");
     printf("                        the only active slot; QWEN35_BATCH_SLOTS=0: always).\n");
     printf("                        Output is token-identical to plain decode (greedy and\n");
     printf("                        seeded sampling). Refuses to start without a head.\n");
+    printf("  --mtp-file <path>     qwen4exp: the MTP block's own GGUF or .ingot (the K80 forward\n");
+    printf("                        drafts with it); implies --mtp.\n");
+    printf("  --sampling <t,p,k>    Per-model sampling defaults: temperature, top_p, top_k (a\n");
+    printf("                        request field still wins; absent = 0.7,0.95,40)\n");
     printf("  --served-name <id>    Back-compat alias for the FIRST model's --name\n");
     printf("\nGlobal options:\n");
     printf("  --local               Appliance mode (used by `pantheon local`): --model is\n");
@@ -855,6 +868,20 @@ int pn_serve_main(int argc, char **argv)
                 return 1;
             }
             specs[n_specs - 1].ctx_cap = (int)cc;
+        } else if (strcmp(argv[i], "--kv-type") == 0 && i + 1 < argc) {
+            if (n_specs == 0) {
+                fprintf(stderr, "serve: --kv-type must follow a --model\n");
+                return 1;
+            }
+            const char *kt = argv[++i];
+            const int f = !strcmp(kt, "fp32") ? PN_KV_FORMAT_FP32 : !strcmp(kt, "q4") ? PN_KV_FORMAT_Q4
+                          : !strcmp(kt, "f16") ? PN_KV_FORMAT_F16 : !strcmp(kt, "q8") ? PN_KV_FORMAT_Q8
+                          : !strcmp(kt, "q8w") ? PN_KV_FORMAT_Q8W : PN_KV_FORMAT_DEFAULT;
+            if (f == PN_KV_FORMAT_DEFAULT) {
+                fprintf(stderr, "serve: bad --kv-type '%s' (want fp32, q4, f16, q8 or q8w)\n", kt);
+                return 1;
+            }
+            specs[n_specs - 1].kv_format = f;
         } else if (strcmp(argv[i], "--max-sessions") == 0 && i + 1 < argc) {
             if (n_specs == 0) {
                 fprintf(stderr, "serve: --max-sessions must follow a --model\n");
@@ -880,6 +907,24 @@ int pn_serve_main(int argc, char **argv)
                 return 1;
             }
             specs[n_specs - 1].mtp = true;
+        } else if (strcmp(argv[i], "--mtp-file") == 0 && i + 1 < argc) {
+            if (n_specs == 0) {
+                fprintf(stderr, "serve: --mtp-file must follow a --model\n");
+                return 1;
+            }
+            specs[n_specs - 1].mtp = true;
+            specs[n_specs - 1].mtp_file = argv[++i];
+        } else if (strcmp(argv[i], "--sampling") == 0 && i + 1 < argc) {
+            pn_model_sampling *sm = n_specs ? &specs[n_specs - 1].sampling : NULL;
+            float t, p;
+            int k;
+            char tail;
+            if (!sm || sscanf(argv[++i], "%f,%f,%d%c", &t, &p, &k, &tail) != 3) {
+                fprintf(stderr, "serve: --sampling <temperature,top_p,top_k> must follow a --model\n");
+                return 1;
+            }
+            *sm = (pn_model_sampling){ .has_temperature = true, .temperature = t, .has_top_p = true,
+                                       .top_p = p, .has_top_k = true, .top_k = k };
         } else if (strcmp(argv[i], "--cpu") == 0) {
             if (n_specs == 0) {
                 fprintf(stderr, "serve: --cpu must follow a --model\n");
@@ -1079,6 +1124,7 @@ int pn_serve_main(int argc, char **argv)
          * so set it on the shared opts before each model's load. */
         opts.ctx_cap = specs[i].ctx_cap;
         opts.cpu_only = specs[i].cpu;
+        opts.kv_format = specs[i].kv_format;
         fprintf(stderr, "serve: loading %s ...\n", specs[i].path);
         int load_rc = serve_load_model(&reg, &specs[i], &opts, err, sizeof(err));
         if (load_rc != 0) {

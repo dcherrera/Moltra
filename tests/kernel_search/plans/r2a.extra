@@ -1,0 +1,10 @@
+# Round 2a extra lines: repeats of the two round-1 leaders and cross-module combinations
+# (module "a,b" + ptx "pa,pb"; diff = sha256 of the concatenated patches). Paths are relative
+# to the staged Pantheon dir eval_job.sh runs in.
+cand f11_rep fused_layer build/ks/var/f11_fu_hoist_moh_asm/fused_layer.ptx c5d2ef2da142
+cand v23_rep matvec_kquants build/ks/var/v23_kq_moh_asm/matvec_kquants.ptx 9c7b36d2fd20
+cand x1_f11_v23 fused_layer,matvec_kquants build/ks/var/f11_fu_hoist_moh_asm/fused_layer.ptx,build/ks/var/v23_kq_moh_asm/matvec_kquants.ptx cfeb045c18e1
+cand x2_f11_v23_v22 fused_layer,matvec_kquants,moe_expert_group build/ks/var/f11_fu_hoist_moh_asm/fused_layer.ptx,build/ks/var/v23_kq_moh_asm/matvec_kquants.ptx,build/ks/var/v22_moe_moh_asm/moe_expert_group.ptx 0f8bfb77d4c8
+cand x3_moh_all fused_layer,matvec_kquants,moe_expert_group,matvec_q3k build/ks/var/f11_fu_hoist_moh_asm/fused_layer.ptx,build/ks/var/v23_kq_moh_asm/matvec_kquants.ptx,build/ks/var/v22_moe_moh_asm/moe_expert_group.ptx,build/ks/var/v21_q3k_moh_asm/matvec_q3k.ptx 64e3104cfd2a
+cand x4_moh_all_unr fused_layer,matvec_kquants,moe_expert_group,matvec_q3k build/ks/var/f11_fu_hoist_moh_asm/fused_layer.ptx,build/ks/var/v24_kq_moh_sbu4/matvec_kquants.ptx,build/ks/var/v26_moe_moh_dnsbu2/moe_expert_group.ptx,build/ks/var/v25_q3k_moh_u2/matvec_q3k.ptx c5833dabd577
+cand x5_f11_v23_v04 fused_layer,matvec_kquants,matvec_q3k build/ks/var/f11_fu_hoist_moh_asm/fused_layer.ptx,build/ks/var/v23_kq_moh_asm/matvec_kquants.ptx,build/ks/var/v04_q3k_u2/matvec_q3k.ptx 41aa3afb300a

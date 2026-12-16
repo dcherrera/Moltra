@@ -1,0 +1,94 @@
+# module matvec_kquants
+# desc v20 with the per-element AND in inline PTX (the C form folds back to the base PTX)
+--- a/cuda_kernels/matvec_kquants.cu	2026-12-13 00:28:11
++++ b/cuda_kernels/matvec_kquants.cu	2026-12-13 00:28:11
+@@ -84,6 +84,25 @@
+     return fc_kq_magic(word, mask, fc_kq_pow2(4 - pos), -fc_kq_pow2(27 - pos));
+ }
+ 
++/* Kernel search: an AND the compiler cannot re-associate, so the hoisted exponent OR stays
++ * hoisted (in C the compiler folds (w | E) & (m | E) back to (w & m) | E). */
++__device__ __forceinline__ unsigned int fc_ks_and(unsigned int a, unsigned int b) {
++    unsigned int r;
++    asm("and.b32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
++    return r;
++}
++/* The same decodes from a word whose exponent was OR'd in once (we = w | 0x4B000000): same bits
++ * by (w | E) & (m | E) = (w & m) | E, one OR fewer per element. */
++__device__ __forceinline__ float fc_kq_magic_e(unsigned we, unsigned mask, float mul, float add) {
++    return __fmaf_rn(__uint_as_float(fc_ks_and(we, 0x4B000000u | mask)), mul, add);
++}
++__device__ __forceinline__ float fc_kq_nibble_e(unsigned we, int pos, float bias) {
++    return fc_kq_magic_e(we, 0xFu << pos, fc_kq_pow2(-pos), -(fc_kq_pow2(23 - pos) + bias));
++}
++__device__ __forceinline__ float fc_kq_high16_e(unsigned we, unsigned mask, int pos) {
++    return fc_kq_magic_e(we, mask, fc_kq_pow2(4 - pos), -fc_kq_pow2(27 - pos));
++}
++
+ /* Byte k of an 8-byte vector as a float (one byte-select convert). */
+ __device__ __forceinline__ float fc_kq_byte(uint2 v, int k) {
+     const unsigned word = k < 4 ? v.x : v.y;
+@@ -207,7 +226,8 @@
+     const uint2 sc1 = __ldg((const uint2 *)(b1 + 128));
+     const float d0 = __ldg((const float *)(b0 + 144));
+     const float d1 = __ldg((const float *)(b1 + 144));
+-    const unsigned q0_hi = q0 >> 16, q1_hi = q1 >> 16;
++    const unsigned q0e = q0 | 0x4B000000u, q1e = q1 | 0x4B000000u;
++    const unsigned q0_hi = (q0 >> 16) | 0x4B000000u, q1_hi = (q1 >> 16) | 0x4B000000u;
+     float a0[NC], a1[NC];
+ 
+     #pragma unroll
+@@ -218,8 +238,8 @@
+         #pragma unroll
+         for (int h = 0; h < 2; h++) {
+             const int s = 2 * j + h, pos = 8 * (j & 1) + 4 * h;
+-            const float t0 = fc_kq_byte(sc0, s) * fc_kq_nibble(j < 2 ? q0 : q0_hi, pos, 0.0f);
+-            const float t1 = fc_kq_byte(sc1, s) * fc_kq_nibble(j < 2 ? q1 : q1_hi, pos, 0.0f);
++            const float t0 = fc_kq_byte(sc0, s) * fc_kq_nibble_e(j < 2 ? q0e : q0_hi, pos, 0.0f);
++            const float t1 = fc_kq_byte(sc1, s) * fc_kq_nibble_e(j < 2 ? q1e : q1_hi, pos, 0.0f);
+             #pragma unroll
+             for (int c = 0; c < NC; c++) {
+                 const float xv = sx[c * CHUNK + 64 * j + 32 * h + lane];
+@@ -251,7 +271,8 @@
+     const uint2 sc0 = *(const uint2 *)(b0 + 160), sc1 = *(const uint2 *)(b1 + 160);
+     const uint2 mn0 = *(const uint2 *)(b0 + 168), mn1 = *(const uint2 *)(b1 + 168);
+     const float2 dd0 = *(const float2 *)(b0 + 176), dd1 = *(const float2 *)(b1 + 176);
+-    const unsigned q0_hi = q0 >> 16, q1_hi = q1 >> 16;
++    const unsigned q0e = q0 | 0x4B000000u, q1e = q1 | 0x4B000000u;
++    const unsigned q0_hi = (q0 >> 16) | 0x4B000000u, q1_hi = (q1 >> 16) | 0x4B000000u;
+     float a0[NC], a1[NC];
+ 
+     #pragma unroll
+@@ -263,10 +284,10 @@
+         for (int h = 0; h < 2; h++) {
+             const int s = 2 * j + h, bit = 8 * j + 4 * h;
+             const int pos = bit <= 16 ? bit : bit - 16;
+-            const float n0 = fc_kq_nibble(bit <= 16 ? q0 : q0_hi, pos, 0.0f) +
+-                             fc_kq_high16(h0, 1u << s, s);
+-            const float n1 = fc_kq_nibble(bit <= 16 ? q1 : q1_hi, pos, 0.0f) +
+-                             fc_kq_high16(h1, 1u << s, s);
++            const float n0 = fc_kq_nibble_e(bit <= 16 ? q0e : q0_hi, pos, 0.0f) +
++                             fc_kq_high16_e(h0 | 0x4B000000u, 1u << s, s);
++            const float n1 = fc_kq_nibble_e(bit <= 16 ? q1e : q1_hi, pos, 0.0f) +
++                             fc_kq_high16_e(h1 | 0x4B000000u, 1u << s, s);
+             const float t0 = __fsub_rn(__fmul_rn(__fmul_rn(dd0.x, fc_kq_byte(sc0, s)), n0),
+                                        __fmul_rn(dd0.y, fc_kq_byte(mn0, s)));
+             const float t1 = __fsub_rn(__fmul_rn(__fmul_rn(dd1.x, fc_kq_byte(sc1, s)), n1),
+@@ -309,13 +330,14 @@
+         a0[c] = a1[c] = 0.0f;
+     #pragma unroll
+     for (int half = 0; half < 2; half++) {
+-        const unsigned w0 = half ? lo0 >> 16 : lo0, w1 = half ? lo1 >> 16 : lo1;
++        const unsigned w0 = (half ? lo0 >> 16 : lo0) | 0x4B000000u;
++        const unsigned w1 = (half ? lo1 >> 16 : lo1) | 0x4B000000u;
+         #pragma unroll
+         for (int quad = 0; quad < 4; quad++) {
+             const int i = 4 * half + quad;
+             const int pos = 8 * (quad & 1) + 4 * (quad >> 1), hpos = 8 * half + 2 * quad;
+-            const float fq0 = fc_kq_nibble(w0, pos, 32.0f) + fc_kq_high16(hi0, 3u << hpos, hpos);
+-            const float fq1 = fc_kq_nibble(w1, pos, 32.0f) + fc_kq_high16(hi1, 3u << hpos, hpos);
++            const float fq0 = fc_kq_nibble_e(w0, pos, 32.0f) + fc_kq_high16_e(hi0 | 0x4B000000u, 3u << hpos, hpos);
++            const float fq1 = fc_kq_nibble_e(w1, pos, 32.0f) + fc_kq_high16_e(hi1 | 0x4B000000u, 3u << hpos, hpos);
+             const float t0 = __fmul_rn(fc_kq_byte(sc0, i) - 128.0f, fq0);
+             const float t1 = __fmul_rn(fc_kq_byte(sc1, i) - 128.0f, fq1);
+             #pragma unroll

@@ -12,9 +12,12 @@
 
 #ifdef USE_CUDA
 
+#include "../core/engine.h"
+#include "../core/spec_mtp.h"
 #include "../core/spec_mtp_step.h"
 #include "../models/bonsai.h"
 #include "../models/qwen35moe.h"
+#include "../models/qwen4exp_serve.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,8 +51,12 @@ bool sg_qwen35_cuda_forward(const pn_model *model)
 
 bool sg_mtp_cuda_available(pn_model *model)
 {
-    return sg_qwen35_cuda_forward(model) && pn_qwen35moe_mtp_ready(model);
+    return (sg_qwen35_cuda_forward(model) && pn_qwen35moe_mtp_ready(model)) ||
+           pn_qwen4exp_mtp_ready(model);
 }
+
+/* Qwen4: a verify carries at most 4 rows (the seed + 3 drafts; the indexer's raw ring of 4). */
+#define Q4_DMAX 3
 
 int sg_mtp_cuda_begin(sg_mtp_cuda *mtp, const pn_model *model, int max_recent)
 {
@@ -68,7 +75,8 @@ int sg_mtp_cuda_begin(sg_mtp_cuda *mtp, const pn_model *model, int max_recent)
     if (!mtp->recent)
         return -1;
     mtp->max_recent = max_recent;
-    pn_spec_depth_init(&mtp->depth, mtp_cuda_dmax());
+    const int dmax = mtp_cuda_dmax();
+    pn_spec_depth_init(&mtp->depth, pn_qwen4exp_owns_state(model) && dmax > Q4_DMAX ? Q4_DMAX : dmax);
     if (pn_qwen35moe_dense_ffn(model))
         pn_spec_depth_dense_priors(&mtp->depth);
     return 0;
@@ -98,6 +106,21 @@ static int mtp_cuda_drafts(sg_mtp_cuda *mtp, pn_model *model, pn_state *state, u
 {
     mtp_cuda_more_ctx more = { .mtp = mtp, .pos = state->pos };
     double t0 = sg_mtp_cuda_now_ms();
+    if (pn_qwen4exp_owns_state(model)) {   /* Qwen4: d greedy drafts, no coupling or confidence cut */
+        const int n = pn_qwen4exp_mtp_draft(model, state, seed, d, drafts);
+        if (n < 1) {
+            mtp->draft_failures++;
+            return 0;
+        }
+        for (int i = 0; i < n; i++)
+            mtp->confs[i] = 1.0f;
+        mtp->ms_draft += sg_mtp_cuda_now_ms() - t0;
+        pn_spec_depth_observe_draft(&mtp->depth, n, sg_mtp_cuda_now_ms() - t0);
+        for (int i = 0; i < n; i++)
+            if ((int)drafts[i] == eos_id || (int)drafts[i] == im_end)
+                return i;
+        return n;
+    }
     bool coupled = pn_mtp_couple_begin(&mtp->couple, params, recent, n_recent, mtp->max_recent,
                                        model->config.n_vocab, d);
     bool pick = coupled || pn_mtp_couple_probe_on();
@@ -125,6 +148,112 @@ int sg_mtp_cuda_choose(sg_mtp_cuda *mtp, int pos, int cap)
     if (d > cap)
         d = cap > 0 ? cap : 0;
     return d;
+}
+
+/* PN_MTP_RED=1 (gates only): a Qwen4 cycle keeps every draft without the compare, so the stream must
+ * differ from plain decode wherever a draft was wrong. */
+static int q4_red_accept(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("PN_MTP_RED");
+        v = e && strcmp(e, "1") == 0;
+    }
+    return v;
+}
+
+/* PN_Q4_VERIFY_RED=topk (gates only): the verify keeps top-k rows and the draws the plain step's
+ * refill, which reads the sequence's last row for every row (the bug the full rows prevent). */
+static int q4_red_topk(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("PN_Q4_VERIFY_RED");
+        v = e && strcmp(e, "topk") == 0;
+    }
+    return v;
+}
+
+typedef struct {
+    const float *rows;
+    int n_vocab;
+} q4_rows;
+
+/* pn_mtp_row_fetch_fn over a Qwen4 verify's rows. */
+static int q4_fetch_row(void *ctx, int row, float *out)
+{
+    const q4_rows *r = (const q4_rows *)ctx;
+    memcpy(out, r->rows + (size_t)row * (size_t)r->n_vocab, (size_t)r->n_vocab * sizeof(float));
+    return 0;
+}
+
+/* One Qwen4 cycle's verify, draws and commit (the qwen35 contract, spec_mtp_step.h): [seed, drafts]
+ * verified in one pass, each row drawn exactly as the plain decode draws a Qwen4 row (the full row
+ * through pn_sample_next_token with the request's sampler, RNG and repeat window; under a tool
+ * grammar through pn_mtp_draw_rows_grammar_short, dense), the drafts kept up to the first that
+ * differs from its row's draw, the seed + kept drafts committed. Returns the emitted count, or -1. */
+static int q4_spec_step(pn_model *model, pn_state *state, uint32_t seed, const uint32_t *drafts,
+                        int nd, uint32_t *emit, pn_sampling_params *params, uint32_t *recent,
+                        int *n_recent, int repeat_window, pn_cuda_spec_step_stats *stats)
+{
+    uint32_t toks[Q4_DMAX + 1];
+    float *rows = NULL;
+    const int n_vocab = model->config.n_vocab;
+    if (nd > Q4_DMAX)
+        nd = Q4_DMAX;
+    toks[0] = seed;
+    for (int i = 0; i < nd; i++)
+        toks[i + 1] = drafts[i];
+    const double t0 = sg_mtp_cuda_now_ms();
+    if (pn_qwen4exp_spec_verify(model, state, toks, nd + 1, &rows) != 0)
+        return -1;
+    const double t1 = sg_mtp_cuda_now_ms();
+    int n_emit = 0, fetched = 0;
+    /* the verify's rows are full rows: no top-k refill (the plain step armed one for its own row) */
+    int (*dense)(void *, float *, int) = params->dense_row;
+    void *dense_ctx = params->dense_ctx;
+    if (!q4_red_topk()) {
+        params->dense_row = NULL;
+        params->dense_ctx = NULL;
+    }
+    if (params->tool_grammar) {
+        float *row = malloc((size_t)n_vocab * sizeof(float));
+        q4_rows ctx = { rows, n_vocab };
+        n_emit = row ? pn_mtp_draw_rows_grammar_short(q4_fetch_row, &ctx, NULL, toks, nd, row, n_vocab,
+                                                      params, recent, n_recent, repeat_window,
+                                                      emit, &fetched)
+                     : -1;
+        free(row);
+    } else {
+        for (int r = 0; r <= nd; r++) {
+            uint32_t tok = pn_sample_next_token(rows + (size_t)r * (size_t)n_vocab, n_vocab, params,
+                                                recent, *n_recent);
+            if (r < nd && q4_red_accept())
+                tok = toks[r + 1];
+            pn_mtp_recent_push(recent, n_recent, repeat_window, tok);
+            emit[n_emit++] = tok;
+            if (r == nd || tok != toks[r + 1])
+                break;
+        }
+    }
+    params->dense_row = dense;
+    params->dense_ctx = dense_ctx;
+    if (n_emit < 1) {   /* the request errors out; the seed's row is a plain step's, keep it so the
+                         * verify does not hold every other call on the model */
+        (void)pn_qwen4exp_spec_commit(model, state, 1);
+        return -1;
+    }
+    const double t2 = sg_mtp_cuda_now_ms();
+    if (pn_qwen4exp_spec_commit(model, state, n_emit) != 0)
+        return -1;
+    if (stats) {
+        stats->rows_drawn += n_emit;
+        stats->rows_fetched += fetched;
+        stats->ms_forward += t1 - t0;
+        stats->ms_draw += t2 - t1;
+        stats->ms_commit += sg_mtp_cuda_now_ms() - t2;
+    }
+    return n_emit;
 }
 
 int sg_mtp_cuda_cycle(sg_mtp_cuda *mtp, pn_model *model, pn_state *state, uint32_t seed,
@@ -174,9 +303,12 @@ int sg_mtp_cuda_cycle(sg_mtp_cuda *mtp, pn_model *model, pn_state *state, uint32
         nd = keep < nd ? (keep > 0 ? keep : 0) : nd;
     }
     double t0 = sg_mtp_cuda_now_ms();
-    int ne = pn_qwen35moe_cuda_spec_step_ex(model, state, seed, drafts, nd, emit, params,
-                                            mtp->recent, &n_recent, mtp->max_recent,
-                                            &mtp->couple, &mtp->step);
+    int ne = pn_qwen4exp_owns_state(model)
+                 ? q4_spec_step(model, state, seed, drafts, nd, emit, params, mtp->recent,
+                                &n_recent, mtp->max_recent, &mtp->step)
+                 : pn_qwen35moe_cuda_spec_step_ex(model, state, seed, drafts, nd, emit, params,
+                                                  mtp->recent, &n_recent, mtp->max_recent,
+                                                  &mtp->couple, &mtp->step);
     if (ne < 1)
         return -1;
     const double verify_ms = sg_mtp_cuda_now_ms() - t0;

@@ -83,6 +83,7 @@
 #include "replica_pin.h"
 #include "request_id.h"
 #include "serve_generation.h"
+#include "serve_prompt_tokens.h"
 #include "serve_shutdown.h"
 #include "tool_call_stream.h"
 #include "tool_calling.h"
@@ -91,6 +92,7 @@
 #include "base64.h"
 #include "sampling_defaults.h"
 #include "../accel/backend_identity.h"
+#include "../core/chat.h"
 #include "../core/engine.h"
 #include "../core/mem/pn_host_admission.h"
 #include "../core/mem/pn_mem_state.h"
@@ -191,6 +193,10 @@ typedef struct {
     bool             has_media_parts; /* a message carried an image / audio /
                                      * video / file part (dropped for a text-only
                                      * model; gateway mode refuses instead). */
+    const char      *reasoning_effort; /* borrowed `reasoning_effort` (NULL if
+                                     * absent); only a Qwen4 model reads it. */
+    const char      *err_param;     /* on a parse failure, the request field at
+                                     * fault (static string), else NULL. */
 } chat_request;
 
 /* Take ownership of `s` for later free and return it as a borrowed pointer.
@@ -379,19 +385,17 @@ static void parse_logit_bias(chat_request *req, const jr_value *root)
  */
 static void parse_openai_sampling_fields(chat_request *req, const jr_value *root)
 {
+    /* seed and frequency_penalty were range-checked in parse_chat_request
+     * (pn_request_sampling_validate): seed is an integer within +/-2^53, so the
+     * cast is defined. */
     const jr_value *seed = jr_object_get(root, "seed");
     if (jr_kind(seed) == JR_NUMBER) {
-        /* The wire value is a JSON double; clamp to the exactly-representable
-         * integer range so a huge seed maps to a stable stream rather than an
-         * undefined cast. */
-        double sv = clamp_number(jr_as_number(seed, 0.0),
-                                 -9007199254740992.0, 9007199254740992.0);
         req->gen.seed_set = true;
-        req->gen.seed = (uint64_t)(int64_t)sv;
+        req->gen.seed = (uint64_t)(int64_t)jr_as_number(seed, 0.0);
     }
 
-    req->gen.frequency_penalty = (float)clamp_number(
-        jr_as_number(jr_object_get(root, "frequency_penalty"), 0.0), -2.0, 2.0);
+    req->gen.frequency_penalty =
+        (float)jr_as_number(jr_object_get(root, "frequency_penalty"), 0.0);
 
     req->gen.logprobs = jr_as_bool(jr_object_get(root, "logprobs"), false);
     req->gen.logprobs_top = (int)clamp_number(
@@ -620,6 +624,17 @@ static int parse_chat_request(const jr_value *root, chat_request *req,
         return -1;
     }
 
+    /* Every sampling field the request carries is range-checked against the
+     * rules the per-model defaults obey; an out-of-range value is refused, never
+     * clamped or silently decoded some other way (a temperature of -1 used to
+     * decode greedy). Absent fields take the model's default as before. */
+    char samp_err[160];
+    if (pn_request_sampling_validate(root, &req->err_param, samp_err, sizeof(samp_err)) != 0) {
+        *err = req_own(req, strdup(samp_err));
+        if (!*err) *err = "a sampling field is out of range";
+        return -1;
+    }
+
     /* tool_choice: string form ("auto"|"none"|"required") OR the object form
      * {"type":"function","function":{"name":"X"}} pinning a specific function.
      * Default (absent) is "auto".  "none" disables tools entirely; "required"
@@ -699,15 +714,12 @@ static int parse_chat_request(const jr_value *root, chat_request *req,
      * serve fallback here; re-resolved against the model's defaults once routed. */
     pn_model_sampling_from_json(root, &req->sampling);
     pn_model_sampling_apply(&req->sampling, NULL, &req->gen);
-    /* Accept both max_tokens and the newer max_completion_tokens. */
+    /* Accept both max_tokens and the newer max_completion_tokens. Both were
+     * checked to be integers in [1, 1<<20] above, so the cast is defined and
+     * downstream `max_tokens + 8` (reasoning-budget headroom) cannot overflow. */
     double mt = jr_as_number(jr_object_get(root, "max_tokens"),
               jr_as_number(jr_object_get(root, "max_completion_tokens"),
                            OAI_DEFAULT_MAX_TOKENS));
-    /* Clamp: (int)mt on a huge/NaN value is UB, and downstream `max_tokens + 8`
-     * (reasoning-budget headroom) could signed-overflow. 1<<20 tokens is far past
-     * any real request. Non-positive falls to the serve default downstream. */
-    if (!(mt >= 0.0)) mt = 0.0;                 /* NaN / negative → 0 (serve default) */
-    if (mt > (double)(1 << 20)) mt = (double)(1 << 20);
     req->gen.max_tokens = (int)mt;
     req->gen.stop = parse_stops(jr_object_get(root, "stop"), &req->gen.n_stop);
     /* Per-request reasoning-budget override (accept either name).  When present it
@@ -734,6 +746,7 @@ static int parse_chat_request(const jr_value *root, chat_request *req,
     if (jr_kind(et) == JR_BOOL)
         req->gen.thinking = jr_as_bool(et, true) ? SG_THINKING_ON
                                                  : SG_THINKING_OFF;
+    req->reasoning_effort = jr_as_string(jr_object_get(root, "reasoning_effort"));
     parse_think_history(jr_object_get(root, "think_history"), &req->gen);
     req->stream = jr_as_bool(jr_object_get(root, "stream"), false);
     /* OpenAI stream_options.include_usage: when set, the stream ends with an
@@ -1028,6 +1041,149 @@ static void chat_apply_tool_dialect(chat_request *req, const pn_model *model,
 }
 
 /* ============================================================
+ * Qwen4 request shaping
+ *
+ * A Qwen4 conversation is not the Qwen3 one with a different tools block: the
+ * effort and tools ride in a first system block the prompt builder writes, the
+ * caller's system messages stay separate turns, tool results are their own
+ * `tool` turns in call order, and an assistant's calls follow its content with
+ * no separator.  So once the model is known the messages are rebuilt from the
+ * request DOM.
+ * ============================================================ */
+
+/* 1-based position of the first call in `tool_calls` whose id is `call_id`
+ * (entries that are not objects or have no string id still take a position, as
+ * in the official encoder); 0 when none matches. */
+static int tool_call_position(const jr_value *tool_calls, const char *call_id)
+{
+    for (int i = 0; i < jr_array_len(tool_calls); i++) {
+        const jr_value *id = jr_object_get(jr_array_get(tool_calls, i), "id");
+        const char *text = jr_as_string(id);
+        if (text && strcmp(text, call_id) == 0) return i + 1;
+    }
+    return 0;
+}
+
+/* A tool message's call id: `tool_call_id`, else `id` when that key is absent. */
+static const char *tool_message_call_id(const jr_value *message)
+{
+    const jr_value *id = jr_object_get(message, "tool_call_id");
+    if (!id) id = jr_object_get(message, "id");
+    return jr_as_string(id);
+}
+
+/* Put messages[first, end) (a run of tool results) in the order of the calls
+ * that preceded it, when every result names one of them; else leave it. */
+static void order_tool_result_run(sg_message *messages, const jr_value *const *sources,
+                                  int first, int end, const jr_value *tool_calls)
+{
+    enum { MAX_RUN = 64 };
+    int run = end - first;
+    int position[MAX_RUN];
+    if (run < 2 || run > MAX_RUN) return;
+    for (int i = 0; i < run; i++) {
+        const char *id = tool_message_call_id(sources[first + i]);
+        position[i] = id ? tool_call_position(tool_calls, id) : 0;
+        if (position[i] == 0) return;
+    }
+    /* insertion sort by (position, original offset): stable */
+    for (int i = 1; i < run; i++) {
+        sg_message moved = messages[first + i];
+        int moved_position = position[i];
+        int j = i - 1;
+        while (j >= 0 && position[j] > moved_position) {
+            messages[first + j + 1] = messages[first + j];
+            position[j + 1] = position[j];
+            j--;
+        }
+        messages[first + j + 1] = moved;
+        position[j + 1] = moved_position;
+    }
+}
+
+/* The reasoning an assistant message carries back: `reasoning_content`, else
+ * `reasoning`. */
+static const char *assistant_reasoning(const jr_value *message)
+{
+    const jr_value *reasoning = jr_object_get(message, "reasoning_content");
+    if (!reasoning) reasoning = jr_object_get(message, "reasoning");
+    return jr_as_string(reasoning);
+}
+
+/* Replace req->messages with the Qwen4 form (see the banner above). */
+static int build_messages_qwen4(chat_request *req, const char **err)
+{
+    const jr_value *raw = req->raw_messages;
+    int n = jr_array_len(raw);
+    sg_message *messages = calloc((size_t)n, sizeof(sg_message));
+    const jr_value **sources = calloc((size_t)n, sizeof(*sources));
+    if (!messages || !sources) {
+        free(messages);
+        free(sources);
+        *err = "out of memory";
+        return -1;
+    }
+    const jr_value *last_calls = NULL;
+    int run_start = -1;
+    for (int i = 0; i < n; i++) {
+        const jr_value *m = jr_array_get(raw, i);
+        const char *role = jr_as_string(jr_object_get(m, "role"));
+        if (!role) role = "user";
+        if (strcmp(role, "developer") == 0) role = "system";
+        if (strcmp(role, "system") && strcmp(role, "user") &&
+            strcmp(role, "assistant") && strcmp(role, "tool")) {
+            free(messages);
+            free(sources);
+            *err = "unsupported message role; supported roles are system, developer, "
+                   "user, assistant and tool";
+            return -1;
+        }
+        const char *content = message_text(req, jr_object_get(m, "content"));
+        const jr_value *calls = jr_object_get(m, "tool_calls");
+        sources[i] = m;
+        messages[i].role = role;
+        messages[i].content = content ? content : "";
+        if (strcmp(role, "assistant") == 0) {
+            messages[i].reasoning = assistant_reasoning(m);
+            if (jr_kind(calls) == JR_ARRAY && jr_array_len(calls) > 0)
+                messages[i].content = combine_assistant_tool_calls(
+                    req, content, calls, TC_DIALECT_QWEN4_XML);
+            last_calls = calls;
+        }
+        bool is_tool = strcmp(role, "tool") == 0;
+        if (is_tool && run_start < 0) run_start = i;
+        if (!is_tool && run_start >= 0) {
+            order_tool_result_run(messages, sources, run_start, i, last_calls);
+            run_start = -1;
+        }
+    }
+    if (run_start >= 0)
+        order_tool_result_run(messages, sources, run_start, n, last_calls);
+    free(sources);
+    free(req->messages);
+    req->messages = messages;
+    req->n_messages = n;
+    req->preamble_slot = -1;
+    req->msg_start = 0;
+    req->sys_content = NULL;
+    return 0;
+}
+
+/* Once the resident model is known: a Qwen4 model gets its own message shape and
+ * the request's effort resolved.  Other models ignore `reasoning_effort`, as
+ * before.  Returns 0, or -1 with a message for a 400. */
+static int chat_apply_qwen4_style(chat_request *req, const pn_model *model,
+                                  const char **err)
+{
+    if (model->chat_style != PN_CHAT_QWEN4) return 0;
+    req->gen.dialect = TC_DIALECT_QWEN4_XML;
+    if (sg_resolve_qwen4_effort(req->gen.thinking, req->reasoning_effort,
+                                &req->gen.thinking, err) != 0)
+        return -1;
+    return build_messages_qwen4(req, err);
+}
+
+/* ============================================================
  * GET /v1/models
  * ============================================================ */
 
@@ -1044,6 +1200,17 @@ static void write_think_history_props(json_writer *jw, const mr_info *info)
     jw_raw(jw, info->think_history_drop_last
                    ? ",\"think_history\":[\"as_sent\",\"drop_last\"]"
                    : ",\"think_history\":[\"as_sent\"]");
+}
+
+/* `reasoning_efforts` — the `reasoning_effort` values this model's template
+ * reads, listed only for a model that has them (Qwen4). Absent means the model
+ * ignores the field (it takes `enable_thinking` only), so a client sends nothing.
+ * The names are the ones sg_resolve_qwen4_effort accepts; `none` is its input
+ * alias for `off` and is not listed. */
+static void write_reasoning_efforts_props(json_writer *jw, const mr_info *info)
+{
+    if (info->reasoning_efforts)
+        jw_raw(jw, ",\"reasoning_efforts\":" SG_QWEN4_EFFORTS_JSON);
 }
 
 void oai_handle_models(int client_fd, mr_registry *reg)
@@ -1109,6 +1276,7 @@ void oai_handle_models(int client_fd, mr_registry *reg)
         jw_printf(&jw, ",\"tool_choice_required_with_thinking\":%s",
                   sg_tool_choice_required_with_thinking(dialect) ? "true" : "false");
         write_think_history_props(&jw, &info[i]);
+        write_reasoning_efforts_props(&jw, &info[i]);
         /* `graphs` — CUDA-graph residency, same additive/omit-when-absent rule.
          * A lost graph costs speed only (output stays correct), so this is the
          * one place a client or a poller can see that a model is running
@@ -2373,7 +2541,11 @@ void oai_handle_chat(int client_fd, mr_registry *reg, const char *body,
     int parse_rc = parse_chat_request(root, &req, &err);
     pn_reqprof_phase_end(PN_REQ_JSON_PARSE);
     if (parse_rc != 0) {
-        hs_send_error(client_fd, 400, "invalid_request_error", err ? err : "bad request");
+        if (req.err_param)
+            hs_send_openai_error(client_fd, 400, "invalid_request_error", "invalid_value",
+                                 req.err_param, err ? err : "bad request");
+        else
+            hs_send_error(client_fd, 400, "invalid_request_error", err ? err : "bad request");
         chat_request_free(&req);
         jr_free(root);
         return;
@@ -2463,6 +2635,16 @@ void oai_handle_chat(int client_fd, mr_registry *reg, const char *body,
      * <function name=…> or ornith's JSON). No-op for the default Qwen/N2 dialect
      * or a tools-less request beyond storing the dialect on req->gen. */
     chat_apply_tool_dialect(&req, model, model_id);
+    const char *style_err = NULL;
+    if (chat_apply_qwen4_style(&req, model, &style_err) != 0) {
+        pn_reqprof_phase_end(PN_REQ_ROUTE);
+        hs_send_openai_error(client_fd, 400, "invalid_request_error",
+                             "invalid_value", "reasoning_effort", style_err);
+        mr_release(reg, entry);
+        chat_request_free(&req);
+        jr_free(root);
+        return;
+    }
     pn_reqprof_phase_end(PN_REQ_ROUTE);
 
     /* Resolve the AUTO-path reasoning budget: request override (if the body

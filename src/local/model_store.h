@@ -53,8 +53,22 @@ int pn_model_store_path(const char *store_dir, const pn_cat_model *m, const pn_c
                         char *out, size_t cap);
 
 /**
+ * Path of a file as the store keeps it: <id>-<sha12>.ingot for a files[].ingot.keep file (the
+ * .ingot itself), else pn_model_store_path.
+ * @return 0, or -1 on truncation
+ *
+ * Thread-safe: yes. Reentrant: yes. Signal-safe: yes
+ */
+int pn_model_store_stored_path(const char *store_dir, const pn_cat_model *m,
+                               const pn_cat_file *f, char *out, size_t cap);
+
+/** Bytes of a file's stored form: the .ingot's for files[].ingot.keep, else the file's. */
+uint64_t pn_model_store_stored_size(const pn_cat_file *f);
+
+/**
  * Whether every file of the model is in the store with its final name and
- * catalog size.
+ * catalog size (a files[].ingot.keep file: its .ingot at the .ingot's size, or the decoded
+ * file an older build installed). Companions link to whichever is there.
  *
  * Thread-safe: yes. Reentrant: yes. Signal-safe: no
  */
@@ -89,12 +103,25 @@ int pn_model_store_check_space(const char *store_dir, uint64_t need, char *reaso
  * its own verified store file, replaced atomically when it points elsewhere.
  * This is how the TT backend finds the MTP head (`<trunk>.mtp.fttw`) of a
  * catalog model. Call only when the model is installed.
+ * A sharded weights file (`<base>-00001-of-0000N.gguf`, Qwen4) also links its other shards
+ * (`<base>-0000K-of-0000N.gguf` -> `<id>-<sha12>.shard0000K.gguf`) and `<base>-mtp.gguf`
+ * (-> `<id>-<sha12>.mtp.gguf`): both are plain "extra" files, so older builds read the same
+ * catalog.
  * @return 0, or -1 with the reason in `err`
  *
  * Thread-safe: no (one load at a time). Reentrant: no. Signal-safe: no
  */
 int pn_model_store_link_companions(const char *store_dir, const pn_cat_model *m, char *err,
                                    size_t errlen);
+
+/**
+ * The engram shard linked beside a stored weights file (`<weights stem>.shard00002.gguf`, see
+ * pn_model_store_link_companions): its path in `out`.
+ * @return 0, or -1 when the model has none (Qwen4 only) or `out` is too small
+ *
+ * Thread-safe: yes. Reentrant: yes. Signal-safe: no
+ */
+int pn_model_store_engram_path(const char *weights_path, char *out, size_t cap);
 
 /**
  * Size of a file, 0 if missing.

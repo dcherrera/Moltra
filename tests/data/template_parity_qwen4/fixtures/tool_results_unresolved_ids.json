@@ -1,0 +1,107 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "read",
+    "description": "Read a file — returns numbered lines.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "File path"
+      },
+      "offset": {
+       "type": "integer"
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "bash",
+    "description": "Run a shell command.\tTabs and \"quotes\" and a newline:\nend.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string"
+      },
+      "timeout": {
+       "type": "number"
+      }
+     },
+     "required": [
+      "command"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "todo",
+    "description": "Replace the todo list (ünïcödé ✓).",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "items": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     },
+     "required": [
+      "items"
+     ]
+    }
+   }
+  }
+ ],
+ "messages": [
+  {
+   "role": "user",
+   "content": "go"
+  },
+  {
+   "role": "assistant",
+   "content": null,
+   "tool_calls": [
+    {
+     "id": "x1",
+     "type": "function",
+     "function": {
+      "name": "read",
+      "arguments": "{\"path\": \"a\"}"
+     }
+    },
+    {
+     "id": "x2",
+     "type": "function",
+     "function": {
+      "name": "read",
+      "arguments": "{\"path\": \"b\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "x2",
+   "content": "B"
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "unknown",
+   "content": "A"
+  }
+ ],
+ "model": "qwen4-35b-a3b"
+}
