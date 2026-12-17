@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   bpe_pretokenize.c
- * @brief  Pre-token splitter (qwen35/GPT-2 and llama-bpe modes) feeding ft_encode; the
+ * @brief  Pre-token splitter (qwen35/GPT-2, llama-bpe and GPT-4o / o200k modes) feeding ft_encode; the
  *         qwen4 mode adds ignore_merges (a pre-token that is a vocab entry is one id).
  *
  * Rewritten from a behaviour specification
@@ -42,6 +42,8 @@ int pn_bpe_pre_from_name(const char *pre) {
     for (size_t i = 0; i < sizeof llama_names / sizeof llama_names[0]; i++)
         if (strcmp(pre, llama_names[i]) == 0) return PN_BPE_PRE_LLAMA3;
     if (strcmp(pre, "qwen4") == 0) return PN_BPE_PRE_QWEN4;
+    if (strcmp(pre, "gpt-4o") == 0 || strcmp(pre, "llama4") == 0 || strcmp(pre, "inkling2") == 0)
+        return PN_BPE_PRE_GPT4O;
     return PN_BPE_PRE_UNKNOWN;
 }
 
@@ -233,6 +235,104 @@ static size_t scan_space(const unsigned char *s, size_t len, size_t pos, uint32_
     return p;
 }
 
+/* ---------------------------------------------------------------------------
+ * The GPT-4o / o200k split (tokenizer.json's regex, alternatives in order, first match wins):
+ *   1  P? U* L+ C?    2  P? U+ L* C?    3  N{1,3}    4  " "? S+ [\r\n/]*    5  \s* [\r\n]+
+ *   6  \s+(?!\S)     7  \s+
+ * P = one code point not a newline, letter or number; U = Lu Lt Lm Lo M; L = Ll Lm Lo M (the real Unicode
+ * case sides, bpe_unicode_classes.h); C = an ASCII-apostrophe contraction (case-insensitive); S = not
+ * whitespace, letter or number. Regex backtracking is resolved by hand: in 1, U* gives back to L+ the last
+ * code point it can (U and L share Lm Lo M).
+ * ------------------------------------------------------------------------- */
+
+static bool cls_upper_side(uint32_t cp) { return in_ranges(cp, pn_ucd_upper_side, N_RANGES(pn_ucd_upper_side)); }
+static bool cls_lower_side(uint32_t cp) { return in_ranges(cp, pn_ucd_lower_side, N_RANGES(pn_ucd_lower_side)); }
+
+/* Alternatives 1 and 2 from `start` (after any P): the end, or 0 when neither matches. */
+static size_t gpt4o_word(const unsigned char *s, size_t len, size_t start) {
+    size_t p = start, upper_end = start, last_lower = 0, end = 0;
+    bool any_lower = false;
+    uint32_t cp;
+
+    /* 1: U* L+. U* runs to upper_end; L+ starts at the latest position <= upper_end holding an L. */
+    while (p < len) {
+        size_t w = decode_at(s, len, p, &cp);
+        if (!cls_upper_side(cp))
+            break;
+        if (cls_lower_side(cp))
+            last_lower = p, any_lower = true;
+        p += w;
+    }
+    upper_end = p;
+    if (p < len && (decode_at(s, len, p, &cp), cls_lower_side(cp)))
+        last_lower = p, any_lower = true;
+    if (any_lower) {
+        p = last_lower;
+        while (p < len) {
+            size_t w = decode_at(s, len, p, &cp);
+            if (!cls_lower_side(cp))
+                break;
+            p += w;
+        }
+        end = p;
+    } else if (upper_end > start) {
+        /* 2: U+ L* (L* is empty here: no L follows the U run). */
+        end = upper_end;
+    }
+    if (end != 0) {
+        size_t c = scan_contraction(s, len, end);
+        if (c != 0)
+            end = c;
+    }
+    return end;
+}
+
+static size_t scan_one_gpt4o(const unsigned char *s, size_t len, size_t pos) {
+    uint32_t cp0, cp;
+    size_t w0 = decode_at(s, len, pos, &cp0), end, p;
+
+    /* 1, 2: with the optional P first, then without it. */
+    if (is_prefix(cp0) && pos + w0 < len && (end = gpt4o_word(s, len, pos + w0)) != 0)
+        return end;
+    if ((end = gpt4o_word(s, len, pos)) != 0)
+        return end;
+    /* 3: up to three numbers. */
+    if (cls_number(cp0)) {
+        p = pos + w0;
+        for (int extra = 0; extra < 2 && p < len; extra++) {
+            size_t w = decode_at(s, len, p, &cp);
+            if (!cls_number(cp))
+                break;
+            p += w;
+        }
+        return p;
+    }
+    /* 4: an optional space, symbols (marks count), then newlines and slashes. */
+    p = pos;
+    if (cp0 == 0x20 && pos + w0 < len)
+        p = pos + w0;
+    if (p < len && (decode_at(s, len, p, &cp), !cls_space(cp) && !cls_letter(cp) && !cls_number(cp)) &&
+        (p == pos || cp0 == 0x20)) {
+        while (p < len) {
+            size_t w = decode_at(s, len, p, &cp);
+            if (cls_space(cp) || cls_letter(cp) || cls_number(cp))
+                break;
+            p += w;
+        }
+        while (p < len) {
+            size_t w = decode_at(s, len, p, &cp);
+            if (!cls_newline(cp) && cp != '/')
+                break;
+            p += w;
+        }
+        return p;
+    }
+    /* 5-7: whitespace, as the qwen35 split resolves the same three alternatives. */
+    if ((end = scan_space(s, len, pos, cp0)) != 0)
+        return end;
+    return pos + w0;
+}
+
 static size_t scan_one(const unsigned char *s, size_t len, size_t pos, bool llama) {
     uint32_t cp0;
     size_t w0 = decode_at(s, len, pos, &cp0);
@@ -257,7 +357,7 @@ static int whole_token_id(ft_tokenizer *tok, const char *enc) {
 }
 
 static int *encode_with_mode(ft_tokenizer *tok, const char *text, int *length, bool llama,
-                             bool ignore_merges) {
+                             bool ignore_merges, bool gpt4o) {
     *length = 0;
     if (tok == NULL || text == NULL) return calloc(1, sizeof(int));
 
@@ -271,7 +371,7 @@ static int *encode_with_mode(ft_tokenizer *tok, const char *text, int *length, b
 
     size_t pos = 0;
     while (pos < len) {
-        size_t end = scan_one(s, len, pos, llama);
+        size_t end = gpt4o ? scan_one_gpt4o(s, len, pos) : scan_one(s, len, pos, llama);
         if (end <= pos) end = pos + 1;
         size_t plen = end - pos;
 
@@ -338,21 +438,46 @@ fail:
 }
 
 int *pn_bpe_encode_qwen35(ft_tokenizer *tok, const char *text, int *length) {
-    return encode_with_mode(tok, text, length, false, false);
+    return encode_with_mode(tok, text, length, false, false, false);
 }
 
 int *pn_bpe_encode_qwen4(ft_tokenizer *tok, const char *text, int *length) {
-    return encode_with_mode(tok, text, length, false, true);
+    return encode_with_mode(tok, text, length, false, true, false);
 }
 
 int *pn_bpe_encode_llama3(ft_tokenizer *tok, const char *text, int *length) {
-    return encode_with_mode(tok, text, length, true, false);
+    return encode_with_mode(tok, text, length, true, false, false);
+}
+
+int *pn_bpe_encode_gpt4o(ft_tokenizer *tok, const char *text, int *length) {
+    return encode_with_mode(tok, text, length, false, false, true);
+}
+
+int pn_bpe_split(int pre, const char *text, size_t *ends, int max) {
+    const unsigned char *s = (const unsigned char *)text;
+    const size_t len = text ? strlen(text) : 0;
+    size_t pos = 0;
+    int n = 0;
+
+    while (pos < len) {
+        size_t end = pre == PN_BPE_PRE_GPT4O ? scan_one_gpt4o(s, len, pos)
+                                             : scan_one(s, len, pos, pre == PN_BPE_PRE_LLAMA3);
+
+        if (end <= pos)
+            end = pos + 1;
+        if (n < max)
+            ends[n] = end;
+        n++;
+        pos = end;
+    }
+    return n;
 }
 
 int *pn_bpe_encode(ft_tokenizer *tok, const char *text, int *length) {
     int pre = tok ? ft_get_pre_type(tok) : PN_BPE_PRE_QWEN35;
     if (pre == PN_BPE_PRE_LLAMA3) return pn_bpe_encode_llama3(tok, text, length);
     if (pre == PN_BPE_PRE_QWEN4) return pn_bpe_encode_qwen4(tok, text, length);
+    if (pre == PN_BPE_PRE_GPT4O) return pn_bpe_encode_gpt4o(tok, text, length);
     if (pre == PN_BPE_PRE_UNKNOWN) {
         static bool warned = false;
         if (!warned) {

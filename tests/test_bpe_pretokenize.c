@@ -310,8 +310,61 @@ static void test_pre_from_name_llama_bpe(void) {
     ASSERT_INT_EQ(pn_bpe_pre_from_name("nonexistent-pre"), PN_BPE_PRE_UNKNOWN);
 }
 
+/* The split as "a|b|c" (pieces joined by '|'). */
+static void split_str(int pre, const char *text, char *out, size_t cap) {
+    size_t ends[64], at = 0, o = 0;
+    const int n = pn_bpe_split(pre, text, ends, 64);
+
+    for (int i = 0; i < n && i < 64; i++) {
+        const size_t plen = ends[i] - at;
+
+        if (i > 0 && o + 1 < cap)
+            out[o++] = '|';
+        if (o + plen < cap)
+            memcpy(out + o, text + at, plen), o += plen;
+        at = ends[i];
+    }
+    out[o < cap ? o : cap - 1] = 0;
+}
+
+static void test_gpt4o_splits(void) {
+    /* Expected pieces derived from tokenizer.json's GPT-4o regex, alternative by alternative. */
+    static const struct {
+        const char *text, *want;
+    } cases[] = {
+        { "Hello world", "Hello| world" },
+        { "HELLOworld", "HELLOworld" },          /* 1: U* L+ */
+        { "helloWORLD", "hello|WORLD" },         /* 1 stops at the capital; 2 takes WORLD */
+        { "HTTPServer", "HTTPServer" },
+        { "I'm fine", "I'm| fine" },        /* 2 + the contraction */
+        { "don't", "don't" },
+        { "12345", "123|45" },                    /* 3: up to three numbers */
+        { "a  b", "a| | b" },                    /* 6 leaves one space for the word */
+        { "x\n\ny", "x|\n\n|y" },            /* 5 */
+        { "...!?", "...!?" },                      /* 4 */
+        { " $$$\n", " $$$\n" },            /* 4: space, symbols, newline */
+        { "path/to/file", "path|/to|/file" },     /* P = the slash */
+        { "tab\tend", "tab|\tend" },             /* P = the tab */
+        { "a\xC3\x84" "b", "a|\xC3\x84" "b" },   /* real case sides: Lu U+00C4 is not on the lower side */
+        { "e\xCC\x81t\xC3\xA9", "e\xCC\x81t\xC3\xA9" }, /* a mark is on both sides */
+        { "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E", "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E" }, /* Lo */
+    };
+    char got[256];
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        split_str(PN_BPE_PRE_GPT4O, cases[i].text, got, sizeof(got));
+        ASSERT_STR_EQ(got, cases[i].want);
+    }
+    /* qwen35 on the same text differs where the modes differ (digits). */
+    split_str(PN_BPE_PRE_QWEN35, "12345", got, sizeof(got));
+    ASSERT_STR_EQ(got, "1|2|3|4|5");
+    ASSERT_INT_EQ(pn_bpe_pre_from_name("inkling2"), PN_BPE_PRE_GPT4O);
+    ASSERT_INT_EQ(pn_bpe_pre_from_name("gpt-4o"), PN_BPE_PRE_GPT4O);
+    ASSERT_INT_EQ(pn_bpe_pre_from_name("llama4"), PN_BPE_PRE_GPT4O);
+}
+
 int main(void) {
-    printf("\n  qwen35 + llama-bpe BPE pre-tokenization tests\n\n");
+    printf("\n  qwen35 + llama-bpe + GPT-4o BPE pre-tokenization tests\n\n");
 
     RUN_TEST(double_space_does_not_cross_word);
     RUN_TEST(double_space_run_at_end_merges);
@@ -327,6 +380,7 @@ int main(void) {
     RUN_TEST(llama3_space_before_digits_is_own_token);
     RUN_TEST(llama3_space_before_symbols_joins);
     RUN_TEST(pre_from_name_llama_bpe);
+    RUN_TEST(gpt4o_splits);
 
     TEST_REPORT();
     return __ft_failed > 0 ? 1 : 0;
