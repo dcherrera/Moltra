@@ -428,16 +428,17 @@ static void check_qwen38_p150(const pn_catalog_manifest *m)
     }
 }
 
-/* Qwen4 (David, 12-09): three whole K80 boards, five fixed profiles, f16 4 x 147,456 the
- * default. Each one's own choice fits an idle three-board box and is the recommended one; the
- * margin is 0 (the engine allocates each sequence, then keeps 64 MiB free per trunk die). */
+/* Qwen4 (David, 12-09): three whole K80 boards, five fixed profiles, f16 4 x 131,072 the
+ * default (12-16: was 147,456; the smaller cap leaves room for the decode graphs at 2-4 seats).
+ * Each one's own choice fits an idle three-board box and is the recommended one; the margin is 0
+ * (the engine allocates each sequence, then keeps 64 MiB free per trunk die). */
 static void check_qwen4_k80(const pn_catalog_manifest *m)
 {
     static const struct {
         const char *id, *kv;
         int ctx, users, rank;
     } want[] = {
-        { "k80-three-boards", "f16", 147456, 4, 1 },
+        { "k80-three-boards", "f16", 131072, 4, 1 },
         { "k80-three-boards-2x288k", "f16", 294912, 2, 2 },
         { "k80-three-boards-576k", "f16", 589824, 1, 2 },
         { "k80-three-boards-1m", "q8w", 1048576, 1, 2 },
@@ -497,7 +498,7 @@ static void check_qwen4_k80(const pn_catalog_manifest *m)
               "qwen4: two boards cannot take the default");
         int busy[] = { 5 };
         make_box(&hw2, "k80-gpu", 3, 12799180800ull, busy, 1);
-        CHECK(pn_load_options_choose(d, &hw2, 147456, 4, &ch, why, sizeof(why)) != 0,
+        CHECK(pn_load_options_choose(d, &hw2, 131072, 4, &ch, why, sizeof(why)) != 0,
               "qwen4: a busy die on the third board refuses the default");
     }
 }
@@ -612,7 +613,7 @@ static void test_catalog_vs_measured(void)
         }
         CHECK(r32 && f128, "qwen3.8 k80-two-boards: 32k x 1 recommended, 128k x 1 offered");
     }
-    CHECK(m->version == 13, "catalog version 13 (Qwen4 files pinned to their HF revision)");
+    CHECK(m->version == 14, "catalog version 14 (Qwen4 default 4 x 131,072 with decode graphs)");
     const pn_cat_profile *ok80 = o ? pn_cat_find_profile(o, "k80-one") : NULL;
     CHECK(ok80 && ok80->hardware.count == 1 && strcmp(ok80->hardware.unit_type, "k80-gpu") == 0 &&
               ok80->mtp && strcmp(ok80->options.kv_type, "q4") == 0,
