@@ -15,6 +15,11 @@ Build for your cards (`make USE_CUDA=1` for K80s, `make USE_TT=1` for a p150, pl
 ./pantheon local [--port 8400] [--catalog-url <url>] [--store <dir>] [--state-dir <dir>]
 ```
 
+State and models go to `~/.moltra/local` and `~/.moltra/models`. A box set up before
+the rename keeps using `~/.pantheon` in place (nothing is copied or moved) as long as
+`~/.moltra` does not exist; it says so once on stderr. `--state-dir` and `--store`
+override both.
+
 With no `--catalog-url` the box uses our signed catalog at
 `https://huggingface.co/TeamIDE/pantheon-catalog/resolve/main/catalog.json` (signature
 at `.minisig` beside it). `--catalog-url <url>` points it at a mirror;

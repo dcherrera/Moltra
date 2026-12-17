@@ -787,7 +787,8 @@ LOCAL_TESTS_FULL = tests/test_local_empty_start tests/test_local_hw_report tests
 	tests/test_local_load_progress tests/test_load_guard tests/test_local_unit_types \
 	tests/test_load_budget_release tests/test_local_replica_pin tests/test_replica_pin_serve \
 	tests/test_local_pairing_devices tests/test_local_people_routes tests/test_local_hook_adopt \
-	tests/test_local_host_routes tests/test_local_session_routes tests/test_local_relay_routes
+	tests/test_local_host_routes tests/test_local_session_routes tests/test_local_relay_routes \
+	tests/test_local_state_root
 LOCAL_TESTS = tests/test_sampling_defaults tests/test_local_unit_place tests/test_local_mdns_packet tests/test_local_pick_port \
 	tests/test_local_minisign tests/test_local_catalog tests/test_local_download \
 	tests/test_local_loaded_set tests/test_local_load_options tests/test_replica_route \
