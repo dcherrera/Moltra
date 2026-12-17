@@ -228,7 +228,7 @@ for arm in $ARMS; do
         elif [ "$arm" = stopk ]; then
             if cmp -s "$sref" "$s"; then note "stopk: seeded hashes identical to soff (no refill hit a verify row)"
             else note "stopk: seeded hashes differ from soff (the bug the full verify rows fix)"; fi
-        elif [ "$(wc -l < "$s")" = 3 ] && cmp -s "$sref" "$s"; then
+        elif [ "$(wc -l < "$s")" = "$want_s" ] && cmp -s "$sref" "$s"; then
             note "$arm: seeded sampled hashes identical to soff"
         else
             note "$arm: FAIL seeded sampled hashes differ from soff:"; diff "$sref" "$s" | tee -a "$out/gate.txt"; fail=1
