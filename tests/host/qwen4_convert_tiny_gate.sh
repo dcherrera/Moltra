@@ -1,5 +1,5 @@
 #!/bin/sh
-# Qwen4 converter plan 0.3 gate on a tiny checkpoint (tests/qwen4_tiny_hf): our C converter vs
+# Qwen4 converter gate on a tiny checkpoint (tests/qwen4_tiny_hf): our C converter vs
 # llama.cpp's own convert_hf_to_gguf.py (the oracle; BF16 and Q8_0, trunk and MTP), tensor by
 # tensor and key by key (tests/qwen4exp_gguf_diff); determinism (two runs, same sha256); the
 # engram shard form; Pantheon binds every output. The oracle needs a Python with torch,

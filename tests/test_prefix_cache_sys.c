@@ -50,7 +50,7 @@
 #include "../src/core/prefix_cache.h"
 #include "../src/core/session_snapshot.h"
 
-/* Phase 10b stub: the content-generation counter lives in
+/* Stub: the content-generation counter lives in
  * qwen35moe_forward.c, which this test intentionally does not link (it
  * stubs the pn_state lifecycle). snapshot-restore bumps it. */
 unsigned pn_qwen35moe_kv_next_content_gen(void)
@@ -151,7 +151,7 @@ static void free_state(pn_qwen35moe_state *s)
 
 /* ---- pn_state lifecycle stubs (replace engine.c for this test) ---- */
 
-/* Phase 11: bs_think_elided_resume refuses itself above the session context cap.
+/* Bs_think_elided_resume refuses itself above the session context cap.
  * engine.c is not linked here, so mirror its shape -- the model's own trained
  * context when set, otherwise unbounded -- which leaves the rung ENABLED for
  * these hand-built states and so keeps the think-elision paths under test. */
@@ -392,7 +392,7 @@ static void test_snapshot_roundtrip_q4(void)
 }
 
 /* ============================================================
- * Test 2b — serialize/deserialize blob round-trip (Phase 7)
+ * Test 2b — serialize/deserialize blob round-trip
  * The snap→bytes→snap round-trip MUST be byte-identical (it is pure
  * packing/unpacking). Verified two ways: (1) re-serializing the deserialized
  * snap yields byte-identical blob bytes; (2) restoring the deserialized snap
@@ -2158,7 +2158,7 @@ static void test_cached_tokens_tracks_resume_rungs(void)
 }
 
 /* ============================================================
- * Test 7 — Phase 5 session admission: REFUSE at capacity + idle TTL
+ * Test 7 — session admission: REFUSE at capacity + idle TTL
  * ============================================================ */
 
 static void test_session_admission(void)

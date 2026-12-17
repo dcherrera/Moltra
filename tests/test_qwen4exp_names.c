@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Qwen4 port plan 1.2: the qwen4exp name map binds every tensor in both layouts (the
+ * Qwen4: the qwen4exp name map binds every tensor in both layouts (the
  * published merged/split choice and every pair flipped), the two layouts hold the same
  * rows, a missing tensor fails the load with its name on stderr, and the MTP block binds
  * from its own file.

@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_local_people_store.c — people registry P1.1: people.json.
+ * test_local_people_store.c — people registry: people.json.
  *   - handle / name rules: trimmed, too long refused (never cut), control
  *     characters and broken UTF-8 refused, handles unique ignoring ASCII case;
  *   - round trip through the file (0600), malformed files refused;
  *   - the last admin can be neither removed nor demoted;
- *   - the admin tree (spec §3.1): a child admin cannot remove or demote its
+ *   - the admin tree: a child admin cannot remove or demote its
  *     maker or a sibling; a maker removes its descendants; children move up when
  *     their admin leaves; the earliest-made child becomes the root;
  *   - 64 people max; a failed save leaves memory unchanged.

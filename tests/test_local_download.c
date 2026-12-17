@@ -217,7 +217,7 @@ static void test_companion_links(void)
     CHECK(strcmp(cur, "orn-aaaaaaaaaaaa.fttw") == 0, "MTP head linked at <id>-<w sha12>.bfp8.mtp.fttw");
     CHECK(access(DIR "/comp/orn-111111111111.txt", F_OK) != 0, "a non-companion extra is not linked");
     CHECK(pn_model_store_link_companions(st, &m, err, sizeof(err)) == 0, "idempotent");
-    {   /* spec §16: a K80 install has no p150-only head; its links skip it. */
+    {   /* A K80 install has no p150-only head; its links skip it. */
         pn_cat_model k80;
         m.files[1].unit_types = PN_CAT_UNIT_P150;
         unlink(DIR "/comp/orn-111111111111.bfp8.mtp.fttw");
@@ -341,7 +341,7 @@ static void test_qwen4_kept_trunk(void)
           "an older decoded trunk loads as the GGUF");
 }
 
-/* The shipped catalog's Qwen3.6 p150 install (spec §16): the store links the trunk and
+/* The shipped catalog's Qwen3.6 p150 install: the store links the trunk and
  * the MTP head beside the metadata GGUF, where pn_load / the TT backend look for them
  * (<meta store stem>.moe_bfp6.fttw, <...>.moe_bfp6.mtp.fttw). */
 static void test_qwen36_p150_links(void)

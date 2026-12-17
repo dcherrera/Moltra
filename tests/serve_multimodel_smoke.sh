@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David (Corey) Herrera
 #
-# serve_multimodel_smoke.sh — end-to-end smoke test for Phase 7 multi-model
+# serve_multimodel_smoke.sh — end-to-end smoke test for multi-model
 # serving (registry routing + runtime load/unload).
 #
 # Serves ONE small GGUF under TWO names (CPU path — die placement is exercised

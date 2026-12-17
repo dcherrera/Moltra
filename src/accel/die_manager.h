@@ -84,14 +84,14 @@ int pn_dm_init_cuda(int n_dies);
  * the first one that will not open ends the scan. Idempotent while running.
  * Returns the number of devices probed (>0) or -1.
  *
- * ONE-DEVICE-ONE-DIE, deliberately, and NOT core-group-as-unit (Blackhole spec
- * §9.3). The unit this module models is a MEMORY DOMAIN — every field it
+ * ONE-DEVICE-ONE-DIE, deliberately, and NOT core-group-as-unit.
+ * The unit this module models is a MEMORY DOMAIN — every field it
  * stores is a byte budget or a byte occupancy — and a p150a has exactly one:
  * ~31.88 GiB of GDDR6 that all 140 Tensix cores address over the same NoC. A
  * core group is a COMPUTE partition, not a memory domain, so registering N
  * groups as N dies would divide one real budget into N fictional ones (and
  * refuse a model that fits the card), and would assert an independence the
- * hardware does not have — Phase 6.7 measured a per-NoC-row DRAM ceiling
+ * hardware does not have — a per-NoC-row DRAM ceiling was measured
  * shared across groups, and readers on one side of the grid slowing readers on
  * the other.
  *

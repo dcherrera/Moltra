@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Qwen4 port 3.6b, gate G0 in oracle mode: Pantheon's GGML_CPU forward from token ids vs
+ * Qwen4, gate G0 in oracle mode: Pantheon's GGML_CPU forward from token ids vs
  * llama.cpp's graph dumps of the tiny model (oracle tiny_dump, <root>/p<k>_t1), every node
  * the forward taps compared BIT FOR BIT at every position, then the logits. The forward runs
  * on its own values (never fed llama.cpp's), so the first differing node is the defect.
  * Usage: qwen4exp_oracle_gate <tiny.gguf> <prompts.txt> <dump root> [-v]
  *        qwen4exp_oracle_gate <model.gguf> --dir <dump dir> [--engram <shard 2>] [-v]
- *          one dump dir with its own ids.txt (real_dump "all" on the real model, plan 4.1)
+ *          one dump dir with its own ids.txt (real_dump "all" on the real model)
  * Exit 0 only when every tapped node and every logit of every prompt is identical.
  */
 #include <math.h>

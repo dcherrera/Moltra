@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Qwen4 port plan 1.4: write the tiny qwen4exp model (fixed seed) for the llama.cpp oracle
+ * Qwen4: write the tiny qwen4exp model (fixed seed) for the llama.cpp oracle
  * and the CPU reference: the one-file form, the two-file form (trunk + engram shard, a
  * standard two-shard split llama.cpp opens from shard 1) and the MTP file.
  *

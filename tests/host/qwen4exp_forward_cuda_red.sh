@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David (Corey) Herrera
-# qwen4exp_forward_cuda_red.sh — the red proof for tests/test_qwen4exp_forward_cuda (plan 6.1,
-# gate G3 on the tiny model). Needs a CUDA host (one K80 die).
+# qwen4exp_forward_cuda_red.sh — the red proof for tests/test_qwen4exp_forward_cuda
+# (gate G3 on the tiny model). Needs a CUDA host (one K80 die).
 #
 # Builds the test from a copy of HEAD (or of the tree, without git) under build/fwd_red/ (production sources are never
 # touched): once as is (must PASS), then once per mutation of the forward's sources (each must

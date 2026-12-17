@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David (Corey) Herrera
 #
-# run_tt_inkling_moe.sh — Inkling p150 plan 1.7 (+ 1.3, the MXFP8 layer) on the card host: build the
+# run_tt_inkling_moe.sh — Inkling p150 (+ the MXFP8 layer) on the card host: build the
 #   programs the test arms (matmul_bfp8 for the device's firmware, rtriad_router, rtriad_nvfp4 and its
 #   LUT red, all from ONE foundry tree so their firmware is one build), the card binary, probe the cores,
 #   run the green pass (1 / 8 / 48 / 64 members), each red as its own process (PN_TT_RED is read once a
@@ -25,7 +25,7 @@ rm -rf "$OUT" "$PROG"; mkdir -p "$OUT" "$PROG"
 RES=$OUT/result.txt; : > "$RES"
 say () { echo "$@" >> "$RES"; }
 stop () { say "$@"; say ALLDONE; exit 1; }
-say "=== Inkling pn_tt_moe NVFP4 + sigmoid, plan 1.7  $(date -Is)"
+say "=== Inkling pn_tt_moe NVFP4 + sigmoid  $(date -Is)"
 say "foundry $(cat "$FD/.commit" 2>/dev/null)  Pantheon $(cat "$PD/.commit" 2>/dev/null)"
 
 build () { # name reader compute writer reader-ct compute-ct writer-ct cbtable defines

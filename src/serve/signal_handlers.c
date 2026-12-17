@@ -3,7 +3,7 @@
 /**
  * @file signal_handlers.c
  * @brief Implementation of the serve-process crash/shutdown handlers
- *        (MemoryAware.md §8, §11 Q4). Two tiers:
+ *        (MemoryAware layer). Two tiers:
  *
  *        - SIGINT / SIGTERM (controlled shutdown): RECORD the request and
  *          return. The teardown itself belongs to the accept loop, which the
@@ -25,7 +25,7 @@
  *          init) catches any reclaim race and refuses/reroutes rather than
  *          OOMing on a small alloc.
  *
- * @status Phase 3.
+ * @status Built.
  * @issues None
  * @todo None
  */

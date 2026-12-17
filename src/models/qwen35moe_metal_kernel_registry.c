@@ -4,7 +4,7 @@
  * @file qwen35moe_metal_kernel_registry.c
  * @brief Implementation of the quant-type -> Metal matvec entry point lookup.
  *
- * @status Phase 1. Q4_K (fm_matvec_q4_k_at) and F32 (fm_sgemv) resolve today;
+ * @status Q4_K (fm_matvec_q4_k_at) and F32 (fm_sgemv) resolve today;
  *         the four Phase-1 kernels do not exist yet, so their types report
  *         uncovered.
  * @issues None
@@ -26,13 +26,12 @@
  * Candidate entry-point names per quant type, most specific first. Several are
  * listed per type because a kernel may land in either the plain or the
  * offset-bearing (`_at`, fm_bufref) form, and because the codebase is not
- * consistent about `q3k` vs `q3_k`. The names come from
- * foundry/metal/qwen35moe_metal_plan.md Phase 1 and from the entry points
- * fm_metal.h already exports.
+ * consistent about `q3k` vs `q3_k`. The names come from the planned Metal
+ * kernels and from the entry points fm_metal.h already exports.
  *
  * Deliberately NOT listed: fm_matvec_q8 as the Q8_0 kernel. It is a
- * single-scale int8 dot, not the block-scaled Q8_0 layout (plan Phase 1:
- * "Write a new one; do not extend it"), so accepting it here would mark 94
+ * single-scale int8 dot, not the block-scaled Q8_0 layout (a new kernel
+ * is to be written, not this one extended), so accepting it here would mark 94
  * tensors covered by a kernel that would read their bytes wrong — precisely
  * the silent-garbage failure this gate exists to prevent.
  */

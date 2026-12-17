@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_local_session_routes.c — people registry P3.2: visibility, sharing and
- * attach tickets on a forked `pantheon local` (spec §4.5-4.6; Argus §10.8 test 2,
- * box side), replaying sessions_list / sessions_share / sessions_attach and
+ * test_local_session_routes.c — people registry: visibility, sharing and
+ * attach tickets on a forked `pantheon local` (box side of the
+ * client's sharing test), replaying sessions_list / sessions_share / sessions_attach and
  * hosts_wait's response_shares:
  *   - bob sees nothing until david shares; a stranger's attach is 403;
  *   - list: own rows with shares, shared rows with role and an empty share list,

@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   qwen4exp_cuda_mtp.c
- * @brief  Qwen4 K80 forward: the MTP block as a draft head (spec §2.8, qwen4/mtp_positions.md).
+ * @brief  Qwen4 K80 forward: the MTP block as a draft head.
  *
  * The block runs as one more stage after the trunk (die[n_stage][*], layer index n_layer): on the
  * engram dies when there are n_rank of them (with side they hold token_embd and the lm_head, so

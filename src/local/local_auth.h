@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   local_auth.h
- * @brief  The appliance's HTTP auth hook (hs_auth_fn; people registry spec §4.1).
+ * @brief  The appliance's HTTP auth hook (hs_auth_fn).
  *         Every route has a class; every class but NONE needs a key, sent as
  *         `Authorization: Bearer pnk_...`, and rights come from the key's person:
  *           - NONE:      OPTIONS (CORS preflight) and POST /local/pair;
@@ -13,7 +13,7 @@
  *                        people list, invites, keys, hosts, sessions, relay);
  *           - LOADER:    a device key whose person may load (admins always):
  *                        install, load, and /admin/models/unload (whose
- *                        route adds the §4.7 rule for non-admins);
+ *                        route adds the own-replica rule for non-admins);
  *           - ADMIN:     a device key of an admin: everything else.
  *         Missing/unknown key (or a removed person) → 401; wrong class → 403
  *         `forbidden`; LOADER without may_load → 403 `may_load_off`; over the
@@ -43,7 +43,7 @@ extern "C" {
 #define PN_LOCAL_PAIR_PER_S  0.2
 #define PN_LOCAL_PAIR_BURST  5.0
 
-/* Who may call a route (spec §4.1), in increasing rights. */
+/* Who may call a route, in increasing rights. */
 typedef enum {
     PN_ROUTE_NONE = 0,
     PN_ROUTE_INFERENCE,

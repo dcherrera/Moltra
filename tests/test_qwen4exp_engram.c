@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Qwen4 port plan 1.3: the engram table (per_layer_token_embd) read from a second GGUF
+ * Qwen4: the engram table (per_layer_token_embd) read from a second GGUF
  * (shard 2 of a two-shard split, the Unsloth layout) gives the same rows as the one-file
  * model; a shard model without --engram, or an engram in both files, fails loudly; and
  * pn_load_opts.engram_path reaches the qwen4exp loader through the engine.

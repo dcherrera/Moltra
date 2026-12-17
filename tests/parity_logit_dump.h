@@ -20,7 +20,7 @@
  * It also costs three times what it needs to. The oracle pass is the expensive one (~26 s a
  * scored position, 4.5 GB of major faults a token from a 9.5 GB mmap on a 7.3 GB host) and it
  * is IDENTICAL for every arm scored against it. Interleaved, every arm pays for its own copy:
- * the Phase 6 ladder was ~14 h for what is one ~3 h oracle pass plus minutes of card passes.
+ * the first lever ladder was ~14 h for what is one ~3 h oracle pass plus minutes of card passes.
  *
  * ---------------------------------------------------------------------------
  * WHAT MAKES OFFLINE PAIRING SAFE

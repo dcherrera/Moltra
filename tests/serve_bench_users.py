@@ -44,7 +44,7 @@ def sse_request(port, prompt, max_tokens, events, tag, rcvbuf=0,
         "stream": True,
         "max_tokens": max_tokens,
         "temperature": 0.0,
-        # Phase 6: the usage chunk carries prompt_tokens (the context depth
+        # The usage chunk carries prompt_tokens (the context depth
         # this run actually started at) and kv_cap — the per-session context
         # cap the model was LOADED with (pn_session_ctx_cap, i.e. the
         # configured window pre-ladder).  It confirms per request that a sweep
@@ -152,7 +152,7 @@ def run_threads(specs):
 
 def pad_prompt(base, words):
     """Prefix `base` with `words` filler words so the request starts at a
-    chosen CONTEXT DEPTH.  Phase 6 needs per-user tok/s as a function of
+    chosen CONTEXT DEPTH.  The batching study needs per-user tok/s as a function of
     context length, and decode depth is the one axis the campaign never swept:
     attention is the per-user term that grows with context, so the batching
     advantage is expected to shrink with depth.  The filler is a fixed

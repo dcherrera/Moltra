@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   hosts_hub.h
- * @brief  The hub (people registry spec §6.3): one background thread holds
+ * @brief  The hub: one background thread holds
  *         every host's `GET /local/hosts/<key>/wait` in a single poll() loop with
  *         a self-pipe, instead of a parked thread per wait (the host is 2-core).
  *         A wait is answered when its row has events above its `since`, when a

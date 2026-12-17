@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_memwatch.c — Phase 1 MemoryAware unit tests (host signals + memwatch
+ * test_memwatch.c — MemoryAware unit tests (host signals + memwatch
  * publish/read + level derivation + reserve policy). Self-contained: no model,
  * no GPU, no external test harness — links only the mem module + libm, so it
  * builds and runs on the Mac (the host-signal path is fully exercised there).
@@ -36,7 +36,7 @@
  * one would drag in batch_sched + the registry client and break this target's
  * "no model, no GPU, builds on the Mac" contract, so the CPU-only test provides
  * the one symbol itself. There is nothing registered in this process to
- * deregister. (This target did not link at all before — Phase 10.) */
+ * deregister. (This target once did not link at all.) */
 void serve_registry_deregister_all(void);
 void serve_registry_deregister_all(void) { }
 
@@ -153,7 +153,7 @@ static void test_die_feed_and_level(void)
     CHECK(s.n_dies <= PN_MEM_MAX_DIES, "out-of-range die id ignored");
 }
 
-/* --- Phase 10: PSI noise floor + escalation dwell -------------------------- */
+/* --- PSI noise floor + escalation dwell -------------------------- */
 
 /* A state with ample byte headroom and no die reporting, so the ONLY thing that
  * can move the level is PSI. 8 GiB total, 6 GiB available — miles above a
@@ -335,7 +335,7 @@ static void test_thread_lifecycle(void)
     pn_memwatch_stop();   /* double stop is safe */
 }
 
-/* --- Phase 2: admission cost model + gates --- */
+/* --- Admission cost model + gates --- */
 
 static void test_admit_cost_monotonic(void)
 {
@@ -356,7 +356,7 @@ static void test_admit_cost_monotonic(void)
     CHECK(pn_admit_host_cost(0, true, 0) == 0, "zero-length costs nothing");
 }
 
-/* KV Phase 1: admission must price against the model's REAL per-token KV, not
+/* Admission must price against the model's REAL per-token KV, not
  * the generic 5898-byte constant. Ornith's true geometry (verified on a K80 host):
  * 8 full-attention layers x 4 KV heads x 2(K+V) x 144-byte Q4 row = 9216
  * bytes/token. A dense fp32 model with the same head geometry is far larger.
@@ -566,7 +566,7 @@ static void test_admit_model_load_die(void)
     CHECK(!fit, "stranded die refuses the normal half");
 }
 
-/* --- Phase 4: the reactive degradation ladder --- */
+/* --- The reactive degradation ladder --- */
 
 /* The ladder maps a pressure level onto concrete rungs. Reduce-only and
  * monotonic: OK mirrors config exactly; each higher level pulls the rungs
@@ -668,7 +668,7 @@ static void test_ladder_edges(void)
     CHECK(p.max_slots == 16 && !p.degraded, "NULL state treated as OK");
 }
 
-/* --- Phase 3: crash/shutdown signal handling --- */
+/* --- Crash/shutdown signal handling --- */
 
 static void test_signal_shutdown(void)
 {
@@ -701,7 +701,7 @@ static void test_signal_shutdown(void)
 
 int main(void)
 {
-    printf("MemoryAware Phase 1-4 Tests\n");
+    printf("MemoryAware Tests\n");
     printf("===========================\n\n");
 
     test_host_sample();

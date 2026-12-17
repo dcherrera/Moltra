@@ -400,7 +400,7 @@ typedef struct {
      * non-contiguous re-sync. */
     fc_buffer *k_sink_g, *v_sink_g;
     fc_buffer *k_win_g, *v_win_g;
-    /* Phase 9.2 — undo buffer for the recent-window ring during a speculative
+    /* Undo buffer for the recent-window ring during a speculative
      * verify. The ring is keyed `pos % W`, so appending a row at position p
      * overwrites the fp16 shadow of position p - W, which is STILL inside the
      * window and still read. A rejected draft therefore has to put that slot
@@ -451,11 +451,11 @@ typedef struct {
     int kv_slots_cap_n;         /* allocated slot count */
     int kv_slots_q4;            /* cache mode the rings were allocated for */
     int dec_slots_cap;          /* slots the dec partial scratch covers */
-    /* Ring-allocation failure geometry (Phase 7). A layer whose per-slot KV
+    /* Ring-allocation failure geometry. A layer whose per-slot KV
      * rings do not fit records the geometry that failed. It used to STOP
      * retrying that geometry forever, because without any brake the layer
      * re-freed and re-attempted a multi-hundred-MiB cuMemAlloc on EVERY decode
-     * step (Phase 6 measured 3504 failed 144 MiB allocations over ~1750 steps
+     * step (measured 3504 failed 144 MiB allocations over ~1750 steps
      * at ctx_cap 131072 x K=4 — a 62% collapse instead of the ~10-15%
      * host-softmax degradation the fallback intends). But a permanent latch
      * means ONE transient failure pins the layer to the host path for the life
@@ -482,7 +482,7 @@ typedef struct {
     pn_attn_path_tracker path;
     const void *kv_slot_host_id[PN_QWEN35MOE_GPU_MAX_SLOTS];
     int kv_slot_synced[PN_QWEN35MOE_GPU_MAX_SLOTS];
-    /* Phase 10b (lazy host mirror) — parallel per-slot bookkeeping.
+    /* Lazy host KV mirror — parallel per-slot bookkeeping.
      * kv_slot_gen pairs with kv_slot_host_id: a watermark is valid only when
      * the pointer AND the content generation match (a reset or snapshot-
      * restored state keeps its pointer but bumps its generation).
@@ -496,7 +496,7 @@ typedef struct {
     /* Bumped whenever the slot rings / decode partial scratch are (re)allocated
      * — a captured graph holds their old device addresses. */
     unsigned slots_ring_gen;
-    /* L10 (Phase 3) — captured CUDA graph of this ATTENTION layer's batched-
+    /* L10 — captured CUDA graph of this ATTENTION layer's batched-
      * decode body: attn_norm -> on-die slots flash -> out-proj + residual ->
      * post_attention_norm -> batched MoE.
      *
@@ -883,7 +883,7 @@ typedef struct pn_qwen35moe_gpu {
     int *spec_topk_nan;   /* non-NULL: each row's NaN flag too (the short row's top-k) */
     gpu_mtp mtp;
     int spec_n;
-    /* Phase 9.2 — the state and base position of that pending verify, so
+    /* The state and base position of that pending verify, so
      * spec_commit can fold the ACCEPTED KV rows into each attention layer's
      * ring watermark (the verify itself leaves it at the committed frontier;
      * see gpu_attn_block_batch_flash). NULL/0 when no verify is pending. */
@@ -1041,7 +1041,7 @@ static void qw_gpu_unregister(pn_qwen35moe_gpu *g)
 }
 
 
-/* MemoryAware Phase 1: publish one die's post-upload VRAM truth (cuMemGetInfo
+/* Publish one die's post-upload VRAM truth (cuMemGetInfo
  * free + our own per-ctx alloc tally) into the live pn_mem_state, so admission
  * schedules against real numbers from the moment the model is resident. */
 static void gpu_feed_die_mem_state(fc_cuda_ctx *ctx, int die_id)
@@ -1057,7 +1057,7 @@ static void gpu_feed_die_mem_state(fc_cuda_ctx *ctx, int die_id)
 }
 
 /* The KV window admission schedules against (mirrors qwen35moe_max_seq's
- * QWEN35_MAX_SEQ clamp). KV Phase 1: a per-model ctx_cap (set at load) wins so
+ * QWEN35_MAX_SEQ clamp). A per-model ctx_cap (set at load) wins so
  * the model-load fit gate budgets the SAME window the ring is sized to. Pass
  * the model to honor its cap; NULL keeps the global env behavior. */
 static int gpu_admit_max_ctx_model(const pn_qwen35moe_model *model)
@@ -1182,7 +1182,7 @@ static uint64_t gpu_die_need_prorated(pn_qwen35moe_model *model, int n_layers_he
            (reserve > margin ? reserve - margin : 0);
 }
 
-/* MemoryAware per-die fit gate (§6.1): verify ONE die of an N-die split — or
+/* MemoryAware per-die fit gate: verify ONE die of an N-die split — or
  * the single die of an unsplit load, which is the same question at N=1 — can
  * hold what it will hold while serving (qwen35moe_die_projection.h: its weights
  * at their on-die size incl. the MTP head, the session blocks the serve carves,
@@ -1190,7 +1190,7 @@ static uint64_t gpu_die_need_prorated(pn_qwen35moe_model *model, int n_layers_he
  * allocation the build makes; the projection used to charge Q8_0 at file size,
  * leave out the MTP head and price the session rings through a clamped
  * per-token scratch, errors that only cancelled by luck. Feeds the die's measured
- * truth into memwatch and warns on stranded VRAM (§8.2) on the way. Returns 0 to
+ * truth into memwatch and warns on stranded VRAM on the way. Returns 0 to
  * proceed, -1 to refuse — the caller fails the load cleanly instead of letting a
  * doomed multi-minute upload cascade into `cuMemAlloc failed: 2`. Fail-open
  * when the die's free/total cannot be read (no truth to gate against). */
@@ -1212,7 +1212,7 @@ static int gpu_admit_die_share(pn_qwen35moe_model *model, fc_cuda_ctx *ctx,
     if (die_free < die_total / 2)
         fprintf(stderr, "[admit] WARNING die ordinal %d shows only "
                 "%llu / %llu MiB free — possible stranded VRAM from a "
-                "prior crash (see startup reclaim, MemoryAware §8.2)\n",
+                "prior crash (see startup reclaim)\n",
                 die_id,
                 (unsigned long long)(die_free >> 20),
                 (unsigned long long)(die_total >> 20));
@@ -1401,7 +1401,7 @@ static int gpu_plan_dies(const pn_qwen35moe_model *model, int n_layer,
  * slot at a time: the D2H must happen while the SENDING die is still selected
  * and the H2D after the RECEIVING one is, and collapsing them into a single
  * call put a sync + a read of the sending die's memory on the wrong side of
- * the swap. Phase 1 is everything that must happen before the switch. */
+ * the swap. The export is everything that must happen before the switch. */
 static void gpu_handoff_export(pn_qwen35moe_gpu *g, int from, fc_buffer *src,
                                void *host_stage, size_t bytes)
 {
@@ -1410,7 +1410,7 @@ static void gpu_handoff_export(pn_qwen35moe_gpu *g, int from, fc_buffer *src,
         fc_buffer_to_cpu_n(src, host_stage, bytes);
 }
 
-/* Phase 2: run this once die `from + 1` is the selected one and its scratch
+/* Run this once die `from + 1` is the selected one and its scratch
  * exists, so `dst` is a real buffer on the receiving die. A peer copy that
  * fails here still has the host route available — peer_ok is only ever set
  * when both dies are live (never under barswap), so reading `src` from the
@@ -1895,7 +1895,7 @@ static void sprof_step_report(int nslots, double step_total)
 }
 
 /* ============================================================
- * Slots-path structural diagnostics — QWEN35_SDIAG=1 (M2b, Phase 0).
+ * Slots-path structural diagnostics — QWEN35_SDIAG=1 (M2b).
  *
  * ONE-SHOT facts about the batched decode step that a timing profile cannot
  * show: does the on-die flash slots path engage (and if not, which guard
@@ -2451,7 +2451,7 @@ static void gpu_progress_project(pn_qwen35moe_model *model, const pn_qwen35moe_g
 }
 
 /* ============================================================
- * QWEN35_TP — tensor-parallel weight upload (spec k80_q38_tp2 §3.2)
+ * QWEN35_TP — tensor-parallel weight upload
  *
  * Rank p of a pair holds, of every layer of its stage: whole output ROWS of
  * every projection (heads 12p.. of attention, kv heads 2p.., the GDN k-heads
@@ -2464,7 +2464,7 @@ static void gpu_progress_project(pn_qwen35moe_model *model, const pn_qwen35moe_g
  * GDN rows are ordered so the rank's local v-head lv = r*8 + j is global
  * r*16 + 8p + j: the kernels then run unchanged on the local dims.
  *
- * MoE (spec k80_q36_tp2 §3.2): the grouped Q8_0 expert kernels fuse the routing
+ * MoE: the grouped Q8_0 expert kernels fuse the routing
  * weights and the sum over the k slots into down with their own lane trees, so
  * no K split of them is exact. Rank p holds rows [p*ff/2, +ff/2) of every
  * expert's (and the shared expert's) gate/up and output rows [p*n_embd/2, +)
@@ -2834,8 +2834,8 @@ static int vocab_split_eligible(const pn_qwen35moe_gpu *g, int small_bar)
 }
 
 /* QWEN35_TP_HEAD_SPLIT (default on; =0 off): under TP the LM head's vocab rows split across
- * stage 1's two dies, which otherwise leaves die 2 idle for the whole head (spec
- * k80_host_overhead §11.5). Exact: every logit is the same dot product on the same
+ * stage 1's two dies, which otherwise leaves die 2 idle for the whole head.
+ * Exact: every logit is the same dot product on the same
  * bytes. Read once. */
 static int tp_head_split_on(void)
 {
@@ -2868,7 +2868,7 @@ static int tp_head_split_eligible(const pn_qwen35moe_gpu *g, int small_bar)
     return tp_head_split_on() && small_bar && g->tp && g->n_die == 4;
 }
 
-/* Admission for ONE die of the split (§6.1). `ordinal` is what the die is
+/* Admission for ONE die of the split. `ordinal` is what the die is
  * called in the memwatch/report space (its CUDA ordinal in small-BAR mode, its
  * index under barswap). `head_share_bytes` is any non-layer weight this die
  * holds beyond the head convention — used to charge die 0 for the vocab-split
@@ -3141,7 +3141,7 @@ static void gpu_enable_handoff_peers(pn_qwen35moe_gpu *g)
                 "host\n", n_peer, g->n_die - 1);
 }
 
-/* ---- QWEN35_TP setup (spec k80_q38_tp2 §3.1) ---- */
+/* ---- QWEN35_TP setup ---- */
 
 static int flash_on(void);   /* fwd decl (defined with the flash path) */
 
@@ -3465,7 +3465,7 @@ int pn_qwen35moe_gpu_upload(pn_qwen35moe_model *model)
     if (pn_qwen35moe_model_gpu(model))
         return 0; /* already uploaded */
 
-    /* MemoryAware load-spike budget (§6.1 refinement, measured on a K80 host
+    /* MemoryAware load-spike budget (measured on a K80 host
      * 2026-07-09): the GPU upload transiently costs ~2.4 GB of host anon RSS
      * for ~55 s (dequant/staging buffers) before releasing to ~1.1 GB. On the
      * 8 GB box THIS transient — not per-request prefill, which is ~0 on the
@@ -4190,9 +4190,9 @@ static int gpu_graph_slots_enabled(void)
 }
 
 /* L10 — the ATTENTION half of the slots capture (QWEN35_GRAPH_SLOTS_ATTN,
- * default on; set 0 for the Phase-2 baseline: SSM layers captured, attention
- * layers direct). A sub-gate of QWEN35_GRAPH_SLOTS, so that the one thing
- * Phase 3 changed can be A/B'd on a single binary and a single deployed fleet
+ * default on; set 0 for the SSM-only baseline: SSM layers captured, attention
+ * layers direct). A sub-gate of QWEN35_GRAPH_SLOTS, so that the attention
+ * capture can be A/B'd on a single binary and a single deployed fleet
  * — which matters here more than anywhere else, since QWEN35_SPROF disables
  * capture outright and cannot be used to price it. */
 static int gpu_graph_slots_attn_enabled(void)
@@ -4545,7 +4545,7 @@ static int gpu_segment_forward(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g,
                                fc_buffer *block_out, pn_qwen35moe_state *s,
                                int pos, gpu_host_scratch *h);
 
-/* Phase 10b (lazy host KV mirror) — forward decls; definitions live with
+/* Lazy host KV mirror — forward decls; definitions live with
  * gpu_attn_kv_cache_sync below. */
 static int qw_kv_mirror_lazy(void);
 static int qw_kv_layer_materialize(gpu_attn_layer *d, pn_qwen35moe_kv *kv,
@@ -4573,7 +4573,7 @@ static int gpu_attn_block(gpu_attn_layer *d, const pn_qwen35moe_config *cfg,
                           fc_buffer *hidden, gpu_die_scratch *sc,
                           gpu_host_scratch *h)
 {
-    /* Phase 10b (lazy mirror): this host-softmax path reads the host KV
+    /* Lazy host KV mirror: this host-softmax path reads the host KV
      * mirror [0, pos). If earlier steps ran on-die with the lazy mirror the
      * rows live only in a GPU ring — pull them down first. Once this path
      * runs it keeps the mirror current itself (it appends every token). */
@@ -6710,7 +6710,7 @@ static int attn_sink(void)
 }
 
 /* ============================================================
- * Phase 10b (INV3) — lazy host KV mirror helpers
+ * Lazy host KV mirror helpers
  *
  * In lazy mode (QWEN35_HOST_KV_MIRROR unset/0) the batched slots path stops
  * writing the per-token host KV mirror: the GPU rings are authoritative for
@@ -6935,10 +6935,10 @@ static int gpu_attn_kv_cache_sync(gpu_attn_layer *d,
                   d->kv_gen == kv->content_gen) ? d->kv_synced_pos : 0;
     if (synced > pos0)
         synced = pos0; /* spec re-run: stale tail rows get re-appended */
-    /* Phase 9.2: a speculative verify used to force `synced = 0` here and
+    /* A speculative verify used to force `synced = 0` here and
      * re-upload the whole [0, pos0) window from the host KV mirror on every
      * call — 48 us per context position, ~90 ms of the verify's 110 ms at
-     * depth 1024, and outright BROKEN since Phase 10b/INV3 made that mirror
+     * depth 1024, and outright BROKEN since the lazy mirror made that mirror
      * lazy (it is stale, so the refusal below fired and verify returned -1).
      *
      * It is not needed. The committed frontier [0, pos0) in this ring is
@@ -6955,7 +6955,7 @@ static int gpu_attn_kv_cache_sync(gpu_attn_layer *d,
      * pn_qwen35moe_spec_commit_cuda, which is what closes the loop. */
     int host_uploaded = 0;
     if (synced < pos0) {
-        /* Phase 10b: prefer sourcing the missing rows on-die from a decode
+        /* Prefer sourcing the missing rows on-die from a decode
          * slot ring that already holds this content (the multi-turn resume
          * case: the previous turn decoded in a slot ring; the delta prefill
          * runs here in the single-user ring). D2D, no host round-trip.
@@ -7522,7 +7522,7 @@ post:
     return 0;
 }
 
-/* ---- Phase 9.2: speculative-verify undo for the q4 recent-window ring ----
+/* ---- Speculative-verify undo for the q4 recent-window ring ----
  *
  * The fp16 window shadow is a ring of PN_KVQ4_WMAX slots addressed
  * `pos % PN_KVQ4_WMAX`, and the flash kernel reads a key at position s through
@@ -7812,14 +7812,14 @@ static int gpu_attn_block_batch_flash(pn_qwen35moe_gpu *g, gpu_attn_layer *d,
      * once per context, not per decode token. After this write the mirror is
      * current; decode tokens deferred by B2 will set kv_mirror_stale again.
      *
-     * Phase 10b (lazy mirror): skip the host store entirely — the ring this
+     * Lazy host KV mirror: skip the host store entirely — the ring this
      * call just appended to is authoritative, downstream consumers (slot
      * bind, delta prefill) seed device-to-device, and anything that truly
      * needs host bytes materializes them via qw_kv_layer_materialize. Mark
      * the mirror stale so no one trusts it. Also skips the fc_sync_ctx:
      * step 7 is device work on the same stream.
      *
-     * Phase 9.2: this also covers the speculative verify, which used to be
+     * This also covers the speculative verify, which used to be
      * excluded (`&& !spec`) because the old verify path treated the host
      * mirror as authoritative. It no longer does — the ring is — and the
      * exclusion was actively wrong under the lazy mirror: it made a verify
@@ -7907,7 +7907,7 @@ static int gpu_attn_block_batch(pn_qwen35moe_gpu *g, gpu_attn_layer *d,
     const int kv_sink = kv_q4 ? pn_kvq4_sink() : 0;
     const int kv_win = kv_q4 ? pn_kvq4_win() : 0;
     fc_cuda_ctx *ctx = d->ctx;
-    /* Phase 10b (lazy mirror): this host-softmax prefill fallback reads the
+    /* Lazy host KV mirror: this host-softmax prefill fallback reads the
      * host KV mirror [0, pos0+t). If earlier chunks went through the flash
      * path with the lazy mirror, pull the rows down from the GPU ring
      * first; this path keeps the mirror current itself from here on. */
@@ -8186,7 +8186,7 @@ static int gpu_layer_forward_batch(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g,
 }
 
 /* ============================================================
- * QWEN35_TP — the batched layer body and its exchanges (spec k80_q38_tp2 §3.4)
+ * QWEN35_TP — the batched layer body and its exchanges
  *
  * Both ranks of a stage hold the identical residual stream; per layer they
  * exchange three times over the board's peer link:
@@ -8205,7 +8205,7 @@ static int gpu_layer_forward_batch(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g,
  * (tp_half) at the next out projection, after E3 and E1; E3's (block_out) at
  * the next down, after E1 and E2. So one buffer set per die suffices.
  *
- * A MoE layer (spec k80_q36_tp2 §3.4-3.5) replaces E3 with two gathers:
+ * A MoE layer replaces E3 with two gathers:
  *   E3  hid gather: each rank's expert + shared gate/up rows (tp_hidl) into the
  *       full-ff hidden (tp_hidf) both downs read;
  *   E4  output gather: each rank's routed + shared down rows (tp_mol) into the
@@ -9272,7 +9272,7 @@ static int tp_verify_stage(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g, int s,
     return 0;
 }
 
-/* Phase 9b — prefill chunk pipelining (QWEN35_PREFILL_PIPELINE, default OFF).
+/* Prefill chunk pipelining (QWEN35_PREFILL_PIPELINE, default OFF).
  *
  * The two dies hold disjoint layer ranges (A = [0, split), B = [split,
  * n_layer)) and today every prefill chunk drains BOTH of them before the
@@ -9685,7 +9685,7 @@ float *pn_qwen35moe_forward_batch_tokens_cuda(pn_qwen35moe_model *m,
 }
 
 /* ============================================================
- * Phase 9b — prefill chunk pipelining, public entry points
+ * Prefill chunk pipelining, public entry points
  * ============================================================ */
 
 static inline int qw_model_uses_qwen35moe_state(const pn_model *model);
@@ -9751,7 +9751,7 @@ int pn_qwen35moe_dense_batch_prefill_ok(const pn_model *model)
 }
 
 /* ============================================================
- * Phase 9c — WIDE prefill pipelining: every die busy at once
+ * WIDE prefill pipelining: every die busy at once
  *
  * WHAT 9b LEAVES ON THE TABLE. 9b overlaps chunk N+1's FIRST die with chunk N's
  * LAST die, and nothing else: gpu_handoff_export() does a blocking
@@ -10308,7 +10308,7 @@ int pn_qwen35moe_spec_commit_cuda(pn_qwen35moe_model *m, int n_accept)
     g->spec_n = 0;
     g->spec_state = NULL;
 
-    /* Phase 9.2 — KV ring watermark. The verify appended rows
+    /* KV ring watermark. The verify appended rows
      * [pos0, pos0+n) to the single-user GPU ring of every attention layer
      * but left the watermark at pos0, because only the caller knows how many
      * drafts landed. The first n_accept of those rows now ARE committed
@@ -10318,9 +10318,9 @@ int pn_qwen35moe_spec_commit_cuda(pn_qwen35moe_model *m, int n_accept)
      *
      * This is what makes the next verify free. Without it the watermark
      * trails the frontier and gpu_attn_kv_cache_sync tries to close the gap
-     * from the host KV mirror — which under the lazy mirror (Phase 10b/INV3)
+     * from the host KV mirror — which under the lazy mirror
      * does not hold those rows, so the verify fails outright, and under the
-     * eager mirror costs a full-window H2D. That was the Phase 9.1 defect.
+     * eager mirror costs a full-window H2D. That was an early verify defect.
      *
      * Only layers still bound to this state's ring are advanced; anything
      * else has been rebound since the verify and must resync normally. */
@@ -10491,7 +10491,7 @@ static fc_buffer *gpu_pos_buf_upload(pn_qwen35moe_gpu *g,
  * user's forward was the model's most recent (d->host_state == st — the
  * bind-right-after-prefill protocol), else the host mirror (valid only for
  * a state that has not been through a GPU forward, e.g. fresh at pos 0). */
-/* Rung 2 of the reactive ladder (MemoryAware.md §7): the pressure-capped decode
+/* Rung 2 of the reactive ladder: the pressure-capped decode
  * concurrency ceiling. At level OK this is the full compile-time
  * PN_QWEN35MOE_GPU_MAX_SLOTS; TIGHT halves it and CRITICAL floors it to 1.
  * Reads the live pn_mem_state; when memwatch is off (bare Mac) it returns the
@@ -10685,7 +10685,7 @@ int pn_qwen35moe_decode_slot_bind_cuda(pn_qwen35moe_model *m,
         for (int i = 0; i < g->n_attn; i++)
             g->attn[i].kv_slot_host_id[slot] = NULL;
     } else {
-        /* Phase 10b LAZY mode: hand the incoming state's KV rows to the
+        /* LAZY mirror mode: hand the incoming state's KV rows to the
          * slot ring NOW, while the single-user ring still holds its
          * prefill — this bind runs under the same GPU turn that produced
          * it. Deferring the seed to the first group step is unsafe under
@@ -10979,7 +10979,7 @@ static int gpu_attn_slot_ring_ensure(gpu_attn_layer *d,
         /* Captured BEFORE the frees below: whether this attempt actually moves
          * any ring address, and so whether slots_ring_gen may bump. */
         const int had_rings = (d->k_slots_g != NULL);
-        /* Phase 10b (lazy mirror): the rings about to be freed may hold the
+        /* Lazy host KV mirror: the rings about to be freed may hold the
          * ONLY copy of live sessions' KV rows (the mirror is not maintained
          * per token). Rescue every bound slot's rows into its host mirror
          * before the free — bounded by the rows actually decoded, and rare
@@ -11310,7 +11310,7 @@ static void qw_defer_free(pn_qwen35moe_gpu *g)
 /* Batched-decode attention block, ON-DIE flash path (L7): one launch runs
  * every user's decode attention against its own GPU-resident KV ring —
  * replacing the host per-user softmax + its 2 syncs + PCIe round-trips per
- * layer (the K=8 steady-state ceiling; multi-tenant-speed-opt.md §3.2).
+ * layer (the K=8 steady-state ceiling).
  * Each user's split plan is recomputed on-device from its own position, so
  * per-user outputs are bit-identical to the single-token decode-flash path
  * at the same position (the test_users_qwen35 gate).
@@ -11339,7 +11339,7 @@ typedef struct {
     float scale;
 } qw_attn_slots_plan;
 
-/* Phase 1 of the slots attention block: pure HOST work — the availability
+/* Stage 1 of the slots attention block: pure HOST work — the availability
  * checks, the ring allocation, the row-map bounds check, the [synced, pos)
  * re-sync H2D from the host mirror (a no-op in steady-state decode), and the
  * flash grid width. No device compute is issued, so a refusal leaves nothing
@@ -11457,7 +11457,7 @@ static int attn_slots_flash_prep(gpu_attn_layer *d,
     /* Sync each slot's ring rows [synced, pos[u]) — a no-op in steady-state
      * decode (watermark == pos); a full [0, pos) seed on the first step
      * after a bind / slot move / realloc. Watermarks are valid only when
-     * both the buffer pointer AND the content generation match (Phase 10b).
+     * both the buffer pointer AND the content generation match.
      * Seed source preference: (1) the single-user ring right after prefill
      * (the bind hand-off) or (2) another slot holding this content (slot
      * move) — both on-die D2D; (3) the host mirror, only when it is
@@ -11626,7 +11626,7 @@ static int attn_slots_flash_prep(gpu_attn_layer *d,
     return 0;
 }
 
-/* Phase 2 of the slots attention block: steps 1-5 + the sigmoid output gate,
+/* Stage 2 of the slots attention block: steps 1-5 + the sigmoid output gate,
  * as PURE DEVICE WORK over persistent buffers and the prep'd plan. No host
  * sync, no blocking copy, no allocation — this is the part that goes inside a
  * captured CUDA graph, and it must stay that way. */
@@ -11760,7 +11760,7 @@ static int attn_slots_flash_core(gpu_attn_layer *d,
     return 0;
 }
 
-/* Phase 3 of the slots attention block — step 6, the host KV mirror append:
+/* Stage 3 of the slots attention block — step 6, the host KV mirror append:
  * D2H the roped K/V rows and store them into each user's host cache (identical
  * store code to the host path) so the mirror stays authoritative for
  * bind/move/fallback/preserve.
@@ -11797,7 +11797,7 @@ static void attn_slots_mirror(pn_qwen35moe_gpu *g, gpu_attn_layer *d,
     fc_cuda_ctx *ctx = d->ctx;
     double sp_t0 = 0.0;
 
-    /* Phase 10b (lazy mirror): no per-token host append at all — the slot
+    /* Lazy host KV mirror: no per-token host append at all — the slot
      * ring this step appended to is authoritative, and the prep watermark
      * (kv_slot_synced = pos+1) records that the ring, not the mirror, holds
      * the rows. This removes a per-layer fc_sync + 2 D2H copies from every
@@ -12023,7 +12023,7 @@ static int gpu_attn_block_slots(pn_qwen35moe_gpu *g, gpu_attn_layer *d,
             int max_seq = kv->max_seq;
             int p = pos[u];
             int cache_pos = p % max_seq;
-            /* Phase 10b (lazy mirror): this host path READS the mirror
+            /* Lazy host KV mirror: this host path READS the mirror
              * [0, seq_len) below. If decode ran on-die since the last
              * materialization the mirror is missing rows — pull them from
              * the GPU ring first. From here on this layer keeps the mirror
@@ -15010,7 +15010,7 @@ int pn_qwen35moe_gpu_state_to_host(pn_model *model, pn_state *state)
     int rc = 0;
     fc_cuda_ctx *cur = NULL;
 
-    /* B2 / Phase 10b — KV mirror materialization (attn layers). Walk
+    /* Lazy mirror — KV mirror materialization (attn layers). Walk
      * die-ordered so at most one die-select is needed. Only layers whose
      * kv_mirror_stale flag is set need work; the rows come from whichever
      * GPU ring holds this state's content (single-user ring on the B2

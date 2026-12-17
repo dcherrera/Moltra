@@ -2,12 +2,12 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file pn_host_signals.c
- * @brief Implementation of the cheap host memory-pressure readers
- *        (MemoryAware.md §2.1). All parsing is defensive: a missing or
+ * @brief Implementation of the cheap host memory-pressure readers.
+ *        All parsing is defensive: a missing or
  *        malformed source leaves its output field 0 ("not observed") rather
  *        than failing the whole sample.
  *
- * @status Phase 1 — read-only.
+ * @status Read-only.
  * @issues None
  * @todo None
  */

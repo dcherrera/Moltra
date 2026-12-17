@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   session_registry.h
- * @brief  The session registry of a box (people registry spec §3.4, §4.4): one
+ * @brief  The session registry of a box: one
  *         metadata-only row per Argus host (or Desktop request endpoint), its
  *         shares, and a per-row event queue the host's held wait drains.
  *         Persisted in <state-dir>/sessions.json (0600, atomic); the host's

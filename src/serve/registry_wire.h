@@ -2,8 +2,8 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file registry_wire.h
- * @brief Shared wire-protocol contract for the dispatch layer (the client §10 / build
- *        plan Phase G). Defines the JSON shapes exchanged between a Pantheon
+ * @brief Shared wire-protocol contract for the dispatch layer.
+ *        Defines the JSON shapes exchanged between a Pantheon
  *        serve instance (the G0 client) and the registry+router (G1/G2), plus a
  *        few small limits both sides agree on. This is the single source of
  *        truth for the field names so serve and router never drift.

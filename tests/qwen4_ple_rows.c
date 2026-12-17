@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Qwen4 port plan 2.1: Pantheon's engram row ids for one token sequence, one line per token
+ * Qwen4: Pantheon's engram row ids for one token sequence, one line per token
  * (the row of each head), with the qwen4exp.ple.* constants of a GGUF (a header-only copy
  * works). Pair: tests/host/qwen4_ple_hash_ref.py, tests/host/qwen4_ple_gate.sh.
  * Usage: qwen4_ple_rows <model-or-header.gguf> <ids.txt>

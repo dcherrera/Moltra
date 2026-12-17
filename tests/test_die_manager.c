@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_die_manager.c — die-manager unit tests (Phase 7 placement primitive).
+ * test_die_manager.c — die-manager unit tests (placement primitive).
  * Self-contained: logical dies only, no model, no GPU, no external harness —
  * links just src/accel/die_manager.c, so it builds and runs on the Mac. The
  * CUDA probe path (pn_dm_init_cuda) is gated on GPU hardware and validated there.

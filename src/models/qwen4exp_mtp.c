@@ -4,7 +4,7 @@
  * @file   qwen4exp_mtp.c
  * @brief  Qwen4 MTP block on the CPU: fp32 reference, or the oracle (GGML_CPU) path.
  *
- * Written from the port spec §2.8 and llama.cpp 74e7f44 graph_mtp. The fp32 path reuses
+ * Written from the Qwen4 MTP design and llama.cpp 74e7f44 graph_mtp. The fp32 path reuses
  * the trunk's blocks (hc mixer, sparse attention with its own state at il = n_layer, the
  * qwen35moe MoE); the GGML_CPU path is qwen4exp_oracle_mtp.c.
  *

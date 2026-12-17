@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   local_relay_routes.h
- * @brief  The relay routes (people registry spec §4.6), DEVICE class, used when a
+ * @brief  The relay routes, DEVICE class, used when a
  *         client cannot reach a host directly:
  *           POST /local/relay/<key>       the client, with its attach ticket: the
  *                                         box checks the ticket, holds the fd and

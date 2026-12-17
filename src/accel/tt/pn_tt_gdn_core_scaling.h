@@ -11,7 +11,7 @@
  * The GDN op runs on ONE core. Its outer loop is over v-heads, and the heads are independent
  * — each carries its own [S,S] state, reads its own v/decay/beta and writes its own row of y
  * — so the arithmetic parallelises trivially. What is NOT known is whether the CARD does:
- * the descriptor moves the carried state through DRAM, and Phase 1's core-scaling knee at
+ * the descriptor moves the carried state through DRAM, and the earlier core-scaling knee at
  * N=4 was measured on the MATMUL path, whose traffic is a broadcast weight strip and nothing
  * like this one. A knee measured on one op is not a property of the machine.
  *

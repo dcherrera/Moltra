@@ -59,7 +59,7 @@ res() { echo "$*" >> "$OUT/result.txt"; }
 fail_out() { res "RESULT FAIL: $1"; grep '^@assay ' "$OUT/result.txt"; echo "@assay done status=fail reason=$2"; exit 1; }
 
 case "$PROFILE" in
-k80-three-boards)        KV=f16 CTX=147456  USERS=4 ;;
+k80-three-boards)        KV=f16 CTX=131072  USERS=4 ;;
 k80-three-boards-2x288k) KV=f16 CTX=294912  USERS=2 ;;
 k80-three-boards-576k)   KV=f16 CTX=589824  USERS=1 ;;
 k80-three-boards-1m)     KV=q8w CTX=1048576 USERS=1 ;;

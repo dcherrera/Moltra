@@ -22,7 +22,7 @@ enum { ENGRAM_ROW_MAX = 512 }; /* coded engram row bytes (Q8_0, <= 480 weights) 
 
 /*
  * Context of position p: c[s] = t[p-s], except that a predecessor at or before the most
- * recent EOS strictly before p reads as EOS (spec §2.7). Keeping the history EOS-resolved
+ * recent EOS strictly before p reads as EOS. Keeping the history EOS-resolved
  * at push time makes that a plain lookup.
  */
 
@@ -137,7 +137,7 @@ int pn_qwen4exp_engram_combine(const pn_qwen4exp_hparams *hp, int n_shards,
 }
 
 /* ============================================================
- * PLE layer (spec §2.7)
+ * PLE layer
  * ============================================================ */
 
 int pn_qwen4exp_ple_state_init(pn_qwen4exp_ple_state *st, const pn_qwen4exp_hparams *hp) {

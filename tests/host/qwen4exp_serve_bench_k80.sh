@@ -1,8 +1,8 @@
 #!/bin/sh
-# Qwen4 plan 6.5 (gate G5): `pantheon serve` with the Qwen4 profile on SIX dies = 3 whole boards, then
+# Qwen4 gate G5: `pantheon serve` with the Qwen4 profile on SIX dies = 3 whole boards, then
 #   1. bench_stream (Argus's real client): TTFT, prefill tok/s and decode tok/s at 8k / 32k / 128k, tools on;
 #   2. the four reasoning-effort levels (xhigh high low off) on an 8k prompt, by curl (bench_stream cannot send
-#      reasoning_effort yet: plan 6.4). TTFT = time of a 1-token request, decode = d(tokens)/d(time) between a
+#      reasoning_effort yet). TTFT = time of a 1-token request, decode = d(tokens)/d(time) between a
 #      1-token and a long request, so prefill cancels;
 #   3. ctx_cap: one serve load per cap in CAPS (ascending); each must load and answer a needle question.
 #      The largest cap that loads and answers is ctx_cap. Per-die memory is sampled with nvidia-smi.

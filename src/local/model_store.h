@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   model_store.h
- * @brief  The appliance's model store (spec §4.3): one directory (default
+ * @brief  The appliance's model store: one directory (default
  *         ~/.pantheon/models/), each catalog file stored as
  *         `<catalog-id>-<first 12 hex of its sha256>.<ext>`. A final name exists
  *         only after the file was verified (downloads land in `<name>.part`),

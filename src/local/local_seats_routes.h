@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   local_seats_routes.h
- * @brief  `GET /local/seats/people` (ADMIN; people registry spec §4.5): per person,
+ * @brief  `GET /local/seats/people` (ADMIN): per person,
  *         their registered sessions by state (from the session registry) and the
  *         serve seats they hold per model and instance (model_session.h). Counts
  *         only: no titles, addresses, keys or content.

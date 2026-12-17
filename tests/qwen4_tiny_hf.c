@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Qwen4 converter plan 0.3 fixture: a tiny Hugging Face-format Qwen4 checkpoint (BF16
+ * Qwen4 converter fixture: a tiny Hugging Face-format Qwen4 checkpoint (BF16
  * safetensors in 2 shards + index) with the real config's keys at tiny sizes (text_config
  * values patched at depth 1) and the real tokenizer-compat/ files; random weights from a fixed
  * seed. Our converter and llama.cpp's convert_hf_to_gguf.py both read it

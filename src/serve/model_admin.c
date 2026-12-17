@@ -265,7 +265,7 @@ int ma_parse_load_request(const jr_value *root, ma_load_request *out, char *err,
     /* The host CPU forward, asked for; an accelerator build never falls back to it. */
     out->opts.cpu_only = jr_as_bool(jr_object_get(root, "cpu"), false);
 
-    /* Per-model context cap (KV Phase 1): the KV ring is sized to this window at
+    /* Per-model context cap: the KV ring is sized to this window at
      * load, so it must be in the load opts. Absent/<=0 = engine default
      * (QWEN35_MAX_SEQ / PN_SESSION_MAX_CTX). This is how ornith gets a 40K
      * window without moving saber's. */
@@ -479,7 +479,7 @@ void ma_handle_session_export(int client_fd, mr_registry *reg, const char *body)
     }
     pn_replica_pin_announce(entry);
     /* Pantheon Local: only the session's own person; one opened before people
-     * (unbound) only for an admin (§4.8). */
+     * (unbound) only for an admin. */
     if (ms_session_principal_check(entry, sid, hs_thread_principal(),
                                    hs_thread_principal_admin(), MS_PRINCIPAL_EXPORT) != MS_OK) {
         mr_release(reg, entry);
@@ -514,7 +514,7 @@ void ma_handle_session_export(int client_fd, mr_registry *reg, const char *body)
      * what this used to do, made export answer session_not_found for every
      * session on every batched model, i.e. everything the K80 test machine actually runs.
      * The facade materializes the KV rows from the GPU decode-slot ring on that
-     * path (Phase 10b / INV3) and takes the model's session lock either way, so
+     * path and takes the model's session lock either way, so
      * an in-flight turn cannot mutate the state mid-export. */
     ms_result msr = ms_session_export(entry, sid, &snap, &tokens, &n_tok);
     if (msr != MS_OK) {

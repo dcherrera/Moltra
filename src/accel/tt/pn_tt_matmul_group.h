@@ -41,7 +41,7 @@
  * ---------------------------------------------------------------------------
  * THE MEASURED CONSTRAINTS THIS RESPECTS
  * ---------------------------------------------------------------------------
- * (plan Phase 6.7 / foundry/tt/ft_tt_dram_stripe.h — these are design inputs, not trivia)
+ * (foundry/tt/ft_tt_dram_stripe.h — these are design inputs, not trivia)
  *
  *   ENDPOINT ~45 GB/s, NoC ROW ~60, BANK ~64, CARD 502. `ft_tt_coord_dram_bank()` is port 0
  *   of three, so N members left on one operand's own coordinate share ONE door.
@@ -350,7 +350,7 @@ typedef struct pn_tt_matmul_group {
      * access this file makes is counted here at the point of issue, split by phase and by
      * direction, with its byte count beside it. The link's own rates then convert them —
      * writes are BANDWIDTH bound (~53 MB/s through the UC path) and reads are
-     * TRANSACTION-COUNT bound (~3.4 us each, 16 bytes or 4, DEV_NOTES.md §6) — so
+     * TRANSACTION-COUNT bound (~3.4 us each, 16 bytes or 4) — so
      *
      *     per-member host seconds = issue_bytes / 53e6  +  wait_transactions * 3.4e-6
      *
@@ -668,7 +668,7 @@ int pn_tt_matmul_group_keepalive(pn_tt_device *device, double min_idle_seconds);
  */
 int pn_tt_matmul_grid_keepalive(pn_tt_device *device, double min_idle_seconds);
 
-/** P7.2 timeline NEGATIVE CONTROL: one DELAY descriptor (a0 = `ticks`; the FT_TIMELINE matmul
+/** timeline NEGATIVE CONTROL: one DELAY descriptor (a0 = `ticks`; the FT_TIMELINE matmul
  *  reader spins exactly that many wall-clock ticks, the shipped one that many iterations) on
  *  member `member` of an idle group, staged, published and awaited. 0, or -1 if the member
  *  is not running, the group is mid-chain, or the descriptor failed. */
@@ -756,7 +756,7 @@ int pn_tt_matmul_grid_begin(pn_tt_device *device);
 void pn_tt_matmul_grid_end(pn_tt_device *device);
 
 /**
- * L1a.3 (prefill rework spec §4): grow the RUNNING grid by the decode group's members 1..N-1
+ * L1a.3: grow the RUNNING grid by the decode group's members 1..N-1
  * (stopped; same firmware and program, so no boot) plus `extra_core` (a free core: the grid's
  * firmware is booted on it) — 48 + 15 + 1 = 64 cores, 4 column pieces a shard. Exact: an N
  * split only. While extended the decode group refuses to arm and to split a projection.

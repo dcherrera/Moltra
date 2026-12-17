@@ -77,7 +77,7 @@
  * thread), so those calls never compile in. */
 #include "../models/qwen35moe.h"
 
-/* Phase 10b: forward decl — defined with the SYS1 snapshot helpers below. */
+/* Forward decl — defined with the SYS1 snapshot helpers below. */
 static void bs_sys_snap_unref(const pn_batch_sched *sched, bs_slot *sl);
 static void make_deadline(struct timespec *ts, int wait_ms);
 
@@ -1161,7 +1161,7 @@ static void *driver_thread(void *arg)
         const double plain_ms = bs_now_ms() - t_launch;
         const uint64_t ht_stepped = pn_ht_now();
         const uint64_t ht_cpu1 = pn_ht_on() ? pn_ht_thread_cpu() : 0;
-        /* Phase 0: split the step into the GPU forward and the host-side
+        /* Split the step into the GPU forward and the host-side
          * per-slot deposit+sampling that follows it, so `samp_ms` can be read
          * against K directly (the per-slot sampler is sequential, so it is
          * expected to scale with snap_n). Stamped before re-taking mu so the
@@ -1830,7 +1830,7 @@ int bs_slot_reroute(pn_batch_sched *sched, int idx, const char *sid,
     return to;
 }
 
-/* Phase 10b: release a slot's reference on its boundary snapshot. A shared
+/* Release a slot's reference on its boundary snapshot. A shared
  * snapshot (sys_snap_refs non-NULL) is freed only when the last sharer lets
  * go; a private one is freed immediately. */
 static void bs_sys_snap_unref(const pn_batch_sched *sched, bs_slot *sl)
@@ -1957,8 +1957,8 @@ static void bs_log_token_window(pn_model *model,
     free(b_txt);
 }
 
-/* Phase 8 diagnostic: report WHY append-resume missed and fell back to the
- * system-prefix path. Every real multi-turn conversation measured in Phase 8
+/* Diagnostic: report WHY append-resume missed and fell back to the
+ * system-prefix path. Every real multi-turn conversation measured
  * fell through here, and the per-turn cost is the re-prefill that fallback
  * forces — so the reason is the finding. PN_REQPROF=1 only. */
 static void bs_log_append_resume_miss(pn_model *model, int idx, const char *sid,
@@ -2662,7 +2662,7 @@ int bs_prefill_capture_sys(pn_batch_sched *sched, int idx, const char *sid,
     if ((int)sl->state->pos != sys_len)
         return -1;
 
-    /* Phase 10b: if another slot already holds a snapshot of this EXACT
+    /* If another slot already holds a snapshot of this EXACT
      * system prefix, share it (refcounted) instead of materializing +
      * deep-copying another ~68 MiB host image — the content depends only on
      * the weights + the prefix tokens, so any slot's snapshot of a byte-
@@ -3275,7 +3275,7 @@ void bs_prefill_yield(pn_batch_sched *sched, int idx)
         return;                      /* keep the turn; nothing to interleave */
 
 #ifdef USE_CUDA
-    /* Phase 9b: a pipelined prefill chunk deliberately returns with die B's
+    /* A pipelined prefill chunk deliberately returns with die B's
      * segment still in flight.  This is the point where the GPU turn is handed
      * to somebody else, so drain both dies FIRST — explicitly, rather than
      * leaning on state_to_host's per-layer syncs, which skip any layer whose

@@ -5,7 +5,7 @@
  * @brief  Qwen4 engine handle: model + its sequences (K80 forward or CPU reference), state
  *         hand-over, forward adapter, batched decode of several states. See qwen4exp_serve.h.
  *
- * @status Phase 6.4; batched prefill (pn_qwen4exp_prefill); several sequences + batched decode
+ * @status Batched prefill (pn_qwen4exp_prefill); several sequences + batched decode
  *         (pn_qwen4exp_decode_slots) + pipelined decode (pn_qwen4exp_decode_pipe).
  * @issues None
  * @todo   None

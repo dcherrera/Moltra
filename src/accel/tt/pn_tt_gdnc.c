@@ -175,7 +175,7 @@
  * `instrn_buf_status = 0x66`, which is the state where BRISC firmware cannot complete a boot
  * and only a whole-card reset clears it (`pn_tt_matmul_group.c`, PN_TT_GROUP_COMPLETION_ENV).
  * What survives that account: the post is **an ACCELERANT of the resident queue's own
- * "retired clean, will not boot next" defect** (`DEV_NOTES.md` §1) and not the cause, because
+ * "retired clean, will not boot next" defect** and not the cause, because
  * a DISARMED N=4 arm took all four cores after ~46x the work. Neither remoteness nor member
  * index predicts which core goes.
  *

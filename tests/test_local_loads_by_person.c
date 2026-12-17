@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_local_loads_by_person.c — people registry P5.1: loads by person (spec §4.7).
+ * test_local_loads_by_person.c — people registry: loads by person.
  *   - loaded.json keeps `loaded_by`; entries from before people read "" and are
  *     given to person 1 (the oldest admin) at open, once, and saved;
  *   - a `loaded_by` that is not a short string makes the file malformed;

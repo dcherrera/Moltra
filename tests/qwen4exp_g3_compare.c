@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Qwen4 G3 on the real model (plan 6.1, rule decided by David): the K80 against the fp32 CPU reference,
+ * Qwen4 G3 on the real model: the K80 against the fp32 CPU reference,
  * teacher-forced on a G1 prompt's ids: the argmax identical at every generated position and
  * |logprob at llama.cpp's id, K80 - CPU| <= TOL. llama.cpp is reported as a logprob delta, not gated.
  *

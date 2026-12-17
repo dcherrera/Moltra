@@ -26,7 +26,7 @@ typedef struct {
 } pn_qwen4exp_gdn;
 
 /**
- * Bind trunk layer il (a GDN layer) of m: spec §2.4, identical to Qwen3.6 except the
+ * Bind trunk layer il (a GDN layer) of m: identical to Qwen3.6 except the
  * sigmoid output gate. Merged attn_qkv_gate / ssm_beta_alpha become row views.
  *
  * @return  0, or -1 (stderr) when il is not a GDN layer, a weight type cannot be viewed,

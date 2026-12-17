@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_tt_timeline_e2e.c — the P7.2 timeline's DEVICE GLUE (pn_tt_timeline.c) end to end
+ * test_tt_timeline_e2e.c — the timeline's DEVICE GLUE (pn_tt_timeline.c) end to end
  * against a fake card: fake L1 behind the runtime's NoC accessor, and a card model that
  * stamps exactly as resident_queue_protocol.h's FT_TIMELINE helpers do. Compiled with
  * USE_TT, linked with stubs for the four things the glue calls outside itself. No card.

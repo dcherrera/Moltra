@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   invites.h
- * @brief  One-time invite codes (people registry spec §3.3): 8 random digits,
+ * @brief  One-time invite codes: 8 random digits,
  *         each bound to one person, valid 10 min, at most 16 live per box, used
  *         once. Memory only: a box restart voids them. Redeemed through
  *         POST /local/pair before the console code; the console code's 5th

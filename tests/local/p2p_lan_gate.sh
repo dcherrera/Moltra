@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David (Corey) Herrera
 #
-# tests/local/p2p_lan_gate.sh seed|get|stop — TensorSwarm Phase 7 gate across two machines on
+# tests/local/p2p_lan_gate.sh seed|get|stop — TensorSwarm gate across two machines on
 # one LAN (the one-machine version is tests/test_local_p2p.c).
 #   seed  (machine A) a fixture "HF" + a `pantheon local --p2p` that installs the model of
 #         tests/local/fixtures/catalog_p2p.json from it, then seeds it; stays up

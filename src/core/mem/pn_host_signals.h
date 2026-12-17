@@ -2,14 +2,14 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file pn_host_signals.h
- * @brief Cheap host memory-pressure readers (MemoryAware.md §2.1). Reads
+ * @brief Cheap host memory-pressure readers. Reads
  *        /proc/meminfo MemAvailable/MemTotal, /proc/pressure/memory PSI, and
  *        cgroup-v2 memory.{current,high,max} on Linux; on other platforms fills
  *        the portable total/available figure and reports the Linux-only signals
  *        as unobserved (0). Split out from pn_memwatch so the OS-specific /proc
  *        parsing is isolated and independently testable.
  *
- * @status Phase 1 — read-only. Mac-testable (portable total/avail path).
+ * @status Read-only. Mac-testable (portable total/avail path).
  * @issues None
  * @todo None
  */

@@ -24,12 +24,12 @@
  *                               no attention compare, a dense FFN)
  *   `PN_TT_PERSIST_NORM_CORES`  the M member cores (default 0-3,7-10: grid cores, so the
  *                               prefill grid must start at 16 — PN_TT_PREFILL_GRID_FIRST=16)
- *   `PN_TT_PERSIST_NORM_EXCHANGE`  the exchange (foundry spec §11.13): whole (default,
- *                               §11.12's whole pages), faces, stagger, or faces,stagger
+ *   `PN_TT_PERSIST_NORM_EXCHANGE`  the exchange: whole (default,
+ *                               whole pages), faces, stagger, or faces,stagger
  *   RED `PN_TT_RED=norm_role_gamma_next`: every step's table entry names the NEXT step's
  *   constants (legal addresses, wrong gamma): the output MUST differ.
  *
- * @status P0 (plan P0.3). Off by default. Card gate pending.
+ * @status Off by default. Card gate pending.
  * @issues None
  * @todo None
  */

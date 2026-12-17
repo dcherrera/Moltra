@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_local_people_routes.c — people registry P1.5: invites and people routes.
+ * test_local_people_routes.c — people registry: invites and people routes.
  *   - invites (unit): one use, 10 min expiry, 16 live max, voided per person
  *     and all; the console code's 5th miss returns -2 (misses 1-4 return -1);
  *   - over HTTP against a forked box, replaying the contract fixtures: an admin

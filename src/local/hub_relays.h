@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   hub_relays.h
- * @brief  The hub's relay pairs (people registry spec §4.6, §6.3): a client fd
+ * @brief  The hub's relay pairs: a client fd
  *         held until the host's leg arrives (10 s, else 504 `relay_timeout`),
  *         then both fds piped both ways by the hub thread. Stores nothing: the
  *         sockets are non-blocking, each direction has one 16 KiB buffer that
@@ -15,7 +15,7 @@
  *         One relay per attach-ticket nonce: a nonce is remembered until the
  *         ticket's last accepted second. Caps: PN_HUB_RELAYS_MAX per box and
  *         PN_HUB_RELAYS_PER_PERSON per opening person (pending and piped both
- *         count; plan P6.3 sets the final values).
+ *         count; provisional values).
  *
  *         Registry-free: the hub (hosts_hub.c) passes a callback that queues
  *         the host's `relay` event. Only the hub thread fills the poll set and
@@ -37,7 +37,7 @@
 extern "C" {
 #endif
 
-#define PN_HUB_RELAYS_MAX         32      /* per box, until plan P6.3 */
+#define PN_HUB_RELAYS_MAX         32      /* per box (provisional) */
 #define PN_HUB_RELAYS_PER_PERSON  8
 #define PN_HUB_RELAY_HOST_MS      10000   /* the host's leg must arrive within this */
 #define PN_HUB_RELAY_BUF          16384   /* one per direction, only while a write is partial */
@@ -102,7 +102,7 @@ int pn_hub_relays_open(pn_hub_relays *relays, int fd, const pn_hub_relay_open_ar
 
 /**
  * Add host leg `fd` from `person` to pending relay `id`: both legs get the 200
- * header block (spec §4.6), then the bytes are piped. On PN_HUB_RELAY_OK the
+ * header block, then the bytes are piped. On PN_HUB_RELAY_OK the
  * table owns the fd; on an error (E_NOT_FOUND, E_NOT_OWNER, E_STOPPED) it stays
  * the caller's.
  * Thread-safe: yes. Reentrant: yes. Signal-safe: no

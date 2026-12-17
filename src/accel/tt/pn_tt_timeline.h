@@ -25,7 +25,7 @@
  * no replay, no recording), so nothing the host staged before the arm runs inside it; a
  * descriptor that did anyway shows up as a count mismatch (RED), not as a wrong number.
  *
- * @status Complete; card-checked on Qwen3.8 (Nex-n2 qwen38_tt_usable/s3_timeline).
+ * @status Complete; card-checked on Qwen3.8.
  * @issues None
  * @todo None
  */

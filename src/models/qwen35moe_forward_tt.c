@@ -557,7 +557,7 @@ int pn_qwen35moe_tt_upload(pn_model *model)
      * their model does not fit would send them to fix the wrong thing. */
     const int moe_census = (!cfg->dense_ffn || cfg->n_expert > 0) && getenv(PN_QWEN35_TT_Q36_CENSUS_ENV) &&
                            atoi(getenv(PN_QWEN35_TT_Q36_CENSUS_ENV)) == 1;
-    /* THE MoE BLOCK (qwen35moe_moe_tt.c, qwen36 plan Phase 5.4): the routed experts, the
+    /* THE MoE BLOCK (qwen35moe_moe_tt.c): the routed experts, the
      * router and the shared expert on the card. The census arm keeps its own meaning. */
     const int moe_block = (!cfg->dense_ffn || cfg->n_expert > 0) && !moe_census;
     if (moe_block && (cfg->n_expert_used <= 0 || cfg->n_expert_used > 8 ||
@@ -783,7 +783,7 @@ void pn_qwen35moe_tt_free(pn_model *model)
     free(g->layers);
     free(g->bindings);
     /* Closes the residency. It never parks the core — parking a resident triad breaks its
-     * next boot, whether or not every processor stopped cleanly (DEV_NOTES.md §1). */
+     * next boot, whether or not every processor stopped cleanly. */
     if (g->device)
         pn_tt_device_close(g->device);
     free(g);

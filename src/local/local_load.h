@@ -75,7 +75,7 @@ int pn_local_unload(pn_local_ctx *ctx, const char *catalog_id, int replica, int 
                     int *status, char *err, size_t errlen);
 
 /**
- * pn_local_unload on behalf of a non-admin person (spec §4.7): under the same
+ * pn_local_unload on behalf of a non-admin person: under the same
  * lock, every targeted replica must have been loaded by `person` and hold no
  * session, else nothing is unloaded and the answer is 403 with why. NULL person =
  * an admin: pn_local_unload.
@@ -104,7 +104,7 @@ void pn_local_loads_unlock(void);
 
 /**
  * Give remembered replicas from before people (no `loaded_by`) to person 1, the
- * oldest admin (spec §4.7). Nothing happens on a box with no person yet.
+ * oldest admin. Nothing happens on a box with no person yet.
  * @return 0, or -1 when the loaded set could not be saved
  *
  * Thread-safe: yes. Reentrant: no. Signal-safe: no

@@ -5,8 +5,8 @@
  * @brief  Qwen4 converter: the output tensors of each file (names, dims, types) and the
  *         recipe that builds each from the checkpoint.
  *
- * Names, merged/split forms and transforms follow the published GGUF layout (port spec §2,
- * §4 converter paragraph; checked against llama.cpp's converter, never copied).
+ * Names, merged/split forms and transforms follow the published GGUF layout
+ * (checked against llama.cpp's converter, never copied).
  *
  * @status None
  * @issues None
@@ -20,7 +20,7 @@
 
 #define LM "model.language_model."
 
-/* Storage type of an output tensor (port spec §4 for Q8_0; llama.cpp --outtype bf16 rules). */
+/* Storage type of an output tensor (Q8_0 as published; llama.cpp --outtype bf16 rules). */
 static pn_gguf_quant out_type(pn_q4conv_mode mode, const char *name, uint32_t n_dims, uint64_t ne0) {
     static const char *const f32_names[] = { "ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight",
                                              "ssm_conv1d.weight", "ssm_a", "ssm_dt.bias" };

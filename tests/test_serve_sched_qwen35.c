@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /* Serve-scheduler gate for the L1/L2/L3 serving package (multi-tenant plan
- * Phase 1) — exercises sg_run_completion_batched through a real
+ * Step 1) — exercises sg_run_completion_batched through a real
  * pn_batch_sched with concurrent request threads, against the single-user
  * sg_run_completion reference.  Greedy (temp 0) → every batched user's TEXT
  * must be IDENTICAL to its single-user reference.
@@ -83,8 +83,8 @@ typedef struct {
     double          t_start;    /* first-delta reference */
     double          t_last;     /* last delta time */
     double          max_gap_ms; /* max inter-delta gap */
-    int            *started;    /* phase 3: users that emitted a delta (shared) */
-    int             n_users;    /* phase 3: users in the batch */
+    int            *started;    /* step 3: users that emitted a delta (shared) */
+    int             n_users;    /* step 3: users in the batch */
     int             prev_all;   /* every user had started at the previous delta */
     double          max_gap_steady_ms; /* max gap once every user had started */
     int             n_deltas;
@@ -230,9 +230,9 @@ int main(int argc, char **argv)
     fprintf(stderr, "ref long-prompt: %d prompt tokens, %d out tokens\n",
             ref_long.prompt_tokens, ref_long.completion_tokens);
 
-    /* ---- Phase 1: PARITY — K concurrent users through the scheduler. ---- */
+    /* ---- Step 1: PARITY — K concurrent users through the scheduler. ---- */
     {
-        fprintf(stderr, "\n-- phase 1: parity (K=%d concurrent) --\n", K);
+        fprintf(stderr, "\n-- step 1: parity (K=%d concurrent) --\n", K);
         pthread_t th[MAX_USERS];
         req_ctx rq[MAX_USERS];
         memset(rq, 0, sizeof(rq));
@@ -249,9 +249,9 @@ int main(int argc, char **argv)
         }
     }
 
-    /* ---- Phase 2: JOIN — 3 decode, a 4th joins with the long prompt. ---- */
+    /* ---- Step 2: JOIN — 3 decode, a 4th joins with the long prompt. ---- */
     {
-        fprintf(stderr, "\n-- phase 2: join-during-decode (long prompt) --\n");
+        fprintf(stderr, "\n-- step 2: join-during-decode (long prompt) --\n");
         pthread_t th[4];
         req_ctx rq[4];
         memset(rq, 0, sizeof(rq));
@@ -279,10 +279,10 @@ int main(int argc, char **argv)
         }
     }
 
-    /* ---- Phase 3: SLOW — one stalled client must not stall the rest. ---- */
+    /* ---- Step 3: SLOW — one stalled client must not stall the rest. ---- */
     {
         enum { SLOW_MS = 1500, SLOW_GATE_MS = 1200 };
-        fprintf(stderr, "\n-- phase 3: slow-client isolation (stall %d ms) --\n",
+        fprintf(stderr, "\n-- step 3: slow-client isolation (stall %d ms) --\n",
                 (int)SLOW_MS);
         pthread_t th[4];
         req_ctx rq[4];

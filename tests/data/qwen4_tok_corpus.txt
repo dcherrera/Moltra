@@ -362,7 +362,7 @@ int pn_tt_rope_chunk(pn_tt_device *device, const pn_tt_activation *input,
         return -1;
 int pn_tt_kv_append(pn_tt_device *device, uint32_t layer, bool values,
     if (pn_tt_matvec_flush(device) != 0)
-     * (foundry/tt/DEV_NOTES.md §1). */
+     * (a known card hazard). */
      * the position's row phase through the activations (see the file note). */
         fprintf(stderr, "pn_tt: the KV append at position %u of layer %u is not encodable\n",
  * STEP 4 S2c: the verify's rows, unaligned
@@ -539,10 +539,10 @@ int pn_tt_attention_issue_lanes(pn_tt_device *device,
 uint32_t pn_tt_attention_decode_lanes(const pn_tt_device *device);
  */
 #endif /* PN_TT_ATTENTION_LANES_H */
- * @status On by default (`PN_TT_ATTN_SPLITK=0` restores lanes). Card gate plan 3.3 passed
+ * @status On by default (`PN_TT_ATTN_SPLITK=0` restores lanes). Card gate passed
 #include <stdio.h>
 #include "tt/ft_tt_buffer.h"
- *  (the kv-append split holds the rest; plan 3.3 measured split-K on these 12 + 2). */
+ *  (the kv-append split holds the rest; the card gate measured split-K on these 12 + 2). */
 {
                                            &config) != 0)
 }
@@ -592,7 +592,7 @@ static bool splitk_alloc(pn_tt_device *device)
  * host-tested. This file arms the cores and issues it:
  *      chunks' contiguous slots and writing the ordinary output — layout, and so the sigmoid
  * CHUNK descriptors are the shipped kernel's source (the split code is all under
- * @status On by default; K8V4 caches only (`attention_k8v4_split`). Card gate plan 3.3
+ * @status On by default; K8V4 caches only (`attention_k8v4_split`). Card gate
 #define PN_TT_ATTENTION_SPLITK_H
 #include "tt/ft_tt_op_attention.h"
  * otherwise arm (pn_tt_attn_fast.h). Unset / 0 leaves it NULL (the shipped program). A
@@ -878,7 +878,7 @@ bool pn_tt_descriptor_census_row_at(const pn_tt_descriptor_census *census, uint3
  *
  * @param out_shapes          distinct tile counts the fit used; NULL to ignore
 #endif /* PN_TT_DESCRIPTOR_CENSUS_H */
- * @status Phase 7. The card, the artifact residency and the matmul live here; the reduce,
+ * @status The card, the artifact residency and the matmul live here; the reduce,
  */
 #include "pn_tt_reader.h"
 #include "pn_tt_render.h"
@@ -1145,7 +1145,7 @@ static void pn_tt_resident_idle_refresh(pn_tt_device *device)
         return -1;
     double started;
     started = pn_tt_now_seconds();
-     * an upper bound on what Phase 3 can take out of a wait and the rest is the card. */
+     * an upper bound on what on-card dispatch can take out of a wait and the rest is the card. */
     /* A HOST-SIDE REFUSAL IS NOT A CARD FAULT, and must not be treated as one. Retiring and
         fprintf(stderr, "pn_tt: the completion read was REFUSED before it reached the card "
                         "residency by ASKING, re-arming, and replaying %u projection(s)\n",
@@ -1283,7 +1283,7 @@ static double idle_clock_members(pn_tt_device *device, int stage, double window,
  * is refused, the residency is re-armed on the same core, the remaining ops run resident,
  * bytes go over PCIe and through which accessor. Two rules hold this path:
  *     the other 31 rows are the tile quantum's zero padding (ft_tt_tile_row0.h).
- * @status Phase 7. Matmul, RMS norm, SwiGLU, residual add and top-N on the card.
+ * @status Matmul, RMS norm, SwiGLU, residual add and top-N on the card.
  */
 #include "pn_tt_column_runs.h"
  *  on a bank rather than a new one. That argument is about BANDWIDTH and it still holds;

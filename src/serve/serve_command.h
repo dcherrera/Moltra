@@ -6,7 +6,7 @@
  *        registry and run an OpenAI-compatible HTTP server. Invoked from the
  *        CLI dispatch (cli/main.c).
  *
- * @status Multi-model (Phase 7): repeatable --model (+ --name / --dies),
+ * @status Multi-model: repeatable --model (+ --name / --dies),
  *         registry-routed /v1/chat/completions, live /v1/models, runtime
  *         load/unload via /admin/models/{load,unload}. Single --model behaves exactly as
  *         the original single-model server.

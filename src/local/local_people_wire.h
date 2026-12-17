@@ -2,8 +2,8 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   local_people_wire.h
- * @brief  Wire pieces shared by the pairing, key, device and people routes
- *         (people registry spec §4): person objects (full / short), the error a
+ * @brief  Wire pieces shared by the pairing, key, device and people routes:
+ *         person objects (full / short), the error a
  *         people-store result becomes, the role older clients read, and the
  *         `?all=1` query flag.
  *

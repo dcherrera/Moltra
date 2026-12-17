@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_local_serve_principal.c — people registry P5.2: serve sessions belong to a
- * person (spec §4.8), on BOTH session paths.
+ * test_local_serve_principal.c — people registry: serve sessions belong to a
+ * person, on BOTH session paths.
  *   A. The table (ms_session_principal_check, no model): first use binds; another
  *      person -> MS_NOT_YOURS, for the id and every id of its family; a check or
  *      an export never binds; an unbound session exports for an admin only;

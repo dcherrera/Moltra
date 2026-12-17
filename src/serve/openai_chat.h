@@ -57,8 +57,8 @@ void oai_handle_chat(int client_fd, mr_registry *reg, const char *body,
                      const char *session_id, const char *replica_header);
 
 /**
- * Handle POST /session/restore — session warm-tier import (K80 serving-ops
- * Phase 7). Body {"name","session_id","blob":"<base64>","tokens":[...]}: admits
+ * Handle POST /session/restore — session warm-tier import.
+ * Body {"name","session_id","blob":"<base64>","tokens":[...]}: admits
  * the session (429 at capacity), validates the blob's weights_version against
  * the model, deserializes + restores it into a live slot with the committed
  * `tokens` history, and positions the state so the next chat turn append-resumes
@@ -83,7 +83,7 @@ void oai_handle_session_release(int client_fd, mr_registry *reg,
 
 /**
  * Handle GET /session/estimate?name=&tokens=N[&blob_bytes=&upload_bps=] —
- * warm-restore vs cold-reprefill time estimate for the client UX (Phase 7).
+ * warm-restore vs cold-reprefill time estimate for the client UX.
  * Returns cold (tokens / measured prefill rate) and warm (blob upload + host→GPU
  * upload) seconds. `blob_bytes`/`upload_bytes_per_s` <= 0 → estimated defaults.
  */

@@ -13,7 +13,7 @@
  * matmul reads only row m of A, that a reduce block reduces each of its 32 rows over itself,
  * that an elementwise op is per element. Independence is exactly what a correlation cannot
  * see: PCC saturated at 1.000000000 on a tensor with relRMS 0.235 in this project, and it
- * caught none of four kernel mutations on norm-shaped ops (foundry/tt/DEV_NOTES.md §3). If
+ * caught none of four kernel mutations on norm-shaped ops. If
  * the two paths are the same arithmetic they are the same BYTES, and anything less than that
  * is a defect however small it scores.
  *

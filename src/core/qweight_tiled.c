@@ -32,7 +32,7 @@ typedef struct {
 /**
  * `PN_TILED_ACT_BF16=1`: round the INPUT rows to bf16 (nearest-even) before the dots — the card
  * feeds activations to the FPU as bf16, so this oracle arm predicts the routing / argmax noise
- * floor card arithmetic alone produces, before any card run (the bar of plan 4.4).
+ * floor card arithmetic alone produces, before any card run (the bar a card run is judged against).
  */
 static int tiled_act_bf16(void)
 {

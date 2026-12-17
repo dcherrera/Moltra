@@ -206,7 +206,7 @@ cleanup:
 }
 
 /**
- * Phase 9b: every chunk but the last through pn_qwen35moe_prefill_chunk_cuda (no head, die B
+ * Every chunk but the last through pn_qwen35moe_prefill_chunk_cuda (no head, die B
  * left in flight), the last through the ordinary call. Returns the last row's summary.
  */
 static int causality_cuda_pipelined(int total, causality_row *out) {
@@ -238,7 +238,7 @@ static int causality_cuda_pipelined(int total, causality_row *out) {
     return 0;
 }
 
-/** Phase 9c: the whole range through the n-die software pipeline. 1 = refused (not scored). */
+/** The whole range through the n-die software pipeline. 1 = refused (not scored). */
 static int causality_cuda_wide(int total, causality_row *out) {
     pn_state *state = pn_state_new(g_model);
     tm_tensor *last = NULL;

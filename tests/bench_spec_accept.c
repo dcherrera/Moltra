@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/* Phase 9.2: how often does a prompt-lookup draft actually LAND?
+/* How often does a prompt-lookup draft actually LAND?
  *
- * Phase 9.1 measured what a D-row verify COSTS and derived a break-even
+ * The verify gate bench measured what a D-row verify COSTS and derived a break-even
  * acceptance from it.  It never measured acceptance on real traffic.  This
  * does, on the workload the reopen condition names: nex-n2-mini doing
  * code edits, where the answer re-emits the file that is sitting in the

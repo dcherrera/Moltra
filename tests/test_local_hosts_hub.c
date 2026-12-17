@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_local_hosts_hub.c — people registry P2.3: the hub's held waits (spec
- * §4.4, §6.3), driven over socketpairs (no network, no serve):
+ * test_local_hosts_hub.c — people registry: the hub's held waits,
+ * driven over socketpairs (no network, no serve):
  *   - a held wait returns on an event (shares, with handles), at once when
  *     events are already queued, and at its deadline with no events;
  *   - a second wait for the same key answers the first `replaced`;

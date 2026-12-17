@@ -46,7 +46,7 @@ typedef struct {
 } pn_output;
 
 /*
- * Grammar-constrained decoding hook (n2 tool-calling Phase 5) — OPT-IN.
+ * Grammar-constrained decoding hook — OPT-IN.
  *
  * When a sampling call carries a non-NULL `tool_grammar` (below), the sampler
  * masks (logit = -INFINITY) every candidate token whose TEXT would take the
@@ -198,8 +198,8 @@ typedef struct {
     int   top_k;
     float repeat_penalty;
     int   repeat_last_n;
-    /* OFF by default (NULL).  Non-NULL → grammar-constrained tool decoding
-     * (Phase 5).  With it NULL, sample_token is byte-identical to before. */
+    /* OFF by default (NULL).  Non-NULL → grammar-constrained tool decoding.
+     * With it NULL, sample_token is byte-identical to before. */
     const pn_tool_grammar_hook *tool_grammar;
 
     /* ── OpenAI sampling fields (all default to "off" = 0, so a caller that
@@ -270,7 +270,7 @@ pn_sampling_params pn_sampling_defaults(void);
 pn_model* pn_load(const char *path);
 
 /* ============================================================
- * Pre-flight admission control (MemoryAware layer, §6)
+ * Pre-flight admission control (MemoryAware layer)
  * ============================================================ */
 
 /* Verdict of pn_admit: whether an n_tokens prefill can run as-is, must be
@@ -319,7 +319,7 @@ int pn_session_ctx_cap(const pn_model *model);
  * under memory pressure, and that difference is the whole reason this call
  * exists: advertising the configured cap while admission enforces a smaller one
  * gives a client a window the serve will then reject (and produced the
- * self-contradictory "prompt 70000 > session cap 131072" message Phase 10
+ * self-contradictory "prompt 70000 > session cap 131072" message, since
  * fixed). Everything a CLIENT is told — `context_window` on GET /v1/models and
  * GET /admin/models, `kv_cap` in a completion's usage object — comes from here.
  *

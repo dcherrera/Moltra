@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Qwen4 port phase 3: Pantheon's CPU reference ops on the tiny model vs llama.cpp's graph
+ * Pantheon's CPU reference ops on the tiny model vs llama.cpp's graph
  * dumps (oracle tiny_dump, one dir per prompt: <root>/p<k>_t1). Each check prints
  * max|pantheon - llama.cpp| / (1 + max|llama.cpp|); a check fails above its tolerance.
  * Checks grow with the phase: token embed, engram gather (ple_embd), layer-0 attn mixer.

@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   key_store.h
- * @brief  Client keys of the appliance (people registry spec §3.2). A key is 32
+ * @brief  Client keys of the appliance. A key is 32
  *         random bytes shown to the client once as `pnk_<64 hex>`; the box keeps
  *         only its SHA-256, with an id, a kind (device / inference), the person
  *         it belongs to, the device it was paired from, a label and the creation

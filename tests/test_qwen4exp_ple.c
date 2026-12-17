@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Qwen4 port plan 2.1: the engram (PLE) row hash. Hand-worked rows on small constants
+ * Qwen4: the engram (PLE) row hash. Hand-worked rows on small constants
  * (EOS resets, the token's own EOS, consecutive EOS), and uint64 products that need all 64
  * bits. The real-token gate G0h (vs a port of the HF hash) is tests/host/qwen4_ple_gate.sh.
  */

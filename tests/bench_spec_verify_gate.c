@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/* Phase 9.1 gate bench: does verifying D rows in ONE forward cost materially
+/* Speculative-decoding gate bench: does verifying D rows in ONE forward cost materially
  * less than D sequential single-token forwards?
  *
  * This is the decision gate for speculative decoding on Kepler-class hardware.
@@ -340,7 +340,7 @@ int main(int argc, char **argv)
     pn_model *model = pn_load(argv[1]);
     if (!model) { fprintf(stderr, "load failed: %s\n", argv[1]); return 1; }
     int n_vocab = model->config.n_vocab;
-    printf("phase 9.1 verify gate: %s\n", argv[1]);
+    printf("speculative verify gate: %s\n", argv[1]);
     printf("  n_vocab=%d n_layer=%d depth=%d reps=%d chunk=%d\n",
            n_vocab, model->config.n_layer, depth, reps, chunk);
 

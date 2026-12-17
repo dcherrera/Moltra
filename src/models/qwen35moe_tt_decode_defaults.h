@@ -26,8 +26,8 @@
  *                               decode only (a speculative load holds the state home: k1 0%,
  *                               k3 -0.13%)
  *
- * Each is bit-identical (md5 + full logits at 2.9k / 28k, plain and k1; S3a/H2 phase 2-3,
- * G2a, A, G-sched and Gb phase 3).
+ * Each is bit-identical (md5 + full logits at 2.9k / 28k, plain and k1, each knob
+ * measured on its own and with the others on).
  * The load's speculative depth (`PN_TT_SPEC` drafts a step, 3 when unset) gates the knobs that
  * only pay on narrow decode passes.
  * No device: arithmetic over a shape and a depth, tested on any host
@@ -56,7 +56,7 @@ typedef struct {
     bool gdn_state_home;     /* Gb default (`PN_TT_GDN_STATE_HOME`) */
 } pn_qwen35_tt_decode_defaults;
 
-/** The puller's learning forward before phase 3 (every model but Qwen3.8). */
+/** The forward the puller learns on (every model but Qwen3.8). */
 #define PN_QWEN35_TT_DISPATCH_FROM_BASE 4L
 /** Qwen3.8's: forwards 2-3 (the H slide re-learns past the prefill-tail token). */
 #define PN_QWEN35_TT_DISPATCH_FROM_Q38 2L

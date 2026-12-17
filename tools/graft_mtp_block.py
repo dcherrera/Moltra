@@ -9,7 +9,7 @@ byte, set `<arch>.block_count` to the donor's and copy `<arch>.nextn_predict_lay
 Why: llama-quantize from the BF16 GGUF writes no head (the BF16 GGUF was converted without
 --mtp), and the bank no longer has the head's BF16 tensors. bartowski's Qwen3.6-35B-A3B files
 carry the head as blk.40.* with every matrix already Q8_0 (byte-identical to
-`convert_hf_to_gguf.py --mtp --outtype q8_0`, results/mtp_gate1_acceptance.md §1), so a Q8_0
+`convert_hf_to_gguf.py --mtp --outtype q8_0`), so a Q8_0
 trunk + that block is the same file a Q8_0 conversion with --mtp would write.
 
 Streams: no tensor is loaded whole (64 MiB copy chunks); peak RSS is the headers.
