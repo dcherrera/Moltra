@@ -101,6 +101,9 @@ typedef struct {
      * append-resume path can match the previous turn exactly instead of
      * diverging at the forced <think> opener.  See build_prompt(). */
     const char *reasoning;
+    /* Tool results only: the function name the result answers (Inkling 2's <|message_tool|>NAME header), or
+     * NULL. Borrowed. */
+    const char *name;
 } sg_message;
 
 /* Resolved OpenAI `tool_choice` (forced-call mode).

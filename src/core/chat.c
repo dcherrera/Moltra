@@ -116,6 +116,10 @@ static pn_token_seq seq_finish(seq_builder *s) {
 pn_chat_style pn_chat_detect_style(const char *jinja_template) {
     if (!jinja_template) return PN_CHAT_NONE;
 
+    /* Inkling 2: roles and content kinds are tokens of their own. */
+    if (strstr(jinja_template, "<|message_user|>") && strstr(jinja_template, "<|content_text|>"))
+        return PN_CHAT_INKLING2;
+
     if (strstr(jinja_template, "<|im_start|>")) {
         /* Qwen4 states the effort in a system block of its own and gives tool results
          * a `tool` role.  Qwen3.8 also says "Reasoning effort is set to", inside one
@@ -175,6 +179,7 @@ const char* pn_chat_style_name(pn_chat_style style) {
         case PN_CHAT_CHATML_THINK: return "ChatML+think";
         case PN_CHAT_CHATML_THINK_NL: return "ChatML+think\\n";
         case PN_CHAT_QWEN4:   return "Qwen4";
+        case PN_CHAT_INKLING2: return "Inkling2";
         case PN_CHAT_MISTRAL: return "Mistral";
         case PN_CHAT_PHI3:    return "Phi-3";
         case PN_CHAT_NONE:    return "none";
@@ -305,6 +310,44 @@ static pn_token_seq format_qwen4_turn(ft_tokenizer *tok, const char *user) {
 }
 
 /* ============================================================
+ * Inkling 2 format (plain first-turn / next-turn helpers; the serve builds
+ * full conversations in serve_prompt_tokens.c)
+ *
+ * Turn 0: [<|message_system|><|content_text|>{sys}<|end_message|>]
+ *         <|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>
+ *         <|message_user|><|content_text|>{user}<|end_message|>
+ * No generation prompt: the model opens its own <|message_model|> blocks and ends the
+ * turn with <|content_model_end_sampling|> (its EOS), which the next turn re-adds.
+ * ============================================================ */
+
+static void push_inkling2_block(seq_builder *s, ft_tokenizer *tok,
+                                const char *role_token, const char *text) {
+    seq_push_special(s, tok, role_token);
+    seq_push_special(s, tok, "<|content_text|>");
+    seq_push_text(s, tok, text);
+    seq_push_special(s, tok, "<|end_message|>");
+}
+
+static pn_token_seq format_inkling2_first(ft_tokenizer *tok,
+                                          const char *system, const char *user) {
+    seq_builder s;
+    seq_init(&s);
+    if (system && *system)
+        push_inkling2_block(&s, tok, "<|message_system|>", system);
+    push_inkling2_block(&s, tok, "<|message_system|>", "Thinking effort level: 0.9");
+    push_inkling2_block(&s, tok, "<|message_user|>", user);
+    return seq_finish(&s);
+}
+
+static pn_token_seq format_inkling2_turn(ft_tokenizer *tok, const char *user) {
+    seq_builder s;
+    seq_init(&s);
+    seq_push_special(&s, tok, "<|content_model_end_sampling|>");
+    push_inkling2_block(&s, tok, "<|message_user|>", user);
+    return seq_finish(&s);
+}
+
+/* ============================================================
  * Mistral format
  *
  * Turn 0: [BOS] [INST] {user} [/INST]
@@ -419,6 +462,8 @@ pn_token_seq pn_chat_format_first(pn_chat_style style, ft_tokenizer *tok,
             return format_chatml_first(tok, system, user, 2);
         case PN_CHAT_QWEN4:
             return format_qwen4_first(tok, system, user);
+        case PN_CHAT_INKLING2:
+            return format_inkling2_first(tok, system, user);
         case PN_CHAT_MISTRAL:
             return format_mistral_first(tok, user);
         case PN_CHAT_PHI3:
@@ -447,6 +492,8 @@ pn_token_seq pn_chat_format_turn(pn_chat_style style, ft_tokenizer *tok,
             return format_chatml_turn(tok, user, 2);
         case PN_CHAT_QWEN4:
             return format_qwen4_turn(tok, user);
+        case PN_CHAT_INKLING2:
+            return format_inkling2_turn(tok, user);
         case PN_CHAT_MISTRAL:
             return format_mistral_turn(tok, user);
         case PN_CHAT_PHI3:

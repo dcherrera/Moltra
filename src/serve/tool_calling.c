@@ -450,6 +450,41 @@ static void render_one_call_ornith(json_writer *jw, const jr_value *fn)
     jw_raw(jw, "}\n```");
 }
 
+/* Inkling 2: <|message_model|>NAME<|content_invoke_tool_json|>{"name":NAME,"args":{...}}<|end_message|>, the args'
+ * keys sorted at the top level (each value compact, its own order), as the template writes it. Arguments sent as
+ * a JSON string are parsed first (the template takes an object). */
+static void render_one_call_inkling2(json_writer *jw, const jr_value *fn)
+{
+    const char *name = jr_as_string(jr_object_get(fn, "name"));
+    const jr_value *av = jr_object_get(fn, "arguments");
+    jr_value *parsed = jr_kind(av) == JR_STRING ? jr_parse(jr_as_string(av)) : NULL;
+    const jr_value *args = parsed ? parsed : av;
+    const int n = jr_object_member_count(args);
+    int order[64];
+
+    jw_raw(jw, "<|message_model|>");
+    jw_raw(jw, name ? name : "");
+    jw_raw(jw, "<|content_invoke_tool_json|>{\"name\":");
+    jw_string(jw, name ? name : "");
+    jw_raw(jw, ",\"args\":{");
+    for (int i = 0; i < n && i < 64; i++) {
+        int j = i;
+        while (j > 0 && strcmp(jr_object_key_at(args, order[j - 1]), jr_object_key_at(args, i)) > 0) {
+            order[j] = order[j - 1];
+            j--;
+        }
+        order[j] = i;
+    }
+    for (int i = 0; i < n && i < 64; i++) {
+        if (i) jw_raw(jw, ",");
+        jw_string(jw, jr_object_key_at(args, order[i]));
+        jw_raw(jw, ":");
+        jr_to_json(jr_object_value_at(args, order[i]), jw);
+    }
+    jw_raw(jw, "}}<|end_message|>");
+    jr_free(parsed);
+}
+
 char *tc_render_assistant_tool_calls(const jr_value *tool_calls,
                                      bool content_empty, tc_dialect dialect)
 {
@@ -462,11 +497,13 @@ char *tc_render_assistant_tool_calls(const jr_value *tool_calls,
         const jr_value *call = jr_array_get(tool_calls, i);
         const jr_value *fn = jr_object_get(call, "function");
         if (jr_kind(fn) != JR_OBJECT) fn = call;   /* tolerate flattened shape */
-        if (dialect != TC_DIALECT_QWEN4_XML) {
+        if (dialect != TC_DIALECT_QWEN4_XML && dialect != TC_DIALECT_INKLING2_JSON) {
             if (i == 0) jw_raw(&jw, content_empty ? "" : "\n\n");
             else        jw_raw(&jw, "\n");
         }
-        if (dialect == TC_DIALECT_ORNITH_JSON) {
+        if (dialect == TC_DIALECT_INKLING2_JSON) {
+            render_one_call_inkling2(&jw, fn);
+        } else if (dialect == TC_DIALECT_ORNITH_JSON) {
             render_one_call_ornith(&jw, fn);
         } else {
             jw_raw(&jw, "<tool_call>\n");
@@ -482,8 +519,9 @@ char *tc_render_assistant_tool_calls(const jr_value *tool_calls,
 char *tc_join_assistant_history(const char *content, const jr_value *tool_calls,
                                 tc_dialect dialect)
 {
-    char *trimmed = dup_trim(content ? content : "",
-                             content ? content + strlen(content) : "");
+    /* Inkling 2's template writes the content as sent; the others |trim it. */
+    char *trimmed = dialect == TC_DIALECT_INKLING2_JSON ? strdup(content ? content : "")
+                    : dup_trim(content ? content : "", content ? content + strlen(content) : "");
     if (!trimmed) return NULL;
     char *calls = tc_render_assistant_tool_calls(tool_calls, trimmed[0] == '\0',
                                                  dialect);
