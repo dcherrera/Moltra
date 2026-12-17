@@ -234,6 +234,7 @@ static void test_gate_route_key_tenant(void)
     ASSERT_TRUE(gate("POST", "/v1/chat/completions", "Bearer gw-key", "a:b", out,
                      sizeof(out)) != 0);
     ASSERT_TRUE(strncmp(out, "HTTP/1.1 400", 12) == 0);
+    ASSERT_TRUE(strstr(out, "X-Moltra-Tenant") && strstr(out, "X-Pantheon-Tenant"));
     ASSERT_INT_EQ(gate("POST", "/v1/chat/completions", "Bearer gw-key", "acme", out,
                        sizeof(out)), 0);
     ASSERT_STR_EQ(out, "");                       /* nothing sent: routed */
