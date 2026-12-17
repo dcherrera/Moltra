@@ -146,9 +146,15 @@ void pn_host_info_write_json(json_writer *jw, const pn_host_info *h)
                   h->sse4_2 ? "true" : "false");
     else
         jw_raw(jw, ",\"isa\":{}");
-    jw_raw(jw, ",\"pantheon\":{\"build\":");
-    jw_string(jw, h->build);
-    jw_raw(jw, ",\"backend\":");
-    jw_string(jw, h->backend);
-    jw_printf(jw, "},\"uptime_s\":%ld}", h->uptime_s);
+    /* The engine's build under its name, and again under the old one for clients
+     * from before the rename. */
+    static const char *const engine_keys[] = { "moltra", "pantheon" };
+    for (size_t i = 0; i < sizeof(engine_keys) / sizeof(engine_keys[0]); i++) {
+        jw_printf(jw, ",\"%s\":{\"build\":", engine_keys[i]);
+        jw_string(jw, h->build);
+        jw_raw(jw, ",\"backend\":");
+        jw_string(jw, h->backend);
+        jw_raw(jw, "}");
+    }
+    jw_printf(jw, ",\"uptime_s\":%ld}", h->uptime_s);
 }
