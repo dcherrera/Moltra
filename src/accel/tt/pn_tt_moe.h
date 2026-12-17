@@ -35,7 +35,7 @@
  * program: expander off by one bit).
  *
  * ---------------------------------------------------------------------------
- * NVFP4 EXPERTS + SIGMOID ROUTING (Inkling-2-Mini, Nex-n2 inkling2_p150 plan 1.7)
+ * NVFP4 EXPERTS + SIGMOID ROUTING (Inkling-2-Mini)
  * ---------------------------------------------------------------------------
  * `shape.format = PN_TT_MOE_FORMAT_NVFP4` arms `rtriad_nvfp4` members (576 B NVFP4_IN tiles, decoded
  * on the core, foundry resident_matmul_moe_protocol.h) and `shape.route_scale` (fp32 bits, nonzero)
@@ -48,19 +48,19 @@
  * (Kt x 2E tiles) and down (E x hidden tiles) differ, so an expert's w13 and w2 sit back to back,
  * `base + e * stride` and `base + e * stride + w13 bytes` (pn_tt_moe_place_nvfp4_experts); stride is
  * their sum. The K-depth a descriptor carries is E (one down expert's Kt; it divides gate/up's Kt).
- * Decode only: the rows / concat / LIST entry points refuse an NVFP4 block (prefill is plan 3.13).
+ * Decode only: the rows / concat / LIST entry points refuse an NVFP4 block (prefill is not built yet).
  * Red arms: moe_down_offset (down reads the expert's w13 tiles), nvfp4_lut_bit (the
  * `rtriad_nvfp4_lutred` program), and the ones above.
  *
- * MXFP8 STACKS IN AN NVFP4 BLOCK (Inkling L20-23, plan 1.3): `shape.mx_stride` nonzero makes every member
+ * MXFP8 STACKS IN AN NVFP4 BLOCK (Inkling L20-23): `shape.mx_stride` nonzero makes every member
  * place rtriad_nvfp4's MXFP8 rings (cb 4 / 5, 72 Bfp8_b pages each) and pass the MXFP8 stride; a stack with
  * `format = PN_TT_MOE_FORMAT_MXFP8` (pn_tt_moe_place_mxfp8_experts_from: 1056 B a tile, per-column grouping)
  * is then read in MXFP8 mode by pn_tt_moe_gate_up_act and pn_tt_moe_down (the descriptor's FT_TT_MXFP8_FLAG,
  * gate/up at K-depth 18 so two chunks fit the rings, down at E). Red moe_mx_stride_off: the MXFP8 stride two
  * tiles long.
  *
- * @status Decode (one row) built: Phase 5.4. NVFP4 + sigmoid decode: plan 1.7. MXFP8 stacks: plan 1.3.
- * @issues The expander is the reader's scalar loop (~3.4 us a tile a core, spec §13 P5.1).
+ * @status Decode (one row) built, including NVFP4 + sigmoid decode and MXFP8 stacks.
+ * @issues The expander is the reader's scalar loop (~3.4 us a tile a core).
  * @todo None
  */
 
@@ -141,7 +141,7 @@ int pn_tt_moe_place_stack(pn_tt_device *device, const char *name, pn_tt_moe_stac
 /**
  * Build the router's bf16 tiles from the artifact entry `name` (fp32 or Bfp8_b tiles) plus
  * the shared-expert gate vector, and upload them. Every value must be exactly
- * bf16-representable (spec §13 P5.3); a value that is not is a refusal, not a rounding.
+ * bf16-representable; a value that is not is a refusal, not a rounding.
  * @param shexp_gate  `hidden_tiles * 32` floats
  * @return 0, or -1 with the reason on stderr
  */

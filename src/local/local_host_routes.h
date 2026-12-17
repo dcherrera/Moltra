@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   local_host_routes.h
- * @brief  The registry routes of a host (people registry spec §4.4), DEVICE class:
+ * @brief  The registry routes of a host, DEVICE class:
  *           POST /local/hosts                    register or update (owner = the caller)
  *           GET  /local/hosts/<key>/wait?since=n the beat: held by the hub up to 30 s
  *           POST /local/hosts/<key>/delete       the owner, from any device

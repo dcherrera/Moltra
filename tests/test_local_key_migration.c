@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_local_key_migration.c — people registry P1.2: keys.json v2.
+ * test_local_key_migration.c — people registry: keys.json v2.
  *   - a v1 fixture (tests/local/fixtures/people_registry/keys_v1.json) migrates:
  *     admin → device, inference → inference, both of person 1 `owner` (admin);
  *     keys.json.v1 keeps the old bytes (0600); the old secrets still verify;

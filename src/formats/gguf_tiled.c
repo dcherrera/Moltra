@@ -11,7 +11,7 @@
  * Bfp8_b / Bfp4_b tile columns (every CPU-oracle matvec) decode through a NEON path on arm64
  * (tiled_fast_column): the same bits as ft_bfp_unpack_tiles + the scalar transpose. A one-row
  * matvec over them (pn_tiled_dot_column) also skips the fp32 panel, whose DRAM round trip bound
- * the oracle, keeping pn_dot_f32's exact accumulation order (mixw plan 2.3). Other hosts and
+ * the oracle, keeping pn_dot_f32's exact accumulation order. Other hosts and
  * formats keep the codec path. tests/test_tiled_fast_decode checks every datum x exponent.
  *
  * @status None

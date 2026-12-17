@@ -201,7 +201,7 @@ static int parse_measured(parse_ctx *pc, const jr_value *m, pn_cat_measured *out
     out->ttft_prompt_tokens = (int)get_num(ttft, "prompt_tokens", 0);
     out->ttft_s = get_num(ttft, "seconds", 0);
     out->context_window = (int)get_num(m, "context_window", 0);
-    /* Spec §5.3: a profile ships only with measured numbers. */
+    /* A profile ships only with measured numbers. */
     if (!(out->decode_tok_s_8k > 0) || !(out->ttft_s > 0) || out->ttft_prompt_tokens <= 0 ||
         out->context_window <= 0)
         return bad(pc, where, "measured numbers missing (decode_tok_s.8k, ttft, context_window)");

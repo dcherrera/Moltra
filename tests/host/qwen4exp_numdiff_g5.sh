@@ -1,10 +1,10 @@
 #!/bin/sh
-# Qwen4 plan 6.1 follow-up on the G5 (CPU only): why the K80 differs from llama.cpp on the real model.
+# Qwen4 gate G3 follow-up on a CPU host: why the K80 differs from llama.cpp on the real model.
 #   nan    the fp32 CPU session on the short 8-token prompt, built as G3's CPU reference is (fast-math) and
 #          without it: finite logits and residuals at every layer, or the first non-finite position / layer
 #   asan   the AddressSanitizer build of the tool on the same prompt (oracle crash on the real file)
 #   cpu    the fp32 CPU table of G1 prompts k... (args: cpu ROOT -- k ...), one file per prompt
-#   cpureplay the G3 amended rule (spec 6.9) on a long prompt: the CPU replays the K80's QSA selections and MoE
+#   cpureplay the G3 amended rule on a long prompt: the CPU replays the K80's QSA selections and MoE
 #          routings (O/in/p<k>.k80.idx and .rt from the K80 job's QWEN4EXP_IDX_DUMP / QWEN4EXP_ROUTER_DUMP) and
 #          dumps its own choices; (a) the replay table must match O/in/p<k>.k80_f<ARM>.tsv to 1e-4 with ids
 #          identical, (b) every choice that differs must be a near tie (tools -b 2). ARM=0 (default) is the fp32

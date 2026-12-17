@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/* PC-batched gate (multi-tenant plan Phase 4) — prefix caching in the batched
+/* PC-batched gate — prefix caching in the batched
  * scheduler must be TOKEN-IDENTICAL to a non-cached reference.
  *
  * Setup: 4 concurrent USERS, each a distinct session_id, each running 3 TURNS

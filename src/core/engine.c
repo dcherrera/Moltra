@@ -408,7 +408,7 @@ ft_tokenizer *pn_tokenizer_from_gguf(pn_gguf_file *gguf) {
     return tok;
 }
 
-/* KV Phase 1: the per-session context window the generic (dense-llama) KV cache
+/* The per-session context window the generic (dense-llama) KV cache
  * and its scores buffer are sized against. Historically hard-clamped to 4096,
  * which is what forced admission to CAP/drop-oldest on a longer chat. Now driven
  * by the configured context, clamped to the per-session hard cap
@@ -504,7 +504,7 @@ pn_model* pn_load(const char *path) {
 }
 
 /* ============================================================
- * Pre-flight admission control (MemoryAware §6, §11 Q7)
+ * Pre-flight admission control
  *
  * Engine-level so the eval path (eval_ppl) — which crash-looped on the 32k
  * OOM-reboot — is covered as well as the server. Reads the published
@@ -705,7 +705,7 @@ static tm_tensor *pn_prefill_tt_batched(pn_model *model, pn_state *state,
  * what stops the advertised window from drifting away from the window
  * admission actually enforces.
  *
- * The GPU-resident exemption is Phase 10 policy — see the long comment in
+ * The GPU-resident exemption is deliberate policy — see the long comment in
  * pn_admit. */
 static int pn_apply_window_clamp(const pn_mem_state *st, int configured,
                                  bool gpu_resident, bool kv_q4,
@@ -787,7 +787,7 @@ static int pn_admit_worst_die(const pn_mem_state *st) {
 }
 
 /* ============================================================
- * Effective-context-window observability (Phase 10)
+ * Effective-context-window observability
  *
  * Before this, nothing reported the window a model was actually serving: the
  * ladder logged only when it clamped, never when it released, and no status
@@ -917,17 +917,17 @@ pn_admit_status pn_admit(pn_model *model, int n_tokens, int *fit_tokens_out) {
     int max_window = pn_admit_max_window(model);
     int configured_window = max_window;   /* pre-ladder, for the [window] log */
     /* Price against THIS model's real KV geometry, not a generic constant —
-     * the KV Phase 1 correctness fix (pn_kv_geometry.h). 0 falls back to the
+     * the KV-geometry correctness fix (pn_kv_geometry.h). 0 falls back to the
      * conservative constant inside admission. */
     uint64_t kv_per_token = pn_kv_bytes_per_token(model, kv_q4);
 
-    /* Rung 3 of the reactive ladder (MemoryAware.md §7): under memory pressure,
+    /* Rung 3 of the reactive ladder: under memory pressure,
      * clamp the admitted prefill window below the configured max so an
      * over-window prompt is CAPPED proactively. Only the plan's prefill_window
      * is consumed here (slots/q4 apply elsewhere), so the concurrency arg is
      * nominal.
      *
-     * POLICY (Phase 10, DECIDED 2026-07-27) — the clamp does NOT apply to a
+     * POLICY (DECIDED 2026-07-27) — the clamp does NOT apply to a
      * GPU-resident model. Two independent reasons:
      *
      *  1. It buys nothing. The rung exists to bound the TRANSIENT HOST
@@ -959,7 +959,7 @@ pn_admit_status pn_admit(pn_model *model, int n_tokens, int *fit_tokens_out) {
         max_window = clamped;
     }
 
-    /* Observability (Phase 10): the window a model is ACTUALLY serving must be
+    /* Observability: the window a model is ACTUALLY serving must be
      * greppable from the serve log, in both directions, so an operator can tell
      * a configured window from a clamped one. Logs on change only. */
     pn_log_effective_window(model, configured_window, max_window, st.level,
@@ -1080,7 +1080,7 @@ pn_model* pn_load_on(const char *path, const pn_load_opts *opts,
 
 /* `PN_MIXW_BFP4=<map file>` (default off): repack the map's Bfp8
  * artifact tensors to Bfp4 in memory before any loader reads them. Oracle only for now (the card
- * path is plan 4.1), so it refuses without PN_FTTW_ORACLE. 0 = off or applied, -1 = refuse. */
+ * path is not built), so it refuses without PN_FTTW_ORACLE. 0 = off or applied, -1 = refuse. */
 static int engine_apply_mixw_bfp4(pn_gguf_file *gguf, const char *oracle_fttw)
 {
     const char *map_path = getenv("PN_MIXW_BFP4");
@@ -1269,7 +1269,7 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
     if (!accel_ok)
         fprintf(stderr, "engine: cpu placement requested; no accelerator upload\n");
     (void)accel_ok;   /* a build with no accelerator never reads it */
-    /* KV Phase 1: per-model context cap must be in the config BEFORE the arch
+    /* Per-model context cap must be in the config BEFORE the arch
      * loader sizes the KV ring, so ornith can run a 40K window without moving
      * saber's. The arch loaders copy it into their own config. */
     if (opts && opts->ctx_cap > 0)
@@ -1369,17 +1369,17 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
             /* Apple GPU path, mirroring the CUDA block above. fm_init() is
              * idempotent and returns non-zero on a machine with no Metal
              * device, so this whole block collapses to "keep the CPU forward"
-             * off-Mac. No MTLResidencySet is created — deliberate, see
-             * foundry/metal/qwen35moe_metal_spec.md §2.
+             * off-Mac. No MTLResidencySet is created — deliberate: wiring the
+             * working set measured ~0.7% and costs the evictable memory posture.
              *
-             * PHASE 0: the selected forward has no kernels yet; it reports
+             * SCAFFOLD: the selected forward has no kernels yet; it reports
              * NOT-IMPLEMENTED per token and delegates to the CPU forward, so
              * selecting it is output-neutral. */
             if (accel_ok && fm_init() == 0 && fm_available() &&
                 pn_qwen35moe_metal_upload(qw) == 0) {
                 model->forward = pn_qwen35moe_forward_metal;
                 fprintf(stderr, "engine: qwen35moe Metal backend selected "
-                                "(Phase 0 scaffold — compute still on CPU)\n");
+                                "(scaffold — compute still on CPU)\n");
             } else {
                 fprintf(stderr, "engine: qwen35moe Metal upload skipped/"
                                 "failed; using CPU forward\n");
@@ -1388,7 +1388,7 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
 #ifdef USE_TT
             /* Tenstorrent, the MoE checkpoint (Qwen3.6): the upload
              * refuses it unless the census arm (PN_TT_Q36_CENSUS=1) is asked for, until the MoE
-             * block exists (Phase 5). One model, one residency: only when nothing else claimed it. */
+             * block exists. One model, one residency: only when nothing else claimed it. */
             if (accel_ok && model->forward == pn_qwen35moe_forward) {
                 if (pn_qwen35moe_tt_upload(model) == 0 && pn_qwen35moe_model_tt_loaded(model)) {
                     model->forward = pn_qwen35moe_forward_tt;
@@ -1705,7 +1705,7 @@ pn_state* pn_state_new(pn_model *model) {
         return state;
     }
 
-    /* Allocate KV cache — sized to the per-session window (KV Phase 1: no longer
+    /* Allocate KV cache — sized to the per-session window (no longer
      * a hard 4096 clamp; driven by config + ctx_cap + PN_SESSION_MAX_CTX).
      *
      * This call is the definition of the ring, and pn_admit_max_window() (hence
@@ -3242,7 +3242,7 @@ done:
 /* Core sampler (repeat_penalty → temperature → top-k, renormalised → top-p →
  * cumulative draw).  The public sample_token wraps this with the OPTIONAL
  * grammar mask; with no grammar hook the wrapper is a straight pass-through, so
- * this path is unchanged from before Phase 5. */
+ * this path is unchanged from before grammar-constrained decoding. */
 /* Swap a top-N row for the dense one. Returns 1 when the row was replaced. */
 static int sampler_refill(float *logits, int n_vocab, pn_sampling_params *params)
 {
@@ -3669,7 +3669,7 @@ int pn_sampler_pairs_final_probs(const uint32_t *index, const float *value, uint
 }
 
 /*
- * Grammar-constrained wrapper around sample_token_core (n2 tool-calling Phase 5).
+ * Grammar-constrained wrapper around sample_token_core.
  *
  * OFF by default: when params->tool_grammar is NULL (the default) this is a
  * straight pass-through to sample_token_core — logits are untouched and the
@@ -4408,7 +4408,7 @@ int pn_stream(pn_model *model, pn_state *state,
 }
 
 /* ============================================================
- * Multi-modal inference API (Phase 3.9)
+ * Multi-modal inference API
  *
  * Infrastructure for audio, vision, and embedding models.
  * Text models work immediately via pn_infer() → PN_OUT_LOGITS.
@@ -4469,7 +4469,7 @@ char* pn_transcribe(pn_model *model, pn_state *state,
                     const float *audio_samples, int n_samples,
                     int sample_rate) {
     (void)model; (void)state; (void)audio_samples; (void)n_samples; (void)sample_rate;
-    fprintf(stderr, "pn_transcribe: not yet supported (requires Whisper model, Phase 3.12)\n");
+    fprintf(stderr, "pn_transcribe: not yet supported (requires Whisper model)\n");
     return NULL;
 }
 
@@ -4477,7 +4477,7 @@ int pn_synthesize(pn_model *model, pn_state *state,
                   const char *text, float **out_samples,
                   int *out_sample_rate) {
     (void)model; (void)state; (void)text; (void)out_samples; (void)out_sample_rate;
-    fprintf(stderr, "pn_synthesize: not yet supported (requires TTS model, Phase 3.14/3.15)\n");
+    fprintf(stderr, "pn_synthesize: not yet supported (requires TTS model)\n");
     return -1;
 }
 
@@ -4985,7 +4985,7 @@ int pn_batch_decoder_step_spec(pn_batch_decoder *d, pn_page_out *out, int max_ou
     int nv = d->model->config.n_vocab;
     int nf = 0;
 
-    /* Phase 1: process each slot's pending token. Finish on EOS/max exactly like
+    /* Step 1: process each slot's pending token. Finish on EOS/max exactly like
      * plain step; otherwise push the pending "seed", ask the slot's draft_fn for
      * up to K drafts (clamped to max_k, the remaining verify-row budget, and the
      * no-wraparound budget), and lay [seed, drafts...] into the concatenated
@@ -5043,13 +5043,13 @@ int pn_batch_decoder_step_spec(pn_batch_decoder *d, pn_page_out *out, int max_ou
 
     if (nblk == 0) return nf;   /* nothing to verify (all finished this step) */
 
-    /* Phase 2: one ragged verify pass over every block. */
+    /* Step 2: one ragged verify pass over every block. */
     if (pn_llama_verify_batch(d->model, d->cat_toks, d->blk_states, d->blk_len,
                               nblk, d->spec_logits) != 0)
         return -1;   /* unsupported model: caller falls back to plain step */
     d->sp_passes++;
 
-    /* Phase 3: per block, greedy accept scan. logits row (off+i) predicts the
+    /* Step 3: per block, greedy accept scan. logits row (off+i) predicts the
      * token AFTER block row i; row 0 predicts the token after the seed. Emit the
      * penalized argmax per row, accept draft[i] iff it equals that argmax, stop
      * at the first mismatch (the argmax is the correction). On full acceptance
@@ -5182,7 +5182,7 @@ float* pn_detect(pn_model *model, pn_state *state,
     (void)model; (void)state; (void)image_rgb; (void)width; (void)height;
     (void)confidence_threshold;
     if (n_boxes_out) *n_boxes_out = 0;
-    fprintf(stderr, "pn_detect: not yet supported (requires YOLO/RF-DETR model, Phase 3.18)\n");
+    fprintf(stderr, "pn_detect: not yet supported (requires YOLO/RF-DETR model)\n");
     return NULL;
 }
 

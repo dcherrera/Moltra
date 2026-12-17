@@ -87,7 +87,7 @@ static void send_installed(int cfd, const pn_cat_model *need)
 }
 
 /* Install the files the box (or the named profile) needs: a K80 install of a
- * model with p150-only extras skips them (spec §16). */
+ * model with p150-only extras skips them. */
 static void handle_install(int cfd, pn_local_ctx *ctx, const jr_value *body)
 {
     const char *id = jr_as_string(jr_object_get(body, "catalog_id"));
@@ -133,7 +133,7 @@ static void handle_install_status(int cfd, pn_local_ctx *ctx, const char *id)
 }
 
 /* The fields every replica row shares: ids, replica number, load option, and
- * who loaded it (short person; a removed person keeps its id, spec §4.7). */
+ * who loaded it (short person; a removed person keeps its id). */
 static void write_entry_head(json_writer *jw, pn_local_ctx *ctx, const pn_loaded_entry *e)
 {
     pn_person p;
@@ -340,7 +340,7 @@ static void handle_loaded(int cfd, pn_local_ctx *ctx)
 
 /* G3 + L4: {"name"} unloads every replica of the model, {"name","replica":N}
  * one of them; the remembered set follows. A non-admin may unload only replicas
- * they loaded that hold no session (spec §4.7: 403 unload_refused with why). */
+ * they loaded that hold no session (403 unload_refused with why). */
 static void handle_admin_unload(int cfd, pn_local_ctx *ctx, const jr_value *body)
 {
     const char *name = jr_as_string(jr_object_get(body, "name"));

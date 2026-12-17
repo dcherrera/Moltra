@@ -4,7 +4,7 @@
  * @file   qwen4exp_load.c
  * @brief  qwen4exp hyperparameters, tensor name map (merged and split forms), engram shard.
  *
- * Written from the Qwen4 port spec (§2 architecture, §3 GGUF forms) and the published
+ * Written from the Qwen4 architecture and GGUF forms and the published
  * file's key/tensor census; llama.cpp's loader was read only to check names.
  *
  * @status None

@@ -4,7 +4,7 @@
 #
 # Red proof for engram_coded_check (tests/host/qwen4exp_engram_coded.sh), the check behind
 # qwen4exp_catalog_k80.sh ENGRAM_INGOT=1. Host only, no build. The ledger lines are the K80's own:
-# coded from j-20261209-1422 (g3eq new), raw from j-20261209-1423 (the catalog profile on the GGUF).
+# coded from the g3eq run, raw from the catalog profile on the GGUF.
 # The coded serve must pass; a raw ledger, a store link to the GGUF, a dangling link and a log with
 # no engram line must each fail.
 # Usage: sh tests/host/qwen4exp_catalog_ingot_red.sh

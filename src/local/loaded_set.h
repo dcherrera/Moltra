@@ -3,11 +3,11 @@
 /**
  * @file   loaded_set.h
  * @brief  The catalog models the appliance has loaded, remembered across
- *         restarts (spec §4.4): `<state-dir>/loaded.json`, written on every load
+ *         restarts: `<state-dir>/loaded.json`, written on every load
  *         and unload, in load order. Each entry carries everything needed to
  *         reload it without the catalog (file, units, hardware request, load
  *         settings, sampling defaults), so an offline boot still comes back,
- *         and the person who loaded it (people registry spec §4.7).
+ *         and the person who loaded it.
  *
  * @status None
  * @issues None
@@ -92,7 +92,7 @@ int pn_loaded_set_next_replica(pn_loaded_set *s, const char *catalog_id);
 
 /**
  * Give every entry with no `loaded_by` (written before people existed) to
- * `person` (person 1, spec §4.7) and save when any changed.
+ * `person` (person 1) and save when any changed.
  * @return how many entries were claimed, or -1 on a write failure
  *
  * Thread-safe: yes (internal lock). Reentrant: no. Signal-safe: no

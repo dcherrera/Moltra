@@ -1,5 +1,5 @@
 #!/bin/sh
-# Qwen4 plan 6.4, the engine on the K80: builds this branch with CUDA, loads trunk + engram on SIX dies
+# Qwen4, the engine on the K80: builds this branch with CUDA, loads trunk + engram on SIX dies
 # (3 whole boards: stage 0 = dies 0,1, stage 1 = dies 2,3, engram = dies 4,5 of the job's lease) through
 # the engine path (pn_load_on, one state), runs the same prompt twice with pn_state_reset between, greedy.
 # PASS = every step ran and both runs gave the same ids. Also records per-die memory and decode tok/s.

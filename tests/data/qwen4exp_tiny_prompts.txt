@@ -1,4 +1,4 @@
-# Qwen4 phase 3 gate G0: 6 tiny-model prompts (token ids, vocab 512, EOS 500).
+# Qwen4 gate G0: 6 tiny-model prompts (token ids, vocab 512, EOS 500).
 # 5 / 12 / 40 / 24 (EOS pair at 10-11) / 64 (EOS at 20, 45) / 100 (EOS first); budget 8.
 120 155 52 369 202
 245 79 46 34 10 205 281 469 148 409 391 30

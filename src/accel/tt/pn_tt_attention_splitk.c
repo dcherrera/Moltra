@@ -4,7 +4,7 @@
  * @file pn_tt_attention_splitk.c
  * @brief Split-K decode attention on the card, and the attention program choice (split-K and
  *        `PN_TT_ATTN_FAST`, pn_tt_attn_fast.h). See pn_tt_attention_splitk.h.
- * @status On by default (`PN_TT_ATTN_SPLITK=0` restores lanes). Card gate plan 3.3 passed
+ * @status On by default (`PN_TT_ATTN_SPLITK=0` restores lanes). Card gate passed
  *         (Qwen3.8 K8V4 at 30k, one session).
  * @issues None
  * @todo None
@@ -29,7 +29,7 @@
 #define PN_TT_ATTN_SPLITK_MIN_CHUNK_ENV "PN_TT_ATTN_SPLITK_MIN_CHUNK"
 #define PN_TT_ATTN_SPLITK_CORES_ENV     "PN_TT_ATTN_SPLITK_CORE_LIST"
 /** The extras when the list is unset: the two cores the Qwen3.8 p150 serve map leaves free
- *  (the kv-append split holds the rest; plan 3.3 measured split-K on these 12 + 2). */
+ *  (the kv-append split holds the rest; the card gate measured split-K on these 12 + 2). */
 #define PN_TT_ATTN_SPLITK_CORES_DEFAULT "87,128"
 /** The one KV type with a split build, and its program. */
 #define PN_TT_ATTN_SPLITK_BASE_PROGRAM  "attention_k8v4"

@@ -3,7 +3,7 @@
 /**
  * @file tool_grammar.h
  * @brief Grammar / state-machine that constrains tool-call decoding to the
- *        model's TRAINED XML emission (n2 toolcalling Phase 5).
+ *        model's TRAINED XML emission.
  *
  * The Q3 nex-n2-mini drifts off its trained XML tool-call format (emits the
  * base model's JSON `{"tool_call":…}` habit, or prose). This module builds a
@@ -128,7 +128,7 @@
  * Pure C, libc-only — NO engine/CUDA deps — so it is unit-tested in isolation
  * (tests/test_tool_grammar.c) without the forward path.
  *
- * @status Phase 5 module — the mask is wired behind an OFF-by-default flag
+ * @status Module — the mask is wired behind an OFF-by-default flag
  *         (PANTHEON_TOOL_GRAMMAR=1); grammar-off generation is byte-identical.
  *         The free-text VALUE terminator is now the parser's own "</parameter>",
  *         so the two cannot disagree about where a value ended, and tg_complete()

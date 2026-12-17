@@ -185,7 +185,7 @@ typedef struct {
      *  experts not uploaded — every non-weight buffer at 3.6's geometry, for the DRAM census.
      *  Its tokens are NOT the model's; the serve says so on every arm. */
     bool moe_census;
-    /** The ROUTED-EXPERT block on the card (qwen35moe_moe_tt.c, qwen36 plan Phase 5.4): the
+    /** The ROUTED-EXPERT block on the card (qwen35moe_moe_tt.c): the
      *  MoE checkpoint with its router, experts and shared expert on Tensix. `moe_layers`
      *  holds each layer's stacks and router; the shared expert binds as ffn_gate/up/down. */
     bool moe;

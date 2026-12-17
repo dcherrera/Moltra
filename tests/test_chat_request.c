@@ -6,7 +6,7 @@
  * the emitted JSON, on both the streaming and non-streaming paths).
  *
  * ── Request parse: tool_choice + forced_name LIFETIME (n2 tool-calling
- *    Phase 5 — BUG 2 regression).
+ *    BUG 2 regression).
  *
  * BUG 2 was an intermittent request failure introduced with the new tool_choice
  * parsing.  The forced-function name (from the object form

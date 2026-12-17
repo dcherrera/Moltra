@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   unit_place.h
- * @brief  Unit placement (spec §4.5): turn a profile's request ("1 k80-gpu",
+ * @brief  Unit placement: turn a profile's request ("1 k80-gpu",
  *         "2 k80-gpu same card", "1 p150", "1 cpu") into free units of the box,
  *         i.e. the `dies` of the load — or a reason it does not fit.
  *

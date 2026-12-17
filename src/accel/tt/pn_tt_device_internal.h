@@ -68,7 +68,7 @@
 /** Most cores a prefill KV append pair may pack on (core 83 + 7; pn_tt_kv_append_split.h). */
 #define PN_TT_KV_APPEND_MAX_MEMBERS 8u
 
-/** Bounds every wait. There is no untimed path to the card (spec §7.3). */
+/** Bounds every wait. There is no untimed path to the card. */
 #define PN_TT_OP_TIMEOUT_MS 60000u
 
 #define PN_TT_TILE_DIM   FT_TT_OP_TILE_DIM
@@ -880,7 +880,7 @@ struct pn_tt_device {
     double dispatch_seconds; /**< ft_tt_op_matmul_run: image load, CB config, go, poll */
     /** `dispatch` split at the seam that matters: ISSUE is the host writing parameter words
      *  and ring entries over MMIO, WAIT is the completion poll and everything the card does
-     *  under it. Phase 3 removes issue outright and one poll per wait; whatever is left of
+     *  under it. On-card dispatch removes issue outright and one poll per wait; whatever is left of
      *  wait is the card's own work and survives it. */
     double dispatch_issue_seconds;
     double dispatch_wait_seconds;
@@ -990,7 +990,7 @@ int pn_tt_matvec_dispatch(pn_tt_device *device, const pn_tt_weight *weight,
  *  open and the DST interlock below can never ask for two different programs. */
 #define PN_TT_RESIDENT_PROGRAM (pn_tt_resident_program_name())
 
-/** The DUAL-FORMAT resident triad (foundry plan 3.2): `rtriad_bfp8` built with
+/** The DUAL-FORMAT resident triad: `rtriad_bfp8` built with
  *  -DFT_RTRIAD_MIXW=1, Bfp8_b or Bfp4_b weights per descriptor (word 13 bit 30) in the same
  *  1,088 B cb1 pages. Armed only when pn_tt_mixw_arm.h's decision says so. */
 #define PN_TT_RESIDENT_MIXW_PROGRAM "rtriad_mixw"

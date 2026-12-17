@@ -4,7 +4,7 @@
  * @file   qwen4exp_forward.c
  * @brief  Qwen4 CPU reference forward: embed -> hc streams -> layers -> head mixer -> lm_head.
  *
- * Written from the port spec §2.3-§2.7. The GDN and the MoE are the shared qwen35moe
+ * Written from the Qwen4 architecture. The GDN and the MoE are the shared qwen35moe
  * blocks (sigmoid output gate for the GDN); HC, PLE and QSA are qwen4exp's own.
  *
  * Prefill (pn_qwen4exp_session_prefill) runs a chunk layer-major, the K80 prefill's order:

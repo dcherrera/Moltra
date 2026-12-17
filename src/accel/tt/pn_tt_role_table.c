@@ -4,7 +4,7 @@
  * @file pn_tt_role_table.c
  * @brief The role table and the mode switch (pn_tt_role_table.h).
  *
- * @status P0 (plan P0.3).
+ * @status Built.
  * @issues None
  * @todo None
  */

@@ -7,7 +7,7 @@
  *
  * The single decode query splits the cached context across blocks. At depth the old cap (32
  * splits of 256 keys) leaves a K80 die with few blocks; 64 splits of 128 keys is one wave
- * (13 SMX x 5 blocks) and decodes 1 slot at 32k 9.7% faster (plan 5.2). The default is now that
+ * (13 SMX x 5 blocks) and decodes 1 slot at 32k 9.7% faster. The default is now that
  * pair. The partials merge in a different order, so output is not byte-identical to the old
  * cap (seeded replies identical, KL mean 6e-6).
  *

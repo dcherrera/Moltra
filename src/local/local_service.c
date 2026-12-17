@@ -39,7 +39,7 @@
 #include "session_registry.h"
 #include "tswarm_seeder.h"
 
-/* TXT for _pantheon._tcp (spec §11.6): build, port, card summary, backend,
+/* TXT for _pantheon._tcp: build, port, card summary, backend,
  * and whether the box still needs pairing (no device key yet). */
 static int local_txt(void *user, char txt[][PN_MDNS_TXT_ITEM], int max)
 {

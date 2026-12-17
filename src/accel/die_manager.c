@@ -177,8 +177,7 @@ static uint64_t tt_probe_device_bytes(int device_index)
     if (ft_tt_runtime_open(device_index, &runtime) != FT_TT_OK)
         return 0;
     /* ft_tt_runtime_open() already refuses a topology ft_tt_coord cannot map,
-     * on both transports, so a card we would not dare address never gets here
-     * (spec §7.3). */
+     * on both transports, so a card we would not dare address never gets here. */
     total = ft_tt_runtime_dram_bytes(&runtime);
     ft_tt_runtime_close(&runtime);
     return total;
@@ -345,7 +344,7 @@ static int die_mate(int id)
 int pn_dm_place(uint64_t need_bytes, int n_dies_wanted, int *dies_out)
 {
     if (!dies_out || n_dies_wanted < 1 || n_dies_wanted > 2)
-        return -1;   /* >2-die pipeline placement arrives with Phase 6.1 */
+        return -1;   /* >2-die pipeline placement is not built yet */
 
     pthread_mutex_lock(&g_dm.lock);
     if (!g_dm.running) {

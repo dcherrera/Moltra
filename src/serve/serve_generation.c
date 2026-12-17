@@ -22,7 +22,7 @@
  *         path (sg_run_completion_batched) arms it PER SLOT in the scheduler's
  *         driver sampler via bs_slot_arm_reasoning_budget — each batched session
  *         tracks its own reasoning count + close-injection independently.
- *         THINK-ELISION (Phase 11): build_prompt reports the forced generation
+ *         THINK-ELISION: build_prompt reports the forced generation
  *         prefill length and the BATCHED decode loop counts the generated
  *         tokens that produce no client-visible byte, so the scheduler can
  *         resume a turn the client re-renders without its think block.
@@ -96,10 +96,10 @@
  * CUDA one — the flag is simply never read when there is no device top-k. */
 #include "../models/qwen35moe.h"   /* pn_qwen35moe_forward_batch_cuda (L1) */
 #include "../models/qwen4exp_serve.h"   /* pn_qwen4exp_prefill */
-#include "../models/llama.h"       /* pn_llama_prefill_tt (Phase 7.8b) */
+#include "../models/llama.h"       /* pn_llama_prefill_tt */
 
 /* ============================================================
- * Prefill-throughput counter (K80 serving-ops Phase 7)
+ * Prefill-throughput counter
  *
  * A cheap running measure of prefill tokens/sec, fed from every real prefill
  * this file runs (delta tokens / wall-time around sg_prefill_range). The
@@ -301,7 +301,7 @@ static void sg_reploop_log(const rld_detector *rd, const sg_gen_params *params,
 }
 
 /* ============================================================
- * Phase 5 — grammar-constrained tool decoding glue
+ * Grammar-constrained tool decoding glue
  *
  * Enabled when sg_tool_grammar_arms() says so (tool_choice "required" by
  * default; every tool request with PANTHEON_TOOL_GRAMMAR=1; nothing with =0);
@@ -1678,7 +1678,7 @@ static tm_tensor *sg_forward_step(pn_model *model, pn_state *state,
  * never depends on it) when the model runs the qwen35moe CUDA forward,
  * else the ordinary sg_forward_step loop.  Bit-exact either way: the
  * batched prefill's KV/SSM state and last-position logits are verified
- * identical to n sequential single-token forwards (SpeedOptimization §2).
+ * identical to n sequential single-token forwards.
  *
  * QWEN35_BS_PREFILL_BATCH=0 restores the token-by-token loop (A/B lever).
  * QWEN35_BS_PREFILL_CHUNK sets the chunk size in tokens (default 128;
@@ -1712,7 +1712,7 @@ static int sg_prefill_chunk(void)
     return v;
 }
 
-/* ── Phase 9b: prefill chunk pipelining (QWEN35_PREFILL_PIPELINE, default OFF).
+/* ── Prefill chunk pipelining (QWEN35_PREFILL_PIPELINE, default OFF).
  *
  * Every chunk but the LAST of a range has its logits freed three lines later,
  * and computing them is what forces the host to drain die B — which is what
@@ -1775,7 +1775,7 @@ static void sg_prefill_pipeline_drain(pn_model *model)
 #endif
 }
 
-/* ── Phase 9c: WIDE pipelining (QWEN35_PREFILL_PIPELINE_WIDE, default OFF).
+/* ── WIDE pipelining (QWEN35_PREFILL_PIPELINE_WIDE, default OFF).
  *
  * 9b's chunk loop lives here and hands the model ONE chunk at a time, which
  * caps the overlap at two dies. A pipeline that keeps all n_die dies busy has
@@ -1977,7 +1977,7 @@ static int sg_prefill_duty_overlap(sg_prefill_duty *duty)
     return 0;
 }
 
-/* PN_PREFILL_LOGITS_HASH=1 — the bit-exactness instrument for Phase 9b.
+/* PN_PREFILL_LOGITS_HASH=1 — the bit-exactness instrument for prefill pipelining.
  *
  * FNV-1a over the raw bytes of the logits vector the prefill produced, i.e.
  * over the exact float32 pattern the whole KV + SSM state funnelled into.  A
@@ -3135,7 +3135,7 @@ static int sg_spec_cuda_grammar_cut(void *ctx, const uint32_t *drafts, int nd)
     return keep;
 }
 
-/* Why a CUDA request decodes plain (spec §3.5): anything that needs the dense row — the
+/* Why a CUDA request decodes plain: anything that needs the dense row — the
  * verify rows carry the plain step's top-k pairs only — or no MTP head. NULL = speculate.
  * Penalties need no fallback: a verify row is the plain step's row byte for byte, so any
  * sampler surgery over it draws the same token. */
@@ -3345,7 +3345,7 @@ int sg_run_completion(pn_model *model, pn_state *state,
     pn_reqprof_phase_end(PN_REQ_TOKENIZE);
     if (!prompt || n_prompt == 0) { free(prompt); return -1; }
 
-    /* Pre-flight admission (MemoryAware §6.2): compute this prompt's projected
+    /* Pre-flight admission: compute this prompt's projected
      * host + die cost and refuse/cap BEFORE the prefill loop below — the gate
      * that would have prevented the 32k full-attention OOM-reboot. Engine-level
      * pn_admit reads the live pn_mem_state; fail-open when memwatch is off. */
@@ -3362,7 +3362,7 @@ int sg_run_completion(pn_model *model, pn_state *state,
         free(prompt);
         return SG_ADMIT_DENIED;
     }
-    /* KV Phase 1: over the per-session context budget. The old behavior silently
+    /* Over the per-session context budget. The old behavior silently
      * dropped the oldest tokens — which broke the prefix-cache match past the
      * system prefix, forced a full re-prefill every turn, and stalled the
      * client. Instead REJECT with a distinct, machine-readable signal so the
@@ -3371,7 +3371,7 @@ int sg_run_completion(pn_model *model, pn_state *state,
     if (sg_context_over_budget(admit, n_prompt, fit_tokens, &result->kv_cap_tokens)) {
         result->kv_used_tokens = n_prompt;
         /* Report the EFFECTIVE cap that actually refused this prompt, not the
-         * configured one (Phase 10 — see the batched twin of this branch). The
+         * configured one (see the batched twin of this branch). The
          * 422 quotes the same number (H2c). */
         fprintf(stderr, "[admit] REJECT context_over_budget: prompt %d tokens > "
                 "effective cap %d (configured %d) — refusing (client must "
@@ -3503,7 +3503,7 @@ int sg_run_completion(pn_model *model, pn_state *state,
     result->resume_kind = resume_kind;
     result->prefill_tokens = n_prompt - delta_start;
     tm_tensor *logits = NULL;
-    int prefill_tokens = n_prompt - delta_start;   /* Phase 7 rate counter */
+    int prefill_tokens = n_prompt - delta_start;   /* prefill rate counter */
     pn_reqprof_phase_start(PN_REQ_PREFILL);
     double prefill_t0 = sg_prefill_now_ms();
     bool tt_one_pass = false;
@@ -3577,7 +3577,7 @@ int sg_run_completion(pn_model *model, pn_state *state,
     int im_end = ft_token_to_id(model->tokenizer, "<|im_end|>");
     int n_vocab = model->config.n_vocab;
 
-    /* Phase 5: grammar-constrained tool decoding (sg_tool_grammar_arms).  Inert
+    /* Grammar-constrained tool decoding (sg_tool_grammar_arms).  Inert
      * otherwise → sp.tool_grammar stays NULL and the sampler is byte-identical. */
     sg_tg_ctx tg; sg_tg_setup(&tg, model, params, n_vocab);
     sg_tg_attach(&tg, &sp);
@@ -4172,7 +4172,7 @@ int sg_run_completion_batched(pn_model *model, pn_batch_sched *sched,
         }
         return SG_ADMIT_DENIED;
     }
-    /* KV Phase 1: over the per-session context budget — REJECT with a distinct
+    /* Over the per-session context budget — REJECT with a distinct
      * signal instead of the old silent drop-oldest that shattered the prefix
      * cache and stalled the client. The client compacts + retries. */
     if (sg_context_over_budget(admit, n_prompt, fit_tokens, &result->kv_cap_tokens)) {
@@ -4180,7 +4180,7 @@ int sg_run_completion_batched(pn_model *model, pn_batch_sched *sched,
         /* Report the EFFECTIVE cap that actually refused this prompt, not the
          * configured one; the 422 quotes the same number (H2c). Printing ctx_cap alone produced self-contradictory
          * lines ("prompt 70000 > session cap 131072") whenever the memory
-         * ladder had clamped the window underneath it — Phase 10. */
+         * ladder had clamped the window underneath it. */
         fprintf(stderr, "[batch_sched] slot %d: REJECT context_over_budget: "
                 "prompt %d tokens > effective cap %d (configured %d) — "
                 "refusing (compact + retry)\n",
@@ -4199,7 +4199,7 @@ int sg_run_completion_batched(pn_model *model, pn_batch_sched *sched,
     sp.top_k       = params->top_k;
     sg_apply_openai_sampling(&sp, params);
 
-    /* Phase 5: grammar-constrained tool decoding on the BATCHED path
+    /* Grammar-constrained tool decoding on the BATCHED path
      * (sg_tool_grammar_arms).  The driver samples per-slot in
      * its own thread from the slot's copied sampling params, so the hook carries
      * the driver-side advance/refresh/complete callbacks (sg_tg_attach_batched)

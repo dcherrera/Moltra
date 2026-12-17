@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_local_session_registry.c — people registry P2.2: sessions.json and the
- * registry rules (spec §3.4, §4.4), no sockets:
+ * test_local_session_registry.c — people registry: sessions.json and the
+ * registry rules, no sockets:
  *   - field rules; upsert with the owner check (409 key_taken shape);
  *   - add / delete / share save at once, state changes only after 5 s dirty;
  *   - shares: owner only, never yourself, never a desktop row, 16 max, unshare;

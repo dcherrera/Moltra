@@ -4,8 +4,8 @@
  *
  * GATE: K users with DIFFERENT prompts (user 0 = the 12-token reference
  * sequence; the others vary in content AND length so per-user positions
- * differ). Phase 1 decodes each user ALONE (batched prefill + single-token
- * greedy decode — the reference). Phase 2 decodes all K users TOGETHER
+ * differ). Step 1 decodes each user ALONE (batched prefill + single-token
+ * greedy decode — the reference). Step 2 decodes all K users TOGETHER
  * through pn_qwen35moe_decode_slots (one forward pass per step). Every
  * user's batched token stream must be IDENTICAL to its alone stream —
  * batching changes throughput, not output.
@@ -242,7 +242,7 @@ int main(int argc, char **argv)
                 getenv("QWEN35_USERS_ROWS") ? getenv("QWEN35_USERS_ROWS")
                                             : "identity");
 
-        /* ---- Phase 1: each user decodes ALONE (the reference). ---- */
+        /* ---- Step 1: each user decodes ALONE (the reference). ---- */
         double dt_alone_sum = 0.0;
         for (int u = 0; u < K; u++) {
             int len = user_prompt(u, prompt);
@@ -257,7 +257,7 @@ int main(int argc, char **argv)
                     (n_gen - 1) / dt);
         }
 
-        /* ---- Phase 2: all K users batched. ---- */
+        /* ---- Step 2: all K users batched. ---- */
         double dt_bat = 0.0;
         unsigned long long dg = 0;
         if (decode_batched(model, K, n_gen, n_vocab, bat_streams,

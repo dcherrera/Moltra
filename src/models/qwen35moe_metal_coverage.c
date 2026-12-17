@@ -20,7 +20,7 @@
  *        correctly excluded, and the false alarm a file-contents census
  *        would raise).
  *
- * @status Phase 1 gate. Expected to fail on the stock Q3_K_M file until the
+ * @status Gate. Expected to fail on the stock Q3_K_M file until the
  *         four new matvec kernels land.
  * @issues None
  * @todo None

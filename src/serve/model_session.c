@@ -5,7 +5,7 @@
  * @brief The session-state facade — see model_session.h for the contract and
  *        for why serve code must not reach past it into `entry->prefix_cache`
  *        or `entry->sched` — and the table of which person each serve session
- *        belongs to (people registry §4.8).
+ *        belongs to.
  *
  * Lock discipline (identical on every operation here):
  *   - BATCHED path: the scheduler owns the state (and admits sessions), and

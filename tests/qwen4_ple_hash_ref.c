@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Qwen4 port plan 2.1 reference (gate G0h): the engram row ids of one token sequence, a
+ * Qwen4 reference (gate G0h): the engram row ids of one token sequence, a
  * self-contained C port of the reference model's batch n-gram hash (transformers
  * modeling_qwen4_moe.py: _shift_right_ignore_eos over the whole sequence, then one mix per
  * n-gram order). Shares no code with Pantheon: its own GGUF key reader, whole-sequence

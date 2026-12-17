@@ -133,7 +133,7 @@
  *   slot's output ring, and immediately re-arms token_ready — the step
  *   loop never waits on an owner again.  Owners drain the ring with
  *   bs_slot_pop_token and do detokenize + emitter + SSE entirely off the
- *   critical path: ONE STALLED CLIENT NO LONGER STALLS THE BATCH (the §3.5
+ *   critical path: ONE STALLED CLIENT NO LONGER STALLS THE BATCH (the
  *   reliability hazard).  The driver stops stepping a slot (finished=true)
  *   on EOS/<|im_end|> or budget exhaustion; stop-STRING detection stays
  *   owner-side (text-level), so a slot may over-generate past a stop
@@ -185,7 +185,7 @@
  *         turns match the single-user SYS1's fidelity exactly (see the
  *         prefix_cache.h @issues note: answer-correct, not bit-identical to
  *         a cold prefill — pre-existing at 85a130e, same primitives).
- *         THINK-ELISION (Phase 11) measured on a K80 host on nex-n2-mini + saber-orch:
+ *         THINK-ELISION measured on a K80 host on nex-n2-mini + saber-orch:
  *         append-resume 0/6 -> 5/6 turns, re-prefilled tokens 1848 -> 117,
  *         client TTFT flat with conversation depth instead of linear.
  *         REASONING-BEARING RESUME: the same rung now also matches a client
@@ -354,9 +354,8 @@ typedef struct {
      * deterministically answers the prefill with "\n\n</think>\n\n" and goes
      * straight to the answer.  The client's re-render of that turn therefore
      * cannot reproduce those tokens, exact-prefix append-resume fails at the
-     * "<think>" opener, and the WHOLE conversation is re-prefilled every turn
-     * (Phase 8).
-     *
+     * "<think>" opener, and the WHOLE conversation is re-prefilled every turn.
+     *     *
      * `vis[0..vis_n)` is the CLIENT-VISIBLE PROJECTION of `hist`: the same
      * conversation with every think block this session has ever generated
      * removed — i.e. what the client is expected to resend as the history so
@@ -436,7 +435,7 @@ typedef struct {
      * sched->mu (IDLE slots only, so no owner write can race a read). ── */
     char             sys_sid[64];   /* session the snapshot belongs to ("" = none) */
     void            *sys_snap;      /* boundary snapshot (NULL = none) */
-    int             *sys_snap_refs; /* Phase 10b: shared-snapshot refcount.
+    int             *sys_snap_refs; /* Shared-snapshot refcount.
                                        NULL = sys_snap privately owned (the
                                        common case); non-NULL = sys_snap is
                                        SHARED between slots whose system
@@ -1097,7 +1096,7 @@ int bs_slot_finalize(pn_batch_sched *sched, int idx);
  * it has no entries and no pn_states): it is the warm `bs_slot` its last turn
  * finalized on — `sl->sid` + `sl->hist[0..hist_n)` over `sl->state` at
  * pos == hist_n, with the KV rows themselves living in the GPU decode-slot
- * ring (Phase 10b / INV3: the host mirror is NOT maintained).
+ * ring (the host mirror is NOT maintained).
  *
  * Export therefore materializes [0, pos) from the ring through
  * pn_qwen35moe_gpu_state_to_host (which calls the INV3 materializer and

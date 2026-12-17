@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_local_hub_relays.c — people registry P4.1: relay pairs in the hub
- * (spec §4.6, §6.3), driven over socketpairs (no network, no serve):
+ * test_local_hub_relays.c — people registry: relay pairs in the hub,
+ * driven over socketpairs (no network, no serve):
  *   - open queues `relay {id}` on the row; only the row's owner adds the host
  *     leg; both legs read the 200 header block first;
  *   - 5 MiB each way arrives intact through a stalled, then slow, reader: the

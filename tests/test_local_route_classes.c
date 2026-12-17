@@ -1,16 +1,16 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_local_route_classes.c — people registry P1.3: route classes and the
- * caller (spec §4.1, §6.1).
- *   - every route of §4.1 has its class;
+ * test_local_route_classes.c — people registry: route classes and the
+ * caller.
+ *   - every route has its class;
  *   - the full route x caller matrix through the real auth hook: no key,
  *     inference key, non-admin device (may_load on), non-admin device with
  *     may_load off, admin device (may_load off stored: admins always load) —
  *     each gets the spec's status and error `type`;
  *   - the caller thread-local: set on a pass, cleared at the next request
  *     (also when it is refused or needs no key), not visible on other threads;
- *     the serve principal (person + admin, P5.2) follows it;
+ *     the serve principal (person + admin) follows it;
  *   - a key whose person is gone gets 401; the per-key bucket still applies.
  * `POST /local/people/<id>` is DEVICE at the hook: the route refuses a
  * non-admin changing anyone but their own name (test_local_people_routes).

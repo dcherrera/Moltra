@@ -25,7 +25,7 @@
  */
 
 /* ============================================================
- * F32 weight structs (legacy, Phase 1)
+ * F32 weight structs (legacy)
  * ============================================================ */
 
 /* Llama layer weights (F32) */
@@ -52,7 +52,7 @@ typedef struct {
 } pn_llama_weights;
 
 /* ============================================================
- * Quantized weight structs (Phase 2)
+ * Quantized weight structs
  * ============================================================ */
 
 /* MoE expert weights (one expert's FFN) */
@@ -133,10 +133,10 @@ typedef struct {
  * Forward passes
  * ============================================================ */
 
-/* Forward pass — quantized weights + arena (Phase 2, preferred) */
+/* Forward pass — quantized weights + arena (preferred) */
 tm_tensor* pn_llama_forward(pn_model *model, uint32_t token, pn_state *state);
 
-/* Forward pass — F32 weights (Phase 1 legacy) */
+/* Forward pass — F32 weights (legacy) */
 tm_tensor* pn_llama_forward_f32(pn_model *model, uint32_t token, pn_state *state);
 
 #ifdef USE_CUDA
@@ -392,7 +392,7 @@ int pn_llama_verify(pn_model *model, const uint32_t *tokens,
  * Only dequants tok_embd and norms to F32. Returns NULL if unsupported quant type. */
 pn_llama_qweights* pn_llama_load_gguf_quantized(pn_gguf_file *gguf, pn_config *config);
 
-/* Load F32 weights from GGUF (dequants everything). Legacy Phase 1 loader. */
+/* Load F32 weights from GGUF (dequants everything). Legacy loader. */
 pn_llama_weights* pn_llama_load_gguf(pn_gguf_file *gguf, pn_config *config);
 
 /* Load from HuggingFace safetensors format (BF16 or ternarized).

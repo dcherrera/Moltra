@@ -181,7 +181,7 @@ int pn_local_resolve_load(pn_local_ctx *ctx, const pn_local_load_request *rq,
                !need ? "out of memory" : m ? "no such catalog model / profile" : "no catalog yet");
         goto done;
     }
-    /* Only the files this profile's unit type needs (spec §16), and ITS weights file: a
+    /* Only the files this profile's unit type needs, and ITS weights file: a
      * model may ship one per unit type (Qwen3.6: the K80 GGUF, the p150 metadata GGUF). */
     pn_cat_model_for_units(model, pn_cat_unit_type_bit(p->hardware.unit_type), need);
     if (!pn_model_store_installed(ctx->store_dir, need) ||

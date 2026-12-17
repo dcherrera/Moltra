@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Qwen4 port 6.1, gate G3 on the real model: the K80 forward (any layout) against
+ * Qwen4, gate G3 on the real model: the K80 forward (any layout) against
  *   ref <dir> [k ...]      llama.cpp's greedy ids (p<k>.prompt_ids, p<k>.gen_ids; the G1 dumps):
  *                          REPORTED (PASS / TIE / INFO), not gated: the real-model G3 rule is the K80
  *                          against the fp32 CPU reference (tests/qwen4exp_g3_compare on the logprob

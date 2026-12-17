@@ -85,7 +85,7 @@ run_arm() {  # name binary expect(pass|fail) env...
 mkdir -p "$out"
 build_copy green "" "$@" || exit 2
 build_copy red "$patch_file" "$@" || exit 2
-# Two arms that are the same bytes are a broken build, never a result (CLAUDE.md, A/B rule).
+# Two arms that are the same bytes are a broken build, never a result (the A/B rule).
 "$repo/tests/ab_build_arm.sh" --compare "$out/green/$bin" "$out/red/$bin" || exit 2
 
 fail=0

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Inkling 2 Mini on p150, plan 3.3: the CPU oracle reads the FTTW artifact. The forward over the release-exact GGUF
+ * Inkling 2 Mini on p150: the CPU oracle reads the FTTW artifact. The forward over the release-exact GGUF
  * (foundry ft_tt_release_gguf) and the forward over its metadata GGUF + the artifact (PN_FTTW_ORACLE; NVFP4_IN, MXFP8
  * and BF16 tiles, the experts' T from the artifact) must give BYTE-IDENTICAL logits at every position.
  *

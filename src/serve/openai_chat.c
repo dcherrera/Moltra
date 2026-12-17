@@ -48,7 +48,7 @@
  *
  * @status /v1/models and /v1/chat/completions (streaming + non-streaming),
  *         including tool calling and multi-step tool loops, work — now
- *         registry-routed (Phase 7 multi-model). The OpenAI sampling fields
+ *         registry-routed (multi-model). The OpenAI sampling fields
  *         above all take effect on both paths.
  * @issues `response_format:{"type":"json_schema"}` constrains the reply to valid
  *         JSON but does NOT enforce the schema's shape; it is reported as
@@ -226,7 +226,7 @@ static void make_completion_id(char *buf, size_t len)
 /* Measured cold-prefill throughput (tokens/sec) for the restart estimate the
  * serve reports on a capacity refuse. Measured K80 prefill sits ~17 tok/s
  * (Qwen3.6 Q3_K); a conservative single constant keeps the estimate honest
- * without a per-model probe (Phase 3 can refine). Override via
+ * without a per-model probe (can refine). Override via
  * PN_PREFILL_TOK_PER_S. */
 static double oai_prefill_tok_per_s(void)
 {
@@ -237,7 +237,7 @@ static double oai_prefill_tok_per_s(void)
         if (end != env && *end == '\0' && v > 0.0)
             return v;
     }
-    /* Phase 7: prefer the live measured rate once we have one; fall back to the
+    /* Prefer the live measured rate once we have one; fall back to the
      * conservative constant until the first real prefill lands. */
     double measured = sg_prefill_tok_per_s_measured();
     if (measured > 0.0)
@@ -1012,7 +1012,7 @@ static void rerender_assistant_history(chat_request *req, tc_dialect dialect)
  * req->gen so the emitter, grammar setup, and parser all speak it. No-op for a
  * tools-less request beyond storing the dialect.
  *
- * Phase 2: ornith's `tool_choice:"required"`/named-function is NO LONGER
+ * Ornith's `tool_choice:"required"`/named-function is NO LONGER
  * downgraded to AUTO — the schema-constraining JSON grammar (tool_grammar_json,
  * built in sg_tg_setup for TC_DIALECT_ORNITH_JSON) honors `required` natively,
  * so ornith runs FORCED exactly like saber does under its XML grammar. */
@@ -1538,8 +1538,8 @@ static void send_completion_json(int client_fd, const char *id, long created,
     ut_write_timings(&jw, computed_prompt_total, prefill_ms_total,
                      completion_total, decode_ms_total);
     jw_raw(&jw, "}");
-    /* Tell the client when admission clamped its context (MemoryAware §6.2
-     * rung 3): the oldest prompt tokens were dropped to the fitting window, so
+    /* Tell the client when admission clamped its context (MemoryAware
+     * ladder): the oldest prompt tokens were dropped to the fitting window, so
      * the model did not see the full conversation. Top-level, mirroring the
      * streaming path, where it rides the closing chunk and not `usage`. */
     if (first->context_capped)
@@ -1664,7 +1664,7 @@ static void send_chunk(stream_ctx *sc, const char *delta_json,
         write_tool_call_error(&jw, sc->tool_error);
     }
     jw_raw(&jw, "}]");
-    /* MemoryAware §6.2 rung 3: tell the streaming client its context was
+    /* MemoryAware context clamp: tell the streaming client its context was
      * clamped (set only once generation finished, so it rides the closing
      * chunk(s), mirroring the non-streaming `context_capped` field). */
     if (sc->context_capped)
@@ -1688,7 +1688,7 @@ static void send_chunk(stream_ctx *sc, const char *delta_json,
  * when the request set stream_options.include_usage (or the serve-wide default
  * is on and the request did not say otherwise), so a metering proxy
  * can read token counts off the stream. Mirrors the non-streaming `usage`.
- * KV Phase 1: also carries kv_used/kv_cap (the session's true KV occupancy vs
+ * Also carries kv_used/kv_cap (the session's true KV occupancy vs
  * its per-session cap) so the client can trigger compaction at ~80% BEFORE the
  * reject-backstop fires. kv_used reflects committed KV — reasoning tokens the
  * client never counts are in there, so this beats the client's own estimate.
@@ -1770,7 +1770,7 @@ static pn_usage_counts stream_usage_counts(const stream_ctx *sc)
     return u;
 }
 
-/* KV Phase 1: the machine-readable "context over budget" signal. The prompt
+/* The machine-readable "context over budget" signal. The prompt
  * exceeds the model's per-session KV cap; the serve refused rather than silently
  * drop-oldest. The client reads type == "context_over_budget" + the
  * kv_used/kv_cap numbers, compacts its history, and retries. 422 Unprocessable
@@ -2593,7 +2593,7 @@ void oai_handle_chat(int client_fd, mr_registry *reg, const char *body,
         jr_free(root);
         return;
     }
-    /* Pantheon Local: a session belongs to the person who first used it (§4.8). */
+    /* Pantheon Local: a session belongs to the person who first used it. */
     if (ms_session_principal_check(entry, (req.session_id && req.session_id[0]) ? req.session_id
                                                                                  : session_id,
                                    hs_thread_principal(), hs_thread_principal_admin(),
@@ -2674,7 +2674,7 @@ void oai_handle_chat(int client_fd, mr_registry *reg, const char *body,
     const char *usage_finish = NULL;  /* ...and how the request ended */
     long created = (long)time(NULL);
 
-    /* ── Phase 5: session admission — REFUSE at capacity + idle TTL ──
+    /* ── Session admission — REFUSE at capacity + idle TTL ──
      * A new session past the model's max_sessions gets a clean 429 (never
      * queued, never seated on a live session's state — an existing session
      * always resumes); idle unwatched sessions are reaped first.  The BATCHED
@@ -2868,7 +2868,7 @@ void oai_handle_chat(int client_fd, mr_registry *reg, const char *body,
         return;
     }
 
-    /* ── Phase 5 admission, single-user path — under gen_lock ──
+    /* ── Admission, single-user path — under gen_lock ──
      * gen_lock (just taken) is the single-user path's cache serializer: the
      * generation below runs its acquire/commit with pc_lock==NULL, relying on
      * gen_lock. Running admission (which reaps idle slots — freeing their
@@ -3022,7 +3022,7 @@ void oai_handle_chat(int client_fd, mr_registry *reg, const char *body,
         pn_usage_line_log(id, tenant, model_id, &usage, usage_finish);
     }
 
-    /* Phase 5: mark the session active so the idle-TTL reaper measures from the
+    /* Mark the session active so the idle-TTL reaper measures from the
      * END of this turn. Under gen_lock (serializes this model's cache ops). */
     if (entry->prefix_cache && sid)
         pn_prefix_cache_touch(entry->prefix_cache, sid, ms_now_ms());
@@ -3034,7 +3034,7 @@ void oai_handle_chat(int client_fd, mr_registry *reg, const char *body,
 }
 
 /* ============================================================
- * POST /session/restore — session warm-tier IMPORT (Phase 7)
+ * POST /session/restore — session warm-tier IMPORT
  * ============================================================ */
 
 /* Parse tokens[] (a JSON array of ints) into a malloc'd uint32_t array. Returns
@@ -3290,7 +3290,7 @@ void oai_handle_session_release(int client_fd, mr_registry *reg,
 }
 
 /* ============================================================
- * GET /session/estimate?name=&tokens=N — warm-vs-cold restart estimate (Phase 7)
+ * GET /session/estimate?name=&tokens=N — warm-vs-cold restart estimate
  * ============================================================ */
 
 /* Answer a session restart estimate: cold (re-prefill N tokens at the measured
@@ -3314,7 +3314,7 @@ void oai_handle_session_estimate(int client_fd, mr_registry *reg,
     double cold_s = (double)tokens / prefill_rate;
 
     /* Warm: blob upload time + a host→GPU upload term. If the caller did not
-     * pass blob_bytes, estimate it from the per-token cost measured in Phase 3
+     * pass blob_bytes, estimate it from the measured per-token cost
      * (saber ~30 MiB / ornith ~130 MiB per session are near-constant; a
      * per-token byte figure is a rough linear proxy for the estimate UX). */
     static const double DEFAULT_UPLOAD_BPS = 100.0e6 / 8.0;  /* ~100 Mb LAN */

@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_local_relay_routes.c — people registry P4.2: the relay routes on a
- * forked `pantheon local` (spec §4.6; Argus §10.8 test 5, box side), replaying
+ * test_local_relay_routes.c — people registry: the relay routes on a
+ * forked `pantheon local` (box side of the client's relay test), replaying
  * relay_open / relay_host (head and error types) and hosts_wait's relay event:
  *   - direct is blocked (nothing listens on host_addr) -> bob opens a relay with
  *     his control ticket, david's host hears `relay {id}` on its wait, joins,
- *     both legs read the 200 head, and a §5-shaped exchange (hello with the
+ *     both legs read the 200 head, and a session-host-shaped exchange (hello with the
  *     ticket, which the host checks; a submit; an entry_add) crosses it, a
  *     marker string each way; closing one leg closes the other;
  *   - one relay per nonce (409 ticket_used); bad MAC, another person's ticket,
@@ -208,7 +208,7 @@ static void drain_wait(void)
     }
 }
 
-/* The host's side of hello: the ticket checks under its secret, as Argus D7 does. */
+/* The host's side of hello: the ticket checks under its secret, as Argus does. */
 static int host_accepts_hello(const char *line, const char *want_ticket)
 {
     jr_value *v = jr_parse(line);

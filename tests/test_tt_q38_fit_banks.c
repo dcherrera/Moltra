@@ -4,7 +4,7 @@
  * @file test_tt_q38_fit_banks.c
  * @brief The fit policy's bank rule (qwen35moe_tt_fit_plan.h): the policy also engages when
  *        main's placement would leave a DRAM bank under 128 MiB, verify slots and the prefix
- *        checkpoint included (David's card 20261118-1010).
+ *        checkpoint included.
  *
  * Opens no device. It drives the production trigger with Qwen3.8's shapes and the decide's real
  * starting state (8 banks less the open's scratch rows in banks 0 and 1):

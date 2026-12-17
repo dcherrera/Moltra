@@ -2,14 +2,14 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file pn_ladder.c
- * @brief Implementation of the reactive degradation ladder (MemoryAware.md §7,
- *        §10 — Phase 4). A pure level->plan policy: given the pressure level
+ * @brief Implementation of the reactive degradation ladder.
+ *        A pure level->plan policy: given the pressure level
  *        pn_memwatch publishes and the operator config, decide how far to pull
  *        each mitigation rung. Monotonic (a higher level never relaxes a rung a
  *        lower one engaged) and reduce-only (a rung never grows a configured
  *        value), so the worst a mis-tuned ladder can do is serve conservatively.
  *
- * @status Phase 4 — reactive ladder rungs 2–4.
+ * @status Reactive ladder rungs 2–4.
  * @issues None
  * @todo None
  */

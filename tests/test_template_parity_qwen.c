@@ -34,9 +34,9 @@
  * "medium" adds no system text, isolating the think-block rules).
  *
  * The differences are PINNED in template_parity_qwen_pins.h.  Card 1.8 fixed
- * D3/D4/D5/D7; the rows now hold only D1, D2 and D6, kept on purpose (spec
- * §2.2).  A change to the rendering, either way, fails this test (it prints
- * the new row) until the pin and the spec are updated together.
+ * D3/D4/D5/D7; the rows now hold only D1, D2 and D6, kept on purpose.
+ * A change to the rendering, either way, fails this test (it prints
+ * the new row) until the pin and the template are updated together.
  *
  * @status Complete.  CPU, no model, runs in `make test`.
  * @issues None

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_local_ingot.c — Ingot Phase 1b: catalog files[].ingot downloads, decoded while they
+ * test_local_ingot.c — Ingot: catalog files[].ingot downloads, decoded while they
  * arrive, against the local HTTP fixture (tests/local_fixture_httpd.h; it cuts the first
  * GET of every file after 1 MiB). Fixtures are synthetic GGUF v3 files (Q8_0 tensors whose
  * blocks are built like ggml's: d = fp16(amax / 127) of BF16-valued weights, codes =

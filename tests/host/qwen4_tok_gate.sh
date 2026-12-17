@@ -1,5 +1,5 @@
 #!/bin/sh
-# Qwen4 port plan 1.5 gate: Pantheon's ids for every line of tests/data/qwen4_tok_corpus.txt
+# Qwen4 gate: Pantheon's ids for every line of tests/data/qwen4_tok_corpus.txt
 # (message text, specials off) must equal llama.cpp's (the oracle's tok_lines, same corpus,
 # same vocab GGUF, one "[ids]" line per input line). Prints the first mismatches.
 # The corpus is a fixed fixture: 1,400 lines of this repo's C sources (every 7th non-empty line

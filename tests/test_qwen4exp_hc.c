@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Qwen4 port plan 3.1: hyper-connection mixer and combine (spec §2.3) on a worked example
+ * Qwen4: hyper-connection mixer and combine on a worked example
  * (4 streams of 4, rank 2; expected values computed independently in float64), the merged
  * and split weight forms, BF16 weights (pn_qdot BF16), and the head mixer (no inject).
  */

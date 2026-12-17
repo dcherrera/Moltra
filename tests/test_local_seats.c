@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_local_seats.c — people registry P5.3: GET /local/seats/people (spec §4.5;
- * Argus §10.8 test 3, box side), through the real route with a real people store
+ * test_local_seats.c — people registry: GET /local/seats/people
+ * (box side of the client's seats test), through the real route with a real people store
  * and session registry and hand-built serve entries (a batched copy on two fake
  * schedulers, a single-user copy with a prefix cache):
  *   - every person is listed with their own session rows by state (rows shared

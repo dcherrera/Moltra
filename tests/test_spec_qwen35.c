@@ -2,8 +2,8 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /* Speculative greedy decode gate + bench for qwen35moe on a K80 host.
  *
- * Phase 1 (reference): plain greedy decode of n_gen tokens from the prefix
- * via single-token forwards. Phase 2: speculative greedy decode of the same
+ * Step 1 (reference): plain greedy decode of n_gen tokens from the prefix
+ * via single-token forwards. Step 2: speculative greedy decode of the same
  * n_gen tokens — prompt-lookup n-gram drafts (pn_ngram_draft over prefix +
  * committed output) verified in one batched pass (pn_qwen35moe_spec_verify /
  * pn_qwen35moe_spec_accept), falling back to a plain forward when no draft
@@ -136,7 +136,7 @@ int main(int argc, char **argv)
     static uint32_t gen_plain[SPEC_MAX_GEN], gen_spec[SPEC_MAX_GEN];
     static uint32_t hist[SPEC_MAX_PREFIX + SPEC_MAX_GEN + SPEC_MAX_K];
 
-    /* ---- Phase 1: plain greedy reference. ---- */
+    /* ---- Step 1: plain greedy reference. ---- */
     pn_state *st = pn_state_new(model);
     if (!st) { fprintf(stderr, "state failed\n"); return 1; }
     tm_tensor *out = prefill(model, st, prefix, n_prefix);
@@ -155,7 +155,7 @@ int main(int argc, char **argv)
     tm_free(out);
     pn_state_free(st);
 
-    /* ---- Phase 2: speculative greedy decode. ---- */
+    /* ---- Step 2: speculative greedy decode. ---- */
     st = pn_state_new(model);
     if (!st) { fprintf(stderr, "state failed\n"); return 1; }
     out = prefill(model, st, prefix, n_prefix);

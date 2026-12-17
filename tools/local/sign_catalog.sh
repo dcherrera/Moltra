@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David (Corey) Herrera
 #
-# tools/local/sign_catalog.sh — sign a Pantheon Local catalog manifest (spec §11.2).
+# tools/local/sign_catalog.sh — sign a Pantheon Local catalog manifest.
 # Run on David's Mac. Everything secret stays inside minisign: this script never
 # reads, copies or prints the secret key file; it only passes its path to
 # `minisign -S` (the keys have no password, the same as TeamIDE's ~/.tauri updater key).

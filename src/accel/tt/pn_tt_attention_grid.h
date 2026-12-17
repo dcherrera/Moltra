@@ -51,7 +51,7 @@ int pn_tt_attention_grid_cycle(pn_tt_device *device, const uint32_t *cores, uint
                                pn_tt_attention_grid_cycle_time *out_time);
 
 /**
- * C (plan 3.2) and L1a: arm the attention program on each of `count` lent cores, as extra prefill
+ * C and L1a: arm the attention program on each of `count` lent cores, as extra prefill
  * attention members after the head-split ones and after any already borrowed (it appends).
  *
  * @return members armed by this call (it stops at the first core that refuses; those armed

@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   catalog.h
- * @brief  The accepted catalog (spec §5, §6): fetch the manifest and its
+ * @brief  The accepted catalog: fetch the manifest and its
  *         .minisig with curl, verify the signature with the compiled-in keys,
  *         refuse a version lower than the last accepted one
  *         (<state-dir>/catalog_version), parse, and keep it (plus a verified copy

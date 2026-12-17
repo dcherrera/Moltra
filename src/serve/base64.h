@@ -3,8 +3,8 @@
 /**
  * @file base64.h
  * @brief Standard Base64 (RFC 4648, '+' '/' alphabet, '=' padding) encode /
- *        decode over byte buffers. Used by the session warm-tier (K80
- *        serving-ops Phase 7) to carry a binary session snapshot blob inside a
+ *        decode over byte buffers. Used by the session warm-tier
+ *        to carry a binary session snapshot blob inside a
  *        JSON body: /admin/session/export returns base64, /session/restore
  *        accepts it. Kept a tiny standalone module (no deps) so both the serve
  *        and any test can link it.

@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_local_attach_ticket.c — people registry P3.1: HMAC-SHA256 and attach
- * tickets (spec §4.6), no sockets:
+ * test_local_attach_ticket.c — people registry: HMAC-SHA256 and attach
+ * tickets, no sockets:
  *   - pn_hmac_sha256 against the seven RFC 4231 vectors (test 5 truncated to
  *     128 bits; 6 and 7 hash a 131-byte key first);
  *   - the golden ticket (tests/local/fixtures/people_registry/ticket_golden.json,

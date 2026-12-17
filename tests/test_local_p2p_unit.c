@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_local_p2p_unit.c — Pantheon Local TensorSwarm downloads (TensorSwarm Phase 7) against
+ * test_local_p2p_unit.c — Pantheon Local TensorSwarm downloads against
  * a fake `tswarm` (tests/local/fake_tswarm.sh) and the local HTTP fixture:
  *   - catalog files[].root parses; a bad root refuses the manifest;
  *   - with P2P on and a root, the file comes from `tswarm get` (argument vector: sha256,

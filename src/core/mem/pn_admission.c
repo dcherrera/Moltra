@@ -2,14 +2,14 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file pn_admission.c
- * @brief Implementation of pre-flight admission control (MemoryAware.md §6).
+ * @brief Implementation of pre-flight admission control.
  *        The cost of an N-token prefill is estimated from a measured
  *        per-prompt-length LUT (the transient activation peak — the O(N^2) term
  *        that OOM-rebooted the box) interpolated between anchor points, plus a
- *        linear per-token KV term. Refine the LUT with real K80 measurements
- *        (§11 Q1); the shape is intentionally conservative until then.
+ *        linear per-token KV term. Refine the LUT with real K80 measurements;
+ *        the shape is intentionally conservative until then.
  *
- * @status Phase 2 — admission gates, path-aware (GPU-resident requests admit
+ * @status Admission gates, path-aware (GPU-resident requests admit
  *         the full context up to max_window; the LUT gates the CPU-fallback
  *         path only) + the model-load host-spike budget (PN_LOAD_SPIKE_BYTES).
  * @issues LUT anchors model the CPU-forward path (kept conservative on
@@ -24,7 +24,7 @@
 
 #include "pn_memwatch.h"
 
-/* Measured activation-peak LUT (MemoryAware.md §11 Q1). Each row is
+/* Measured activation-peak LUT. Each row is
  * {prompt_tokens, peak_host_activation_bytes} — the transient, NON-KV host
  * memory a full-attention prefill of that length peaks at. The curve is
  * super-linear (the attention scores buffer is O(n_head * seq)); we interpolate
@@ -200,7 +200,7 @@ void pn_admit_request(int n_prompt, bool kv_q4, uint64_t kv_per_token,
         return;
     }
 
-    /* --- Host headroom (§6.2, §6.3): MemAvailable minus the reserve. --- */
+    /* --- Host headroom: MemAvailable minus the reserve. --- */
     uint64_t reserve = pn_host_reserve_bytes(state->host_total_bytes);
     uint64_t host_budget = state->host_avail_bytes > reserve
                                ? state->host_avail_bytes - reserve : 0;
@@ -228,7 +228,7 @@ void pn_admit_request(int n_prompt, bool kv_q4, uint64_t kv_per_token,
         return;                                 /* ADMIT full context */
     }
 
-    /* --- Die headroom (§6.2): the model's die free VRAM, if reporting. --- */
+    /* --- Die headroom: the model's die free VRAM, if reporting. --- */
     uint64_t die_need = pn_admit_die_cost(n_prompt, kv_q4, kv_per_token);
     uint64_t die_free = 0;
     bool have_die = (die_id >= 0 && die_id < state->n_dies &&

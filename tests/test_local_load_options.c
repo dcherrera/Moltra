@@ -355,8 +355,8 @@ static const measured_peak k80_ornith_one_fp32[] = {
 };
 
 /* Qwen4 35B-A3B Q8_0 on three K80 boards (2 TP2 trunk stages + 2 engram dies), the fullest
- * trunk die as the fit tool reports it (MiB), per KV type: f16 j-20261209-1019 (150,000 /
- * 300,000) and the qwen4-1m-reclaim fit (606,241 x 1); Q8W j-20261209-1018 (262,144) and the
+ * trunk die as the fit tool reports it (MiB), per KV type: f16 (150,000 /
+ * 300,000) and the 1M reclaim fit (606,241 x 1); Q8W (262,144) and the
  * reclaim fit (1,085,473 x 1). Regenerated PTX (Q8_0 HC mixers kept Q8_0); the engram dies hold
  * a constant 11,058 MiB. */
 static const measured_peak k80_qwen4_f16[] = {
@@ -523,7 +523,7 @@ static void test_catalog_vs_measured(void)
     const pn_cat_profile *op = o ? pn_cat_find_profile(o, "p150-one") : NULL;
     CHECK(qp && qf && op, "the catalog profiles are there");
     if (qp && qf) {
-        /* David (spec §14): Q4 KV + MTP is the K80 default, fp32 + plain decode the
+        /* David: Q4 KV + MTP is the K80 default, fp32 + plain decode the
          * alternative, ranked after it on the same hardware. */
         CHECK(qp->options.present && strcmp(qp->options.kv_type, "q4") == 0 && qp->mtp &&
                   qp->rank < qf->rank,

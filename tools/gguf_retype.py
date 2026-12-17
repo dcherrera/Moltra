@@ -6,7 +6,7 @@ every other tensor byte-identical.
 
 Why this exists: `llama-quantize --allow-requantize` rebuilds *every* tensor
 (dequantise -> requantise), so a one-tensor change cannot be isolated from the
-rounding it does to the other 700. Phase 2 of the batched-decode campaign needs
+rounding it does to the other 700. The batched-decode work needed
 exactly two tensors moved Q5_K -> Q4_K (`blk.0/blk.1.ffn_down_exps.weight`, the
 only two layers whose `ffn_down_exps` is not a type `gpu_moe_setup` can group)
 with everything else preserved bit-for-bit.
@@ -34,7 +34,7 @@ Usage:
   # re-parse the output and diff the tensor table against the input
   python3 tools/gguf_retype.py --in model.gguf --verify model.retyped.gguf
 
-@status Working; used for Phase 2 (saber blk.0/blk.1 ffn_down_exps Q5_K -> Q4_K)
+@status Working; used for the batched-decode work (saber blk.0/blk.1 ffn_down_exps Q5_K -> Q4_K)
 @issues Only the quant types listed in GGML_TYPES below are known to this tool.
 @todo None
 """

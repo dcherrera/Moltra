@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
  * local_fixture_replay.h — replay the people-registry contract fixtures
- * (tests/local/fixtures/people_registry/<endpoint>.json, spec §4 verbatim) against a
+ * (tests/local/fixtures/people_registry/<endpoint>.json, the wire contract verbatim) against a
  * real `pantheon local`. A fixture is
  *   {"endpoint","class","request":{...}|null,"status":200,"response":{...},
  *    "errors":[{"when","status","type"}]}

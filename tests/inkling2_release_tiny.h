@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   inkling2_release_tiny.h
- * @brief  The tiny inkling2_loop model in the RELEASE's format (Inkling 2 Mini on p150, plan 3.3):
+ * @brief  The tiny inkling2_loop model in the RELEASE's format (Inkling 2 Mini on p150):
  *         a template GGUF (inkling2_tiny.h, release shape: expert ff 64, gate rank 32, bf16-exact
  *         values) and a release-named safetensors holding the same values: every BF16 matmul, the
  *         embedding, the head and the checked small tensors (norms as BF16; router bias and residual

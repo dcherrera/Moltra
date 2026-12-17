@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   local_session_routes.h
- * @brief  The registry routes of a client (people registry spec §4.5-4.6),
+ * @brief  The registry routes of a client,
  *         DEVICE class:
  *           GET  /local/sessions[?rev=n]        own rows + rows shared with the caller
  *           POST /local/sessions/<key>/share    the owner shares, changes or unshares

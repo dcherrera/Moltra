@@ -4,7 +4,7 @@
  * @file   qwen4exp_forward_cuda.c
  * @brief  Qwen4 K80 forward: embed -> hc streams -> layers over pipeline stages -> head.
  *
- * The same layer loop as the CPU reference (qwen4exp_forward.c, spec §2.3) on foundry's
+ * The same layer loop as the CPU reference (qwen4exp_forward.c) on foundry's
  * kernels: hyper-connection mixers (5a) with the previous block's combine fused into the
  * next mixer, the PLE layer and on-die engram gather (5b), QSA decode (5c), the Qwen3.6
  * GDN kernels with the sigmoid output gate (5d) and the Qwen3.6 MoE kernels. The token

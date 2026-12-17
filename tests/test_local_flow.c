@@ -49,7 +49,7 @@ static int wait_for(const char *key, const char *path, const char *needle, int s
     return 0;
 }
 
-/* GET /local/models/loaded names the pairing person as loaded_by (spec §4.7). */
+/* GET /local/models/loaded names the pairing person as loaded_by. */
 static int loaded_by_me(const char *admin)
 {
     char *body = NULL, needle[96], person[32] = "";

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * The G3 amended rule's tooling (port spec §6.9), on the tiny model and on synthetic dumps.
+ * The G3 amended rule's tooling, on the tiny model and on synthetic dumps.
  *
  * Replay: the tiny model's 48 tokens as one logits hash. Dumping changes nothing; replaying a run's own
  * selections and routings gives the same hash; replaying a forced non-tie difference (one routed expert

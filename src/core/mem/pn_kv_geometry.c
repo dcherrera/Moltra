@@ -8,7 +8,7 @@
  *        pn_qwen35moe_kv_bytes_per_token); every other supported arch is dense
  *        and grows KV on all layers as fp32.
  *
- * @status Phase 1 — used by pn_admit to price requests against real geometry.
+ * @status Used by pn_admit to price requests against real geometry.
  * @issues None
  * @todo None
  */

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Qwen4 port plan 2.1 gate G0h: Pantheon's engram row ids == the reference hash (a separate C
+# Qwen4 gate G0h: Pantheon's engram row ids == the reference hash (a separate C
 # port of the HF model's batch hash, tests/qwen4_ple_hash_ref.c) on 10,000 real tokens with EOS resets: the gate corpus tokenized
 # with the real vocab, an EOS after every line and a double EOS after every 10th.
 # Usage: sh tests/host/qwen4_ple_gate.sh <real model or header-only .gguf> [make vars...]

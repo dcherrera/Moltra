@@ -2,19 +2,19 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file pn_memwatch.h
- * @brief The MemoryAware poll loop + accounting hub (MemoryAware.md §2, §3).
+ * @brief The MemoryAware poll loop + accounting hub.
  *        One low-priority thread reads the cheap host signals (/proc/meminfo
  *        MemAvailable, /proc/pressure/memory PSI, cgroup-v2 memory.*) every
  *        ~250 ms and publishes a pn_mem_state snapshot. The GPU side feeds in
  *        per-die VRAM numbers; admission and the degradation ladder read the
- *        published truth. Unified in src/core/mem/ (§11 Q3) so host pressure is
+ *        published truth. Unified in src/core/mem/ so host pressure is
  *        tracked on Mac/Metal too, not just a K80 host.
  *
  *        Library-first: the reserve config and the die numbers are passed in,
- *        not hard-coded here. Boot-measured per-die budget (§11 Q6) is applied
+ *        not hard-coded here. Boot-measured per-die budget is applied
  *        by the caller before feeding pn_memwatch_set_die.
  *
- * @status Phase 1 — publishes truth, logs on level change, no behavior change.
+ * @status Publishes truth, logs on level change, no behavior change.
  * @issues None
  * @todo None
  */
@@ -31,14 +31,14 @@
 extern "C" {
 #endif
 
-/* Host-headroom reserve (MemoryAware.md §6.3). Admission treats this many bytes
+/* Host-headroom reserve. Admission treats this many bytes
  * of host RAM as off-limits so the kernel, sshd, the WG tunnel and the serve
  * loop always have room. Default policy: max(PN_HOST_RESERVE_MIN_BYTES,
  * PN_HOST_RESERVE_FRACTION * MemTotal). Env override PN_HOST_RESERVE_BYTES. */
 #define PN_HOST_RESERVE_MIN_BYTES   (1024ULL * 1024 * 1024)  /* 1 GiB          */
 #define PN_HOST_RESERVE_FRACTION    0.15                     /* 15% of MemTotal */
 
-/* Per-die VRAM reserve (MemoryAware.md §6.3): driver overhead + fragmentation
+/* Per-die VRAM reserve: driver overhead + fragmentation
  * slack held back from each die's measured total. Env override
  * PN_DIE_RESERVE_BYTES. The budget the GPU side reports is total - reserve. */
 #define PN_DIE_RESERVE_BYTES        (1024ULL * 1024 * 1024)  /* ~1 GiB          */
@@ -61,7 +61,7 @@ extern "C" {
  * rejected. Env override PN_PSI_FULL_REJECT (percent, float). */
 #define PN_PSI_FULL_REJECT_DEFAULT  15.0
 
-/* --- PSI escalation thresholds (Phase 10) -----------------------------------
+/* --- PSI escalation thresholds -----------------------------------
  *
  * PSI avg10 is a *decaying 10-second average*, so it reads slightly above zero
  * for ~a minute after any brief reclaim — a model load, page-cache churn, a
@@ -176,8 +176,8 @@ bool pn_memwatch_running(void);
  * Signal-safe: no (loops on a torn read) */
 void pn_memwatch_read(pn_mem_state *out);
 
-/* Feed one die's VRAM numbers in from the GPU side (MemoryAware.md §2.2, §11
- * Q3). `free_bytes` is the latest cuMemGetInfo free; `budget_bytes` is the
+/* Feed one die's VRAM numbers in from the GPU side.
+ * `free_bytes` is the latest cuMemGetInfo free; `budget_bytes` is the
  * boot-measured usable budget (total - reserve); `used_bytes` is our own
  * per-die alloc tally. Republishes the level. die_id must be < PN_MEM_MAX_DIES.
  *

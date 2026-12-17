@@ -109,7 +109,7 @@ int pn_local_uninstall(pn_local_ctx *ctx, const char *catalog_id, uint64_t *free
 }
 
 /* Whether the files some profile of the model needs are all in the store (a
- * K80 install holds no p150-only files, spec §16). */
+ * K80 install holds no p150-only files). */
 static bool installed_for_a_profile(const pn_local_ctx *ctx, const pn_cat_model *model)
 {
     pn_cat_model *need = calloc(1, sizeof(*need));

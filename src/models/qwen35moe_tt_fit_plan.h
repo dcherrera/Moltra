@@ -25,7 +25,7 @@
  * ~0.21 GiB on Qwen3.8) and per-bank imbalance, which on Qwen3.8 at 16k cost main 0.377 GiB
  * of slack (it failed with that much free). The policy engages when the floor leaves less than
  * PN_QWEN35_TT_FIT_HEADROOM of the card free — OR when THE BANK RULE says the fullest bank
- * would keep less than PN_QWEN35_TT_TIER_HEADROOM (usable spec §3, David's card 20261118-1010):
+ * would keep less than PN_QWEN35_TT_TIER_HEADROOM:
  * per bank, its free bytes at the decide less main's floor in the fullest bank (the KV at its
  * larger bank role, the rest even, the verify slots and the prefix checkpoint's set included)
  * less a bank's share of the whole-card allowance. A floor that fits the card can still leave
@@ -153,7 +153,7 @@ bool pn_qwen35_tt_fit_policy_wanted(const pn_qwen35_tt_fit_floor *floor, uint64_
 /** Most DRAM banks the bank budget prices (a p150 has 8). */
 #define PN_QWEN35_TT_FIT_MAX_BANKS 16u
 
-/** Free bytes every bank must keep after a tier load (usable spec §3 headroom rule). */
+/** Free bytes every bank must keep after a tier load (the headroom rule). */
 #define PN_QWEN35_TT_TIER_HEADROOM (128ull * 1024ull * 1024ull)
 
 /**

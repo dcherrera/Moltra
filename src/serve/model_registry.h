@@ -85,7 +85,7 @@ typedef struct {
                                                  * after load (mr_set_reasoning_reserve). */
     uint64_t         vram_bytes;                /* placement estimate */
     uint64_t         weights_version;           /* model-identity tag for the
-                                                 * session warm-tier (Phase 7):
+                                                 * session warm-tier:
                                                  * derived from path + file size
                                                  * + mtime at load. Stamped into
                                                  * an exported session blob; a
@@ -501,7 +501,7 @@ mr_entry *mr_find_replica_locked(mr_registry *reg, const char *name, int first_d
                                  bool require_ready);
 
 /**
- * The model-identity tag of a held entry (session warm-tier, Phase 7): a stable
+ * The model-identity tag of a held entry (session warm-tier): a stable
  * value derived from the model file's path + size + mtime at load. An exported
  * session blob carries it; a restore refuses a blob whose tag differs (the
  * weights changed underneath). Must be called on an entry the caller holds a
