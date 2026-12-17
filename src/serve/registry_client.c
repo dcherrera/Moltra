@@ -3,7 +3,7 @@
 /**
  * @file registry_client.c
  * @brief Implementation of the serve-side self-registration client (see
- *        registry_client.h). Env-gated on PANTHEON_REGISTRY_URL; when unset every
+ *        registry_client.h). Env-gated on MOLTRA_REGISTRY_URL; when unset every
  *        call is a no-op so serve is unchanged. Builds the register / heartbeat
  *        / deregister JSON bodies (per registry_wire.h) with json_writer and
  *        sends them via http_client — no new deps.
@@ -20,13 +20,14 @@
 
 #include "http_client.h"
 #include "json_writer.h"
+#include "../core/pn_env.h"
 
 #define RC_CONNECT_MS 1500
 
 /* Read the registry base URL once (e.g. "http://127.0.0.1:8100"). NULL ⇒ off. */
 static const char *registry_url(void)
 {
-    return getenv("PANTHEON_REGISTRY_URL");
+    return pn_env("REGISTRY_URL");
 }
 
 bool rc_enabled(void)
@@ -35,7 +36,7 @@ bool rc_enabled(void)
     return u && u[0];
 }
 
-/* Send a JSON body to $PANTHEON_REGISTRY_URL<path> with `method`. Returns true on
+/* Send a JSON body to $MOLTRA_REGISTRY_URL<path> with `method`. Returns true on
  * a 2xx, false on transport error or non-2xx. Frees the writer. */
 static bool send_json(const char *method, const char *path, json_writer *jw)
 {
