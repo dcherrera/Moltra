@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * G3 amended rule (spec §6.9), part (b): compare two QWEN4EXP_IDX_DUMP files (K80 and CPU) of the
+ * G3 amended rule, part (b): compare two QWEN4EXP_IDX_DUMP files (K80 and CPU) of the
  * same teacher-forced sequence. Per QSA layer: selections compared, positions whose selected
  * block sets differ, blocks swapped, the first position with a swap; the relative score
  * difference (|s_a - s_b| / max_b |s_b| per selection: max and median); and for every swapped

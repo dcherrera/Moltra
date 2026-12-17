@@ -4,7 +4,7 @@
  * @file pn_tt_timeline.c
  * @brief The per-descriptor CARD TIMELINE, host half (see pn_tt_timeline.h).
  *
- * @status Complete; card-checked on Qwen3.8 (Nex-n2 qwen38_tt_usable/s3_timeline).
+ * @status Complete; card-checked on Qwen3.8.
  * @issues None
  * @todo None
  */

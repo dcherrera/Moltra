@@ -20,7 +20,7 @@
  * L1a.3 (`PN_TT_PREFILL_LEND_GRID=1`, default off): one lent core also completes a 64-core grid
  * with the decode matmul members 1-15 (pn_tt_matmul_grid_extend), given back at the end with the
  * decode group re-armed whole. Exact on card, but no faster at 7,680 rows (SSM pass 90.7 vs 87.4
- * ms): every grid core reads all of A, so more cores add A traffic (spec §4b).
+ * ms): every grid core reads all of A, so more cores add A traffic.
  *
  * `PN_TT_PREFILL_LEND=<rows>`: lend for prompts of at least <rows> batched rows (0 off); unset, a
  * dense-FFN model (Qwen3.8) lends from 16,384 rows and MoE never (pn_tt_lend_min_rows). Deep

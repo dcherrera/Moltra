@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David (Corey) Herrera
 #
-# tests/local/compat_v1_argus.sh — people registry P1.6, on the Mac (CPU).
+# tests/local/compat_v1_argus.sh — people registry, on the Mac (CPU).
 # A box paired before the people registry (keys.json v1) is upgraded to this
 # checkout's HEAD, and an Argus from before C6 keeps working with the keys it
 # stored, with no step: it connects, lists, loads and chats.

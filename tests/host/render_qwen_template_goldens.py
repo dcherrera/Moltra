@@ -101,7 +101,7 @@ def tool(call_id, content):
 
 def loop_full_reasoning():
     """System + tools, one user message, a tool loop (reasoning on some turns, a
-    two-call turn whose results are consecutive tool messages), the §4.3
+    two-call turn whose results are consecutive tool messages), the
     boundary user message right after tool results, then more loop turns.
     Every assistant turn that had reasoning carries it."""
     messages = [
@@ -132,7 +132,7 @@ def loop_full_reasoning():
 def loop_boundary_dropped():
     """The same conversation as a boundary request would send it: no
     reasoning_content on any assistant turn before the boundary user message
-    (spec §4.1/§4.5 `as_sent`), reasoning kept after it."""
+    (`as_sent`), reasoning kept after it."""
     request = loop_full_reasoning()
     seen_boundary = False
     for msg in request["messages"]:
@@ -145,7 +145,7 @@ def loop_boundary_dropped():
 
 def post_user_empty_reasoning():
     """Assistant turns AFTER the last user message with absent and with empty
-    reasoning (spec §2.2: the template's empty think block = collapse shape)."""
+    reasoning (the template's empty think block = collapse shape)."""
     messages = [
         {"role": "system", "content": SYSTEM},
         {"role": "user", "content": USER},

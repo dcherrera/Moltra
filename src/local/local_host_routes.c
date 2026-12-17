@@ -71,7 +71,7 @@ static void write_person_short_id(json_writer *jw, pn_local_ctx *ctx, const char
     jw_printf(jw, "{\"id\":\"%s\",\"handle\":\"\",\"name\":\"\"}", id);
 }
 
-/* The registration answer (spec §4.4). */
+/* The registration answer. */
 static void send_registered(int cfd, pn_local_ctx *ctx, const char *key, long long seq)
 {
     pn_reg_row_info row;

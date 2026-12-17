@@ -45,7 +45,7 @@ run_small() {
     echo "== small: uninstall / reinstall (H2m) + fast /local/hardware"
     rm -rf "$LT_DIR"
     # A `cpu` profile needs a box without cards (H2f): the small model goes on a K80
-    # GPU, and llama-arch models need the single-user path there (spec §13).
+    # GPU, and llama-arch models need the single-user path there.
     export QWEN35_BATCH_SLOTS=0
     lt_hf_start || return 1
     # shellcheck disable=SC2046

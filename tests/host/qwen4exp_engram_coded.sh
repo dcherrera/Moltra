@@ -6,8 +6,8 @@
 # when (1) Local's engram link in the store (<weights>.shard00002.gguf) resolves to the .ingot and
 # (2) the engram class on the engram dies (the "qwen4exp mem: die N (engram ..." ledger lines, the
 # last line per die) adds up to no more than the .ingot's size + 64 MiB: the coded table is the
-# .ingot's payload (9441 + 9885 = 19326 MiB of a 19327 MiB file, j-20261209-1422), the raw table
-# is the GGUF's (10137 + 10614 = 20751 MiB, j-20261209-1423). Prints one line; 1 on failure.
+# .ingot's payload (9441 + 9885 = 19326 MiB of a 19327 MiB file), the raw table
+# is the GGUF's (10137 + 10614 = 20751 MiB). Prints one line; 1 on failure.
 # Red proof: tests/host/qwen4exp_catalog_ingot_red.sh.
 engram_coded_check() {
     _log=$1 _link=$2 _ingot=$3 _isz=$4

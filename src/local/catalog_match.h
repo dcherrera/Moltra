@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   catalog_match.h
- * @brief  Match catalog profiles against the box (spec §5.5): every model ×
+ * @brief  Match catalog profiles against the box: every model ×
  *         profile becomes one entry that either fits (free units of the right
  *         type, card rule, memory, host RAM) or carries the reason it does not.
  *         Fitting entries come first, each group in the catalog's rank order.

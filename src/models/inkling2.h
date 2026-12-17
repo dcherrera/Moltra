@@ -99,7 +99,7 @@ typedef struct {
 /**
  * Load hparams and bind every tensor of an inkling2_loop GGUF (owned). NULL on failure (stderr).
  * `PN_FTTW_ORACLE=<artifact.fttw>` attaches a release artifact (gguf_fttw_overlay.h) to a metadata
- * GGUF first, so the matmuls, experts and T tables read the card's bytes (plan 3.3 oracle).
+ * GGUF first, so the matmuls, experts and T tables read the card's bytes (the release oracle).
  */
 pn_ik_model *pn_ik_model_load(const char *gguf_path);
 void pn_ik_model_free(pn_ik_model *m);

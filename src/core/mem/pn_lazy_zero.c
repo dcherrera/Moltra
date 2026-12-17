@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /* pn_lazy_zero — mmap-backed, lazily-committed, zero-filled host buffers.
- * See pn_lazy_zero.h for the design rationale (Phase 10b / INV3). */
+ * See pn_lazy_zero.h for the design rationale. */
 #include "pn_lazy_zero.h"
 
 #include <string.h>

@@ -99,7 +99,7 @@ typedef enum {
  * committed token history it covers.  Read-only w.r.t. the session.
  *
  * Batched arm: the session's warm decode slot; the KV rows are materialized
- * on demand from the GPU decode-slot ring (Phase 10b / INV3) — no host KV
+ * on demand from the GPU decode-slot ring — no host KV
  * mirror is maintained or resurrected.
  * Single-user arm: the model's prefix-cache entry for `sid`.
  *
@@ -212,7 +212,7 @@ bool ms_session_seat_free(mr_entry *entry);
  */
 bool ms_session_holds_seat(mr_entry *entry, const char *sid);
 
-/* ── Serve sessions belong to a person (people registry spec §4.8) ──────────
+/* ── Serve sessions belong to a person ──────────
  * Pantheon Local puts the caller's person in the thread principal
  * (hs_set_thread_principal). The first chat or restore of a session id binds it
  * to that person; a later use by another person is refused. One table for the

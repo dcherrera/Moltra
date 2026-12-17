@@ -29,7 +29,7 @@
 
 typedef struct pn_qwen4exp_cuda pn_q4c;
 
-/* Gated DeltaNet on m -> core_l (spec §2.4) over the rank's k- and v-heads; n tokens scan the
+/* Gated DeltaNet on m -> core_l over the rank's k- and v-heads; n tokens scan the
  * conv and recurrent state in order. */
 int pn_q4c_gdn_core(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
@@ -83,7 +83,7 @@ static int qsa_dump_selection(fc_cuda_ctx *c, const pn_q4c_scratch *s, int il, i
     return ok ? 0 : -1;
 }
 
-/* The block indexer (spec §2.6, whole on every rank): raw key, pooled key on a completed
+/* The block indexer (whole on every rank): raw key, pooled key on a completed
  * block, and outside the exact shortcut the scores and the top budget blocks. */
 static int qsa_indexer(pn_q4c *g, pn_q4c_die *dv, int p, int il, int pos) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
@@ -117,17 +117,38 @@ static int qsa_step(pn_q4c *g, pn_q4c_die *dv, int p, int il, int pos) {
     const pn_q4c_layer_state *st = &g->sq->st[p][il];
     pn_q4c_scratch *s = &dv->sc;
     fc_cuda_ctx *c = dv->ctx;
-    const int hd = hp->head_dim_k, nh = g->loc.n_head, nkv = g->loc.n_head_kv;
+    const int hd = hp->head_dim_k, nh = g->loc.n_head;
     if (pn_q4c_matvec(c, &d->q, s->m, s->qfull) || pn_q4c_matvec(c, &d->k, s->m, s->k) ||
         pn_q4c_matvec(c, &d->v, s->m, s->v))
         return -1;
     fc_attn_qz_split_ctx(c, s->qfull, s->q, s->zq, nh, hd, 1);
-    if (fc_attn_qknorm_rope_ctx(c, s->q, s->k, d->q_norm, d->k_norm, nh, nkv, hd, hp->rms_eps,
-                                hp->rope_dim, pos, hp->rope_theta) != 0)
-        return -1;
-    if (pn_q4c_kv_append(g, c, st, s->k, s->v, pos) != 0 || qsa_indexer(g, dv, p, il, pos) != 0)
+    if (pn_q4c_qsa_rope_append(g, dv, p, il, st, s->q, s->k, s->v, pos, s->pos) != 0 ||
+        qsa_indexer(g, dv, p, il, pos) != 0)
         return -1;
     return pn_q4c_qsa_attend(g, dv, st, s->q, s->zq, s->pos, s->core_l);
+}
+
+int pn_q4c_qsa_rope_append(pn_q4c *g, pn_q4c_die *dv, int p, int il, const pn_q4c_layer_state *st,
+                           fc_buffer *q, fc_buffer *k, fc_buffer *v, int pos, fc_buffer *dpos) {
+    const pn_qwen4exp_hparams *hp = &g->m->hp;
+    const pn_q4c_qsa *d = &g->layers[p][il].qsa;
+    fc_cuda_ctx *c = dv->ctx;
+    const int hd = hp->head_dim_k, nh = g->loc.n_head, nkv = g->loc.n_head_kv;
+    if (!g->dpos)
+        return fc_attn_qknorm_rope_ctx(c, q, k, d->q_norm, d->k_norm, nh, nkv, hd, hp->rms_eps,
+                                       hp->rope_dim, pos, hp->rope_theta) ||
+                       pn_q4c_kv_append(g, c, st, k, v, pos)
+                   ? -1
+                   : 0;
+    const int sw = pn_qwen4exp_kv_shadowed(g->kv_type);
+    return fc_attn_qknorm_rope_dpos_ctx(c, q, k, d->q_norm, d->k_norm, nh, nkv, hd, hp->rms_eps,
+                                        hp->rope_dim, dpos, hp->rope_theta) ||
+                   fc_qsa_kv_append_dpos_ctx(c, k, v, st->k_cache, st->v_cache,
+                                             sw ? st->k_sink : NULL, sw ? st->v_sink : NULL,
+                                             sw ? st->k_win : NULL, sw ? st->v_win : NULL, nkv, hd,
+                                             g->cap, dpos, g->kv_sink, g->kv_win, g->kv_type)
+               ? -1
+               : 0;
 }
 
 int pn_q4c_kv_append(pn_q4c *g, fc_cuda_ctx *c, const pn_q4c_layer_state *st, fc_buffer *k,
@@ -393,7 +414,7 @@ int pn_q4c_moe_down(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     return rc;
 }
 
-/* y = routed + sigmoid(gate . m) * shared, on the gathered rows (spec §2.5). */
+/* y = routed + sigmoid(gate . m) * shared, on the gathered rows. */
 int pn_q4c_moe_combine(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     const int e = g->m->hp.n_embd;
     pn_q4c_scratch *s = &dv->sc;

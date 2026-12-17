@@ -228,7 +228,7 @@ int pn_local_parse_args(pn_local_ctx *c, int argc, char **argv, int first)
     c->port = PN_LOCAL_DEFAULT_PORT;
     snprintf(c->host, sizeof(c->host), "%s", PN_LOCAL_DEFAULT_HOST);
     snprintf(c->catalog_url, sizeof(c->catalog_url), "%s", PN_LOCAL_DEFAULT_CATALOG_URL);
-    c->p2p.seed = true;   /* seeding is on whenever P2P is (TensorSwarm spec §9) */
+    c->p2p.seed = true;   /* seeding is on whenever P2P is */
     if (set_default_dirs(c) != 0)
         return -1;
     return apply_local_flags(c, argc, argv, first);

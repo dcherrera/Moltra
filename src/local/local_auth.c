@@ -66,7 +66,7 @@ pn_local_route_class pn_local_route_class_of(const char *method, const char *pat
         return PN_ROUTE_NONE;
     if (path_under(path, "/v1") || path_under(path, "/session") || strcmp(path, "/") == 0 ||
         (post && path_is(path, "/admin/session/export")))
-        return PN_ROUTE_INFERENCE;   /* export: the bound person's own sessions (§4.8) */
+        return PN_ROUTE_INFERENCE;   /* export: the bound person's own sessions */
     if (post && (path_is(path, "/local/models/install") || path_is(path, "/local/models/load") ||
                  path_is(path, "/admin/models/unload")))
         return PN_ROUTE_LOADER;
@@ -155,7 +155,7 @@ static int class_refusal(int cfd, const pn_local_caller *c, pn_local_route_class
 }
 
 /* GET /local/hosts/<key>/wait: the box holds it and keeps at most one per key,
- * so it does not spend the key's token bucket (spec §4.1). */
+ * so it does not spend the key's token bucket. */
 static int is_host_wait(const hs_request *req)
 {
     const char *prefix = "/local/hosts/";

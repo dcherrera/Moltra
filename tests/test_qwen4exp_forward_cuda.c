@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Qwen4 port plan 6.1, gate G3 on the tiny model: the single-stage K80 forward
+ * Qwen4, gate G3 on the tiny model: the single-stage K80 forward
  * (pn_qwen4exp_cuda_step, one die) vs the CPU reference (pn_qwen4exp_session_step, fp32
  * path). Both layouts of the tiny model (merged and split pairs); 6 prompts: short, past the
  * indexer budget (selection on), with the PLE EOS mid-prompt, and long enough to wrap the
  * PLE conv ring many times. Each prompt is teacher-forced, then 64 greedy tokens follow.
  *
- * G3 rule (spec §8, the G1 rule): the greedy ids are identical, or the first divergence is at
+ * Pass rule: the greedy ids are identical, or the first divergence is at
  * a tie (the CPU top-2 gap < G3_TIE_GAP; afterwards the CPU id is fed to both). With the
  * fp32 indexer (idx_f16 = 0) the tiny run must also hold every logit row and every layer's
  * residual to G3_TOL relative (max |gpu - cpu| / max |cpu|) up to a tie divergence. The f16

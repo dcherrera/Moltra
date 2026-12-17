@@ -127,7 +127,7 @@
  *  default is set from.
  *
  *  **4 IS THE KNEE AND 8 IS WORSE**: 1.83 / 2.70 / 2.65x at N = 2 / 4 / 8, N=8
- *  reproducibly behind N=4 (692.0 us against 679.3). Phase 1's knee, which is why this is
+ *  reproducibly behind N=4 (692.0 us against 679.3). The same knee as the matmul path, which is why this is
  *  a number and not "as many as fit".
  *
  *  **IT COSTS THE SHIPPED FORWARD NOTHING, BECAUSE THE GDN FAMILY IS OPT-IN.** An unset

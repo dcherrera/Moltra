@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Qwen4 port plan 1.5: tokenizer.ggml.pre "qwen4" = the qwen35 split with ignore_merges (a
+ * Qwen4: tokenizer.ggml.pre "qwen4" = the qwen35 split with ignore_merges (a
  * pre-token that is itself a vocab entry is emitted whole, even where the merges cannot
  * build it), and message text never becomes a control token. The real-vocab gate (2,000
  * lines vs llama.cpp) runs outside this suite: tests/host/qwen4_tok_gate.sh.

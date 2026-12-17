@@ -104,7 +104,7 @@
  * **THE DEFAULT STAYS 8 ANYWAY, and the reason is placement, not speed.** Twelve members
  * run 75..85, which lands ON the attention family's rope/memory/attention residencies at
  * **82/83/84** — `pn_tt_prepare_family()` refuses a residency on a member's core and logs
- * it, so a 12-member default would silently drop Phase 5's attention back to the host the
+ * it, so a 12-member default would silently drop on-card attention back to the host the
  * day it ships. The measured gain for taking that risk is 2.20 -> 2.22 tok/s, which is
  * inside the 2.14/2.13 drift between this session's own opening and closing controls.
  * **Moving to 12 means moving `PN_TT_MATMUL_CORE_FIRST` first and re-measuring, because
@@ -396,7 +396,7 @@
  * subordinates never released. Against that: EIGHT arms at N = 1..8 with the post disarmed,
  * every one byte-identical and every core PASS on the probe afterwards.
  *
- * That is the `noc_inline_dw_write` failure family of DEV_NOTES.md §1 — clean retirement,
+ * That is the `noc_inline_dw_write` failure family — clean retirement,
  * dead on the next boot — except the destination here is legal, 4-byte-aligned Tensix L1
  * and `ft_tensix_noc_inline_dword_write_l1()` refuses anything else. So the destination
  * class is not the whole story and diagnosing it is a KERNEL round: the suspects are the
@@ -440,7 +440,7 @@
  * sample killed it. The wedge does NOT follow the destination.
  *
  * What survives: the post is an ACCELERANT of the resident queue's own "retired clean,
- * will not boot next" defect (DEV_NOTES.md §1), it hits some cores and not others in the
+ * will not boot next" defect, it hits some cores and not others in the
  * same arm, and neither remoteness nor member index predicts which. So **aggregating on a
  * core local to the writer is not a way out**, and the card-aggregated completion has no
  * cheap placement fix left. `PN_TT_FAST_COMPLETION`, which buys most of the same
@@ -449,7 +449,7 @@
  * It also says what the post is NOT: it is not the reason a group wedges at all. The
  * disarmed N=4 arm took all four cores after ~46x the work, so the base rate is not zero
  * and the post is at most an accelerant of a defect the resident queue already has
- * (DEV_NOTES.md §1, "RETIRED CLEAN, WILL NOT BOOT NEXT").
+ * ("RETIRED CLEAN, WILL NOT BOOT NEXT").
  *
  * **AND THE WHOLE POINT IS AVOIDABLE.** What the post buys is transaction count, and
  * `PN_TT_FAST_COMPLETION` below buys most of the same thing with NO cross-core write at
@@ -1403,7 +1403,7 @@ int pn_tt_matmul_group_configure(pn_tt_device *device)
             return -1;
         /* SEQUENTIALLY, from this one process. Booting firmware on many cores from
          * independent processes returns `device I/O failed` from 12-way up and leaves cores
-         * mid-handshake (foundry/tt/DEV_NOTES.md §1); sequential boots are the safe case. */
+         * mid-handshake; sequential boots are the safe case. */
         if (ft_tt_runtime_boot_core(&device->runtime.noc, slot->core_x, slot->core_y,
                                     &device->firmware) != FT_TT_OK) {
             fprintf(stderr, "pn_tt: matmul member %u core %u (%u,%u) firmware boot failed\n",
@@ -2798,7 +2798,7 @@ static int pn_tt_group_await(pn_tt_device *device, pn_tt_matmul_member *slot,
  * ---------------------------------------------------------------------------
  * WHY THIS IS A DIFFERENT COST AND NOT THE SAME COST REARRANGED
  * ---------------------------------------------------------------------------
- * Reads on this link are TRANSACTION-COUNT bound (DEV_NOTES.md §6: 8-byte loads read
+ * Reads on this link are TRANSACTION-COUNT bound (8-byte loads read
  * 2.3 MB/s, 16-byte loads 4.7). Asking members one at a time costs a five-word control
  * read EACH — five transactions a member, ~21 us, 169 times a token. The members' slots
  * are CONTIGUOUS in member 0's L1, so the same question is 8N bytes of one core, and
@@ -4172,7 +4172,7 @@ static int pn_tt_grid_issue_piece(pn_tt_device *device, const pn_tt_weight *weig
             piece->row_first * weight->tile_cols * PN_TT_TILE_BF16;
         group->grid_msplit_pieces++;
     }
-    /* TIMING PROBE `PN_TT_PROBE_GRID_ROWS=N` (P-nogrid, prefill rework spec §3): every grid
+    /* TIMING PROBE `PN_TT_PROBE_GRID_ROWS=N`: every grid
      * descriptor computes at most N tile rows — a legal, smaller descriptor with the same
      * count, marks and B reads, so the pass runs at ~no grid compute. Text garbage by design. */
     {
@@ -5301,7 +5301,7 @@ void pn_tt_matmul_group_op_counts(const pn_tt_device *device, uint64_t *out_spli
  *
  * `wall(N) = 0.3885 + 0.00242*N + card(N)` fits every measured member count, but a fit
  * names a SEAM. This names the MECHANISM, from quantities counted at the point of issue and
- * the link's own two rates (DEV_NOTES.md §6):
+ * the link's own two rates:
  *
  *   - the WRITE direction is bandwidth bound, ~53 MB/s through the UC path;
  *   - the READ direction is transaction-count bound, ~3.4 us per access of 16 bytes or 4.

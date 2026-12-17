@@ -4,7 +4,7 @@
  * @file   qwen4exp_hc.c
  * @brief  Qwen4 hyper-connections, CPU reference: gated mixer and residual combine.
  *
- * Written from the port spec §2.3. fp32 throughout; the stream mean is a sum in stream
+ * Written from the Qwen4 hyper-connection design. fp32 throughout; the stream mean is a sum in stream
  * order times 1/hc.
  *
  * @status None

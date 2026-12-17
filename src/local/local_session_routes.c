@@ -67,7 +67,7 @@ static void write_shares(json_writer *jw, const names_snapshot *ns, const pn_reg
     jw_raw(jw, "]");
 }
 
-/* One list row (spec §4.5). The share list goes only to the owner; others get []. */
+/* One list row. The share list goes only to the owner; others get []. */
 static void write_session(json_writer *jw, const names_snapshot *ns, const pn_reg_row_info *row,
                           pn_reg_role role)
 {

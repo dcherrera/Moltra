@@ -4,7 +4,7 @@
  * @file   qwen4exp.h
  * @brief  Qwen4 (`qwen4exp` GGUF arch): hyperparameters, tensor name map, loader.
  *
- * @status Phase 1: hparams, name map and engram shard. No forward yet: the engine
+ * @status Hparams, name map and engram shard. No forward yet: the engine
  *         refuses the arch after a successful bind.
  * @issues None
  * @todo   None
@@ -164,7 +164,7 @@ typedef struct {
 void pn_qwen4exp_ple_ctx_init(pn_qwen4exp_ple_ctx *ctx, const pn_qwen4exp_hparams *hp);
 
 /**
- * Engram row ids of `token` at the current position (spec §2.7): for n-gram order n
+ * Engram row ids of `token` at the current position: for n-gram order n
  * (2..ple_ngram) mix = t0*m0 ^ t1*m1 ^ ... ^ t[n-1]*m[n-1] in uint64, and head h of that
  * order reads row mix % vocab[h] + offset[h]. Writes hp->ple_n_heads rows. The token's own
  * EOS does not cut its own context.
@@ -238,7 +238,7 @@ void pn_qwen4exp_ple_state_free(pn_qwen4exp_ple_state *st);
 size_t pn_qwen4exp_ple_scratch_floats(const pn_qwen4exp_hparams *hp);
 
 /**
- * The PLE layer on one token (spec §2.7): K = groupRMS(Wk E) * gk, V = Wv E,
+ * The PLE layer on one token: K = groupRMS(Wk E) * gk, V = Wv E,
  * a_s = signed-sqrt((K_s . groupRMS(X)_s * gq) / sqrt(n_embd)), Gv_s = sigmoid(a_s) V,
  * N = groupRMS(Gv) * gc, C = silu(dilated causal depthwise conv of N), X += Gv + C.
  *
@@ -273,7 +273,7 @@ typedef struct {
                         use) */
 } pn_qwen4exp_qsa_state;
 
-/** KV cache format of the QSA layers (spec §5b). The values are foundry's FC_KV_* (one byte
+/** KV cache format of the QSA layers. The values are foundry's FC_KV_* (one byte
  * layout: kv_format.cuh). */
 typedef enum {
     PN_QWEN4EXP_KV_FP32 = 0,   /* fp32 rows (the reference) */
@@ -329,7 +329,7 @@ uint64_t pn_qwen4exp_stage_state_bytes(const pn_qwen4exp_hparams *hp, int n_stag
 int pn_qwen4exp_qsa_init(pn_qwen4exp_qsa_state *st, const pn_qwen4exp_hparams *hp, int il, int cap);
 
 /**
- * G3 replay hooks (port spec §6.9, src/models/qwen4exp_replay.c). Off unless an environment variable is set
+ * Replay hooks (src/models/qwen4exp_replay.c). Off unless an environment variable is set
  * (read once): QWEN4EXP_IDX_DUMP=<file> appends one record per QSA selection, QWEN4EXP_ROUTER_DUMP=<file> one
  * per MoE routing; QWEN4EXP_IDX_REPLAY / QWEN4EXP_ROUTER_REPLAY=<another run's dump> make this run take that
  * run's choices at the same (layer, position). Record: int32 il, p, n, k; float values[n]; int32 chosen[k]
@@ -356,7 +356,7 @@ int pn_qwen4exp_qsa_body_alloc(pn_qwen4exp_qsa_state *st, const pn_qwen4exp_hpar
 size_t pn_qwen4exp_qsa_scratch_floats(const pn_qwen4exp_hparams *hp, int cap);
 
 /**
- * One token at position st->n through sparse attention (spec §2.6): q/gate split, q/k norms,
+ * One token at position st->n through sparse attention: q/gate split, q/k norms,
  * partial NeoX RoPE, the block indexer (raw key; pooled key when a block completes), top
  * min(blocks, budget / compress) blocks by score plus the tail (all blocks while within
  * budget), GQA over the selection, sigmoid gate, o_proj.
@@ -392,7 +392,7 @@ typedef struct {
 size_t pn_qwen4exp_hc_scratch_floats(const pn_qwen4exp_hparams *hp);
 
 /**
- * GatedResidual (spec §2.3) of the residual X [hc][n_embd]: Xn = groupRMS(X) * gamma,
+ * GatedResidual of the residual X [hc][n_embd]: Xn = groupRMS(X) * gamma,
  * lo = silu(D Xn / hc), G = sigmoid(U lo), m = mean over streams of G_s * Xn_s, and the raw
  * inject logits J Xn / hc (the combine applies 2 * sigmoid).
  *

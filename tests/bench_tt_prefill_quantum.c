@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file bench_tt_prefill_quantum.c
- * @brief THE THREE MEASUREMENTS PHASE 4 IS GATED ON, on Ornith's own strips.
+ * @brief THE THREE MEASUREMENTS THE ON-CARD GATHER WORK IS GATED ON, on Ornith's own strips.
  *
  * ---------------------------------------------------------------------------
  * WHY THIS EXISTS BEFORE ANY PREFILL CODE
@@ -19,8 +19,8 @@
  * WHOLE-TILE download costs against a row-0 download.** The row-0 reader moves 128 B a tile
  * (two 64 B chunks); the batched reader moves 2048 B. If the link is transaction-bound the
  * batched read is nearly free per token and a host-mediated row select is affordable; if it
- * is byte-bound at the row-0 rate the design is dead before it is written, because Phase A
- * spent this whole program removing exactly this traffic.
+ * is byte-bound at the row-0 rate the design is dead before it is written, because the decode
+ * work spent this whole program removing exactly this traffic.
  *
  * Three things are timed, all on the strips the shipped forward already owns:
  *

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Qwen4 converter plan 0.3: a converted trunk (+ engram shard, + MTP file) binds through
+ * Qwen4 converter: a converted trunk (+ engram shard, + MTP file) binds through
  * Pantheon's qwen4exp loader. Usage: qwen4exp_load_check <trunk.gguf> [engram.gguf|-] [mtp.gguf]
  */
 #include <stdio.h>

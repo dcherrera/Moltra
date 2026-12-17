@@ -15,7 +15,7 @@
  *
  * @status Complete: capture/restore round-trip is unit-tested host-side
  *         (tests/test_prefix_cache_sys.c) for both fp32 and q4 KV modes. Adds
- *         (K80 serving-ops Phase 7) pn_qwen35moe_snap_serialize/_deserialize —
+ *         pn_qwen35moe_snap_serialize/_deserialize —
  *         a contiguous portable blob for the session warm-tier; the snap→bytes
  *         →snap round-trip is byte-identical (unit-tested, same suite).
  *         A RECURRENT snapshot (pn_qwen35moe_state_snapshot_recurrent) holds
@@ -178,7 +178,7 @@ static void snap_kv_restore(const snap_kv_layer *sk, pn_qwen35moe_kv *kv,
     }
     /* The restored host mirror is now the single source of truth. */
     kv->kv_mirror_stale = 0;
-    /* Phase 10b: content replaced under the same pointer — invalidate every
+    /* Content replaced under the same pointer — invalidate every
      * GPU ring watermark keyed on (pointer, generation) so the next forward
      * re-uploads the restored rows instead of trusting stale ring content. */
     kv->content_gen = pn_qwen35moe_kv_next_content_gen();
@@ -330,7 +330,7 @@ int pn_qwen35moe_state_snapshot_pos(const void *snap_v)
 }
 
 /* ============================================================
- * Serialize / deserialize — the session warm-tier blob (Phase 7)
+ * Serialize / deserialize — the session warm-tier blob
  *
  * One contiguous little-endian blob. All integers are fixed-width and written
  * LE regardless of host endianness (put_u32/64), so a blob is portable across

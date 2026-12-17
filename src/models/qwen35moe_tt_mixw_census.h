@@ -20,11 +20,11 @@
  *   - `blk.L.attn_q.weight` (L = n_layer, the MTP block): the MTP Q and gate halves;
  *   - `blk.L.nextn.eh_proj.weight`: `mtp.eh_proj_e` + `mtp.eh_proj_h`;
  *   - `output.weight`: the LM head + the MTP draft-vocabulary copy, UNLESS staging repacks the
- *     copy to its own format (spec §6.1, plan 4.1): then the copy is its own group,
+ *     copy to its own format: then the copy is its own group,
  *     `mtp.draft_vocab.weight` — a Pantheon-side name, not a GGUF tensor.
  * No two GGUF tensors share a descriptor: every decode and prefill matmul dispatch takes ONE
  * weight (pn_tt_matmul_group_enqueue, pn_tt_matmul_grid_issue_detached), and the resident
- * program reads the format per descriptor (spec §6.1 R-a).
+ * program reads the format per descriptor.
  *
  * `ssm_alpha` / `ssm_beta` and `token_embd` carry the converter's map refusal (foundry
  * ft_tt_ledger_map_refusal()).
@@ -58,7 +58,7 @@ typedef struct pn_qwen35_tt_mixw_shape {
     bool split_q_at_load;   /**< fit policy A: attn_q uploaded as its halves, no second copy */
     bool mtp;               /**< the dense MTP head (extra artifact) is armed */
     uint32_t draft_cols;    /**< MTP draft-vocabulary columns staged (2,057); 0 = none */
-    bool draft_repacked;    /**< staging writes the draft copy at its own format (plan 4.1) */
+    bool draft_repacked;    /**< staging writes the draft copy at its own format */
 } pn_qwen35_tt_mixw_shape;
 
 /** The placements and the names they point into. Large: keep it static or on the heap. */

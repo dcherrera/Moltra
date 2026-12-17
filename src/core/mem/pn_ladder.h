@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file pn_ladder.h
- * @brief The reactive degradation ladder (MemoryAware.md §7, §10 — Phase 4).
+ * @brief The reactive degradation ladder.
  *        Maps the pressure level pn_memwatch already publishes (pn_mem_level)
  *        onto concrete, monotonic mitigation "rungs" the engine engages BEFORE
  *        the box tips over: shrink concurrency, force a tighter KV cache, enable
@@ -16,10 +16,10 @@
  *        rungs only ever REDUCE from config, and only under real pressure. The
  *        pure planner has no I/O and no allocation, so it is trivially
  *        unit-testable off the K80 test machine; PN_LADDER_DISABLE bypasses it entirely for
- *        the portable / bare-Mac path (MemoryAware.md §11 Q2 — the layer must
+ *        the portable / bare-Mac path (the layer must
  *        still work launched with no cgroup).
  *
- * @status Phase 4 — reactive ladder rungs 2–4. Pure planner + wiring hooks.
+ * @status Reactive ladder rungs 2–4. Pure planner + wiring hooks.
  * @issues Rung-4b eviction exposes a policy flag + hook point; the SnapKV-style
  *         row selection itself lands with the KV path work.
  * @todo None

@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * test_local_pairing_devices.c — people registry P1.4 over HTTP against a
- * forked `pantheon local`, replaying the contract fixtures (spec §4.2-4.3):
+ * test_local_pairing_devices.c — people registry over HTTP against a
+ * forked `pantheon local`, replaying the contract fixtures:
  *   - a fresh box: the console code makes person 1 (admin) from handle/name,
  *     first_owner true, role "admin" for older clients;
  *   - a second console pair binds the same person (recovery), first_owner false;

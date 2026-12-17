@@ -78,7 +78,7 @@ struct pn_qwen35moe_model {
      * weights above stay live so the CPU path is never broken. */
     void *gpu;
 
-    /* Explicit die placement (pn_load_on, Phase 7). n_gpu_dies == 0 means "no
+    /* Explicit die placement (pn_load_on). n_gpu_dies == 0 means "no
      * placement given" — the GPU upload falls back to the QWEN35_GPU_DIE_A/B
      * env knobs / defaults. When set, placement wins over env. */
     int gpu_dies[8];
@@ -283,7 +283,7 @@ static int qwen35moe_read_config(pn_gguf_file *gguf, pn_qwen35moe_config *qc,
     if (qc->n_head_kv == 0)
         qc->n_head_kv = qc->n_head;
 
-    /* KV Phase 1: carry the per-model context cap set by the engine (pn_load_on
+    /* Carry the per-model context cap set by the engine (pn_load_on
      * from the load opts) INTO the internal config, so the KV ring is sized per
      * model. config->ctx_cap is set before this call; 0 = unset (env fallback). */
     qc->ctx_cap = config->ctx_cap;

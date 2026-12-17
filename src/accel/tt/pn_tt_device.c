@@ -4,10 +4,10 @@
  * @file pn_tt_device.c
  * @brief Implementation of the Tenstorrent device handle (see pn_tt_device.h).
  *
- * @status Phase 7. The card, the artifact residency and the matmul live here; the reduce,
+ * @status The card, the artifact residency and the matmul live here; the reduce,
  *   elementwise and sampling residencies that keep the activation ON the card between
  *   matmuls live in pn_tt_oncard.c. 0.568 -> 0.229 s/token with the four on-card ops.
- *   Tensix programs are resolved BY NAME out of the binary's own blob (Phase 12): there is
+ *   Tensix programs are resolved BY NAME out of the binary's own blob: there is
  *   no program path in this file, and PN_TT_PROGRAM_DIR is an override, not a default.
  * @issues None
  * @todo None
@@ -617,7 +617,7 @@ void pn_tt_device_close(pn_tt_device *device)
     /* The residency is retired by ASKING; the one-shot path has nothing to retire, because
      * it leaves the core in its firmware's GO wait, which is where a healthy idle core sits.
      * Neither is PARKED, deliberately — parking costs the core its next boot even after a
-     * textbook-clean shutdown (foundry/tt/DEV_NOTES.md §1). */
+     * textbook-clean shutdown. */
     /* Clear the death-stop BEFORE retiring, so the driver's write cannot fire on a clean
      * exit. It would be harmless (a store to L1 nobody reads), but an action the driver
      * performs on every close is an action nobody can attribute to a cause — and the whole
@@ -792,8 +792,8 @@ static uint32_t pn_tt_gcd(uint32_t a, uint32_t b)
  */
 /**
  * The MoE block's own weights, which no dense family reads: a routed-expert stack (Bfp6_b,
- * per-expert placement) and an fp32 router (`ffn_gate_inp`, spec §11 D4: 4096 B tiles, its
- * own program in qwen36 plan Phase 5.3). Neither decides the dense triad's tile size.
+ * per-expert placement) and an fp32 router (`ffn_gate_inp`: 4096 B tiles, its
+ * own program). Neither decides the dense triad's tile size.
  */
 void pn_tt_device_set_dense_min_kt(pn_tt_device *device, uint32_t tile_rows)
 {
@@ -1025,7 +1025,7 @@ static int pn_tt_alloc_scratch(pn_tt_device *device)
     if (act_bytes == 0 || out_bytes == 0)
         return -1;
     /* Two different banks: the reader pulls the activation while the writer pushes the
-     * result, and Phase 6.7 measured two endpoints on one NoC row sharing a ceiling. With
+     * result, and two endpoints on one NoC row were measured sharing a ceiling. With
      * one core in flight it is not a throughput question, but it costs nothing to keep. */
     if (ft_tt_buffer_alloc(&device->allocator, FT_TT_MEM_SPACE_DRAM, 0, act_bytes,
                            &device->activation) != FT_TT_OK)
@@ -2120,7 +2120,7 @@ int pn_tt_matvec_flush(pn_tt_device *device)
     device->dispatch_seconds += started;
     /* The OTHER half: `pending` descriptors' worth of card work plus ONE completion poll.
      * The poll is the only host round trip in it, so this counter over `dispatch_waits` is
-     * an upper bound on what Phase 3 can take out of a wait and the rest is the card. */
+     * an upper bound on what on-card dispatch can take out of a wait and the rest is the card. */
     device->dispatch_wait_seconds += started;
     device->dispatch_waits++;
     device->dispatch_wait_descriptors += pending;

@@ -75,7 +75,7 @@ typedef struct pn_prefix_cache pn_prefix_cache;
  */
 typedef int (*pn_session_watched_fn)(const char *sid, void *ctx);
 
-/* Session-admission verdict (K80 serving-ops Phase 5). A "session" is a live
+/* Session-admission verdict. A "session" is a live
  * prefix-cache slot. The cache holds up to max_sessions of them; a genuinely
  * NEW session id over that cap is REFUSED (not queued, not LRU-evicting a live
  * session) so "how many concurrent users this model holds" is a hard number.
@@ -138,7 +138,7 @@ int pn_prefix_cache_session_count(const pn_prefix_cache *cache);
 int pn_prefix_cache_max_sessions(const pn_prefix_cache *cache);
 
 /**
- * Session admission (K80 serving-ops Phase 5). Decide whether session `sid` may
+ * Session admission. Decide whether session `sid` may
  * take (or already holds) one of the cache's live slots — WITHOUT allocating.
  * Call this before pn_prefix_cache_acquire on the request path.
  *
@@ -389,7 +389,7 @@ int pn_prefix_cache_commit(pn_prefix_cache *cache, const char *sid,
                            const uint32_t *tokens, int n_ctx);
 
 /**
- * Session warm-tier EXPORT (K80 serving-ops Phase 7). Snapshot session `sid`'s
+ * Session warm-tier EXPORT. Snapshot session `sid`'s
  * FULL current committed state (pos == its committed history length) as an
  * opaque qwen35moe snapshot the caller then serializes to a portable blob. On
  * the GPU path the live GPU state is synced to the host first, so the snapshot
@@ -414,7 +414,7 @@ void *pn_prefix_cache_export_snapshot(pn_prefix_cache *cache, const char *sid,
                                       int *n_tok_out, const uint32_t **tokens_out);
 
 /**
- * Session warm-tier IMPORT/RESTORE (K80 serving-ops Phase 7). Take (or reuse) a
+ * Session warm-tier IMPORT/RESTORE. Take (or reuse) a
  * live slot for `sid` and restore `snap` (a deserialized qwen35moe snapshot)
  * into its state, then install `tokens[0..n_tok)` as the committed history and
  * position the state at pos == n_tok, so the very next acquire is a full-history

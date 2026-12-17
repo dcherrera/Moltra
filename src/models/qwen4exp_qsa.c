@@ -4,7 +4,7 @@
  * @file   qwen4exp_qsa.c
  * @brief  Qwen4 sparse attention (QSA), CPU reference: block indexer, selection, gated GQA.
  *
- * Written from the port spec §2.6. Decode-order reference: one token per call; prefill is
+ * Written from the Qwen4 sparse-attention design. Decode-order reference: one token per call; prefill is
  * the same call per token (each query has its own selection). Selection ties at the last
  * budget slot keep the lower block index (the reference leaves that order unspecified).
  *

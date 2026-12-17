@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   attach_ticket.h
- * @brief  Attach tickets (people registry spec §4.6): the box mints one per
+ * @brief  Attach tickets: the box mints one per
  *         attach, the host (and the box's relay) checks it. A ticket is
  *           b64url(payload) "." hex(HMAC-SHA256(host_secret, b64url(payload)))
  *         with base64url unpadded, the MAC over the ASCII of the first part, and
@@ -10,7 +10,7 @@
  *           {"v":1,"key":"c-…","person":"p…","device_id":"d…","cpub":"<64 hex>",
  *            "role":"owner|control|view","exp":<unix s>,"nonce":"<32 hex>"}
  *         The HMAC key is the host_secret's 32 raw bytes (not its hex).
- *         Argus D7 matches this byte for byte (fixture ticket_golden.json).
+ *         Argus matches this byte for byte (fixture ticket_golden.json).
  *
  * @status None
  * @issues None

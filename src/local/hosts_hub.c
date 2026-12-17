@@ -5,7 +5,7 @@
  * @brief  Implementation of the hub's held waits (see hosts_hub.h). Writes to a
  *         wait fd happen only after the fd is taken off the table, never under
  *         the hub lock, and the hub never holds its lock while it calls into the
- *         registry (spec §6.2).
+ *         registry.
  *
  * @status None
  * @issues None

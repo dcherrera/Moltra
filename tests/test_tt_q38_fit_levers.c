@@ -70,7 +70,7 @@
 #define DEFAULT_30720_R6_FULLEST 66035122ull    /* 6 copies: "0.062 GiB free" (q38xl k1r6) */
 #define TIER_262144_FULLEST (243ull * 1048576ull) /* fitbanks: 243 MiB */
 /* With the levers, the exact gate tables armed: after "arm: exact gate tables", the state the
- * bank rule checks (card 2026-11-19). */
+ * bank rule checks (decided 2026-11-19). */
 #define GIB_LOW(milli) ((uint64_t)(((milli) - 0.5) / 1000.0 * GIB))
 #define LEVERS_30720_R3_FULLEST GIB_LOW(149.0)      /* mine30: 3 copies, 64 mirrored */
 #define LEVERS_30720_R4V_FULLEST GIB_LOW(161.0)     /* v1: 4 copies, draft in place */

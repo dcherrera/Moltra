@@ -3,7 +3,7 @@
 /**
  * @file test_base64.c
  * @brief Unit test for the Base64 encode/decode used by the session warm-tier
- *        (K80 serving-ops Phase 7). Covers RFC 4648 test vectors, a
+ *        export. Covers RFC 4648 test vectors, a
  *        random-bytes round-trip across every length residue (padding cases),
  *        and rejection of malformed input (bad char, bad length, misplaced
  *        padding). Host-side, no deps.

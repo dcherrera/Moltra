@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   rate_limit.h
- * @brief  Per-key token buckets (spec §7: rate limits per key). One bucket per
+ * @brief  Per-key token buckets (rate limits per key). One bucket per
  *         id string (a key id, or a fixed name such as "pair"); the table is
  *         fixed-size and the least recently used bucket is recycled.
  *

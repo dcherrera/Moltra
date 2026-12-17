@@ -28,7 +28,7 @@
  * test_attention_splitk.c bounds the model error): gated on the card by KL / flips (plan
  * 3.3). `PN_TT_ATTN_SPLITK=0` arms nothing here, and every call is the lanes path.
  *
- * @status On by default; K8V4 caches only (`attention_k8v4_split`). Card gate plan 3.3
+ * @status On by default; K8V4 caches only (`attention_k8v4_split`). Card gate
  *         passed: KL max 4.4e-3, argmax 100%, needle 3/3 at 8k/16k/28k, +12% decode at 28k.
  *         Red `attn_splitk_drop_chunk`: each merge folds one chunk fewer — must DIFFER.
  * @issues None

@@ -105,7 +105,7 @@ int pn_qwen4exp_session_set_kv_type(pn_qwen4exp_session *s, int kv_type);
 void pn_qwen4exp_session_free(pn_qwen4exp_session *s);
 
 /**
- * Run one token (spec §2.3 layer loop): streams <- embed(t); per layer [PLE] HC_attn ->
+ * Run one token (the layer loop): streams <- embed(t); per layer [PLE] HC_attn ->
  * GDN or QSA -> combine, HC_ffn -> MoE -> combine; head mixer -> lm_head.
  *
  * @param logits  out [n_vocab] or NULL

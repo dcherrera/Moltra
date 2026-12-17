@@ -64,7 +64,7 @@ typedef struct {
     int qk_norm;                /* 1 = per-head RMSNorm on Q and K before RoPE (Qwen3) */
     int n_experts;              /* 0 for non-MoE, 8 for Mixtral */
     int n_experts_used;         /* top-k experts per token (2 for Mixtral) */
-    int ctx_cap;                /* KV Phase 1: per-model per-session context cap
+    int ctx_cap;                /* Per-model per-session context cap
                                  * in tokens (the KV ring / admission window).
                                  * 0 = unset → fall back to QWEN35_MAX_SEQ /
                                  * PN_SESSION_MAX_CTX. Set per model at load so
@@ -207,7 +207,7 @@ int pn_model_attn_residency_read(const pn_model *model,
 /**
  * Whether the model's forward runs on an accelerator (CUDA or Tenstorrent). False
  * for the host CPU forward, including an upload that failed and fell back to it.
- * The Metal Phase 0 scaffold computes on the CPU and reports false.
+ * The Metal scaffold computes on the CPU and reports false.
  *
  * Thread-safe: yes. Reentrant: yes. Signal-safe: yes
  */
@@ -235,7 +235,7 @@ typedef struct {
     const char *vocab_path;   /* RWKV World tokenizer (required for safetensors) */
     const char *config_path;  /* HuggingFace config.json (for Qwen/LLaMA safetensors) */
     bool quantize;            /* INT8 quantize at load time */
-    int  ctx_cap;             /* KV Phase 1: per-model per-session context cap in
+    int  ctx_cap;             /* Per-model per-session context cap in
                                * tokens (KV ring window). 0 = unset. Set BEFORE
                                * weight upload so the ring is sized per model. */
     int  host_sessions;       /* sessions the caller will allocate (host-RAM
@@ -263,7 +263,7 @@ typedef struct {
 /* Extended model loading with options (safetensors + GGUF) */
 pn_model* pn_load_ex(const char *path, const pn_load_opts *opts);
 
-/* Placement-aware load (Phase 7 die-placement API): as pn_load_ex, but binds
+/* Placement-aware load (die-placement API): as pn_load_ex, but binds
  * the model to an explicit die-set BEFORE any GPU weight upload, so the
  * multi-model host can place disjoint die-sets per model. The placement is
  * recorded on the model (gpu_dies/n_gpu_dies) on every path; today only the

@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file test_session_watch.c
- * @brief Liveness-based session release unit test (§C.4) — the "alive holds,
+ * @brief Liveness-based session release unit test — the "alive holds,
  *        dead releases" contract, driven WITHOUT a model or real generation.
  *        Links session_watch.c + prefix_cache.c + qwen35moe_state_snapshot.c
  *        and provides its own pn_state_* stubs (as test_prefix_cache_sys does)
@@ -41,7 +41,7 @@
 
 #include "../src/core/prefix_cache.h"
 
-/* Phase 10b stub: the content-generation counter lives in
+/* Stub: the content-generation counter lives in
  * qwen35moe_forward.c, which this test intentionally does not link (it
  * stubs the pn_state lifecycle). snapshot-restore bumps it. */
 unsigned pn_qwen35moe_kv_next_content_gen(void)
@@ -65,7 +65,7 @@ pn_session_watch_mgr *pn_session_watch_new_manual(mr_registry *reg);
  * and the tokenizer (the PN_REQPROF divergence dumps). Neither is exercised
  * here — no resume runs and PN_REQPROF is unset — so stub them, exactly as
  * test_prefix_cache_sys does. Without pn_session_ctx_cap this test has not
- * linked since Phase 11 moved that call into batch_sched.c. */
+ * linked since that call moved into batch_sched.c. */
 int pn_session_ctx_cap(const pn_model *model)
 {
     (void)model;
@@ -665,7 +665,7 @@ static void test_takeover_late_release_spares_new(void)
 
 int main(void)
 {
-    printf("=== test_session_watch (§C.4 liveness release) ===\n");
+    printf("=== test_session_watch (liveness release) ===\n");
     test_constants();
     test_watch_holds_then_grace_release();
     test_reconnect_cancels_grace();

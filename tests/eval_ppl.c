@@ -192,8 +192,8 @@ static int run_perplexity(pn_model *model, pn_state *state,
     fprintf(stderr, "eval_ppl: corpus %s -> %d tokens (scoring %d)\n",
             corpus_path, n_full, n_tok);
 
-    /* Pre-flight admission (MemoryAware §6.2): this teacher-forced pass is one
-     * long prefill — gate it exactly like serve (engine-level pn_admit, §11 Q7:
+    /* Pre-flight admission: this teacher-forced pass is one
+     * long prefill — gate it exactly like serve (engine-level pn_admit:
      * this harness is the path that crash-looped the K80 test machine). CAP scores a
      * shorter corpus prefix; DENIED refuses the run. */
     int fit_tok = n_tok;
@@ -269,7 +269,7 @@ static int run_perplexity_batch(pn_model *model, pn_state *state,
     fprintf(stderr, "eval_ppl: corpus %s -> %d tokens (scoring %d, batched)\n",
             corpus_path, n_full, n_tok);
 
-    /* Pre-flight admission (MemoryAware §6.2) — same gate as the sequential
+    /* Pre-flight admission — same gate as the sequential
      * ppl pass: the batched prefill grows the same KV and is just as capable
      * of exhausting the host/die. CAP scores a prefix; DENIED refuses. */
     int fit_tok = n_tok;
@@ -356,7 +356,7 @@ static int run_one_prompt(pn_model *model, pn_state *state, int idx,
         return 1;
     }
 
-    /* Pre-flight admission (MemoryAware §6.2), the same engine-level gate as
+    /* Pre-flight admission, the same engine-level gate as
      * serve: DENIED refuses the prompt; CAP keeps the most recent fit tokens
      * (sliding-window trim, mirroring serve_generation). */
     int fit_tok = seq.n_tokens;
@@ -610,7 +610,7 @@ int main(int argc, char **argv)
     /* MemoryAware: start the memory-watch loop BEFORE the load, exactly like
      * serve — (a) the GPU upload path feeds per-die VRAM truth in, (b) the
      * engine-level pn_admit gates the prefills below with real numbers. This
-     * harness is the exact path that crash-looped the K80 test machine (§11 Q7), so it
+     * harness is the exact path that crash-looped the K80 test machine, so it
      * must NOT run fail-open. Non-fatal if the loop cannot start. */
     pn_memwatch_start();
 

@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   local_unload_rule.h
- * @brief  Who may unload which replica (people registry spec §4.7): an admin
+ * @brief  Who may unload which replica: an admin
  *         anything; anyone else only replicas they loaded that hold no session.
  *         Also the match of a remembered replica to its serve registry row, which
  *         the rule and GET /local/models/loaded share.

@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   people_store.h
- * @brief  The people of a box (people registry spec §3.1): <state-dir>/people.json,
+ * @brief  The people of a box: <state-dir>/people.json,
  *         mode 0600, replaced atomically. Each person has an id ("p" + 8 hex), a
  *         unique handle, a display name, an admin flag with the admin who made them
  *         (`admin_by`, the admin tree), and `may_load`. At least one admin always
@@ -106,7 +106,7 @@ int pn_people_owner_or_create(pn_people *pp, const char *handle, const char *nam
  * Making someone an admin records `actor` as `admin_by`. Demoting an admin
  * follows the admin tree: `actor` may demote only itself or an admin below it
  * (PN_PEOPLE_E_ADMIN_ABOVE otherwise), never the last admin; the demoted admin's
- * child admins move up (spec §3.1). Name, handle and may_load are not checked
+ * child admins move up. Name, handle and may_load are not checked
  * against `actor` (the route decides who may ask).
  * @param actor  person asking; must be an admin when `admin` changes
  * @return PN_PEOPLE_OK or a negative pn_people_result

@@ -264,7 +264,7 @@ int pn_hub_relays_open(pn_hub_relays *r, int fd, const pn_hub_relay_open_args *a
     return rc;
 }
 
-/* The 200 header block both legs read before any relayed byte (spec §4.6). */
+/* The 200 header block both legs read before any relayed byte. */
 static int header_block(const char *id, char *out, size_t cap)
 {
     int n = snprintf(out, cap, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"

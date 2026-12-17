@@ -1160,8 +1160,7 @@ int pn_tt_kv_append(pn_tt_device *device, uint32_t layer, bool values,
     request.cache = pn_tt_kv_layout_of(device, values);
     /* RED PROOF: the append lands one position late, so attention reads a K row that belongs
      * to no token and misses this one. It stays INSIDE the region — a mutation that shortens
-     * or moves a transfer out of range can take the card down instead of going red
-     * (foundry/tt/DEV_NOTES.md §1). */
+     * or moves a transfer out of range can take the card down instead of going red. */
     request.position = position;
     if (pn_tt_red("kv_position") && position + 1u < device->kv_layout.capacity_positions)
         request.position = position + 1u;
@@ -1605,8 +1604,8 @@ static int attention_chunk_head_words(pn_tt_device *device, uint32_t layer,
     const uint32_t head_tiles = device->attn_dim_tiles;
     ft_tt_op_attention_request request;
 
-    /* CONTIGUOUS GQA, which is attention's rule and NOT the GDN block's interleaved one
-     * (spec §4). Head h reads group `h / q_rows`, the same grouping the per-position arm
+    /* CONTIGUOUS GQA, which is attention's rule and NOT the GDN block's interleaved one.
+     * Head h reads group `h / q_rows`, the same grouping the per-position arm
      * walks a group at a time. */
     uint32_t kv_head = head / device->attn_q_rows;
 

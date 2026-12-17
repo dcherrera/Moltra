@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   catalog_manifest.h
- * @brief  The catalog manifest (spec §5, docs/local/catalog_schema.md): parse and
+ * @brief  The catalog manifest (docs/local/catalog_schema.md): parse and
  *         strictly validate catalog.json into fixed structs. Every field that is
  *         later used to build a download URL or a file name is checked against
  *         a narrow character set here, so the downloader only ever sees
@@ -192,7 +192,7 @@ bool pn_cat_kv_type_allowed(const char *unit_type, const char *kv_type);
 bool pn_cat_file_needed(const pn_cat_file *f, unsigned units);
 
 /**
- * Copy of `model` holding only the files `units` need (spec §16): what an
+ * Copy of `model` holding only the files `units` need: what an
  * install downloads and what "installed" checks. PN_CAT_UNITS_ALL keeps
  * every file. For one profile's unit type the copy holds exactly one weights file.
  *

@@ -3,7 +3,7 @@
 /**
  * @file   hw_report.h
  * @brief  The box's accelerator tree, cards → loadable units, built from the die
- *         manager and the model registry (spec §4.2). K80: one card per board,
+ *         manager and the model registry. K80: one card per board,
  *         two GPU units per card. p150: one card = one unit (cores not exposed).
  *         No accelerator: one `cpu` card with one `cpu` unit.
  *         Unit memory comes from the device: the background poller's latest

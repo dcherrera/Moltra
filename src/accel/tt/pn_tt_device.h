@@ -115,7 +115,7 @@
  * only activations that still cross are q/k/v (the RoPE gap) and the logit row (which the
  * on-card top-N removes in turn).
  *
- * @status Phase 7. Matmul, RMS norm, SwiGLU, residual add and top-N on the card.
+ * @status Matmul, RMS norm, SwiGLU, residual add and top-N on the card.
  * @issues Moving an op on-card MOVES ITS NUMERICS — the card computes in bf16 with an fp32
  *         destination accumulator where the host used fp32 throughout, and each on-card
  *         stage rounds its output to bf16. That is a real change and is reported, not tuned
@@ -145,8 +145,7 @@
  *  what changed is that it was also acting as the ceiling on the experiment. Past 8 the
  *  bank cursor gives members `c` and `c+8` the same bank at DIFFERENT addresses — a
  *  per-bucket cursor, never a constant base, which is the shape that once had two members
- *  silently overwriting each other with every status word clean
- *  (foundry/tt/DEV_NOTES.md §3).
+ *  silently overwriting each other with every status word clean.
  *
  *  RAISED TO 32 ON 2026-08-19, for the same reason it was raised from 8: the bound was
  *  acting as the ceiling on the experiment. With the hot A strips mirrored across banks the
@@ -176,7 +175,7 @@
  * PCIe round trip. That reading is testable and this is the test: a host round trip is paid
  * once per WAIT, so it divides by the chain depth, and the card's own work does not. Sweeping
  * `PN_TT_MATVEC_CHAIN` over 1, 2, 4, 8 and fitting `C + F/N` separates the two — and what
- * Phase 3 can remove is F, not C.
+ * removing host round trips can remove is F, not C.
  *
  * Read from the environment on every call, clamped to 1..PN_TT_MATVEC_CHAIN_CEILING, and 4
  * when unset.
@@ -1452,7 +1451,7 @@ void pn_tt_device_dispatch_split(const pn_tt_device *device, double *out_issue_s
                                  uint64_t *out_waits, uint64_t *out_wait_descriptors);
 
 /** The GDN family's two PHASES apart. One residency runs both, so its `ops` and `seconds`
- *  cannot separate the conv1d from the delta rule — and those are the two terms a Phase 3
+ *  cannot separate the conv1d from the delta rule — and those are the two terms a
  *  re-pricing has to tell apart. `phase` is `FT_TT_OP_GDN_PHASE_CONV` or `..._DELTA`.
  *  CLEAN DESCRIPTORS ONLY — see `pn_tt_device_gdn_phase_recovery()`. */
 void pn_tt_device_gdn_phase_stats(const pn_tt_device *device, unsigned phase,

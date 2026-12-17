@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Inkling 2 Mini on p150, plan 2.1: the routing census dump. Runs the CPU forward (release-exact) over a token
+ * Inkling 2 Mini on p150: the routing census dump. Runs the CPU forward (release-exact) over a token
  * file and writes every MoE routing decision: for each token, for each of the 48 visits in order, the cache slot
  * and the top-k expert ids in rank order.
  *

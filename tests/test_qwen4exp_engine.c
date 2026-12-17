@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Qwen4 port 6.4: the engine loads a qwen4exp GGUF (tiny model, CPU reference) and serves it
+ * Qwen4: the engine loads a qwen4exp GGUF (tiny model, CPU reference) and serves it
  * through the same pn_model / pn_state / pn_forward_fn seam every other arch uses.
  *   - the loaded model reports the config, the chat style and "not on an accelerator";
  *   - model->forward on a state gives the bits of the direct session, token for token;

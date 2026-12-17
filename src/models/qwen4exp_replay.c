@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * G3 replay hooks (port spec §6.9): dump the discrete choices of a run (QSA top-k block selections
+ * G3 replay hooks: dump the discrete choices of a run (QSA top-k block selections
  * and MoE top-k routings), and replay another run's choices. Off unless one of the four environment
  * variables is set; the switches are read once.
  *

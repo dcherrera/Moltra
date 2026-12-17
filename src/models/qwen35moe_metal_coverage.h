@@ -8,7 +8,7 @@
  *        as tensors and bytes per type.
  *
  *        The MVP decodes the stock mixed-quant GGUF (Q3_K/Q4_K/Q5_K/Q6_K/Q8_0/
- *        F32 in one file — foundry/metal/qwen35moe_metal_spec.md §5). A missing
+ *        F32 in one file). A missing
  *        or mis-registered kernel for any one of those does not fail loudly: it
  *        produces garbage logits at end-to-end bring-up, where it is easy to
  *        misattribute to a hard kernel like the SSM or attention. This gate
@@ -26,8 +26,8 @@
  *        the forward dispatches is what the gate checks, by construction, and
  *        it keeps up when the forward changes.
  *
- * @status Expected to FAIL on the stock Q3_K_M file until the four Phase-1
- *         matvec kernels land (plan Phase 1). Failing is the point.
+ * @status Expected to FAIL on the stock Q3_K_M file until the four missing
+ *         matvec kernels land. Failing is the point.
  * @issues None
  * @todo None
  */

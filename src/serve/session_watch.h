@@ -3,7 +3,7 @@
 /**
  * @file session_watch.h
  * @brief Liveness-based session release — the "alive holds, dead releases"
- *        control plane (K80 serving-ops §C.4). A client opens a long-held
+ *        control plane. A client opens a long-held
  *        GET /session/watch for each of its live prefix-cache sessions and
  *        keeps the connection open for the session's whole life. While the
  *        connection is held the session is ALIVE and is NEVER reaped for
@@ -89,7 +89,7 @@ void pn_session_watch_stop(pn_session_watch_mgr *mgr);
  * the manager sends the HTTP 200 SSE-style keepalive header on `fd` itself
  * (so the client sees the watch is established) and holds it.
  *
- * Pantheon Local (§4.8): the caller's thread principal (hs_set_thread_principal)
+ * Pantheon Local: the caller's thread principal (hs_set_thread_principal)
  * may not watch a session bound to another person, and the watch records it: its
  * release skips a session bound to another person by then. No principal (plain
  * `pantheon serve`): nothing is checked.

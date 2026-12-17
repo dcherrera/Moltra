@@ -355,8 +355,8 @@ static const measured_peak k80_ornith_one_fp32[] = {
 };
 
 /* Qwen4 35B-A3B Q8_0 on three K80 boards (2 TP2 trunk stages + 2 engram dies), the fullest
- * trunk die as the fit tool reports it (MiB), per KV type: f16 j-20261209-1019 (150,000 /
- * 300,000) and the qwen4-1m-reclaim fit (606,241 x 1); Q8W j-20261209-1018 (262,144) and the
+ * trunk die as the fit tool reports it (MiB), per KV type: f16 (150,000 /
+ * 300,000) and the 1M reclaim fit (606,241 x 1); Q8W (262,144) and the
  * reclaim fit (1,085,473 x 1). Regenerated PTX (Q8_0 HC mixers kept Q8_0); the engram dies hold
  * a constant 11,058 MiB. */
 static const measured_peak k80_qwen4_f16[] = {
@@ -428,16 +428,17 @@ static void check_qwen38_p150(const pn_catalog_manifest *m)
     }
 }
 
-/* Qwen4 (David, 12-09): three whole K80 boards, five fixed profiles, f16 4 x 147,456 the
- * default. Each one's own choice fits an idle three-board box and is the recommended one; the
- * margin is 0 (the engine allocates each sequence, then keeps 64 MiB free per trunk die). */
+/* Qwen4 (David, 12-09): three whole K80 boards, five fixed profiles, f16 4 x 131,072 the
+ * default (12-16: was 147,456; the smaller cap leaves room for the decode graphs at 2-4 seats).
+ * Each one's own choice fits an idle three-board box and is the recommended one; the margin is 0
+ * (the engine allocates each sequence, then keeps 64 MiB free per trunk die). */
 static void check_qwen4_k80(const pn_catalog_manifest *m)
 {
     static const struct {
         const char *id, *kv;
         int ctx, users, rank;
     } want[] = {
-        { "k80-three-boards", "f16", 147456, 4, 1 },
+        { "k80-three-boards", "f16", 131072, 4, 1 },
         { "k80-three-boards-2x288k", "f16", 294912, 2, 2 },
         { "k80-three-boards-576k", "f16", 589824, 1, 2 },
         { "k80-three-boards-1m", "q8w", 1048576, 1, 2 },
@@ -497,7 +498,7 @@ static void check_qwen4_k80(const pn_catalog_manifest *m)
               "qwen4: two boards cannot take the default");
         int busy[] = { 5 };
         make_box(&hw2, "k80-gpu", 3, 12799180800ull, busy, 1);
-        CHECK(pn_load_options_choose(d, &hw2, 147456, 4, &ch, why, sizeof(why)) != 0,
+        CHECK(pn_load_options_choose(d, &hw2, 131072, 4, &ch, why, sizeof(why)) != 0,
               "qwen4: a busy die on the third board refuses the default");
     }
 }
@@ -522,7 +523,7 @@ static void test_catalog_vs_measured(void)
     const pn_cat_profile *op = o ? pn_cat_find_profile(o, "p150-one") : NULL;
     CHECK(qp && qf && op, "the catalog profiles are there");
     if (qp && qf) {
-        /* David (spec §14): Q4 KV + MTP is the K80 default, fp32 + plain decode the
+        /* David: Q4 KV + MTP is the K80 default, fp32 + plain decode the
          * alternative, ranked after it on the same hardware. */
         CHECK(qp->options.present && strcmp(qp->options.kv_type, "q4") == 0 && qp->mtp &&
                   qp->rank < qf->rank,
@@ -612,7 +613,7 @@ static void test_catalog_vs_measured(void)
         }
         CHECK(r32 && f128, "qwen3.8 k80-two-boards: 32k x 1 recommended, 128k x 1 offered");
     }
-    CHECK(m->version == 13, "catalog version 13 (Qwen4 files pinned to their HF revision)");
+    CHECK(m->version == 14, "catalog version 14 (Qwen4 default 4 x 131,072 with decode graphs)");
     const pn_cat_profile *ok80 = o ? pn_cat_find_profile(o, "k80-one") : NULL;
     CHECK(ok80 && ok80->hardware.count == 1 && strcmp(ok80->hardware.unit_type, "k80-gpu") == 0 &&
               ok80->mtp && strcmp(ok80->options.kv_type, "q4") == 0,

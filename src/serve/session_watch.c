@@ -166,7 +166,7 @@ int pn_session_watch_takeover_enabled(void)
  * even exist). Also release any exact-match base entry, for a client that keyed
  * its live slot on the bare base.
  *
- * `principal` is who opened the watch ("" = plain serve). Pantheon Local (§4.8):
+ * `principal` is who opened the watch ("" = plain serve). Pantheon Local:
  * a session bound to another person since the watch opened is not released. */
 static void release_session(mr_registry *reg, mr_entry *entry, const char *sid,
                             const char *principal)
@@ -800,7 +800,7 @@ int pn_session_watch_add(pn_session_watch_mgr *m, int fd, mr_entry *entry,
         !sid[0])
         return -1;
 
-    /* Pantheon Local (§4.8): no watch on another person's session. A check, not
+    /* Pantheon Local: no watch on another person's session. A check, not
      * a bind (a watch never claims an id); the release checks again. */
     const char *principal = hs_thread_principal();
     const char *key = hs_thread_key();

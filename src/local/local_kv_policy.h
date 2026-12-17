@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   local_kv_policy.h
- * @brief  Pantheon Local's KV-format policy, one switch (David, spec §14).
+ * @brief  Pantheon Local's KV-format policy, one switch.
  *         0 (decided 2026-10-28): each catalog profile picks its KV through
  *         `options.kv_type`: "q4" (TurboQuant Q4, the K80 default, lossless in our
  *         tests) or "fp32" (full precision, slower). The box passes that choice to the

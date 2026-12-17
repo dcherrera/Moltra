@@ -1,5 +1,5 @@
 #!/bin/sh
-# Qwen4 plan 6.1: the K80's per-position logprobs on a G1 prompt (G3 ref mode with G3_LOGPROBS), to set
+# Qwen4: the K80's per-position logprobs on a G1 prompt (G3 ref mode with G3_LOGPROBS), to set
 # beside the CPU numdiff table: if the K80 matches the fp32 CPU session, the gap to llama.cpp is numerics.
 # One scheduler job on a K80 machine (--k80 6, 2 stages x TP2 + 2 engram dies). Inputs: ROOT/Pantheon (this branch, git archive), ROOT/foundry,
 # env MODEL ENGRAM G1DIR (p<k>.prompt_ids / p<k>.gen_ids), K (prompt numbers, e.g. "3 5 7 8", default 6),
@@ -13,7 +13,7 @@
 # "@assay done status=ok|fail". With CPU (a dir of the fp32 CPU tables p<k>.cpu.txt, and p<k>.cpu_f16.txt for the f16
 # indexer arms) each prompt is also compared here (tests/qwen4exp_g3_compare, ROOT/out_lp/<arm>/p<k>.compare.txt):
 # lp_max, lp_mean, flips (argmax differs) and over_tol (rows over 1e-4) at the same step.
-# G3 amended rule (spec 6.9), long prompts: DUMP=1 with ONE prompt in K writes the K80's QSA selections and MoE routings to
+# G3 amended rule, long prompts: DUMP=1 with ONE prompt in K writes the K80's QSA selections and MoE routings to
 # ROOT/out_lp/p<K>.k80.idx and .rt (QWEN4EXP_IDX_DUMP / QWEN4EXP_ROUTER_DUMP, rank 0), for the G5's "cpureplay" mode
 # (tests/host/qwen4exp_numdiff_g5.sh) with the run's p<K>.k80.tsv as its K80 table. Off unless DUMP is set; one-token steps (P unset or 0).
 # Usage (scheduler job, cwd ROOT): sh qwen4exp_g3_logprobs.sh [ROOT]

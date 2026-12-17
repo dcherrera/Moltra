@@ -6,7 +6,7 @@
  * The gate asserts that every weight the qwen35moe forward actually dispatches
  * a kernel at has a Metal matvec kernel registered for its quant type. Without
  * it, a missing kernel for one of the six quant types in the stock Q3_K_M file
- * surfaces as garbage logits at end-to-end bring-up (Phase 5), where it is easy
+ * surfaces as garbage logits at end-to-end bring-up, where it is easy
  * to blame the SSM or attention instead.
  *
  * This file is compiled TWICE, and that is what proves the gate measures

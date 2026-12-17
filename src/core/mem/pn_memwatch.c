@@ -2,14 +2,14 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file pn_memwatch.c
- * @brief Implementation of the MemoryAware poll loop + accounting hub
- *        (MemoryAware.md §2, §3, §11 Q3/Q6). Owns the single published
+ * @brief Implementation of the MemoryAware poll loop + accounting hub.
+ *        Owns the single published
  *        pn_mem_state: the host-signal thread and the GPU-side die feed both
  *        write it through a seqlock so many readers get a self-consistent copy
  *        without ever blocking the writer. Derives the pressure level from the
  *        host reserve line + PSI + per-die budgets and logs on a level change.
  *
- * @status Phase 10 — level derivation split into HARD (host bytes, die VRAM;
+ * @status Level derivation split into HARD (host bytes, die VRAM;
  *         published immediately) and PSI (leading indicator; passed through a
  *         dwell filter and a noise floor before it can raise the level). Fixes
  *         the ladder tripping TIGHT on a healthy box off a 0.2% PSI blip.
@@ -312,7 +312,7 @@ static void publish_locked(const pn_mem_state *next)
     atomic_fetch_add_explicit(&g_seq, 1, memory_order_release); /* -> even */
 
     if (g_state.level != prev_level) {
-        /* Name the DRIVING signal, not just the numbers. Phase 10 cost a
+        /* Name the DRIVING signal, not just the numbers. One incident cost a
          * diagnosis round-trip precisely because the old line printed host
          * avail + PSI side by side and left the reader to infer which one
          * escalated — and the answer (PSI) was the counter-intuitive one. */

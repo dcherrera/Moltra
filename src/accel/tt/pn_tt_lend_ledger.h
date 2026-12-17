@@ -32,11 +32,11 @@ typedef struct pn_tt_lend_ledger {
 } pn_tt_lend_ledger;
 
 /** Does a prompt of `rows` batched rows lend? Only with deep attention (the lent members serve
- *  its queue) and at least `min_rows` rows (the swap costs ~0.2 s; spec §4). */
+ *  its queue) and at least `min_rows` rows (the swap costs ~0.2 s). */
 bool pn_tt_lend_wanted(uint32_t rows, uint32_t min_rows, bool deep);
 
 /** The default row floor for a dense-FFN qwen35 model (Qwen3.8). p150, exact: 32,768 rows 134.2 ->
- *  113.4 s, 7,680 rows 25.06 -> 25.49 s; break-even ~12k (spec §4d). MoE models stay off. */
+ *  113.4 s, 7,680 rows 25.06 -> 25.49 s; break-even ~12k. MoE models stay off. */
 #define PN_TT_LEND_DENSE_MIN_ROWS 16384u
 
 /** The row floor: `env` (`PN_TT_PREFILL_LEND`) when set and a number, else

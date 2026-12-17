@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   local_key_routes.h
- * @brief  Pairing and key routes (people registry spec §4.2-4.3):
+ * @brief  Pairing and key routes:
  *           POST /local/pair         {code, label, device_id?, device_name?, handle?,
  *                                    name?} → a device key of the code's person
  *                                    (returned once) + the person + box_pub

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * Qwen4 converter plan 0.3 check: our GGUF file(s) vs a reference GGUF, local or an https URL
+ * Qwen4 converter check: our GGUF file(s) vs a reference GGUF, local or an https URL
  * read with curl range requests (no full download).
  *   meta     every metadata key except general.* / split.*: same type and bytes (an INT32
  *            array equals a UINT32 one with the same values; noted)

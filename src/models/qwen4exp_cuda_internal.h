@@ -204,6 +204,8 @@ struct pn_qwen4exp_cuda {
     const pn_qwen4exp_model *m;
     int cap, idx_f16, kv_type, split_len, splits, score_grid, taps;
     int serial_prefill;                     /* 1: drain after every prefill pass (opts) */
+    int dpos;                               /* 1: decode QSA RoPE / KV append read the device
+                                               position (PN_QWEN4_DPOS=0: the host value) */
     int kv_sink, kv_win;                    /* Q4 / Q8W KV: the shadow's live sink / window */
     pn_qwen4exp_snap_mem snap_mem;          /* checkpoints' page-locked storage (die 0's ctx) */
     int rows;                               /* prefill tokens per pass (scratch rows) */
@@ -263,6 +265,7 @@ struct pn_qwen4exp_cuda {
     float *mtp_host;                          /* a pass's h input rows [rows][hc * n_embd] */
     float *mtp_hbuf;                          /* a trunk pass's residuals read back for the head */
     float *v_h;                               /* [VROWS][hc * n_embd]: the verify rows' residuals (MTP) */
+    struct pn_q4c_graphs *graphs;           /* decode graphs (qwen4exp_cuda_graph.c) */
 };
 
 /** The stage that runs trunk layer il. */
@@ -309,6 +312,12 @@ int pn_q4c_qsa_attend(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, const pn_q4c_l
  * step kernels on that sequence's buffers. */
 int pn_q4c_gdn_core_rows(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, int p, int il, int n);
 int pn_q4c_qsa_core_rows(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, int p, int il, int n);
+/* One decode row's q / k norm + RoPE and its KV append (layer il, rank p, on st) at position pos:
+ * with g->dpos at the device int dpos instead (the same bits; a decode graph then replays it at
+ * any position). 0 or -1. */
+int pn_q4c_qsa_rope_append(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, int p, int il,
+                           const pn_q4c_layer_state *st, fc_buffer *q, fc_buffer *k, fc_buffer *v,
+                           int pos, fc_buffer *dpos);
 int pn_q4c_ple_apply_rows(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, int p, fc_buffer *X, int n);
 /** Embedding of n tokens into the pass rows X[cur] (qwen4exp_forward_cuda.c; with side on
  * shard 0, issued before the engram gathers). 0 or -1. */
@@ -430,6 +439,37 @@ void pn_q4c_slog_lap(struct pn_qwen4exp_cuda *g, int phase);
 /** GPU point on rank 0's die of stage s: 0 begin, 1 end, 2 head end. */
 void pn_q4c_slog_gpu(struct pn_qwen4exp_cuda *g, int s, int which);
 void pn_q4c_slog_end(struct pn_qwen4exp_cuda *g);
+
+/* Decode graphs (qwen4exp_cuda_graph.c, PN_QWEN4_GRAPH=0 turns them off). A piece is one
+ * position-invariant run of launches on a stage's ranks, issued through pn_q4c_gr_piece: skipped
+ * under a replayed graph, recorded (and logged for a direct re-issue) while capturing. */
+typedef struct {
+    int il, s, cur, pending, pos, n;
+} pn_q4c_piece_arg;
+typedef int (*pn_q4c_piece_fn)(struct pn_qwen4exp_cuda *g, const pn_q4c_piece_arg *a);
+struct pn_q4c_graphs;
+int pn_q4c_gr_init(struct pn_qwen4exp_cuda *g);
+void pn_q4c_gr_free(struct pn_qwen4exp_cuda *g);
+/** Drop every graph (sequences allocated or freed: recorded addresses changed). */
+void pn_q4c_gr_flush(struct pn_qwen4exp_cuda *g);
+/** Before a decode group runs stages [s0, s1): its key (seqs NULL = the one-sequence step on
+ * g->sq; n > 1 with seqs NULL is prefill: no graphs). The pipelined step begins its two groups on
+ * their own stages. */
+void pn_q4c_gr_pass_begin(struct pn_qwen4exp_cuda *g, const int *seqs, int n, int s0, int s1);
+/** After a pass: no stage runs graphs until the next begin (an entry that does not begin, such as
+ * prefill or an MTP verify, runs direct). */
+void pn_q4c_gr_pass_end(struct pn_qwen4exp_cuda *g);
+/** 1 when stage s of this pass runs graphs. */
+int pn_q4c_gr_active(const struct pn_qwen4exp_cuda *g, int s);
+int pn_q4c_gr_piece(struct pn_qwen4exp_cuda *g, int s, pn_q4c_piece_fn fn, const pn_q4c_piece_arg *a);
+/** End stage s's open segment (before host values or the stage's end). One segment is open at a
+ * time: a piece of another stage while one is open is refused (the pipelined step issues its
+ * groups one after the other while graphs run). 0 or -1. */
+int pn_q4c_gr_break(struct pn_qwen4exp_cuda *g, int s);
+/** A failed pass: end any open capture, its log dropped; as pn_q4c_gr_pass_end. */
+void pn_q4c_gr_abort(struct pn_qwen4exp_cuda *g);
+void pn_q4c_gr_stats(const struct pn_qwen4exp_cuda *g, unsigned long long *captures,
+                     unsigned long long *replays, unsigned long long *fails);
 
 /** Free every device weight. NULL-safe pieces. */
 void pn_q4c_weights_free(struct pn_qwen4exp_cuda *g);

@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   mdns_responder.h
- * @brief  Minimal mDNS responder (spec §3, §11.6): one thread on UDP 5353 that
+ * @brief  Minimal mDNS responder: one thread on UDP 5353 that
  *         probes for `pantheon-<hostname>` (renaming `-2`, `-3` on a conflict),
  *         announces, answers PTR/SRV/TXT/A for `_pantheon._tcp` and says goodbye
  *         at shutdown. Coexists with avahi / mDNSResponder (SO_REUSEPORT).

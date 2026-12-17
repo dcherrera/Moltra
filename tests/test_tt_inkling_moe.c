@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file test_tt_inkling_moe.c
- * @brief Inkling-2-Mini on p150, plan 1.7 on the card: Pantheon's MoE block (pn_tt_moe) in NVFP4 +
+ * @brief Inkling-2-Mini on p150 on the card: Pantheon's MoE block (pn_tt_moe) in NVFP4 +
  *   sigmoid mode, on real core groups of 1 / 8 / 48 / 64 expert members.
  *
  * One layer of Inkling's shape (hidden 2304, 128 experts top-8, expert ff 1152), random: a bf16
@@ -20,7 +20,7 @@
  *     round; the gate/up and down descriptor split may not change a byte;
  *   - sanity (1 member, not the gate): act within 2^-7 of max |ref| of a host fp64 act over the
  *     decoded experts; down within 2^-7 relative L2 of a host fp64 down over the staged A.
- * MXFP8 (plan 1.3): a second layer of 128 MXFP8 experts (Inkling L20-23's format: every e4m3 code but the
+ * MXFP8: a second layer of 128 MXFP8 experts (Inkling L20-23's format: every e4m3 code but the
  *   NaNs, so every subnormal; ue8m0 122..130) placed by pn_tt_moe_place_mxfp8_experts_from at the block's
  *   mx_stride, run after the NVFP4 layer every round on the SAME members (one residency, both formats) and
  *   the same routing; it takes the same gates (member split byte-identical, fp64 sanity).
@@ -32,7 +32,7 @@
  *   PN_TT_PROGRAM_DIR=<prog> PN_TT_DISPATCH=oneshot tests/test_tt_inkling_moe --save green.bin
  *   PN_TT_RED=moe_stride_off ... tests/test_tt_inkling_moe --red moe_stride_off --green green.bin
  *
- * @status New 2026-12-16 (Inkling p150 plan 1.7); MXFP8 layer 2026-12-16 (plan 1.3).
+ * @status New 2026-12-16 (Inkling p150); MXFP8 layer 2026-12-16.
  * @issues None
  * @todo None
  */

@@ -75,7 +75,7 @@ make USE_TT=1 pantheon    # Linux only, Blackhole p150a
   which needs no kernel module but needs root or the udev rule
   `foundry/tt/tools/60-foundry-blackhole.rules`. An explicit `FT_TT_DRIVER=udrv` that cannot
   reach the card stops the process rather than falling back to the CPU.
-- Read [accel-foundry.md §7](../architecture/accel-foundry.md) before running on the card:
+- Read [accel-foundry.md section 7](../architecture/accel-foundry.md) before running on the card:
   what it can serve today, known limits, and hazards that cost a power cycle.
 
 ## Which binary you built

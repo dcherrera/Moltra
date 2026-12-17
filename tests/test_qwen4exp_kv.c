@@ -153,7 +153,7 @@ static void test_names_and_rows(void) {
     ASSERT_INT_EQ((int)pn_qwen4exp_kv_row_bytes(7, 256), 0);
 }
 
-/* Qwen4's attention shape (spec §2.1): 40 layers, QSA at (i + 1) % 4 == 0. */
+/* Qwen4's attention shape: 40 layers, QSA at (i + 1) % 4 == 0. */
 static void real_hparams(pn_qwen4exp_hparams *hp) {
     memset(hp, 0, sizeof(*hp));
     hp->n_layer = 40;

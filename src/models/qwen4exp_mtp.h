@@ -4,7 +4,7 @@
  * @file   qwen4exp_mtp.h
  * @brief  Qwen4 MTP block on the CPU: one draft row per step, its own attention caches.
  *
- * Spec §2.8 and plan 0.7 (qwen4/mtp_positions.md, llama.cpp 74e7f44): the row for KV slot
+ * As llama.cpp 74e7f44 does it: the row for KV slot
  * p pairs token t_p with the state h of position p - 1 (zeros at p = 0) during catch-up;
  * draft step 0 pairs the last sampled token with the target's last h at slot n_past, step
  * i >= 1 pairs draft i with step i - 1's h_out at n_past + i. Before a verify the draft

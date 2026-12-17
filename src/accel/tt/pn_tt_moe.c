@@ -4,8 +4,8 @@
  * @file pn_tt_moe.c
  * @brief Implementation of the routed-expert block on the card (see pn_tt_moe.h).
  *
- * @status Decode (one row): router, routed gate/up, routed down + weighted sum. Phase 5.4.
- *         NVFP4 experts + sigmoid router (Inkling p150 plan 1.7).
+ * @status Decode (one row): router, routed gate/up, routed down + weighted sum.
+ *         NVFP4 experts + sigmoid router (Inkling p150).
  * @issues None
  * @todo None
  */
@@ -504,7 +504,7 @@ int pn_tt_moe_place_router(pn_tt_device *device, const char *name, const float *
     }
     if (inexact) {
         fprintf(stderr, "pn_tt: %s: %llu router / shared-gate values are not exactly bf16 — the "
-                        "card would round them (spec §13 P5.3 measured 0); refused\n",
+                        "card would round them; refused\n",
                 name, (unsigned long long)inexact);
         goto done;
     }
@@ -774,9 +774,9 @@ static void moe_plant_pull_table(pn_tt_device *device, struct pn_tt_moe *moe)
     /* OFF BY DEFAULT (`PN_TT_MOE_PULL=1` arms it). Measured 2026-11-02: with the five-RISC-V
      * expander the pulled phases change logits (the per-position card dump of agentic_0 moved
      * at 5 of 63 argmaxes against the same code with the pull off, which is byte-identical to
-     * Phase 5), while a host delay of ~30 us after the pulled gate/up await, or a single-RISC-V
+     * the unpulled decode), while a host delay of ~30 us after the pulled gate/up await, or a single-RISC-V
      * expander, restores identity, and every member's completion was verified done when the
-     * leader posted. Cause not found (qwen36 spec §14); the pull bought no decode speed
+     * leader posted. Cause not found; the pull bought no decode speed
      * (12.32 vs 12.29 tok/s), so it stays off. */
     moe->pull = false;
     if (pn_tt_env_u32("PN_TT_MOE_PULL", 0u) == 0u || moe->member_count < 2u || !moe->cache[0])
@@ -1486,12 +1486,12 @@ static uint32_t moe_row_block_word(uint32_t bands)
 static int moe_route_rows_a4(pn_tt_device *device, const pn_tt_moe_router *router,
                              const pn_tt_activation *normed, uint32_t bands, uint32_t a4);
 
-/** Rows / concat / LIST entry points serve the Bfp6 block only (NVFP4 prefill is plan 3.13). */
+/** Rows / concat / LIST entry points serve the Bfp6 block only (NVFP4 prefill is not built yet). */
 static bool moe_rows_refused(const pn_tt_device *device)
 {
     if (device && device->moe && device->moe->shape.format != PN_TT_MOE_FORMAT_BFP6) {
-        fprintf(stderr, "pn_tt: the NVFP4 MoE block has no rows / LIST mode yet (prefill, "
-                        "inkling2_p150 plan 3.13)\n");
+        fprintf(stderr, "pn_tt: the NVFP4 MoE block has no rows / LIST mode yet "
+                        "(prefill)\n");
         return true;
     }
     return false;

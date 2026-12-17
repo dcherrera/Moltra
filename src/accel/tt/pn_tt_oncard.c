@@ -156,7 +156,7 @@ static const char *const pn_tt_oncard_names[PN_TT_ONCARD_COUNT] = { "norm", "swi
  * stopped producing a number the host ever looks at. A separate binary would prove it about
  * a different program. Every mutation below changes the op's ARITHMETIC and none of them
  * changes a length, an address or a tile count: a mutation that SHORTENS a transfer can
- * reach zero and take the card down instead of going red (DEV_NOTES.md §1).
+ * reach zero and take the card down instead of going red.
  *
  *   norm_eps       the reduce's eps is 1e6x too large — a wrong norm, smoothly
  *   swiglu_swap    silu(up) * gate instead of silu(gate) * up — a swapped operand
@@ -462,7 +462,7 @@ int pn_tt_activation_alloc_rows(pn_tt_device *device, uint32_t tile_count, uint3
                                 pn_tt_activation *out_activation)
 {
     /* Round-robin the strips across banks so the reader pulling an operand and the writer
-     * pushing a result are not usually the same endpoint — Phase 6.7 measured two endpoints
+     * pushing a result are not usually the same endpoint — two endpoints were measured
      * on one NoC row sharing a ceiling. */
     return pn_tt_activation_alloc_rows_with(device, tile_count, tile_rows, out_activation,
                                             pn_tt_dram_alloc_any);
@@ -757,7 +757,7 @@ int pn_tt_activation_download_rows(pn_tt_device *device, const pn_tt_activation 
     } else
     /* ONE read of the whole strip, then the de-tilize on the host. Reading it row by row
      * would be `rows` times the transactions for the same bytes, and this link is
-     * transaction-count bound (Phase 7.8a). */
+     * transaction-count bound. */
     if (pn_tt_read_dram(device, activation->bank, activation->address, device->tile_stage,
                         (size_t)tiles * PN_TT_TILE_BF16) != 0)
         return -1;

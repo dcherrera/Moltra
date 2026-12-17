@@ -18,7 +18,7 @@
  *        config property (cfg->dense_ffn) the shared block reads. The shipped Nex-N2
  *        (qwen35moe, dense_ffn=0) is byte-identical either way.
  *
- * @status Phase 2 refactor: own-files isolation of the Bonsai bring-up that was
+ * @status Refactor: own-files isolation of the Bonsai bring-up that was
  *         first brought up as a dense_ffn flag on the qwen35moe path.
  */
 

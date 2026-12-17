@@ -18,7 +18,7 @@
  *      rank order in DST; the shared down on the decode group;
  *   5. project = shared + routed. The caller adds the residual.
  * The card computes w_r * h_r in bf16 before the down projection where the CPU scales the
- * fp32 down output; that is card arithmetic, measured against the oracle (spec §8 B).
+ * fp32 down output; that is card arithmetic, measured against the oracle.
  *
  * @status Decode (one row). Prefill (5.6) and verify rows (5.5) are not built: the batched
  *         prefill and speculative verify decline on a MoE model.
