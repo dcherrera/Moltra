@@ -137,11 +137,8 @@ static int qsa_row(pn_q4c *g, pn_q4c_die *dv, int p, int il, int t) {
     int rc = 0;
     for (int i = 0; i < N_VIEWS; i++)
         rc |= v[i] ? 0 : -1;
-    if (rc == 0 && fc_attn_qknorm_rope_ctx(c, v[Q], v[K], d->q_norm, d->k_norm, nh, nkv, hd,
-                                           hp->rms_eps, hp->rope_dim, pos, hp->rope_theta) != 0)
-        rc = -1;
     if (rc == 0)
-        rc = pn_q4c_kv_append(g, c, st, v[K], v[V], pos) ||
+        rc = pn_q4c_qsa_rope_append(g, dv, p, il, st, v[Q], v[K], v[V], pos, v[POS]) ||
              fc_qsa_idx_key_append_ctx(c, v[KI], st->raw_ring, st->pool, g->idx_f16,
                                        d->idx_k_norm, s->rope_freq, v[POS], hp->idx_head_dim,
                                        hp->rope_dim, cr, hp->rms_eps) ? -1 : 0;
@@ -248,6 +245,7 @@ int pn_qwen4exp_cuda_seqs(pn_qwen4exp_cuda *g, int n) {
         return -1;
     }
     pn_q4c_sync_all(g);
+    pn_q4c_gr_flush(g);   /* sequences come and go: the graphs' recorded addresses with them */
     for (int i = n; i < g->n_seq; i++)
         pn_q4c_seq_free(g, &g->seq[i]);
     if (g->n_seq > n)
@@ -449,6 +447,7 @@ int pn_qwen4exp_cuda_step_slots(pn_qwen4exp_cuda *g, const int *seqs, const uint
     if (pn_q4c_slot_buffers(g) != 0)
         return -1;
     pn_q4c_slog_begin(g, "slots", n, pos[0]);
+    pn_q4c_gr_pass_begin(g, seqs, n, 0, g->n_stage);
     pn_q4c_slog_gpu(g, 0, 0);
     g->row_seq = seqs;
     for (int s = 0; s < g->n_stage; s++)
@@ -465,12 +464,14 @@ int pn_qwen4exp_cuda_step_slots(pn_qwen4exp_cuda *g, const int *seqs, const uint
     if (pn_q4c_trunk(g, tokens, n, 0, &cur, 0) != 0 || pn_q4c_slots_finish(g, cur, n, logits, 1) != 0)
         goto fail;
     pn_q4c_slog_end(g);
+    pn_q4c_gr_pass_end(g);
     for (int t = 0; t < n; t++)
         g->seq[seqs[t]].n++;
     g->row_seq = NULL;
     return mtp_history(g, seqs, tokens, cur, n);
 
 fail:
+    pn_q4c_gr_abort(g);
     pn_q4c_sync_all(g);
     for (int t = 0; t < n; t++)   /* the step may have written part of each row's state */
         g->seq[seqs[t]].broken = 1;
@@ -493,7 +494,10 @@ static void pipe_pos(pn_q4c *g, const int *seqs, int n, int s0, int s1) {
 /* The group in flight (X) finishes its last stage and head while the call's group (Y) runs every
  * stage before it. Issue order: X's hand-off (its sync waits for X's earlier stages, so Y's
  * blocking position upload after it finds those dies idle), Y's embedding and engram gathers, then
- * X's and Y's layers alternately so both stages' dies have work from the start; then X's head. */
+ * X's and Y's layers alternately so both stages' dies have work from the start; then X's head.
+ * With decode graphs each group keys its own stages, and X's layers all go before Y's setup: a
+ * segment is captured whole before another opens (and before Y's blocking uploads), and a
+ * replayed stage is one launch per segment, so the dies still overlap. */
 int pn_qwen4exp_cuda_step_pipe(pn_qwen4exp_cuda *g, const int *seqs, const uint32_t *tokens, int n,
                                int *done, int *n_done, float *logits) {
     if (!g || !n_done || !done || n < 0 || (n > 0 && (!seqs || !tokens)))
@@ -524,10 +528,18 @@ int pn_qwen4exp_cuda_step_pipe(pn_qwen4exp_cuda *g, const int *seqs, const uint3
         memcpy(ys, seqs, (size_t)n * sizeof(int));
     pn_q4c_tcur y = { 0, g->layer_lo[last], n, 0, 0, 0, 0, ys };
     pn_q4c_slog_begin(g, "pipe", nx + n, n > 0 ? g->seq[ys[0]].n : g->seq[g->pipe_seqs[0]].n);
+    if (nx > 0)
+        pn_q4c_gr_pass_begin(g, g->pipe_seqs, nx, last, last + 1);
+    if (n > 0)
+        pn_q4c_gr_pass_begin(g, ys, n, 0, last);
+    const int whole = pn_q4c_gr_active(g, last) || (n > 0 && pn_q4c_gr_active(g, 0));
     if (nx > 0) {
         pipe_pos(g, g->pipe_seqs, nx, last, last + 1);
         if (pn_q4c_trunk_layer(g, x) != 0)   /* the hand-off, then X's first last-stage layer */
             goto fail;
+        while (whole && x->il < x->end)
+            if (pn_q4c_trunk_layer(g, x) != 0)
+                goto fail;
     }
     if (n > 0) {
         pipe_pos(g, ys, n, 0, last);
@@ -558,6 +570,7 @@ int pn_qwen4exp_cuda_step_pipe(pn_qwen4exp_cuda *g, const int *seqs, const uint3
         *n_done = nx;
     }
     pn_q4c_slog_end(g);
+    pn_q4c_gr_pass_end(g);
     g->pipe_n = n;
     if (n > 0) {
         memcpy(g->pipe_seqs, ys, (size_t)n * sizeof(int));
@@ -570,6 +583,7 @@ int pn_qwen4exp_cuda_step_pipe(pn_qwen4exp_cuda *g, const int *seqs, const uint3
     return 0;
 
 fail:
+    pn_q4c_gr_abort(g);
     pn_q4c_sync_all(g);
     for (int t = 0; t < nx; t++)   /* both groups may have written part of their rows' state */
         g->seq[g->pipe_seqs[t]].broken = 1;
