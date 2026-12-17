@@ -54,10 +54,10 @@ static const double k_dense_verify_s[PN_SPEC_DEPTH_MAX + 2] = { 0.0, 0.000710, 0
 static const double k_dense_plain_c = 154.0, k_dense_plain_s = 0.000710;
 static const double k_dense_draft = 8.2;
 
-/* Qwen4-35B-A3B on K80 dies 4-9 (2 TP2 stages + 2 engram dies with the MTP head; pinned 2505/875,
+/* Qwen4-35B-A3B on six K80 dies (2 TP2 stages + 2 engram dies with the MTP head; pinned 2505/875,
  * f16 KV), ~1.8k positions: the engine bench's verify of 2 / 3 / 4 rows 62.7 / 81.1 / 93.1 ms
- * (j-20261215-5474) plus the serve's full-row draws, ~2 ms a row (served d1 verify + draw + commit
- * 66.3-67.5 ms, j-20261215-6370); the served solo plain step 43.0-46.4 ms; a draft pass 7.5 ms, each
+ * plus the serve's full-row draws, ~2 ms a row (served d1 verify + draw + commit
+ * 66.3-67.5 ms); the served solo plain step 43.0-46.4 ms; a draft pass 7.5 ms, each
  * next 4.8 ms. Slopes: the plain step's (catalog decode 22.4 / 20.4 tok/s at 1.8k / 8k), per row.
  * One row is the plain step's cost (D = 0 is the plain step in the serve); five never run (a Qwen4
  * verify carries at most 4 rows). */

@@ -133,7 +133,7 @@ static double q38_sim(int fixed, int batched, int dense, int pos0, int *switched
     return n / (ms / 1e3);
 }
 
-/* Qwen4 on K80 dies 4-9 (the served gate j-20261215-6370 and the engine bench j-5474): verify +
+/* Qwen4 on six K80 dies (the served gate and the engine bench): verify +
  * draw + commit of 1..4 rows at ~1.8k, each row ~4.3 ms more by 8k (the plain step's slope), the
  * served solo plain step, ~6 ms a draft (7.5 first, 4.8 next), at most 3 drafts. Acceptance per
  * draft as measured: sampled at the real defaults (uncoupled), greedy, a tool turn (24 of 24). */
