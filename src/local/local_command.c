@@ -27,9 +27,9 @@ static pn_local_ctx g_local;   /* lives for the process */
 
 static void print_local_usage(void)
 {
-    printf("Usage: pantheon local [options]\n");
-    printf("       pantheon local pair-code [--state-dir <dir>]\n");
-    printf("       pantheon local check-catalog <catalog.json> [<catalog.json.minisig>]\n\n");
+    printf("Usage: moltra local [options]\n");
+    printf("       moltra local pair-code [--state-dir <dir>]\n");
+    printf("       moltra local check-catalog <catalog.json> [<catalog.json.minisig>]\n\n");
     printf("Appliance mode: starts with no model, binds %s, is discoverable on the\n",
            PN_LOCAL_DEFAULT_HOST);
     printf("LAN (_pantheon._tcp), pairs clients with a code printed here, and installs\n");
@@ -244,7 +244,7 @@ static int run_check_catalog(int argc, char **argv)
     int rc = 1;
 
     if (argc < 3 || !m || pn_local_read_file(argv[2], 4u << 20, &text, &len) != 0) {
-        fprintf(stderr, "local: usage: pantheon local check-catalog <catalog.json> [<sig>]\n");
+        fprintf(stderr, "local: usage: moltra local check-catalog <catalog.json> [<sig>]\n");
         goto done;
     }
     if (pn_cat_manifest_parse(text, m, err, sizeof(err)) != 0) {
@@ -282,7 +282,7 @@ static void pin_kv_format(void)
     const char *was = getenv("QWEN35_KV_Q4");
 
     if (was && was[0] != '0')
-        fprintf(stderr, "local: ignoring QWEN35_KV_Q4=%s: Pantheon Local runs fp32 KV\n", was);
+        fprintf(stderr, "local: ignoring QWEN35_KV_Q4=%s: Moltra Local runs fp32 KV\n", was);
     setenv("QWEN35_KV_Q4", "0", 1);
     setenv("PN_LADDER_KV_Q4", "0", 1);
     fprintf(stderr, "local: KV cache fp32 (never Q4)\n");
@@ -296,7 +296,7 @@ static int run_pair_code(pn_local_ctx *c)
 
     if (pn_local_path_join(path, sizeof(path), c->state_dir, "pair_code") != 0 ||
         pn_local_read_file(path, 64, &code, NULL) != 0) {
-        fprintf(stderr, "local: no pairing code at %s (is `pantheon local` running, "
+        fprintf(stderr, "local: no pairing code at %s (is `moltra local` running, "
                         "as this user, with this --state-dir?)\n", path);
         return 1;
     }

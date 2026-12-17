@@ -92,7 +92,7 @@ int pn_tt_refuse_source_bfp4(const ft_tt_fttw *artifact, const char *which)
             continue;
         fprintf(stderr, "pn_tt: REFUSED — %s entry %.*s is Bfp4_b in SOURCE (row) layout. "
                         "It is read on the host one row at a time (token_embd: "
-                        "pn_tiled_decode_row), Pantheon has no Bfp4 row type, and a Bfp4 copy "
+                        "pn_tiled_decode_row), Moltra has no Bfp4 row type, and a Bfp4 copy "
                         "frees no card DRAM. Convert it at Bfp8_b.\n",
                 which, FT_TT_ARTIFACT_NAME_BYTES, entry->name);
         return -1;

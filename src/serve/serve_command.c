@@ -173,7 +173,7 @@ void pn_serve_set_local_hooks(const pn_serve_local_hooks *hooks)
 
 static void print_serve_usage(void)
 {
-    printf("Usage: pantheon serve --model <path> [--name <id>] [--model <path> ...] [options]\n\n");
+    printf("Usage: moltra serve --model <path> [--name <id>] [--model <path> ...] [options]\n\n");
     printf("Model options (repeat --model to serve several; --name/--dies bind\n");
     printf("to the most recent --model):\n");
     printf("  --model <path>        Model file (GGUF); at least one required\n");
@@ -229,7 +229,7 @@ static void print_serve_usage(void)
     printf("                        request field still wins; absent = 0.7,0.95,40)\n");
     printf("  --served-name <id>    Back-compat alias for the FIRST model's --name\n");
     printf("\nGlobal options:\n");
-    printf("  --local               Appliance mode (used by `pantheon local`): --model is\n");
+    printf("  --local               Appliance mode (used by `moltra local`): --model is\n");
     printf("                        optional and the serve may start with no model\n");
     printf("  --host <addr>         Bind address (default %s)\n", SERVE_DEFAULT_HOST);
     printf("  --port <n>            Port (default %d)\n", SERVE_DEFAULT_PORT);
