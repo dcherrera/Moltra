@@ -129,7 +129,7 @@
  * (tests/test_tool_grammar.c) without the forward path.
  *
  * @status Module — the mask is wired behind an OFF-by-default flag
- *         (PANTHEON_TOOL_GRAMMAR=1); grammar-off generation is byte-identical.
+ *         (MOLTRA_TOOL_GRAMMAR=1); grammar-off generation is byte-identical.
  *         The free-text VALUE terminator is now the parser's own "</parameter>",
  *         so the two cannot disagree about where a value ended, and tg_complete()
  *         is the serve's truncation verdict.

@@ -704,7 +704,7 @@ static void serve_run_shutdown(int listen_fd, pn_session_watch_mgr *watch,
     decision = serve_drain_generations();
     if (decision == PN_SHUTDOWN_DRAIN_RETIRE) {
         /* The registry heartbeat thread (Phase G0, only alive when
-         * PANTHEON_REGISTRY_URL is set) still takes brief mr_acquire/mr_release
+         * MOLTRA_REGISTRY_URL is set) still takes brief mr_acquire/mr_release
          * pairs here. It is not a starvation risk — mr_acquire skips an entry
          * once mr_unload marks it `unloading` — and the re-raise below follows
          * immediately, so it is left running rather than given a stop path it
@@ -791,7 +791,7 @@ int pn_serve_main(int argc, char **argv)
             pn_backend_has_accelerator() ? "yes" : "no");
     if (pn_host_heap_init())
         fprintf(stderr, "serve: host heap returns freed request memory "
-                "(PANTHEON_HEAP_TUNE=0 turns it off)\n");
+                "(MOLTRA_HEAP_TUNE=0 turns it off)\n");
 
     memset(specs, 0, sizeof(specs));
     for (int i = 1; i < argc; i++) {
@@ -1191,7 +1191,7 @@ int pn_serve_main(int argc, char **argv)
 
     /* Dispatch layer (Phase G0): self-register each served model with the
      * router's registry and start heartbeating live load. FULLY gated on
-     * PANTHEON_REGISTRY_URL — unset ⇒ this is a no-op and serve is unchanged. */
+     * MOLTRA_REGISTRY_URL — unset ⇒ this is a no-op and serve is unchanged. */
     serve_registry_start(&reg, host, port);
 
     /* The accept loop watches the listening socket AND the shutdown wake pipe.

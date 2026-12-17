@@ -114,6 +114,26 @@ read once into a static cache on first call and never re-read.
 
 ---
 
+## MOLTRA\_\* — product flags (formerly PANTHEON\_\*)
+
+Read through `pn_env()` (`src/core/pn_env.h`): `MOLTRA_<name>` first; when it is not set, the old
+`PANTHEON_<name>` still works and prints one note on stderr.
+
+| Flag | Values | Default | Effect | Source |
+|------|--------|---------|--------|--------|
+| `MOLTRA_HEAP_TUNE` | `0` | on | `0` turns off the glibc heap tuning. | `pn_host_heap.c` |
+| `MOLTRA_NO_THINK` | `1` | off | A hybrid reasoning model gets a closed empty think block unless the request asks otherwise. Read once. | `serve_prompt_tokens.c` |
+| `MOLTRA_REGISTRY_URL` | URL | unset (off) | Dispatch registry the serve process registers its models with. | `registry_client.c` |
+| `MOLTRA_NODE_ID` | string | `node0` | Node id sent to the registry. | `serve_registry.c` |
+| `MOLTRA_REGISTRY_TRANSPORT` | string | local | Transport sent to the registry. | `serve_registry.c` |
+| `MOLTRA_REPETITION_STOP` | `0` | on | `0` turns off the repetition-cycle stop. Read once. | `repetition_loop_detector.c` |
+| `MOLTRA_REPETITION_MIN_PERIOD` / `_MAX_PERIOD` / `_MIN_REPEATS` | integer | 48 / 512 / 12 | Repetition-cycle stop bars. | `repetition_loop_detector.c` |
+| `MOLTRA_TOOL_GRAMMAR` | `0` / `1` | `tool_choice: required` only | `1` constrains every tool call to the grammar, `0` never. | `serve_generation.c` |
+| `MOLTRA_TOOL_GRAMMAR_DEBUG` | `1` | off | Per-step grammar trace. | `serve_generation.c` |
+| `MOLTRA_TEST_MODEL` | path | `models/qwen3-0.6b-Q8_0.gguf` | Model for the serve tests that load one. | `tests/` |
+
+---
+
 ## FC\_\* — foundry/cuda MoE kernel tuning
 
 | Flag | Values | Default | Parse | Effect | Source |
