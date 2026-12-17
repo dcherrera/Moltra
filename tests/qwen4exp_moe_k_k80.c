@@ -20,7 +20,7 @@
  *          next-token distributions, top-1 agreement. "KL arm=.. file=.. n=.. kl_mean=.. kl_p99=..
  *          kl_max=.. top1=..". An arm "8" here must give kl 0 and top1 1 (the sanity line).
  *   speed  per gen arm: the first text file's tokens repeated to speed_len, prefill tok/s, then 128
- *          decode steps. "SPEED arm=.. prefill_tps=.. decode_tps=..".
+ *          decode steps. "SPEED arm=.. prefill_tps=.. decode_tps=.. graphs=captures/replays/fails".
  * Then per-die MiB used and per arm "SUM arm=.. n=.. correct=../.. out_mean=.. think_mean=..
  * truncated=.. rep16_mean=.. decode_tps=.. e2e_mean_s=..". Every number also goes to
  * OUT/assay_<arm>.txt as "@assay metric|result" lines for `argus assay add metrics`.
@@ -524,6 +524,11 @@ int main(int argc, char **argv) {
     const arm_t ref = { .name = "8", .k = 8, .alpha = 0 };
     if (!fail && nk > 0 && kl_n > 0 && pn_qwen4exp_cuda_seqs(g, nk + 1) != 0)
         fail = 1;
+    /* k switches every step here, and each switch drops the decode graphs: run direct (same bits) */
+    const char *genv = getenv("PN_QWEN4_GRAPH");
+    const int graphs_on = !(genv && genv[0] == '0');
+    if (nk > 0 && kl_n > 0)
+        pn_qwen4exp_cuda_set_graphs(g, 0);
     double *kls = malloc((size_t)(kl_n > 0 ? kl_n : 1) * sizeof(double));
     for (int ti = 0; ti < n_text && nk > 0 && kl_n > 0 && !fail; ti++) {
         const int n = kl_n < text_n[ti] ? kl_n : text_n[ti];
@@ -579,6 +584,8 @@ int main(int argc, char **argv) {
         fflush(stdout);
     }
     free(kls);
+    if (nk > 0 && kl_n > 0)
+        pn_qwen4exp_cuda_set_graphs(g, graphs_on);
 
     /* ---- speed ---- */
     if (!fail && speed_len > 0 && n_text > 0) {
@@ -599,8 +606,10 @@ int main(int argc, char **argv) {
             const double t2 = now();
             if (fail)
                 break;
-            printf("SPEED arm=%s L=%d prefill_tps=%.2f decode_tps=%.3f\n", gen[a].name, speed_len,
-                   speed_len / (t1 - t0), 128.0 / (t2 - t1));
+            unsigned long long gc = 0, gr = 0, gf = 0;
+            pn_qwen4exp_cuda_graph_stats(g, &gc, &gr, &gf);
+            printf("SPEED arm=%s L=%d prefill_tps=%.2f decode_tps=%.3f graphs=%llu/%llu/%llu\n", gen[a].name,
+                   speed_len, speed_len / (t1 - t0), 128.0 / (t2 - t1), gc, gr, gf);
             assay(&gen[a], "@assay result prefill_tps_%d=%.2f decode_tps_%d=%.3f\n", speed_len,
                   speed_len / (t1 - t0), speed_len, 128.0 / (t2 - t1));
             fflush(stdout);
