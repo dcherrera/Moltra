@@ -2,8 +2,9 @@
 
 `pantheon local` turns a machine with accelerator cards (K80s, a Tenstorrent p150)
 into a home inference appliance. It starts with no model, shows up on the LAN as
-`pantheon-<hostname>.local` (`_pantheon._tcp`), pairs with your apps, and installs
-models from a signed catalog with settings tuned for your cards.
+`pantheon-<hostname>.local` (`_moltra._tcp`, and `_pantheon._tcp` for clients from
+before the rename), pairs with your apps, and installs models from a signed catalog
+with settings tuned for your cards.
 
 ## Install
 

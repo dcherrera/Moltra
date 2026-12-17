@@ -20,15 +20,18 @@
 #define DNS_CACHE_FLUSH  0x8000
 #define DNS_QU_BIT       0x8000
 
-/* Records this box owns, as a bitmask. */
+/* Records this box owns under one service type, as a bitmask; one mask per type. */
 enum {
-    REC_PTR  = 1 << 0,     /* _pantheon._tcp.local → instance */
+    REC_PTR  = 1 << 0,     /* <type> → instance */
     REC_SRV  = 1 << 1,
     REC_TXT  = 1 << 2,
-    REC_A    = 1 << 3,
-    REC_ENUM = 1 << 4,     /* _services._dns-sd._udp.local → _pantheon._tcp.local */
+    REC_A    = 1 << 3,     /* the host name: one record, kept in the first type's mask */
+    REC_ENUM = 1 << 4,     /* _services._dns-sd._udp.local → <type> */
     REC_ALL  = REC_PTR | REC_SRV | REC_TXT | REC_A | REC_ENUM,
 };
+
+/* The service types, new name first. Each has its own instance name for the same label. */
+static const char *const k_services[PN_MDNS_N_SERVICES] = { PN_MDNS_SERVICE, PN_MDNS_SERVICE_OLD };
 
 typedef struct {
     uint8_t *buf;
@@ -73,9 +76,9 @@ static void put_name(wire *w, const char *name)
     put_u8(w, 0);
 }
 
-static void instance_name(const pn_mdns_service *s, char *out, size_t cap)
+static void instance_name(const pn_mdns_service *s, int t, char *out, size_t cap)
 {
-    snprintf(out, cap, "%s." PN_MDNS_SERVICE, s->label);
+    snprintf(out, cap, "%s.%s", s->label, k_services[t]);
 }
 
 static void host_name(const pn_mdns_service *s, char *out, size_t cap)
@@ -83,16 +86,16 @@ static void host_name(const pn_mdns_service *s, char *out, size_t cap)
     snprintf(out, cap, "%s.local", s->label);
 }
 
-/* Write one record. rdlength is patched after the rdata. */
-static void put_record(wire *w, const pn_mdns_service *s, int rec, uint32_t ttl, bool flush)
+/* Write one record of service type t. rdlength is patched after the rdata. */
+static void put_record(wire *w, const pn_mdns_service *s, int t, int rec, uint32_t ttl, bool flush)
 {
     char inst[PN_MDNS_NAME_MAX], host[PN_MDNS_NAME_MAX];
     uint16_t type = rec == REC_SRV ? PN_DNS_TYPE_SRV : rec == REC_TXT ? PN_DNS_TYPE_TXT
                   : rec == REC_A   ? PN_DNS_TYPE_A   : PN_DNS_TYPE_PTR;
 
-    instance_name(s, inst, sizeof(inst));
+    instance_name(s, t, inst, sizeof(inst));
     host_name(s, host, sizeof(host));
-    put_name(w, rec == REC_PTR ? PN_MDNS_SERVICE : rec == REC_ENUM ? PN_MDNS_ENUM
+    put_name(w, rec == REC_PTR ? k_services[t] : rec == REC_ENUM ? PN_MDNS_ENUM
               : rec == REC_A   ? host            : inst);
     put_u16(w, type);
     put_u16(w, (uint16_t)(DNS_CLASS_IN | (flush ? DNS_CACHE_FLUSH : 0)));
@@ -103,7 +106,7 @@ static void put_record(wire *w, const pn_mdns_service *s, int rec, uint32_t ttl,
     if (rec == REC_PTR) {
         put_name(w, inst);
     } else if (rec == REC_ENUM) {
-        put_name(w, PN_MDNS_SERVICE);
+        put_name(w, k_services[t]);
     } else if (rec == REC_SRV) {
         put_u16(w, 0);
         put_u16(w, 0);
@@ -130,20 +133,30 @@ static void put_record(wire *w, const pn_mdns_service *s, int rec, uint32_t ttl,
     }
 }
 
-/* Records in mask, in a fixed order. Returns how many. */
-static int put_records(wire *w, const pn_mdns_service *s, int mask, uint32_t ttl, bool legacy)
+/* Records in mask[type], type by type, in a fixed order. Returns how many. */
+static int put_records(wire *w, const pn_mdns_service *s, const int mask[PN_MDNS_N_SERVICES],
+                       uint32_t ttl, bool legacy)
 {
     static const int order[] = { REC_PTR, REC_ENUM, REC_SRV, REC_TXT, REC_A };
     int n = 0;
 
-    for (size_t i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
-        if (!(mask & order[i]))
-            continue;
-        bool unique = order[i] == REC_SRV || order[i] == REC_TXT || order[i] == REC_A;
-        put_record(w, s, order[i], ttl, unique && !legacy);
-        n++;
+    for (int t = 0; t < PN_MDNS_N_SERVICES; t++) {
+        for (size_t i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
+            if (!(mask[t] & order[i]))
+                continue;
+            bool unique = order[i] == REC_SRV || order[i] == REC_TXT || order[i] == REC_A;
+            put_record(w, s, t, order[i], ttl, unique && !legacy);
+            n++;
+        }
     }
     return n;
+}
+
+/* The same mask under every type; the host's A record only once. */
+static void mask_all_types(int bits, int mask[PN_MDNS_N_SERVICES])
+{
+    for (int t = 0; t < PN_MDNS_N_SERVICES; t++)
+        mask[t] = t == 0 ? bits : bits & ~REC_A;
 }
 
 static void put_header(wire *w, uint16_t id, uint16_t flags, int qd, int an, int ns, int ar)
@@ -164,44 +177,50 @@ static void patch_u16(wire *w, size_t at, int v)
     w->buf[at + 1] = (uint8_t)v;
 }
 
-/* Which of our records answer (name, type). */
-static int records_for(const pn_mdns_service *s, const char *name, uint16_t type)
+/* Add the records that answer (name, type) to mask[]. A goes in the first type's mask. */
+static void records_for(const pn_mdns_service *s, const char *name, uint16_t type,
+                        int mask[PN_MDNS_N_SERVICES])
 {
     char inst[PN_MDNS_NAME_MAX], host[PN_MDNS_NAME_MAX];
     bool any = type == PN_DNS_TYPE_ANY;
-    int mask = 0;
 
-    instance_name(s, inst, sizeof(inst));
     host_name(s, host, sizeof(host));
-    if (strcasecmp(name, PN_MDNS_SERVICE) == 0 && (any || type == PN_DNS_TYPE_PTR))
-        mask |= REC_PTR;
-    if (strcasecmp(name, PN_MDNS_ENUM) == 0 && (any || type == PN_DNS_TYPE_PTR))
-        mask |= REC_ENUM;
-    if (strcasecmp(name, inst) == 0) {
-        if (any || type == PN_DNS_TYPE_SRV) mask |= REC_SRV;
-        if (any || type == PN_DNS_TYPE_TXT) mask |= REC_TXT;
+    for (int t = 0; t < PN_MDNS_N_SERVICES; t++) {
+        instance_name(s, t, inst, sizeof(inst));
+        if (strcasecmp(name, k_services[t]) == 0 && (any || type == PN_DNS_TYPE_PTR))
+            mask[t] |= REC_PTR;
+        if (strcasecmp(name, PN_MDNS_ENUM) == 0 && (any || type == PN_DNS_TYPE_PTR))
+            mask[t] |= REC_ENUM;
+        if (strcasecmp(name, inst) == 0) {
+            if (any || type == PN_DNS_TYPE_SRV) mask[t] |= REC_SRV;
+            if (any || type == PN_DNS_TYPE_TXT) mask[t] |= REC_TXT;
+        }
     }
     if (strcasecmp(name, host) == 0 && (any || type == PN_DNS_TYPE_A))
-        mask |= REC_A;
-    return mask;
+        mask[0] |= REC_A;
 }
 
 size_t pn_mdns_build_answer(const pn_mdns_service *s, const pn_mdns_message *q, bool legacy,
                             uint8_t *out, size_t cap)
 {
     wire w = { out, cap, 0, false };
-    int answers = 0, extra = 0;
+    int answers[PN_MDNS_N_SERVICES] = { 0 }, extra[PN_MDNS_N_SERVICES] = { 0 }, any = 0;
 
     if (q->is_response)
         return 0;
     for (int i = 0; i < q->n_questions; i++)
-        answers |= records_for(s, q->questions[i].name, q->questions[i].type);
-    if (!answers)
+        records_for(s, q->questions[i].name, q->questions[i].type, answers);
+    for (int t = 0; t < PN_MDNS_N_SERVICES; t++)
+        any |= answers[t];
+    if (!any)
         return 0;
     /* RFC 6763 §12: a PTR answer carries SRV/TXT/A; an SRV carries A. */
-    if (answers & REC_PTR) extra |= REC_SRV | REC_TXT | REC_A;
-    if (answers & REC_SRV) extra |= REC_A;
-    extra &= ~answers;
+    for (int t = 0; t < PN_MDNS_N_SERVICES; t++) {
+        if (answers[t] & REC_PTR) extra[t] |= REC_SRV | REC_TXT;
+        if (answers[t] & (REC_PTR | REC_SRV)) extra[0] |= REC_A;
+    }
+    for (int t = 0; t < PN_MDNS_N_SERVICES; t++)
+        extra[t] &= ~answers[t];
 
     put_header(&w, legacy ? q->id : 0, 0x8400, legacy ? q->n_questions : 0, 0, 0, 0);
     if (legacy) {
@@ -222,9 +241,11 @@ size_t pn_mdns_build_answer(const pn_mdns_service *s, const pn_mdns_message *q, 
 size_t pn_mdns_build_announce(const pn_mdns_service *s, bool goodbye, uint8_t *out, size_t cap)
 {
     wire w = { out, cap, 0, false };
+    int all[PN_MDNS_N_SERVICES];
 
+    mask_all_types(REC_ALL, all);
     put_header(&w, 0, 0x8400, 0, 0, 0, 0);
-    int an = put_records(&w, s, REC_ALL, goodbye ? 0 : PN_MDNS_TTL, false);
+    int an = put_records(&w, s, all, goodbye ? 0 : PN_MDNS_TTL, false);
     patch_u16(&w, 6, an);
     return w.overflow ? 0 : w.len;
 }
@@ -233,17 +254,21 @@ size_t pn_mdns_build_probe(const pn_mdns_service *s, uint8_t *out, size_t cap)
 {
     wire w = { out, cap, 0, false };
     char inst[PN_MDNS_NAME_MAX], host[PN_MDNS_NAME_MAX];
+    int owned[PN_MDNS_N_SERVICES];
 
-    instance_name(s, inst, sizeof(inst));
     host_name(s, host, sizeof(host));
-    put_header(&w, 0, 0, 2, 0, 0, 0);
+    put_header(&w, 0, 0, 1 + PN_MDNS_N_SERVICES, 0, 0, 0);
     put_name(&w, host);
     put_u16(&w, PN_DNS_TYPE_ANY);
     put_u16(&w, DNS_CLASS_IN | DNS_QU_BIT);
-    put_name(&w, inst);
-    put_u16(&w, PN_DNS_TYPE_ANY);
-    put_u16(&w, DNS_CLASS_IN | DNS_QU_BIT);
-    int ns = put_records(&w, s, REC_SRV | REC_TXT | REC_A, PN_MDNS_TTL, true);
+    for (int t = 0; t < PN_MDNS_N_SERVICES; t++) {
+        instance_name(s, t, inst, sizeof(inst));
+        put_name(&w, inst);
+        put_u16(&w, PN_DNS_TYPE_ANY);
+        put_u16(&w, DNS_CLASS_IN | DNS_QU_BIT);
+    }
+    mask_all_types(REC_SRV | REC_TXT | REC_A, owned);
+    int ns = put_records(&w, s, owned, PN_MDNS_TTL, true);
     patch_u16(&w, 8, ns);
     return w.overflow ? 0 : w.len;
 }
@@ -337,11 +362,16 @@ bool pn_mdns_conflicts(const pn_mdns_message *m, const pn_mdns_service *s)
 
     if (!m->is_response)
         return false;
-    instance_name(s, inst, sizeof(inst));
     host_name(s, host, sizeof(host));
-    for (int i = 0; i < m->n_answers; i++)
-        if (strcasecmp(m->answer_names[i], inst) == 0 || strcasecmp(m->answer_names[i], host) == 0)
+    for (int i = 0; i < m->n_answers; i++) {
+        if (strcasecmp(m->answer_names[i], host) == 0)
             return true;
+        for (int t = 0; t < PN_MDNS_N_SERVICES; t++) {
+            instance_name(s, t, inst, sizeof(inst));
+            if (strcasecmp(m->answer_names[i], inst) == 0)
+                return true;
+        }
+    }
     return false;
 }
 
