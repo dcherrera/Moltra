@@ -15,7 +15,8 @@
 #                 are the real-use numbers. Each also sends 3 seeded requests (reproducible; with TOOLS
 #                 2 more, seeded tool turns under the tool grammar): son / sd1
 #                 must match soff's hashes (exact under sampling). stopk = son with PN_Q4_VERIFY_RED=topk
-#                 (top-k verify rows + the plain row's refill), information only.
+#                 (top-k verify rows + the plain row's refill), information only. sred = son with
+#                 PN_MTP_RED=1: its seeded hashes MUST differ from soff (the sampled check can fail).
 #          sold   son on the PR 313 schedule (history row by row, qwen35 priors, no confidence cut, argmax
 #                 drafts, every prompt row: PN_Q4_MTP_HIST_ROWS=1 PN_Q4_MTP_PRIORS=0 PN_Q4_MTP_CUT=0
 #                 QWEN35_MTP_COUPLE=0 PN_Q4_MTP_HIST_W=0)
@@ -82,6 +83,7 @@ run_arm() {  # run_arm <arm>: one serve, every phase; hashes into $out/<arm>/has
         son) extra=("${head[@]}"); temp=(--temperature -1) ;;
         sd1) extra=("${head[@]}"); envs=(QWEN35_MTP_DMAX=1); temp=(--temperature -1) ;;
         stopk) extra=("${head[@]}"); envs=(PN_Q4_VERIFY_RED=topk); temp=(--temperature -1) ;;
+        sred) extra=("${head[@]}"); envs=(PN_MTP_RED=1); temp=(--temperature -1) ;;
         sold) extra=("${head[@]}"); temp=(--temperature -1)
               envs=(PN_Q4_MTP_HIST_ROWS=1 PN_Q4_MTP_PRIORS=0 PN_Q4_MTP_CUT=0 QWEN35_MTP_COUPLE=0 PN_Q4_MTP_HIST_W=0) ;;
         sw) extra=("${head[@]}"); envs=(PN_Q4_MTP_HIST_W="$HIST_W"); temp=(--temperature -1) ;;
@@ -197,7 +199,7 @@ run_arm() {  # run_arm <arm>: one serve, every phase; hashes into $out/<arm>/has
     [ "$(cat "$d/sampling.txt")" = "\"sampling_defaults\":{\"temperature\":$t,\"top_p\":$p,\"top_k\":$k}" ] ||
         { note "$arm: FAIL serve sampling defaults '$(cat "$d/sampling.txt")' are not $SAMPLING"; return 1; }
     case $arm in
-        on | d1 | red | son | sd1 | stopk | onw | gprobe | sw | sprobe | sold | sled)
+        on | d1 | red | son | sd1 | stopk | sred | onw | gprobe | sw | sprobe | sold | sled)
             [ "$cycles" -gt 0 ] && [ "$kept" -gt 0 ] || { note "$arm: FAIL no MTP cycle kept a draft"; return 1; } ;;
         off | soff) [ "$cycles" = 0 ] || { note "$arm: FAIL MTP cycles without a head"; return 1; } ;;
     esac
@@ -228,6 +230,9 @@ for arm in $ARMS; do
         elif [ "$arm" = stopk ]; then
             if cmp -s "$sref" "$s"; then note "stopk: seeded hashes identical to soff (no refill hit a verify row)"
             else note "stopk: seeded hashes differ from soff (the bug the full verify rows fix)"; fi
+        elif [ "$arm" = sred ]; then
+            if cmp -s "$sref" "$s"; then note "sred: FAIL seeded hashes identical to soff (the check cannot fail)"; fail=1
+            else note "sred: seeded hashes differ from soff, as they must"; fi
         elif [ "$(wc -l < "$s")" = "$want_s" ] && cmp -s "$sref" "$s"; then
             note "$arm: seeded sampled hashes identical to soff"
         else
