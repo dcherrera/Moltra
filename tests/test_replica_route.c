@@ -330,6 +330,7 @@ static void test_response_header(mr_registry *reg)
     read_response(sv[1], got, sizeof(got));
     CHECK(strstr(got, "HTTP/1.1 200") && strstr(got, "X-Pantheon-Replica: 2\r\n") &&
               strstr(got, "\r\n\r\n{}"), "JSON reply carries the serving copy");
+    CHECK(strstr(got, "X-Moltra-Replica: 2\r\n") != NULL, "under the new header name too");
     hs_begin_sse(sv[0]);
     read_response(sv[1], got, sizeof(got));
     CHECK(strstr(got, "text/event-stream") && strstr(got, "X-Pantheon-Replica: 2\r\n"),
@@ -354,7 +355,8 @@ static void test_response_header(mr_registry *reg)
     pn_replica_pin_announce(NULL);
     hs_send_json(sv[0], 200, "{}");
     read_response(sv[1], got, sizeof(got));
-    CHECK(strstr(got, "HTTP/1.1 200") && !strstr(got, "X-Pantheon-Replica"),
+    CHECK(strstr(got, "HTTP/1.1 200") && !strstr(got, "X-Pantheon-Replica") &&
+              !strstr(got, "X-Moltra-Replica"),
           "cleared: no header on a response outside a model route");
     close(sv[0]);
     close(sv[1]);
@@ -386,6 +388,52 @@ static void test_parse(void)
     CHECK(parse("{\"replica\":\"2\"}", NULL, &n) != 0, "a string is refused");
     CHECK(parse("{}", "abc", &n) != 0 && parse("{}", "0", &n) != 0 &&
               parse("{}", "2x", &n) != 0, "a malformed header is refused");
+    char err[96] = "";
+    pn_replica_pin_parse(NULL, "abc", &n, err, sizeof(err));
+    CHECK(strstr(err, "X-Moltra-Replica") && strstr(err, "X-Pantheon-Replica"),
+          "the refusal names both header names");
+}
+
+/* hs_read_request on one request head with the given extra header lines. */
+static void read_head(const char *lines, hs_request *req)
+{
+    int sv[2];
+    char head[512];
+
+    memset(req, 0, sizeof(*req));
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
+        return;
+    int n = snprintf(head, sizeof(head), "POST /v1/chat/completions HTTP/1.1\r\n%s"
+                     "Content-Length: 0\r\n\r\n", lines);
+    if (write(sv[1], head, (size_t)n) != n || hs_read_request(sv[0], req) != 0)
+        memset(req, 0, sizeof(*req));
+    close(sv[0]);
+    close(sv[1]);
+}
+
+static int value_is(const char *v, const char *want)
+{
+    return v && strcmp(v, want) == 0;
+}
+
+static void test_request_header_names(void)
+{
+    hs_request r;
+
+    printf("request_header_names:\n");
+    read_head("X-Pantheon-Replica: 2\r\nX-Pantheon-Tenant: acme\r\n", &r);
+    CHECK(value_is(r.replica, "2") && value_is(r.tenant, "acme"), "old names alone: read");
+    hs_request_free(&r);
+    read_head("X-Moltra-Replica: 3\r\nX-Moltra-Tenant: beta\r\n", &r);
+    CHECK(value_is(r.replica, "3") && value_is(r.tenant, "beta"), "new names alone: read");
+    hs_request_free(&r);
+    read_head("X-Pantheon-Replica: 2\r\nX-Moltra-Replica: 3\r\n"
+              "X-Pantheon-Tenant: acme\r\nX-Moltra-Tenant: beta\r\n", &r);
+    CHECK(value_is(r.replica, "3") && value_is(r.tenant, "beta"), "both: the new names win");
+    hs_request_free(&r);
+    read_head("", &r);
+    CHECK(r.method && !r.replica && !r.tenant, "neither: NULL");
+    hs_request_free(&r);
 }
 
 
@@ -594,6 +642,7 @@ int main(void)
     test_stale_binding(&reg);
     test_idle_watches(&reg);
     test_parse();
+    test_request_header_names();
     pthread_mutex_destroy(&reg.lock);
     printf("test_replica_route: %d checks, %d failures\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
