@@ -415,6 +415,10 @@ pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags) {
         goto fail;
     for (int e = 0; e < hp->n_expert; e++)
         t->ones[e] = 1.0f;
+    /* This model's transport defaults, measured bit-exact and fastest: streaming card reads, 84 register windows
+     * (the MoE + dense members' working set). An operator's own value wins (FT_TT_STREAM_READS=0 turns it off). */
+    setenv("FT_TT_STREAM_READS", "1", 0);
+    setenv("FT_TT_UDRV_REGISTER_WINDOWS", "84", 0);
     if (pn_tt_device_open(0, &t->device) != 0 || !t->device) {
         fprintf(stderr, "inkling2_tt: cannot open the card\n");
         goto fail;
@@ -464,10 +468,14 @@ pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags) {
         fprintf(stderr, "inkling2_tt: the MoE block did not arm\n");
         goto fail;
     }
-    /* PN_IK_TT_SCALE=1: the nearest-even multiply (the host staging exactly); =plain: the packer-rounded one, the
-     * red (it differs on ties). */
-    if (getenv("PN_IK_TT_SCALE") && strcmp(getenv("PN_IK_TT_SCALE"), "0") != 0)
-        t->card_scale = strcmp(getenv("PN_IK_TT_SCALE"), "plain") == 0 ? 2 : 1;
+    /* PN_IK_TT_SCALE, default 1: the nearest-even multiply on the card (the host staging exactly); =plain: the
+     * packer-rounded one, the red (it differs on ties); =0: staged on the host. */
+    {
+        const char *scale = getenv("PN_IK_TT_SCALE");
+
+        if (!scale || strcmp(scale, "0") != 0)
+            t->card_scale = scale && strcmp(scale, "plain") == 0 ? 2 : 1;
+    }
     t->scale_check = t->card_scale && getenv("PN_IK_TT_SCALE_CHECK") != NULL;
     if ((flags & PN_IK_TT_HEAD) && t->head_w.out_features) {
         t->head = 1;
