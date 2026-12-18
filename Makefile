@@ -1141,6 +1141,12 @@ tests/test_serve_emitter: tests/test_serve_emitter.c src/serve/serve_emitter.c $
 	$(CC) $(CFLAGS) -o $@ tests/test_serve_emitter.c src/serve/serve_emitter.c \
 		-lm $(LDFLAGS)
 
+# Inkling 2 output: the emitter's token-mode split and the call parser over fixture streams.
+INKLING2_OUTPUT_SRC = src/serve/serve_emitter.c src/serve/tool_calling.c src/serve/request_id.c \
+	src/serve/json_value_grammar.c src/serve/json_reader.c src/serve/json_writer.c
+tests/test_inkling2_output: tests/test_inkling2_output.c $(INKLING2_OUTPUT_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_inkling2_output.c $(INKLING2_OUTPUT_SRC) -lm $(LDFLAGS)
+
 # Valid UTF-8 in every JSON string the serve writes: byte-fallback tokens that
 # split a character across stream chunks, never complete it, or encode it
 # ill-formed (overlong/surrogate).  libc-only — emitter, writer, reader, parser.

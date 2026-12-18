@@ -1668,6 +1668,53 @@ static int recover_captured_call(const char *value, const jr_value *tools,
     return 0;
 }
 
+/* Parse Inkling 2's calls: "<|message_model|>NAME<|content_invoke_tool_json|>{..}<|end_message|>"
+ * a call (several are parallel calls), the object {"name":..,"args":{..}} read by the shared JSON
+ * call reader.  A call the model started and did not finish (no opener after the name, or an
+ * object that does not close) is not repaired: it is reported as TC_PARSE_CALL_INCOMPLETE, and an
+ * object naming no known tool as TC_PARSE_CALL_NAME_UNKNOWN.  Returns 0, or -1 on OOM. */
+static int parse_inkling2(const char *text, const jr_value *tools, tc_tool_call **calls,
+                          int *n, int *cap, tc_parse_error *err)
+{
+    static const char open[] = "<|message_model|>", invoke[] = "<|content_invoke_tool_json|>";
+    const char *end = text + strlen(text), *p = text;
+
+    while ((p = strstr(p, open)) != NULL) {
+        const char *name = p + strlen(open), *next = strstr(name, open);
+        const char *limit = next ? next : end, *call = strstr(name, invoke);
+        char fname[128];
+        size_t flen;
+
+        if (call && call >= limit) call = NULL;
+        flen = (size_t)((call ? call : limit) - name);
+        if (flen >= sizeof(fname)) flen = sizeof(fname) - 1;
+        memcpy(fname, name, flen);
+        fname[flen] = '\0';
+        if (!call) {
+            note_failure(err, TC_PARSE_CALL_INCOMPLETE, fname, NULL,
+                         "call incomplete: the turn ended before the call's JSON");
+        } else {
+            const char *body = call + strlen(invoke);
+            const char *obj = memchr(body, '{', (size_t)(limit - body));
+            const char *obj_end = obj ? json_object_end(obj, limit) : NULL;
+            int before = *n;
+
+            if (!obj_end) {
+                note_failure(err, TC_PARSE_CALL_INCOMPLETE, fname, NULL,
+                             "call incomplete: its JSON object does not close");
+            } else {
+                if (push_calls_from_object_slice(obj, obj_end, tools, calls, n, cap) != 0)
+                    return -1;
+                if (*n == before)
+                    note_failure(err, TC_PARSE_CALL_NAME_UNKNOWN, fname, NULL,
+                                 "the call's object names no known tool");
+            }
+        }
+        p = limit;
+    }
+    return 0;
+}
+
 int tc_parse_tool_calls(const char *text, const jr_value *tools,
                         tc_dialect dialect, tc_tool_call **out, int *n_out)
 {
@@ -1696,6 +1743,12 @@ int tc_parse_tool_calls_diagnosed(const char *text, const jr_value *tools,
         if (parse_ornith_json(text, tools, &calls, &n, &cap, NULL, repair) != 0) {
             tc_tool_calls_free(calls, n);
             tc_parse_repair_free(repair);
+            return -1;
+        }
+    } else if (dialect == TC_DIALECT_INKLING2_JSON) {
+        if (parse_inkling2(text, tools, &calls, &n, &cap, err) != 0) {
+            tc_tool_calls_free(calls, n);
+            tc_parse_error_free(err);
             return -1;
         }
     } else if (has_attr_function(text)) {
