@@ -31,7 +31,7 @@ typedef struct {
 
 /**
  * Arm `kv_heads` residencies of the `ikattn` program (cores from PN_IK_TT_ATTN_CORES, a list or range, default
- * 100-107), allocate `slots` caches of `ctx` positions, and build + upload `layers` bias tables.
+ * 48-55), allocate `slots` caches of `ctx` positions, and build + upload `layers` bias tables.
  * @return the handle, or NULL with the reason on stderr (nothing left armed)
  */
 pn_tt_ikattn *pn_tt_ikattn_arm(pn_tt_device *device, uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim,
