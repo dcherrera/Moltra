@@ -1,0 +1,35 @@
+# Moltra Local — the home inference appliance (`moltra local`).
+# Install: see deploy/local/README.md. Starts on boot, restarts on failure,
+# reloads the remembered models itself. The pairing code is in the journal:
+#   journalctl -u moltra-local | grep "pairing code"
+# or, on the box: sudo -u pantheon moltra local pair-code
+# Replaces pantheon-local.service (the two never run together). The user stays
+# `pantheon`, so the state in its home (~/.pantheon) is read in place.
+[Unit]
+Description=Moltra Local inference appliance
+After=network-online.target
+Wants=network-online.target
+Conflicts=pantheon-local.service
+
+[Service]
+Type=simple
+User=pantheon
+Group=pantheon
+# Flags (port, catalog URL, store): MOLTRA_LOCAL_ARGS="..." in /etc/default/moltra-local.
+# A box moved from pantheon-local.service keeps its PANTHEON_LOCAL_ARGS file; it is read
+# when MOLTRA_LOCAL_ARGS is not set (set, even empty, it wins).
+EnvironmentFile=-/etc/default/pantheon-local
+EnvironmentFile=-/etc/default/moltra-local
+ExecStart=/bin/sh -c 'exec /usr/local/bin/moltra local $${MOLTRA_LOCAL_ARGS-$$PANTHEON_LOCAL_ARGS}'
+Restart=on-failure
+RestartSec=5
+# The serve drains in-flight turns before it frees the accelerators.
+TimeoutStopSec=60
+KillSignal=SIGTERM
+# 8 GB hosts: throttle and reclaim this cgroup under pressure instead of an
+# OOM reboot (same backstop as the fleet serve). Soft limit, never a kill.
+MemoryHigh=6G
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

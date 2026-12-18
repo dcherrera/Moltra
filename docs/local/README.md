@@ -28,8 +28,9 @@ at `.minisig` beside it). `--catalog-url <url>` points it at a mirror;
 
 ## Pair
 
-The box prints a pairing code when it starts (and in `journalctl -u pantheon-local`).
-On the box, `pantheon local pair-code` prints the current one. It changes after use,
+The box prints a pairing code when it starts (and in `journalctl -u moltra-local`, or
+`pantheon-local` on a box still on the old unit).
+On the box, `moltra local pair-code` prints the current one. It changes after use,
 after 10 minutes, and after 5 wrong tries. Nothing on the network shows it.
 
 ```sh
@@ -161,8 +162,8 @@ catalog is signed. `--no-restart` only rebuilds. With `--backend tt` the box run
 `FT_TT_DRIVER=udrv`, which refuses to start while another serve holds the card;
 `BOX_RUN_ENV= tools/box/update_box.sh <host> --backend tt …` runs it CPU-resident instead. On a multi-GPU CUDA box,
 `BOX_RUN_ENV='CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1,2,3'` keeps the box on
-dies 0-3 while another job holds 4-7. `BOX_PANTHEON_REF=origin/<branch>` builds an
-unmerged Pantheon branch instead of `origin/main`. Status: `build/box_update.status`,
+dies 0-3 while another job holds 4-7. `BOX_ENGINE_REF=origin/<branch>` builds an
+unmerged branch instead of `origin/main` (the old name `BOX_PANTHEON_REF` still works). Status: `build/box_update.status`,
 log: `build/box_update_build.log`.
 
 Smoke it with a paired key (`lt_pair` in `tests/local/lib.sh`):
