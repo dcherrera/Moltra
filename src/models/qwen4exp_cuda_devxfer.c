@@ -3,9 +3,10 @@
 /**
  * @file   qwen4exp_cuda_devxfer.c
  * @brief  Qwen4 K80 decode: cross-die copies and small uploads ordered on the dies' streams
- *         (`PN_QWEN4_DEV_HANDOFF=1`), so the host thread never waits for a die mid-pass.
+ *         (on by default; `PN_QWEN4_DEV_HANDOFF=0` keeps the blocking copies), so the host thread
+ *         never waits for a die mid-pass.
  *
- * @status Lever (K80 decode). Off by default.
+ * @status Default (K80 decode and prefill). `PN_QWEN4_DEV_HANDOFF=0`: the blocking path, kept.
  * @issues One pass at a time per handle (the serve's model turn).
  * @todo   None
  *
@@ -66,7 +67,7 @@ static void slot_free(dx_slot *x) {
 
 int pn_q4c_dx_init(pn_q4c *g) {
     const char *e = getenv("PN_QWEN4_DEV_HANDOFF");
-    if (!(e && e[0] == '1'))
+    if (e && e[0] == '0')
         return 0;
     g->dx = calloc(1, sizeof(*g->dx));
     if (!g->dx)

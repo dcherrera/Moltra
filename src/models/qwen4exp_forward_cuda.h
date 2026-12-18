@@ -236,7 +236,7 @@ void pn_qwen4exp_cuda_megak_stats(const pn_qwen4exp_cuda *g, pn_qwen4exp_megak_s
 /**
  * Cross-die copies (stage hand-offs, PLE shard rows, engram-die embedding / head rows) and the
  * small per-pass uploads ordered on the dies' streams through pinned host slots, so the host never
- * waits for a die mid-pass (off by default; PN_QWEN4_DEV_HANDOFF=1 starts it on). Same bytes in the
+ * waits for a die mid-pass (on by default; PN_QWEN4_DEV_HANDOFF=0 starts it off). Same bytes in the
  * same stream order: the same logits bits.
  *
  * @return  1 when on, 0 when off

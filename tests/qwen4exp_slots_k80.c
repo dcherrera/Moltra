@@ -1051,7 +1051,8 @@ static int run_dx(run_ctx *r, const int *lens, int most) {
         for (int a = 0; a < NA; a++)
             free(hp[a]);
     }
-    pn_qwen4exp_cuda_set_dev_handoff(r->g, 0);
+    const char *dx_env = getenv("PN_QWEN4_DEV_HANDOFF");   /* back to the handle's default */
+    pn_qwen4exp_cuda_set_dev_handoff(r->g, !(dx_env && dx_env[0] == '0'));
     printf("@assay result dx_diff=%d\n", diff);
     const int pass = ok && diff == 0;
     printf("DX_RULE %s (diff=%d)\n", pass ? "PASS" : "FAIL", diff);
