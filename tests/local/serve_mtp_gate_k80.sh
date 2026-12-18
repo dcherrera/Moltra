@@ -23,7 +23,7 @@
 #                 QWEN35_MTP_COUPLE=0 PN_Q4_MTP_HIST_W=0)
 #          sw / onw  son / on with the prefill history window PN_Q4_MTP_HIST_W=$HIST_W (0: every row)
 #          sled   son with the engine's step ledger (PN_QWEN4_STEP_LEDGER): wall, drain and launches per pass
-#                 kind and rows, in gate.txt
+#                 kind and rows, in gate.txt; soled = soff with the ledger (the same passes without a head)
 #          sprobe / gprobe  son / on with PN_MTP_PROBE=1 (per-draft acceptance: live, argmax, coupled,
 #                 rejection-sampling bound; the probe's host work slows them, so their speeds are not used)
 #          spin   son with PN_MTP_PIN_D=$PIN_D (seeded exactness with drafts in every request); sred = spin
@@ -96,6 +96,7 @@ run_arm() {  # run_arm <arm>: one serve, every phase; hashes into $out/<arm>/has
         sw) extra=("${head[@]}"); envs=(PN_Q4_MTP_HIST_W="$HIST_W"); temp=(--temperature -1) ;;
         sprobe) extra=("${head[@]}"); envs=(PN_MTP_PROBE=1); temp=(--temperature -1) ;;
         sled) extra=("${head[@]}"); envs=(PN_QWEN4_STEP_LEDGER="$d/ledger.tsv"); temp=(--temperature -1) ;;
+        soled) envs=(PN_QWEN4_STEP_LEDGER="$d/ledger.tsv"); temp=(--temperature -1) ;;
         *) note "unknown arm $arm"; return 1 ;;
     esac
     rm -rf "$d" && mkdir -p "$d"
@@ -208,7 +209,7 @@ run_arm() {  # run_arm <arm>: one serve, every phase; hashes into $out/<arm>/has
     case $arm in
         pin | red | spin | sred | stopk | sold)
             [ "$cycles" -gt 0 ] && [ "$kept" -gt 0 ] || { note "$arm: FAIL no MTP cycle kept a draft"; return 1; } ;;
-        off | soff) [ "$cycles" = 0 ] || { note "$arm: FAIL MTP cycles without a head"; return 1; } ;;
+        off | soff | soled) [ "$cycles" = 0 ] || { note "$arm: FAIL MTP cycles without a head"; return 1; } ;;
     esac
     return 0
 }
