@@ -41,6 +41,7 @@ struct pn_ik_tt {
     int card_scale;        /* PN_IK_TT_SCALE: A = act x scale strip on the card (pn_tt_mul), not staged on the host */
     int scale_check;       /* PN_IK_TT_SCALE_CHECK: the card's scale strip and A vs the host staging, every visit */
     uint64_t chk_n, chk_eq, chk_dn, chk_up, chk_other, chk_w_eq, chk_w_n;
+    uint64_t chk_ties, chk_up_tie, chk_eq_tie; /* exact fp32 products halfway between two bf16 */
     uint64_t visits;
     double link_s, card_s; /* host wall: transfers + host staging, and the awaited card descriptors */
     double slot_s, act_s, stage_s, out_s; /* link_s by step: slot read, act down, host A + upload, out down */
@@ -95,18 +96,25 @@ static const char *ik_tt_scale_check(pn_ik_tt *t, const float *weight) {
         const float w = ik_bf16(weight[r]);
 
         for (int i = 0; i < F; i++) {
-            const float host = ik_bf16(t->act_host[r * F + i] * w), card = strip[r * F + i];
+            const float exact = t->act_host[r * F + i] * w; /* bf16 x bf16: exact in fp32 */
+            const float host = ik_bf16(exact), card = strip[r * F + i];
+            const int tie = (ik_bits(exact) & 0xFFFFu) == 0x8000u;
             const int64_t d = (int64_t)(ik_bits(fabsf(card)) >> 16) - (int64_t)(ik_bits(fabsf(host)) >> 16);
 
             t->chk_n++;
-            if (ik_bits(card) == ik_bits(host))
+            t->chk_ties += tie;
+            if (ik_bits(card) == ik_bits(host)) {
                 t->chk_eq++;
+                t->chk_eq_tie += tie;
+            }
             else if ((ik_bits(card) ^ ik_bits(host)) >> 31)
                 t->chk_other++;
             else if (d == -1)
                 t->chk_dn++;
-            else if (d == 1)
+            else if (d == 1) {
                 t->chk_up++;
+                t->chk_up_tie += tie;
+            }
             else
                 t->chk_other++;
         }
@@ -437,10 +445,11 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
             t->out_s / tokens);
     if (t->scale_check)
         fprintf(stderr, "inkling2_tt: scale check: strip == bf16(w) %llu / %llu ranks; A %llu values: equal %llu, "
-                        "1 ulp toward zero %llu, 1 ulp away %llu, other %llu\n",
+                        "1 ulp toward zero %llu, 1 ulp away %llu (%llu of them ties), other %llu; ties %llu (%llu equal)\n",
                 (unsigned long long)t->chk_w_eq, (unsigned long long)t->chk_w_n, (unsigned long long)t->chk_n,
                 (unsigned long long)t->chk_eq, (unsigned long long)t->chk_dn, (unsigned long long)t->chk_up,
-                (unsigned long long)t->chk_other);
+                (unsigned long long)t->chk_up_tie, (unsigned long long)t->chk_other, (unsigned long long)t->chk_ties,
+                (unsigned long long)t->chk_eq_tie);
     if (t->n_dense)
         fprintf(stderr, "inkling2_tt: %llu dense matvecs, %.4f s/token (host wall, upload + card + readback): upload "
                         "%.4f, dispatch %.4f, readback %.4f\n",
