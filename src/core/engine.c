@@ -548,6 +548,10 @@ bool pn_model_on_accelerator(const pn_model *model) {
     if (model && model->forward == pn_qwen4exp_forward && model->weights &&
         pn_qwen4exp_engine_on_cuda((const pn_qwen4exp_engine *)model->weights))
         return true;
+    /* Inkling 2: the engine handle says whether its MoE runs on the card (PN_IK_CARD). */
+    if (model && model->forward == pn_inkling2_forward && model->weights &&
+        pn_inkling2_engine_on_card((const pn_ik_engine *)model->weights))
+        return true;
 #ifdef USE_TT
     /* The Tenstorrent forward is equally accelerator-resident: its weights live in the
      * card's GDDR6 and never come back. Leaving it out here is the same defect the comment

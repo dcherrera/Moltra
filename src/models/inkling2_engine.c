@@ -79,6 +79,10 @@ pn_ik_engine *pn_inkling2_engine_open(pn_gguf_file *gguf, const char *path, int 
     return e;
 }
 
+bool pn_inkling2_engine_on_card(const pn_ik_engine *e) {
+    return e && e->tt;
+}
+
 void pn_inkling2_engine_close(pn_ik_engine *e) {
     if (!e)
         return;
