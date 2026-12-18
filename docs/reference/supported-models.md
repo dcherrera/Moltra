@@ -308,7 +308,7 @@ for a ChatML decoder (`<|vision_start|>`, `<|image_pad|>`, `<|vision_end|>` toke
 
 - **C API only:** `pn_attach_vision`, `pn_describe` / `pn_describe_stream` / `pn_describe_embeds`,
   `pn_vision_encode_rgb`, and a continuous-batch decoder (`pn_batch_decoder_*`) for bulk OCR
-  (`include/pantheon.h`). The CLI and `pantheon serve` do not accept images; HTTP message
+  (`include/moltra.h`). The CLI and `moltra serve` do not accept images; HTTP message
   `content` must be a string.
 - Decoding goes through the Llama-family path (`pn_llama_prefill` / `pn_llama_forward_batch`).
 - Exercised by `tests/bench_vision.c`.

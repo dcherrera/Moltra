@@ -311,10 +311,10 @@ Because CUDA is `dlopen`ed, one binary runs on a machine with no NVIDIA driver a
 lights up the GPU path on a machine that has one.
 
 ```bash
-make USE_BLAS=1 pantheon        # CLI
-make USE_BLAS=1 libpantheon.a   # static library, to embed
+make USE_BLAS=1 moltra          # CLI
+make USE_BLAS=1 libmoltra.a     # static library, to embed
 make USE_BLAS=1 test            # test suites
-make DEBUG=1 USE_BLAS=1 pantheon
+make DEBUG=1 USE_BLAS=1 moltra
 ```
 
 ### The CLI binary is named for its backend
@@ -349,9 +349,9 @@ binary has no backend for. To serve on the CPU deliberately, simply do not pass 
 
 ## Embedding
 
-Pantheon is a library first and a CLI second. The public API is
-[`include/pantheon.h`](include/pantheon.h) — opaque types, explicit ownership, error codes
-rather than exceptions, no global state. Link `libpantheon.a` from C or any language with
+Moltra is a library first and a CLI second. The public API is
+[`include/moltra.h`](include/moltra.h) — opaque types, explicit ownership, error codes
+rather than exceptions, no global state. Link `libmoltra.a` from C or any language with
 a C FFI.
 
 ## What Pantheon is not

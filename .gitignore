@@ -188,6 +188,7 @@ tests/test_response_format_grammar
 tests/test_sampling_modifiers
 
 # Build artifacts (were in .git/info/exclude, which is local-only and never cloned)
+/libmoltra.a
 /libpantheon.a
 /build/
 
