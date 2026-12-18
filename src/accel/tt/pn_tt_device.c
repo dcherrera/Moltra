@@ -2197,12 +2197,22 @@ int pn_tt_matvec(pn_tt_device *device, const pn_tt_weight *weight, const float *
      * carries the activation and the result. Routing data through the register accessor
      * was 71.1% of a 28 s token. */
     bulk = &device->runtime.bulk_dram;
+    /* The one-row strip with one mirror, itself (pn_tt_activation's default). Every field is set: the descriptor
+     * takes Mt from `active_rows` and its A / C bank and address from mirror 0, so a stack value in either is a
+     * refused (or a wrong) descriptor. */
+    memset(&input, 0, sizeof(input));
+    memset(&output, 0, sizeof(output));
+    input.tile_rows = input.active_rows = 1u;
+    output.tile_rows = output.active_rows = 1u;
     input.bank = device->activation.logical_bank;
     input.address = (uint32_t)device->activation.address;
     input.tile_count = device->max_tile_rows;
     output.bank = device->result.logical_bank;
     output.address = (uint32_t)device->result.address;
     output.tile_count = device->max_tile_cols;
+    input.replica_count = output.replica_count = 1u;
+    input.replica_bank[0] = input.bank, input.replica_address[0] = input.address;
+    output.replica_bank[0] = output.bank, output.replica_address[0] = output.address;
     in_bytes = (size_t)weight->tile_rows * FT_TT_TILE_ROW0_CHUNKS * FT_TT_TILE_ROW0_HALF_BYTES;
     out_bytes = (size_t)weight->tile_cols * FT_TT_TILE_ROW0_CHUNKS * FT_TT_TILE_ROW0_READ_BYTES;
     started = pn_tt_now_seconds();
