@@ -146,15 +146,25 @@ static const q38_world q4_greedy = {
 static const q38_world q4_tool = {
     { 0.0, 46.0, 65.4, 85.8, 98.4, 1e6 }, { 0.0, 50.3, 74.1, 98.8, 115.8, 1e6 },
     1800, 8000, 43.3, 0.0007, 6.0, { 1.0, 0.98, 0.98, 0.98, 0.98 }, 3 };
+/* The same with the plain step graphed (#7: graphs cover the n = 1 step, not the verify): the
+ * served plain step 35.5 ms at ~1.8k against the 43.3 ms prior, and the served coupled /
+ * greedy acceptance. No depth pays at these, so the loop must stay at plain. */
+static const q38_world q4g_sampled = {
+    { 0.0, 46.0, 65.4, 85.8, 98.4, 1e6 }, { 0.0, 50.3, 74.1, 98.8, 115.8, 1e6 },
+    1800, 8000, 34.6, 0.0007, 6.0, { 1.0, 0.65, 0.60, 0.55, 0.5 }, 3 };
+static const q38_world q4g_greedy = {
+    { 0.0, 46.0, 65.4, 85.8, 98.4, 1e6 }, { 0.0, 50.3, 74.1, 98.8, 115.8, 1e6 },
+    1800, 8000, 34.6, 0.0007, 6.0, { 1.0, 0.80, 0.72, 0.70, 0.7 }, 3 };
 
 /* The serve's loop (D = 0 the plain step) on Qwen4 with its own priors: never below plain at
- * sampled acceptance, near the best fixed depth at greedy and tool acceptance. */
+ * sampled acceptance or with a plain step faster than the prior, near the best fixed depth at
+ * greedy and tool acceptance. */
 static void test_q4_k80(void)
 {
-    const q38_world *worlds[3] = { &q4_sampled, &q4_greedy, &q4_tool };
-    const char *names[3] = { "sampled", "greedy", "tool" };
+    const q38_world *worlds[5] = { &q4_sampled, &q4_greedy, &q4_tool, &q4g_sampled, &q4g_greedy };
+    const char *names[5] = { "sampled", "greedy", "tool", "graphed sampled", "graphed greedy" };
     int sw;
-    for (int w = 0; w < 3; w++) {
+    for (int w = 0; w < 5; w++) {
         g_w = worlds[w];
         for (int pos = 1800; pos <= 8000; pos += 8000 - 1800) {
             double best = 1e3 * 512 / (512 * q38_plain_ms(pos)), fixed[4] = { best, 0, 0, 0 };

@@ -82,7 +82,8 @@ void pn_spec_depth_dense_priors(pn_spec_depth *c);
 /**
  * Priors for Qwen4 on the K80 (3 boards: 2 TP2 stages + 2 engram dies holding the head) instead
  * of the qwen35 ones: its verify runs the stateful phases row by row, so a row costs ~0.4 of a
- * plain step there against ~0.27 for qwen35 (served). Call after
+ * plain step there against ~0.27 for qwen35 (served). With d0_plain the first 3 choices are
+ * D = 0 and the fastest of those steps prices the plain step. Call after
  * pn_spec_depth_init (before or after pn_spec_depth_d0_is_plain, whose plain prior it keeps);
  * QWEN35_SPEC_COST still wins.
  */

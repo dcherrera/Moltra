@@ -66,6 +66,8 @@ static const double k_q4_verify_s[PN_SPEC_DEPTH_MAX + 2] = { 0.0, 0.0007, 0.0014
                                                              0.0 };
 static const double k_q4_plain_c = 43.3, k_q4_plain_s = 0.0007;
 static const double k_q4_draft_first = 7.5, k_q4_draft_next = 4.8;
+/* Plain steps a Qwen4 request takes first to price its plain step (pn_spec_depth_choose). */
+#define Q4_PLAIN_FIRST 3
 
 /* QWEN35_SPEC_COST="c1,s1;...;c5,s5;plain_c,plain_s;draft_first,draft_next" */
 static void spec_depth_env_costs(pn_spec_depth *c)
@@ -216,6 +218,10 @@ int pn_spec_depth_choose(pn_spec_depth *c, int pos)
             best_rate = r;
         }
     }
+    /* Qwen4: a request's first steps are plain, so the plain step is priced as it runs (CUDA
+     * graphs make it 35-36 ms served against the 43.3 ms prior) before any cycle is weighed. */
+    if (c->qwen4 && c->d0_plain && c->plain_seen < Q4_PLAIN_FIRST)
+        best = 0;
     /* The plain step is priced from its prior (scaled by the verify's heat) until one is seen,
      * and re-observed only when chosen: a plain probe keeps that price measured, so a prior
      * that is too slow cannot hold the slot on cycles that lose to the plain step. */
@@ -291,6 +297,13 @@ void pn_spec_depth_observe_plain(pn_spec_depth *c, int pos, double ms)
     double model = c->plain_c + c->plain_s * pos;
     if (model <= 0.0)
         return;
+    if (c->qwen4 && c->plain_seen < Q4_PLAIN_FIRST) {
+        /* The first steps set the price: the fastest of them (a slow one, e.g. a graph capture,
+         * can only keep the loop at plain longer). */
+        if (c->plain_seen++ == 0 || ms / model < c->plain_ratio)
+            c->plain_ratio = ms / model;
+        return;
+    }
     if (c->plain_seen++ == 0)
         c->plain_ratio = c->ratio;   /* start from the verify's heat, not the cold prior */
     c->plain_ratio += c->alpha * (ms / model - c->plain_ratio);
