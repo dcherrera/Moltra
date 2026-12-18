@@ -416,6 +416,12 @@ static void dpos_init(pn_q4c *g) {
     for (int s = 0; g->dpos && s < g->n_stage; s++)
         for (int p = 0; p < g->n_rank; p++)
             g->dpos &= fc_qsa_dpos_available_ctx(g->die[s][p].ctx, g->kv_type);
+    /* the PLE layer inside the segment: PN_QWEN4_PLE_PIECE=1, every PLE-stage die has
+     * fc_ple_mix_dpos (taken per pass only with the device hand-off on) */
+    e = getenv("PN_QWEN4_PLE_PIECE");
+    g->ple_piece = g->dpos && g->m->hp.ple_layer >= 0 && e && e[0] == '1';
+    for (int p = 0; g->ple_piece && p < g->n_rank; p++)
+        g->ple_piece &= fc_ple_dpos_available_ctx(g->die[g->ple_stage][p].ctx);
 }
 
 static int dies_init(pn_q4c *g, const pn_qwen4exp_cuda_opts *o) {
@@ -850,14 +856,42 @@ static int pc_moe(pn_q4c *g, const pn_q4c_piece_arg *a) {
     return 0;
 }
 
+/* The PLE layer with its inputs already on the dies (pn_q4c_ple_fetch): [the pending MoE
+ * combine], owner select and the layer, ring slots from the device positions. */
+static int pc_ple(pn_q4c *g, const pn_q4c_piece_arg *a) {
+    const pn_qwen4exp_hparams *hp = &g->m->hp;
+    const fc_hc_dims dims = { hp->n_embd, hp->hc_count, hp->hc_low_rank, hp->rms_eps };
+    const int s = a->s;
+    for (int p = 0; p < g->n_rank; p++) {
+        pn_q4c_scratch *sc = &g->die[s][p].sc;
+        if (a->pending && fc_hc_combine_ctx(g->die[s][p].ctx, &dims, sc->X[a->cur], sc->y,
+                                            sc->inject[1], a->n) != 0)
+            return -1;
+    }
+    if (a->pending)
+        tap(g, &g->die[s][0], a->il - 1, g->die[s][0].sc.X[a->cur], a->n - 1);
+    for (int p = 0; p < g->n_rank; p++)
+        if (pn_q4c_ple_layer_dev(g, &g->die[s][p], p, g->die[s][p].sc.X[a->cur], a->n) != 0)
+            return -1;
+    pn_q4c_slog_lap(g, PN_Q4L_PLE);
+    return 0;
+}
+
 /* Layer il, attention half on n rows from position pos: [PLE] HC_attn -> core -> E1 ->
  * output rows -> E2 (y). The PLE layer's host values (copies, ring slot) break the decode graph's
- * segment. */
+ * segment, unless its inputs were fetched at the stage's start (g->ple_fetched): then it is a
+ * piece. */
 static int layer_attn(pn_q4c *g, int il, int *cur, int pending, int pos, int n) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     const int s = pn_q4c_stage_of(g, il), R = g->n_rank, last = n - 1;
     const fc_hc_dims dims = { hp->n_embd, hp->hc_count, hp->hc_low_rank, hp->rms_eps };
-    if (il == hp->ple_layer) {
+    if (il == hp->ple_layer && g->ple_fetched) {
+        g->ple_fetched = 0;
+        pn_q4c_piece_arg a = { il, s, *cur, pending, pos, n };
+        if (pn_q4c_gr_piece(g, s, pc_ple, &a) != 0)
+            return -1;
+        pending = 0;
+    } else if (il == hp->ple_layer) {
         if (pn_q4c_gr_break(g, s) != 0)
             return -1;
         for (int p = 0; p < R; p++) {
@@ -940,6 +974,14 @@ int pn_q4c_trunk_layer(pn_q4c *g, pn_q4c_tcur *c) {
             return -1;
         pn_q4c_slog_lap(g, PN_Q4L_HANDOFF);
         pn_q4c_slog_gpu(g, s, 0);
+    }
+    if (g->m->hp.ple_layer >= 0 && s == g->ple_stage && il == g->layer_lo[s]) {
+        /* a decode pass (one row, or batched rows at slot_pos; not a verify) with the PLE layer
+         * inside its segment: its inputs ahead of the stage's first segment */
+        g->ple_fetched = 0;
+        if (g->ple_piece && pn_q4c_dx_on(g) && !g->row_pos && (c->seqs || c->n == 1) &&
+            pn_q4c_ple_fetch(g, c->n) != 0)
+            return -1;
     }
     if (layer_attn(g, il, &c->cur, c->pending, c->pos, c->n) != 0 ||
         layer_ffn(g, il, &c->cur, c->n) != 0) {

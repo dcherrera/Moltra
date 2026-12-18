@@ -91,6 +91,8 @@ int pn_qwen4exp_cuda_set_dev_handoff(pn_q4c *g, int on) {
     pn_q4c_sync_all(g);   /* nothing in flight through either path */
     if (!g->dx && !(g->dx = calloc(1, sizeof(*g->dx))))
         return 0;
+    if (g->ple_piece && g->dx->on != (on != 0))
+        pn_q4c_gr_flush(g);   /* the PLE piece follows the hand-off: the segments' cut points move */
     g->dx->on = on != 0;
     return g->dx->on;
 }
