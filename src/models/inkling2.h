@@ -19,6 +19,7 @@
 #define PN_INKLING2_H
 
 #include <stdint.h>
+#include <stdio.h>
 
 #include "../core/qweight.h"
 #include "../formats/gguf.h"
@@ -120,6 +121,11 @@ int pn_ik_step(const pn_ik_model *m, pn_ik_state *s, int token, float *logits);
  */
 typedef void (*pn_ik_trace_fn)(const char *name, int slot, const float *v, int n, void *user);
 void pn_ik_set_trace(pn_ik_trace_fn fn, void *user);
+
+/** Profile (tests, PN_IK_PROFILE): 1 resets and starts the host-wall accounting per op family of pn_ik_step, 0
+ *  stops it. pn_ik_profile_report writes one line a family (ms a token, the dense-matmul share). Not thread-safe. */
+void pn_ik_set_profile(int on);
+void pn_ik_profile_report(FILE *f, double tokens);
 
 /* ---- ops (inkling2_ops.c), exposed for the per-op tests ---- */
 

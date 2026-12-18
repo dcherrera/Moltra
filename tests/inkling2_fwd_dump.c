@@ -181,6 +181,7 @@ int main(int argc, char **argv) {
     if (route.k > MAX_K || !logits || !s || !fpos || !flog || !route.f)
         return fprintf(stderr, "setup failed\n"), 1;
     pn_ik_set_trace(on_trace, &route);
+    pn_ik_set_profile(getenv("PN_IK_PROFILE") != NULL);
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (int p = 0; p < positions && !failed; p++) {
         pos_record rec;
@@ -212,6 +213,8 @@ int main(int argc, char **argv) {
            m->dense_bf16 ? " (bf16-operand dense)" : "",
            positions / ((double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec)),
            (unsigned long long)h, failed ? "FAIL" : "ok");
+    pn_ik_profile_report(stderr, positions);
+    pn_ik_set_profile(0);
 #ifdef USE_TT
     pn_ik_tt_report(tt, positions);
     pn_ik_tt_close(tt);

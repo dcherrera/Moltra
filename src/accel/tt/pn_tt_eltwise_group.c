@@ -439,7 +439,7 @@ uint32_t pn_tt_eltwise_group_members_for(const pn_tt_device *device, uint32_t ti
      * those pays its ~45 us a member enqueue only 13x wider (the residual ADD at Wt=6528 is
      * 390 us on two). */
     min_tiles = (function == FT_TT_OP_VECTOR_FN_SILU_MUL || function == FT_TT_OP_VECTOR_FN_SILU ||
-                 function == FT_TT_OP_VECTOR_FN_SIGMOID)
+                 function == FT_TT_OP_VECTOR_FN_SIGMOID || function == FT_TT_OP_VECTOR_FN_MUL_RNE)
                     ? min_wide : 16u * min_wide;
     if (device->eltwise_decode_members == 0u ||
         device->eltwise_members <= device->eltwise_decode_members || tile_count < min_tiles ||

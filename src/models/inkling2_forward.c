@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "../formats/gguf_dequant.h"
 #include "inkling2.h"
@@ -34,6 +35,73 @@ void pn_ik_set_trace(pn_ik_trace_fn fn, void *user) {
         if (g_trace) \
             g_trace(name, slot, v, n, g_trace_user); \
     } while (0)
+
+/* The profile (pn_ik_set_profile): host wall per op family, exclusive (a nested family's time is its own), and
+ * the share of it spent in the dense matmuls (mv). */
+enum { P_OTHER, P_EMBED, P_ATTN_IN, P_CTRL, P_QKV, P_KV_OPS, P_ATTEND, P_GATE_O, P_FFN_IN, P_MOE, P_FFN_OUT, P_HEAD, P_N };
+static const char *const g_prof_name[P_N] = {"other",  "embed",   "attn_in", "ctrl", "qkv",     "kv_ops",
+                                             "attend", "gate_o", "ffn_in",  "moe",  "ffn_out", "head"};
+static int g_prof_on, g_prof_cur, g_prof_stack[8], g_prof_depth;
+static double g_prof_s[P_N], g_prof_mv_s[P_N], g_prof_mv_host_s[P_N], g_prof_mark;
+static long g_prof_mv_n[P_N], g_prof_mv_host_n[P_N];
+
+static double prof_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
+static void prof_charge(void) {
+    const double now = prof_now();
+    g_prof_s[g_prof_cur] += now - g_prof_mark;
+    g_prof_mark = now;
+}
+
+/* Enter family b (until prof_leave). */
+static void prof_enter(int b) {
+    if (!g_prof_on)
+        return;
+    prof_charge();
+    if (g_prof_depth == (int)(sizeof(g_prof_stack) / sizeof(g_prof_stack[0])))
+        abort();
+    g_prof_stack[g_prof_depth++] = g_prof_cur;
+    g_prof_cur = b;
+}
+
+static void prof_leave(void) {
+    if (!g_prof_on)
+        return;
+    prof_charge();
+    g_prof_cur = g_prof_stack[--g_prof_depth];
+}
+
+void pn_ik_set_profile(int on) {
+    memset(g_prof_s, 0, sizeof(g_prof_s));
+    memset(g_prof_mv_s, 0, sizeof(g_prof_mv_s));
+    memset(g_prof_mv_n, 0, sizeof(g_prof_mv_n));
+    memset(g_prof_mv_host_s, 0, sizeof(g_prof_mv_host_s));
+    memset(g_prof_mv_host_n, 0, sizeof(g_prof_mv_host_n));
+    g_prof_on = on, g_prof_cur = P_OTHER, g_prof_depth = 0;
+    g_prof_mark = prof_now();
+}
+
+void pn_ik_profile_report(FILE *f, double tokens) {
+    double total = 0.0;
+
+    if (!g_prof_on || tokens <= 0.0)
+        return;
+    prof_charge();
+    for (int b = 0; b < P_N; b++)
+        total += g_prof_s[b];
+    fprintf(f, "inkling2 profile: %.1f ms/token host wall over %.0f tokens; family ms/token (of it in dense mv, "
+               "mv calls/token; of those on the CPU):\n", 1e3 * total / tokens, tokens);
+    for (int b = 0; b < P_N; b++)
+        if (g_prof_s[b] > 0.0)
+            fprintf(f, "inkling2 profile:   %-8s %8.2f ms  (mv %8.2f ms, %6.1f calls; cpu %8.2f ms, %6.1f calls)  "
+                       "%5.1f %%\n", g_prof_name[b], 1e3 * g_prof_s[b] / tokens, 1e3 * g_prof_mv_s[b] / tokens,
+                    (double)g_prof_mv_n[b] / tokens, 1e3 * g_prof_mv_host_s[b] / tokens,
+                    (double)g_prof_mv_host_n[b] / tokens, 100.0 * g_prof_s[b] / total);
+}
 
 static float *zalloc(size_t n) {
     float *p = calloc(n ? n : 1, sizeof(float));
@@ -96,13 +164,14 @@ static void bf16_all(float *v, int n) {
  * fails the token), else the CPU, with bf16 operands and output under the floor model. */
 static int g_mv_failed;
 
-static void mv(const pn_ik_model *m, const pn_qweight *w, const float *x, float *y) {
+/* 1 when the CPU ran it. */
+static int mv_run(const pn_ik_model *m, const pn_qweight *w, const float *x, float *y) {
     const int rc = m->mv_fn ? m->mv_fn(m->mv_user, w, x, y) : 1;
 
     if (rc < 0)
         g_mv_failed = 1;
     if (rc != 1)
-        return;
+        return 0;
     if (m->dense_bf16) {
         float *xb = zalloc((size_t)w->cols);
         for (int i = 0; i < w->cols; i++)
@@ -110,9 +179,29 @@ static void mv(const pn_ik_model *m, const pn_qweight *w, const float *x, float 
         pn_qmv(w, xb, y);
         bf16_all(y, w->rows);
         free(xb);
-        return;
+        return 1;
     }
     pn_qmv(w, x, y);
+    return 1;
+}
+
+static void mv(const pn_ik_model *m, const pn_qweight *w, const float *x, float *y) {
+    double t0, dt;
+    int cpu;
+
+    if (!g_prof_on) {
+        (void)mv_run(m, w, x, y);
+        return;
+    }
+    t0 = prof_now();
+    cpu = mv_run(m, w, x, y);
+    dt = prof_now() - t0;
+    g_prof_mv_s[g_prof_cur] += dt;
+    g_prof_mv_n[g_prof_cur]++;
+    if (cpu) {
+        g_prof_mv_host_s[g_prof_cur] += dt;
+        g_prof_mv_host_n[g_prof_cur]++;
+    }
 }
 
 /* (1 - tanh(F d)) * cur + tanh(G d) * msg, d = Down [rms(cur); rms(msg)] */
@@ -120,6 +209,7 @@ static void control(const pn_ik_model *m, const pn_ik_layer *L, int c, const flo
                     float *out) {
     const int E = m->hp.n_embd, R = m->hp.gate_rank;
     float *g = zalloc((size_t)(2 * E)), *d = zalloc((size_t)R), *gain = zalloc((size_t)E), *forget = zalloc((size_t)E);
+    prof_enter(P_CTRL);
     pn_ik_rmsnorm(cur, NULL, E, 1e-6f, g);
     pn_ik_rmsnorm(msg, NULL, E, 1e-6f, g + E);
     mv(m, &L->ctrl_down[c], g, d);
@@ -127,6 +217,7 @@ static void control(const pn_ik_model *m, const pn_ik_layer *L, int c, const flo
     mv(m, &L->ctrl_forget[c], d, forget);
     for (int i = 0; i < E; i++)
         out[i] = (cur[i] - tanhf(forget[i]) * cur[i]) + tanhf(gain[i]) * msg[i];
+    prof_leave();
     free(g);
     free(d);
     free(gain);
@@ -346,6 +437,7 @@ static void attention(const pn_ik_model *m, const pn_ik_layer *L, int il, int sl
     float *tk = global ? zalloc((size_t)(hp->conv * hp->n_head_kv)) : NULL, *tv = global ? zalloc((size_t)(hp->conv * hp->n_head_kv)) : NULL;
     float *k = sl->k + (size_t)pos * (size_t)KD, *v = sl->v + (size_t)pos * (size_t)KD;
 
+    prof_enter(P_QKV);
     mv(m, &L->wq, in[0], q);
     mv(m, &L->wk, in[1], kp);
     mv(m, &L->wv, in[2], vp);
@@ -354,6 +446,8 @@ static void attention(const pn_ik_model *m, const pn_ik_layer *L, int il, int sl
         mv(m, &L->wk_dyn, in[1], tk);
         mv(m, &L->wv_dyn, in[2], tv);
     }
+    prof_leave();
+    prof_enter(P_KV_OPS);
     pn_ik_conv(kp, L->k_conv, sl->hk, hp->conv, KD, tk, hp->n_head_kv, k);
     pn_ik_conv(vp, L->v_conv, sl->hv, hp->conv, KD, tv, hp->n_head_kv, v);
     for (int h = 0; h < hp->n_head; h++) {
@@ -374,14 +468,21 @@ static void attention(const pn_ik_model *m, const pn_ik_layer *L, int il, int sl
     TRACE("Kcur", slot, k, KD);
     TRACE("Vcur", slot, v, KD);
     TRACE("Rcur", slot, r, NR);
+    prof_leave();
+    prof_enter(P_QKV);
     mv(m, &L->wsink, in[0], sink);
+    prof_leave();
+    prof_enter(P_ATTEND);
     attend(m, L, il, sl, pos, q, r, sink, o);
+    prof_leave();
     TRACE("kqv_out", slot, o, QD);
+    prof_enter(P_GATE_O);
     mv(m, &L->wgate, in[0], gate);
     for (int i = 0; i < QD; i++)
         o[i] *= sigmoidf(gate[i]);
     mv(m, &L->wo, o, wo);
     pn_ik_conv(wo, L->post_conv, sl->ha, hp->conv, E, NULL, 0, a);
+    prof_leave();
     TRACE("attn_out", slot, a, E);
     free(q), free(kp), free(vp), free(r), free(sink), free(o), free(gate), free(wo), free(tk), free(tv);
 }
@@ -397,8 +498,11 @@ static int layer_visit(const pn_ik_model *m, int il, int slot, int ip, pn_ik_sta
     pn_ik_slot *sl = &s->slots[slot];
     int rc;
 
+    prof_enter(P_ATTN_IN);
     attn_inputs(m, L, il, cur, blocks, msgs, in);
+    prof_leave();
     attention(m, L, il, slot, sl, s->n_pos, tau, in, a);
+    prof_enter(P_FFN_IN);
     if (ip % m->hp.block == 0) {
         blocks_push(blocks, cur, E);
     } else {
@@ -412,7 +516,11 @@ static int layer_visit(const pn_ik_model *m, int il, int slot, int ip, pn_ik_sta
         memcpy(x, y, (size_t)E * sizeof(float));
     }
     pn_ik_rmsnorm(x, L->ffn_norm, E, m->hp.eps, x);
+    prof_leave();
+    prof_enter(P_MOE);
     rc = moe(m, L, il, slot, x, y);
+    prof_leave();
+    prof_enter(P_FFN_OUT);
     if (rc == 0) {
         pn_ik_conv(y, L->ffn_conv, sl->hf, m->hp.conv, E, NULL, 0, yc);
         TRACE("ffn_out", slot, yc, E);
@@ -420,6 +528,7 @@ static int layer_visit(const pn_ik_model *m, int il, int slot, int ip, pn_ik_sta
             cur[i] = a[i] + yc[i];
         TRACE("l_out", slot, cur, E);
     }
+    prof_leave();
     free(in[0]), free(in[1]), free(in[2]), free(a), free(x), free(y), free(yc);
     return rc;
 }
@@ -441,8 +550,10 @@ int pn_ik_step(const pn_ik_model *m, pn_ik_state *s, int token, float *logits) {
     g_mv_failed = 0;
     cur = zalloc((size_t)E), prelude = zalloc((size_t)E), bank_out = zalloc((size_t)E);
     msgs = zalloc((size_t)(PN_IK_CTRL * E)), out = zalloc((size_t)E), full = zalloc((size_t)hp->vocab_padded);
+    prof_enter(P_EMBED);
     embed_row(&m->embed, token, cur);
     pn_ik_rmsnorm(cur, m->embed_norm, E, hp->eps, cur);
+    prof_leave();
     tau = (float)(s->n_pos + 1) * (1.0f / (float)hp->log_floor);
     tau = hp->log_alpha * logf(fmaxf(tau, 1.0f)) + 1.0f;
     for (int il = 0; il < start && rc == 0; il++)
@@ -467,12 +578,14 @@ int pn_ik_step(const pn_ik_model *m, pn_ik_state *s, int token, float *logits) {
         rc = layer_visit(m, il, il, il, s, tau, cur, &blocks, NULL);
     rc |= -g_mv_failed;
     if (rc == 0) {
+        prof_enter(P_HEAD);
         pn_ik_mix((const float *const *)blocks.v, blocks.n, cur, m->out_query, 1, E, out);
         pn_ik_rmsnorm(out, m->out_norm, E, hp->eps, out);
         TRACE("result_norm", -1, out, E);
         mv(m, &m->output, out, full);
         for (int i = 0; i < hp->vocab; i++)
             logits[i] = hp->softcap != 0.0f ? tanhf(full[i] * (1.0f / hp->softcap)) * hp->softcap : full[i];
+        prof_leave();
         if (g_mv_failed)
             rc = -1;
         else
