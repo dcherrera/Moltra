@@ -475,6 +475,61 @@ int pn_tt_device_dram_usage_on(int device_index, uint64_t *used_out, uint64_t *t
     return 0;
 }
 
+/**
+ * `PN_TT_AVOID_DRAM_BANKS=b[,b...]`: keep card data out of those DRAM banks, for a card whose bank
+ * returns wrong data to core (NoC) reads and writes while host access to it is clean. Off unless
+ * set. Each listed bank's whole free space is taken here, before any other allocation, so nothing
+ * placed later lands in it: the choosers with a fallback (pn_tt_dram_alloc_any, the emptiest bank)
+ * go elsewhere, and the fixed staging banks move (pn_tt_device_usable_bank). Never every bank.
+ */
+static void pn_tt_avoid_dram_banks(pn_tt_device *device)
+{
+    const char *list = getenv("PN_TT_AVOID_DRAM_BANKS");
+    uint32_t mask = 0u;
+
+    for (const char *p = list; p && *p; p++) {
+        char *end;
+        const unsigned long bank = strtoul(p, &end, 10);
+
+        if (end != p && bank < device->dram_bank_count)
+            mask |= 1u << bank;
+        p = *end ? end : end - 1;
+    }
+    if (mask == 0u || mask == (1u << device->dram_bank_count) - 1u) {
+        if (mask != 0u)
+            fprintf(stderr, "pn_tt: PN_TT_AVOID_DRAM_BANKS names every bank — ignored\n");
+        return;
+    }
+    for (uint32_t bank = 0; bank < device->dram_bank_count; bank++) {
+        const size_t free_bytes =
+            ft_tt_allocator_free_bytes(&device->allocator, FT_TT_MEM_SPACE_DRAM, bank) & ~(size_t)63u;
+
+        if ((mask & (1u << bank)) == 0u)
+            continue;
+        if (free_bytes == 0u ||
+            ft_tt_buffer_alloc(&device->allocator, FT_TT_MEM_SPACE_DRAM, bank, free_bytes,
+                               &device->avoid_fill[bank]) != FT_TT_OK) {
+            fprintf(stderr, "pn_tt: PN_TT_AVOID_DRAM_BANKS: bank %u could not be held — not avoided\n", bank);
+            continue;
+        }
+        device->avoided_banks |= 1u << bank;
+        fprintf(stderr, "pn_tt: DRAM bank %u avoided (PN_TT_AVOID_DRAM_BANKS): %.1f MiB held, no card data "
+                        "placed there\n", bank, (double)free_bytes / (1024.0 * 1024.0));
+    }
+}
+
+/** `want` if it is not avoided, else the next bank that is neither avoided nor `not`. */
+uint32_t pn_tt_device_usable_bank(const pn_tt_device *device, uint32_t want, uint32_t not)
+{
+    for (uint32_t i = 0; i < device->dram_bank_count; i++) {
+        const uint32_t bank = (want + i) % device->dram_bank_count;
+
+        if ((device->avoided_banks & (1u << bank)) == 0u && (i == 0u || bank != not))
+            return bank;
+    }
+    return want;
+}
+
 int pn_tt_device_open(int device_index, pn_tt_device **out_device)
 {
     /* NULL means the embedded blob, and NULL is the normal case. Passed through rather than
@@ -532,6 +587,7 @@ int pn_tt_device_open(int device_index, pn_tt_device **out_device)
     if (ft_tt_allocator_init(&device->allocator, device->runtime.ctx, &device->runtime.grid, 0) !=
         FT_TT_OK)
         goto fail;
+    pn_tt_avoid_dram_banks(device);
     /* CLAMPED HERE and not where the env is read, because the bank count is a property of
      * the part. More mirrors than banks would have to put two of them in one bank, which is
      * the exact condition mirroring exists to remove. */
@@ -1027,13 +1083,20 @@ static int pn_tt_alloc_scratch(pn_tt_device *device)
     /* Two different banks: the reader pulls the activation while the writer pushes the
      * result, and two endpoints on one NoC row were measured sharing a ceiling. With
      * one core in flight it is not a throughput question, but it costs nothing to keep. */
-    if (ft_tt_buffer_alloc(&device->allocator, FT_TT_MEM_SPACE_DRAM, 0, act_bytes,
-                           &device->activation) != FT_TT_OK)
-        return -1;
-    if (ft_tt_buffer_alloc(&device->allocator, FT_TT_MEM_SPACE_DRAM,
-                           device->dram_bank_count > 1 ? 1u : 0u, out_bytes,
-                           &device->result) != FT_TT_OK)
-        return -1;
+    {
+        /* Banks 0 and 1, or the next usable ones when PN_TT_AVOID_DRAM_BANKS names either. */
+        const uint32_t act_bank = pn_tt_device_usable_bank(device, 0u, 0u);
+        const uint32_t out_bank =
+            device->dram_bank_count > 1 ? pn_tt_device_usable_bank(device, (act_bank + 1u) % device->dram_bank_count, act_bank)
+                                        : act_bank;
+
+        if (ft_tt_buffer_alloc(&device->allocator, FT_TT_MEM_SPACE_DRAM, act_bank, act_bytes,
+                               &device->activation) != FT_TT_OK)
+            return -1;
+        if (ft_tt_buffer_alloc(&device->allocator, FT_TT_MEM_SPACE_DRAM, out_bank, out_bytes, &device->result) !=
+            FT_TT_OK)
+            return -1;
+    }
 
     /* BOTH rows are sized to the widest of the two directions. They stage activation
      * STRIPS as well as matvec operands now, and a strip may be an input in one op and an

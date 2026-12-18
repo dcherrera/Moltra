@@ -2199,7 +2199,9 @@ int pn_tt_matmul_group_place_weight_columns(pn_tt_device *device,
          * to the rendezvous for exactly the same reason. */
         group->uneven_weights++;
         if (pn_tt_group_place_whole(device, entry, runs, run_count,
-                                    *bank_cursor % device->dram_bank_count, weight) != 0)
+                                    pn_tt_device_usable_bank(device, *bank_cursor % device->dram_bank_count,
+                                                             device->dram_bank_count),
+                                    weight) != 0)
             return -1;
         *bank_cursor = (*bank_cursor + 1u) % device->dram_bank_count;
         return 0;
@@ -2225,7 +2227,8 @@ int pn_tt_matmul_group_place_weight_columns(pn_tt_device *device,
             return -1;
         if (chosen == 0) {
             for (member = 0; member < members; member++)
-                banks[member] = (*bank_cursor + member) % device->dram_bank_count;
+                banks[member] = pn_tt_device_usable_bank(device, (*bank_cursor + member) % device->dram_bank_count,
+                                                         device->dram_bank_count);
             if (ft_tt_dram_stripe_choose_ports(&device->runtime.grid, banks, members,
                                                FT_TT_COORD_TRANSLATED, doors) != FT_TT_OK) {
                 fprintf(stderr, "pn_tt: could not choose weight doors for %s\n",

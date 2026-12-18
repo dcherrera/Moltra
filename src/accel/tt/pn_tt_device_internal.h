@@ -298,6 +298,10 @@ struct pn_tt_device {
     ft_tt_allocator allocator;
     ft_tt_noc_coord dram[FT_TT_MAX_DRAM_BANKS];
     uint32_t dram_bank_count;
+    /** PN_TT_AVOID_DRAM_BANKS: banks kept free of card data (bit b = bank b), each one's free space held by
+     *  `avoid_fill[b]` from the first allocation on, so nothing later lands there. */
+    uint32_t avoided_banks;
+    ft_tt_buffer avoid_fill[FT_TT_MAX_DRAM_BANKS];
 
     ft_tt_fttw artifact;
     bool artifact_open;
@@ -1212,5 +1216,10 @@ uint32_t pn_tt_common_depth(const uint32_t *tile_counts, uint32_t count, uint32_
  *  block buys nothing once the reader is no longer transaction-bound. */
 #define PN_TT_ONCARD_MAX_DEPTH 32u
 
+/** `want` if PN_TT_AVOID_DRAM_BANKS does not name it, else the next bank that is neither avoided nor `not`
+ *  (pn_tt_device.c). */
+uint32_t pn_tt_device_usable_bank(const pn_tt_device *device, uint32_t want, uint32_t not);
+
 #endif /* USE_TT */
+
 #endif /* PN_TT_DEVICE_INTERNAL_H */
