@@ -161,6 +161,23 @@ static void test_acquire_and_release(void) {
     pn_gguf_close(c);
 }
 
+/* Every thread count decodes the same bytes (one decode_many call across the picked tensors). */
+static void test_acquire_any_threads(void) {
+    pn_gguf_file *g = pn_gguf_open(g_p.trunk);
+    ASSERT_NOT_NULL(g);
+    const int threads[] = {1, 3, 8};
+    for (int k = 0; g && k < 3; k++) {
+        pn_gguf_file *c = pn_gguf_open_any(g_ingot);
+        ASSERT_NOT_NULL(c);
+        if (!c)
+            break;
+        ASSERT_INT_EQ(0, pn_gguf_acquire(c, NULL, NULL, threads[k]));
+        ASSERT_INT_EQ(0, bytes_differ(g, c, NULL));
+        pn_gguf_close(c);
+    }
+    pn_gguf_close(g);
+}
+
 /* Red: one payload byte of the largest tensor flipped in a copy fails that tensor's acquire. */
 static void test_red_corrupt_payload_refused(void) {
     pn_gguf_file *c = pn_gguf_open_any(g_ingot);
@@ -368,6 +385,7 @@ int main(void) {
     }
     RUN_TEST(header_and_table_equal);
     RUN_TEST(acquire_and_release);
+    RUN_TEST(acquire_any_threads);
     RUN_TEST(red_corrupt_payload_refused);
     RUN_TEST(set_decoder_decodes);
     RUN_TEST(red_set_decoder_checked);
