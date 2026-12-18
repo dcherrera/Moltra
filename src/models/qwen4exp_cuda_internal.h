@@ -502,7 +502,7 @@ int pn_q4c_mk_check(struct pn_qwen4exp_cuda *g);
 void pn_q4c_mk_group_begin(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *c, int level);
 void pn_q4c_mk_group_end(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *c);
 
-/* Stream-ordered cross-die copies and uploads (qwen4exp_cuda_devxfer.c, PN_QWEN4_DEV_HANDOFF=1). */
+/* Stream-ordered cross-die copies and uploads (qwen4exp_cuda_devxfer.c, PN_QWEN4_DEV_HANDOFF=0 turns it off). */
 struct pn_q4c_dx;
 int pn_q4c_dx_init(struct pn_qwen4exp_cuda *g);
 void pn_q4c_dx_free(struct pn_qwen4exp_cuda *g);
