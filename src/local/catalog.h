@@ -65,6 +65,16 @@ int pn_catalog_accept(pn_catalog *c, const char *manifest, size_t len, const cha
 int pn_catalog_refresh(pn_catalog *c, const char *url, const char *protocols, char *err,
                        size_t errlen);
 
+/**
+ * pn_catalog_refresh from <url>; when that fails and <fallback> is non-empty,
+ * from <fallback>. Both URLs carry the same signed files during the rename.
+ * @return 0 when accepted from either, -1 with both reasons
+ *
+ * Thread-safe: yes. Reentrant: no. Signal-safe: no
+ */
+int pn_catalog_refresh_fallback(pn_catalog *c, const char *url, const char *fallback,
+                                const char *protocols, char *err, size_t errlen);
+
 /** Version of the accepted manifest, -1 if none. Thread-safe: yes. */
 long long pn_catalog_version(pn_catalog *c);
 

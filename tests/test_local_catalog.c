@@ -115,6 +115,31 @@ static void test_refresh_file_url(void)
     pn_catalog_close(c);
 }
 
+/* Rename: a default box tries the new catalog URL, then the old one. */
+static void test_refresh_fallback(void)
+{
+    pn_minisign_pubkey k;
+    char err[256], good[1200], gone[1200], cwd[1024];
+
+    printf("refresh_fallback:\n");
+    lt_clean_dir(STATE "/fallback");
+    lt_make_dir(STATE "/fallback");
+    int nk = test_keys(&k);
+    pn_catalog *c = pn_catalog_open(STATE "/fallback", &k, nk);
+    if (!getcwd(cwd, sizeof(cwd))) cwd[0] = '\0';
+    snprintf(good, sizeof(good), "file://%s/" FX "catalog_v1.json", cwd);
+    snprintf(gone, sizeof(gone), "file://%s/" FX "nope.json", cwd);
+    CHECK(pn_catalog_refresh_fallback(c, gone, "", "=file", err, sizeof(err)) == -1 &&
+          pn_catalog_version(c) == -1, "new URL missing, no fallback: refused");
+    CHECK(pn_catalog_refresh_fallback(c, gone, gone, "=file", err, sizeof(err)) == -1 &&
+          strstr(err, "fallback:"), "both missing: refused with both reasons");
+    CHECK(pn_catalog_refresh_fallback(c, gone, good, "=file", err, sizeof(err)) == 0 &&
+          pn_catalog_version(c) == 1, "new URL missing: the old URL's catalog is used");
+    CHECK(pn_catalog_refresh_fallback(c, good, gone, "=file", err, sizeof(err)) == 0 &&
+          pn_catalog_version(c) == 1, "new URL works: the fallback is not needed");
+    pn_catalog_close(c);
+}
+
 static void test_validation(void)
 {
     pn_catalog_manifest *m = calloc(1, sizeof(*m));
@@ -560,6 +585,7 @@ int main(void)
     test_accept_and_rollback();
     test_reasoning_reserve();
     test_refresh_file_url();
+    test_refresh_fallback();
     test_validation();
     test_match();
     test_unit_types();

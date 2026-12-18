@@ -22,9 +22,11 @@ the rename keeps using `~/.pantheon` in place (nothing is copied or moved) as lo
 override both.
 
 With no `--catalog-url` the box uses our signed catalog at
-`https://huggingface.co/TeamIDE/pantheon-catalog/resolve/main/catalog.json` (signature
-at `.minisig` beside it). `--catalog-url <url>` points it at a mirror;
-`--catalog-url ''` turns catalog fetches off.
+`https://huggingface.co/TeamIDE/moltra-catalog/resolve/main/catalog.json` (signature
+at `.minisig` beside it). If that fails it tries the same files at the old
+`https://huggingface.co/TeamIDE/pantheon-catalog/resolve/main/catalog.json`, which
+builds from before the rename read. `--catalog-url <url>` points it at a mirror (no
+fallback); `--catalog-url ''` turns catalog fetches off.
 
 ## Pair
 

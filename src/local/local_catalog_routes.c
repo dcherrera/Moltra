@@ -189,8 +189,8 @@ static void handle_refresh(int cfd, pn_local_ctx *ctx)
         hs_send_error(cfd, 400, "no_catalog_url", "this Moltra Local was started with --catalog-url '' (no catalog)");
         return;
     }
-    if (pn_catalog_refresh(ctx->catalog, ctx->catalog_url, protocols_of(ctx), err,
-                           sizeof(err)) != 0) {
+    if (pn_catalog_refresh_fallback(ctx->catalog, ctx->catalog_url, ctx->catalog_fallback_url,
+                                    protocols_of(ctx), err, sizeof(err)) != 0) {
         fprintf(stderr, "local: %s\n", err);
         hs_send_error(cfd, 422, "catalog_refused", err);
         return;
@@ -215,8 +215,8 @@ static void *fetch_main(void *arg)
     pn_local_ctx *ctx = arg;
     char err[256];
 
-    if (pn_catalog_refresh(ctx->catalog, ctx->catalog_url, protocols_of(ctx), err,
-                           sizeof(err)) != 0)
+    if (pn_catalog_refresh_fallback(ctx->catalog, ctx->catalog_url, ctx->catalog_fallback_url,
+                                    protocols_of(ctx), err, sizeof(err)) != 0)
         fprintf(stderr, "local: catalog fetch at start failed: %s\n", err);
     return NULL;
 }

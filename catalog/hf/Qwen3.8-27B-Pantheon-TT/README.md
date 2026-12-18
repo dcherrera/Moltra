@@ -2,13 +2,13 @@
 license: apache-2.0
 license_link: https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/LICENSE
 base_model: Qwen/Qwen3.8-27B
-tags: [pantheon, pantheon-local, tenstorrent, blackhole, p150]
+tags: [moltra, moltra-local, pantheon, pantheon-local, tenstorrent, blackhole, p150]
 ---
 
-# Qwen3.8-27B — Pantheon Tenstorrent build (Q8_0 source)
+# Qwen3.8-27B — Moltra Tenstorrent build (Q8_0 source)
 
-The files Pantheon Local installs for **Tenstorrent Blackhole p150** boxes (one card). They are
-for Pantheon only: the `.fttw` files are Pantheon/Foundry's card tile format, not GGUF.
+The files Moltra Local installs for **Tenstorrent Blackhole p150** boxes (one card). They are
+for Moltra only: the `.fttw` files are Moltra/Foundry's card tile format, not GGUF.
 
 All three are made from unsloth's Q8_0 GGUF
 ([unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF),
@@ -19,7 +19,7 @@ All three are made from unsloth's Q8_0 GGUF
 |---|---|---|
 | `Qwen3.8-27B-Q8_0.meta.gguf` | 21,652,032 | the GGUF's keys (tokenizer, config) and small tensors (norms, conv taps); the matmul weights and embedding are left out. **Modified** (subset). |
 | `Qwen3.8-27B-Q8_0.meta.bfp8.fttw` | 28,602,143,000 | every matmul weight and the embedding in the card's Bfp8 tile format. **Modified** (format conversion). |
-| `Qwen3.8-27B-Q8_0.meta.bfp8.mtp.fttw` | 451,323,072 | the model's MTP layer, converted the same way, for Pantheon's speculative decoding. **Modified.** |
+| `Qwen3.8-27B-Q8_0.meta.bfp8.mtp.fttw` | 451,323,072 | the model's MTP layer, converted the same way, for Moltra's speculative decoding. **Modified.** |
 
 Measured on Pantheon, one p150, context cap 30,720 with the prefix checkpoint, one user (greedy).
 Default profile, one MTP draft a step and a K8V4 KV cache (keys Bfp8, values Bfp4): decode
@@ -33,4 +33,4 @@ https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/LICENSE. Model © the Qwen tea
 Q8_0 quantization by unsloth. These files are modified (format-converted) forms of the original
 weights.
 
-Pantheon: https://git.teamide.dev/David/Pantheon
+Moltra (formerly Pantheon): https://github.com/dcherrera/Moltra

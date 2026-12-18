@@ -1,19 +1,19 @@
 ---
 license: apache-2.0
 base_model: Qwen/Qwen3.6-35B-A3B
-tags: [pantheon, pantheon-local, k80, gguf]
+tags: [moltra, moltra-local, pantheon, pantheon-local, k80, gguf]
 ---
 
-# Qwen3.6-35B-A3B — Pantheon K80 builds
+# Qwen3.6-35B-A3B — Moltra K80 builds
 
-The files Pantheon Local installs for **NVIDIA Tesla K80** boxes.
+The files Moltra Local installs for **NVIDIA Tesla K80** boxes.
 
 | file | quant | hardware | notes |
 |---|---|---|---|
 | `Qwen_Qwen3.6-35B-A3B-Q3_K_M.gguf` | Q3_K_M | one board (2 GPUs) | **unmodified** GGUF by [bartowski](https://huggingface.co/bartowski) |
 | `Qwen3.6-35B-A3B-Q8_0.gguf` | Q8_0 | two boards (4 GPUs) | our quantization, see below |
 
-Both carry the model's MTP layer, which Pantheon uses for speculative decoding.
+Both carry the model's MTP layer, which Moltra uses for speculative decoding.
 
 ## Q8_0 (`Qwen3.6-35B-A3B-Q8_0.gguf`)
 
@@ -40,4 +40,4 @@ https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/main/LICENSE. Model © the Qwen
 Cloud. Q3_K_M quantization and the Q8_0 file's MTP layer by bartowski. The Q8_0 file is a
 modified (quantized) form of the original weights.
 
-Pantheon: https://git.teamide.dev/David/Pantheon
+Moltra (formerly Pantheon): https://github.com/dcherrera/Moltra

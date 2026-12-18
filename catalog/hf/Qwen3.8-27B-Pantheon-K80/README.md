@@ -2,12 +2,12 @@
 license: apache-2.0
 license_link: https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/LICENSE
 base_model: Qwen/Qwen3.8-27B
-tags: [pantheon, pantheon-local, k80, gguf]
+tags: [moltra, moltra-local, pantheon, pantheon-local, k80, gguf]
 ---
 
-# Qwen3.8-27B — Pantheon K80 build (Q8_0)
+# Qwen3.8-27B — Moltra K80 build (Q8_0)
 
-The file Pantheon Local installs for **NVIDIA Tesla K80** boxes (two boards, 4 GPUs).
+The file Moltra Local installs for **NVIDIA Tesla K80** boxes (two boards, 4 GPUs).
 
 - `Qwen3.8-27B-Q8_0.gguf` — **unmodified** Q8_0 GGUF by [unsloth](https://huggingface.co/unsloth)
   ([unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)) of
@@ -23,4 +23,4 @@ at 8k context with MTP speculative decoding (the model's own MTP layer, adaptive
 greedy), 7.3-7.7 on short prompts, 4.6 without MTP; MTP output matches plain decode token for
 token. Time to first token 15 min for an 8,404-token prompt. Plain decode was checked against the
 llama.cpp CPU reference (Q8_0).
-Pantheon: https://git.teamide.dev/David/Pantheon
+Moltra (formerly Pantheon): https://github.com/dcherrera/Moltra
