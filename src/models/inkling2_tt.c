@@ -39,11 +39,13 @@ struct pn_ik_tt {
     float *act_host, *scaled_host, *ones;
     uint64_t visits;
     double link_s, card_s; /* host wall: transfers + host staging, and the awaited card descriptors */
+    double slot_s, act_s, stage_s, out_s; /* link_s by step: slot read, act down, host A + upload, out down */
     ik_tt_dense *dense;    /* PN_IK_TT_DENSE */
     int n_dense;
     float *dense_out;      /* the padded output row */
     uint64_t dense_calls;
     double dense_s;
+    double dense_up_s, dense_disp_s, dense_rb_s; /* dense_s by phase (the device's own counters) */
 };
 
 static double ik_now(void) {
@@ -67,7 +69,7 @@ static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int
     const int k = hp->n_expert_used, F = hp->expert_ff, E = hp->n_embd;
     uint32_t index[64];
     float weight[64];
-    double t0 = ik_now(), t1, t2, t3;
+    double t0 = ik_now(), t1, t1a, t1b, t2, t3;
     const char *step;
 
     (void)slot;
@@ -77,9 +79,12 @@ static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int
         (step = "gate/up await", pn_tt_moe_await(t->device)) != 0)
         goto fail;
     t1 = ik_now();
-    if ((step = "read slot", pn_tt_moe_read_slot(t->device, index, weight)) != 0 ||
-        (step = "download act", pn_tt_activation_download(t->device, &t->act, t->act_host, (uint32_t)(k * F))) != 0)
+    if ((step = "read slot", pn_tt_moe_read_slot(t->device, index, weight)) != 0)
         goto fail;
+    t1a = ik_now();
+    if ((step = "download act", pn_tt_activation_download(t->device, &t->act, t->act_host, (uint32_t)(k * F))) != 0)
+        goto fail;
+    t1b = ik_now();
     for (int r = 0; r < k; r++) {
         const float w = ik_bf16(weight[r]); /* w x T2, folded by the router */
 
@@ -103,6 +108,10 @@ static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int
     t->visits++;
     t->card_s += (t1 - t0) + (t3 - t2);
     t->link_s += (t2 - t1) + (ik_now() - t3);
+    t->slot_s += t1a - t1;
+    t->act_s += t1b - t1a;
+    t->stage_s += t2 - t1b;
+    t->out_s += ik_now() - t3;
     return 0;
 fail:
     fprintf(stderr, "inkling2_tt: layer %d: step '%s' failed\n", il, step);
@@ -113,14 +122,20 @@ fail:
 static int ik_tt_mv(void *user, const pn_qweight *w, const float *x, float *y) {
     pn_ik_tt *t = user;
     const double t0 = ik_now();
+    double up0, disp0, rb0, up1, disp1, rb1;
 
     for (int i = 0; i < t->n_dense; i++) {
         if (t->dense[i].data != w->data)
             continue;
+        pn_tt_device_phase_seconds(t->device, &up0, &disp0, &rb0);
         if (pn_tt_matvec(t->device, &t->dense[i].w, x, t->dense_out) != 0) {
             fprintf(stderr, "inkling2_tt: a dense matvec [%d x %d] failed on the card\n", w->rows, w->cols);
             return -1;
         }
+        pn_tt_device_phase_seconds(t->device, &up1, &disp1, &rb1);
+        t->dense_up_s += up1 - up0;
+        t->dense_disp_s += disp1 - disp0;
+        t->dense_rb_s += rb1 - rb0;
         memcpy(y, t->dense_out, (size_t)w->rows * sizeof(float));
         t->dense_calls++;
         t->dense_s += ik_now() - t0;
@@ -326,9 +341,13 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
     fprintf(stderr, "inkling2_tt: %llu visits, %.4f s/token card (route + gate/up + down awaited), %.4f s/token link "
                     "(slot, act down, A up, out down)\n",
             (unsigned long long)t->visits, t->card_s / tokens, t->link_s / tokens);
+    fprintf(stderr, "inkling2_tt: link by step, s/token: slot %.4f, act down %.4f, A staged + up %.4f, out down %.4f\n",
+            t->slot_s / tokens, t->act_s / tokens, t->stage_s / tokens, t->out_s / tokens);
     if (t->n_dense)
-        fprintf(stderr, "inkling2_tt: %llu dense matvecs, %.4f s/token (host wall, upload + card + readback)\n",
-                (unsigned long long)t->dense_calls, t->dense_s / tokens);
+        fprintf(stderr, "inkling2_tt: %llu dense matvecs, %.4f s/token (host wall, upload + card + readback): upload "
+                        "%.4f, dispatch %.4f, readback %.4f\n",
+                (unsigned long long)t->dense_calls, t->dense_s / tokens, t->dense_up_s / tokens,
+                t->dense_disp_s / tokens, t->dense_rb_s / tokens);
     pn_tt_moe_report(t->device, tokens);
 }
 
