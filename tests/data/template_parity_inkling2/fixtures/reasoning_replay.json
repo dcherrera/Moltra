@@ -1,0 +1,1 @@
+{"reasoning_effort":"high","chat_template_kwargs":{"reasoning_effort":"high"},"messages":[{"role":"user","content":"2+2?"},{"role":"assistant","reasoning_content":"Add the numbers.","content":"4"},{"role":"user","content":"And 3+3?"}]}

@@ -57,6 +57,8 @@ typedef enum {
     TC_DIALECT_QWEN4_XML,   /* Qwen4: the QWEN_XML call text, but a history turn writes its calls
                              * straight after the content and after each other (no "\n\n", no
                              * "\n" between calls), as the model's encoder does. */
+    TC_DIALECT_INKLING2_JSON, /* Inkling 2: <|message_model|>NAME<|content_invoke_tool_json|>{"name":..,"args":{..}}
+                               * <|end_message|> per call, args' keys sorted; content not trimmed. */
 } tc_dialect;
 
 /* One tool call parsed out of model output (owned strings). `arguments` is a

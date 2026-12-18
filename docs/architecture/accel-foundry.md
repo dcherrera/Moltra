@@ -6,7 +6,7 @@ Covers `src/accel/die_manager.c|h` and `foundry/cuda/fc_cuda.c|h`.
 
 ## 1. Die abstraction
 
-A **die** is one GK210 GPU — the unit of VRAM ownership in Pantheon. A K80
+A **die** is one GK210 GPU — the unit of VRAM ownership in Moltra. A K80
 card physically packages **two GK210 dies** connected by an on-card PLX
 switch. They appear to CUDA as **two separate devices** with independent
 contexts, streams, and VRAM pools. The die manager hard-codes this pairing:
@@ -31,7 +31,7 @@ Reflected in the kernel target (`fc_cuda.h:17`):
 
 `pn_dm_init_cuda` (`die_manager.c:72`) enumerates CUDA ordinals `[0, n_dies)`
 by calling `fc_cuda_init_device(i)` for each. Because `CUDA_VISIBLE_DEVICES`
-re-numbers the visible devices starting at 0, die ordinal `i` inside Pantheon
+re-numbers the visible devices starting at 0, die ordinal `i` inside Moltra
 always equals CUDA device `i` within whatever the variable permits. Dies with
 ordinals not visible to the process are not reachable: `cuDeviceGet(i)` returns
 error 101 when `i >= CUDA_VISIBLE_DEVICES` count — the benign probe that
@@ -64,7 +64,7 @@ uint64_t budget = die_total > reserve ? die_total - reserve : 0;
 ### External occupancy
 
 VRAM already consumed by another process at init time is detected and credited
-to `vram_used` so Pantheon doesn't over-commit (`die_manager.c:101`):
+to `vram_used` so Moltra doesn't over-commit (`die_manager.c:101`):
 
 ```c
 uint64_t external = (die_total - die_free) > reserve
@@ -282,15 +282,15 @@ box (no AVX) that also drives Tesla K80s. With tt-kmd the card appears as
 
 ```bash
 make USE_TT=1          # Linux only; adds -DUSE_TT -DFT_TT_PHASE1B_NOC_ENABLED
-                       # writes ./pantheon-tt, then points ./pantheon at it
+                       # writes ./moltra-tt, then points ./moltra at it
 ```
 
-This build writes **`pantheon-tt`**, not `pantheon` — the backends have separate
+This build writes **`moltra-tt`**, not `moltra` — the backends have separate
 output names now, so a TT build on a host that also runs CUDA can no longer
-overwrite a deployed `pantheon-cuda`. It does re-point the `pantheon` symlink,
+overwrite a deployed `moltra-cuda`. It does re-point the `moltra` symlink,
 and on a host that also serves CUDA that has to be put back:
-`ln -sfn pantheon-cuda pantheon` (no rebuild needed). Confirm with
-`./pantheon --backend` before deploying anything.
+`ln -sfn moltra-cuda moltra` (no rebuild needed). Confirm with
+`./moltra --backend` before deploying anything.
 
 `FT_TT_PHASE1B_NOC_ENABLED` is deliberately **not** a second knob: without it
 `ft_tt_mem_info()` cannot read a bank count and `pn_dm_init_tt()` refuses every
@@ -323,7 +323,7 @@ wheels SIGILL.
 
 ### What it can serve today
 
-`pantheon serve` runs **MiniCPM5-1B** on the card over the OpenAI-compatible
+`moltra serve` runs **MiniCPM5-1B** on the card over the OpenAI-compatible
 endpoint, multi-turn, across idle gaps: **4.37 tok/s best, 4.14 sustained**
 (2026-08-15). Eight op families are green on silicon.
 

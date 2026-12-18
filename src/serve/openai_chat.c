@@ -1169,12 +1169,89 @@ static int build_messages_qwen4(chat_request *req, const char **err)
     return 0;
 }
 
+/* The function name a tool result answers: its own `name`, else the name of the earlier assistant call whose
+ * `id` is its `tool_call_id` (the Inkling 2 template's lookup), else NULL. */
+static const char *tool_result_name(const jr_value *raw, int index)
+{
+    const jr_value *m = jr_array_get(raw, index);
+    const char *name = jr_as_string(jr_object_get(m, "name"));
+    const char *id = jr_as_string(jr_object_get(m, "tool_call_id"));
+    const char *found = NULL;
+
+    if (name && *name) return name;
+    for (int i = 0; id && *id && i < jr_array_len(raw); i++) {
+        const jr_value *calls = jr_object_get(jr_array_get(raw, i), "tool_calls");
+        for (int c = 0; c < jr_array_len(calls); c++) {
+            const jr_value *call = jr_array_get(calls, c);
+            const char *call_id = jr_as_string(jr_object_get(call, "id"));
+            const char *fn = jr_as_string(jr_object_get(jr_object_get(call, "function"), "name"));
+            if (call_id && fn && strcmp(call_id, id) == 0) found = fn;
+        }
+    }
+    return found;
+}
+
+/* Replace req->messages with the Inkling 2 form: the request's messages as sent (no tools preamble: the
+ * prompt builder writes the tool_declare block from req->tools), assistant calls in the Inkling dialect, each
+ * tool result named after the call it answers. */
+static int build_messages_inkling2(chat_request *req, const char **err)
+{
+    const jr_value *raw = req->raw_messages;
+    int n = jr_array_len(raw);
+    sg_message *messages = calloc((size_t)n, sizeof(sg_message));
+
+    if (!messages) {
+        *err = "out of memory";
+        return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        const jr_value *m = jr_array_get(raw, i);
+        const char *role = jr_as_string(jr_object_get(m, "role"));
+        if (!role) role = "user";
+        if (strcmp(role, "developer") == 0) role = "system";
+        if (strcmp(role, "system") && strcmp(role, "user") && strcmp(role, "assistant") &&
+            strcmp(role, "tool")) {
+            free(messages);
+            *err = "unsupported message role; supported roles are system, developer, user, assistant and tool";
+            return -1;
+        }
+        const char *content = message_text(req, jr_object_get(m, "content"));
+        const jr_value *calls = jr_object_get(m, "tool_calls");
+        messages[i].role = role;
+        messages[i].content = content ? content : "";
+        if (strcmp(role, "assistant") == 0) {
+            messages[i].reasoning = assistant_reasoning(m);
+            if (jr_kind(calls) == JR_ARRAY && jr_array_len(calls) > 0)
+                messages[i].content =
+                    combine_assistant_tool_calls(req, content, calls, TC_DIALECT_INKLING2_JSON);
+        } else if (strcmp(role, "tool") == 0) {
+            messages[i].name = tool_result_name(raw, i);
+        }
+    }
+    free(req->messages);
+    req->messages = messages;
+    req->n_messages = n;
+    req->preamble_slot = -1;
+    req->msg_start = 0;
+    req->sys_content = NULL;
+    return 0;
+}
+
+static int chat_apply_inkling2_style(chat_request *req, const char **err)
+{
+    req->gen.dialect = TC_DIALECT_INKLING2_JSON;
+    if (sg_resolve_qwen4_effort(req->gen.thinking, req->reasoning_effort, &req->gen.thinking, err) != 0)
+        return -1;
+    return build_messages_inkling2(req, err);
+}
+
 /* Once the resident model is known: a Qwen4 model gets its own message shape and
  * the request's effort resolved.  Other models ignore `reasoning_effort`, as
  * before.  Returns 0, or -1 with a message for a 400. */
 static int chat_apply_qwen4_style(chat_request *req, const pn_model *model,
                                   const char **err)
 {
+    if (model->chat_style == PN_CHAT_INKLING2) return chat_apply_inkling2_style(req, err);
     if (model->chat_style != PN_CHAT_QWEN4) return 0;
     req->gen.dialect = TC_DIALECT_QWEN4_XML;
     if (sg_resolve_qwen4_effort(req->gen.thinking, req->reasoning_effort,
@@ -1251,7 +1328,7 @@ void oai_handle_models(int client_fd, mr_registry *reg)
          * chat hit the per-model trylock and came back 429. The configured cap
          * is still visible to an OPERATOR on /admin/models — same split as
          * context_window vs context_window_configured, for the same reason. */
-        jw_printf(&jw, ",\"object\":\"model\",\"created\":0,\"owned_by\":\"pantheon\""
+        jw_printf(&jw, ",\"object\":\"model\",\"created\":0,\"owned_by\":\"moltra\""
                   ",\"max_sessions\":%d,\"max_concurrent\":%d",
                   info[i].max_sessions, info[i].served_concurrency);
         /* `context_window` — the per-session window a client may actually use,

@@ -98,4 +98,10 @@ void jr_to_json(const jr_value *value, json_writer *jw);
  */
 void jr_to_json_tojson(const jr_value *value, json_writer *jw);
 
+/**
+ * Compact JSON (as jr_to_json) with every object's keys sorted, at every depth: Python
+ * json.dumps(sort_keys=True, separators=(",", ":")), Jinja's `tojson(sort_keys=true, ...)`.
+ */
+void jr_to_json_sorted(const jr_value *value, json_writer *jw);
+
 #endif /* PN_SERVE_JSON_READER_H */

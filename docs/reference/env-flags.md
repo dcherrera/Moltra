@@ -1,4 +1,4 @@
-# Pantheon — Environment Flag Reference
+# Moltra — Environment Flag Reference
 
 Every `getenv()` call in `src/` and `foundry/` is listed here. Flags are
 grouped by prefix. All flags are **process-constant** unless noted: they are
@@ -96,7 +96,7 @@ read once into a static cache on first call and never re-read.
 
 ---
 
-## PN\_\* — Pantheon server / memory flags
+## PN\_\* — Moltra server / memory flags
 
 | Flag | Values | Default | Parse | Effect | Source |
 |------|--------|---------|-------|--------|--------|

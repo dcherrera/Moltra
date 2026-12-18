@@ -1,6 +1,6 @@
 # GGUF Format Support
 
-Pantheon's GGUF parser (`src/formats/gguf.c`) provides zero-copy model loading via mmap. Both GGUF v2 and v3 are supported.
+Moltra's GGUF parser (`src/formats/gguf.c`) provides zero-copy model loading via mmap. Both GGUF v2 and v3 are supported.
 
 ## File Layout
 
@@ -29,7 +29,7 @@ The tensor data section starts at a 32-byte aligned offset from the file start. 
 
 ### v2 vs v3
 
-Both versions use the same binary layout. The parser accepts either. v3 added big-endian support (Pantheon assumes little-endian). The version field is stored in `pn_gguf_file.version`.
+Both versions use the same binary layout. The parser accepts either. v3 added big-endian support (Moltra assumes little-endian). The version field is stored in `pn_gguf_file.version`.
 
 ## Metadata Types
 

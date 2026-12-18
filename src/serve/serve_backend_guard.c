@@ -108,8 +108,8 @@ int pn_backend_guard_message(pn_backend_guard_verdict verdict,
             "has NO accelerator backend compiled in (backend=%s build=%s). It would "
             "load the model and answer every request on the host CPU with every die "
             "idle, and nothing in the log would say so. Fix: deploy an accelerator "
-            "build — `make USE_CUDA=1` produces ./pantheon-cuda, `make USE_TT=1` "
-            "produces ./pantheon-tt — or drop --dies to serve on the CPU "
+            "build — `make USE_CUDA=1` produces ./moltra-cuda, `make USE_TT=1` "
+            "produces ./moltra-tt — or drop --dies to serve on the CPU "
             "deliberately.",
             name, die_list, pn_backend_name(), pn_backend_build_commit());
     }

@@ -32,7 +32,7 @@ Because tt-hous's prompt, shuffle and extraction are unpublished, their seed 42 
 ### Known deviations of the Pantheon serve (12b314c) from vLLM
 
 1. **presence_penalty window.** Pantheon applies it over the last `repeat_last_n` = 64 tokens
-   (`include/pantheon.h`); vLLM applies it over every generated token. Not settable per request.
+   (`include/moltra.h`); vLLM applies it over every generated token. Not settable per request.
 2. **Server repeat_penalty 1.1** over the same 64-token window, always on
    (`pn_sampling_defaults`). vLLM's `repetition_penalty` defaults to 1.0. Not settable per
    request.

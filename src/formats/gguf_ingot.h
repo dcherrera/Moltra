@@ -78,10 +78,11 @@ typedef int (*pn_gguf_decode_fn)(void *ctx, int lane, const ingot_entry *e,
 void pn_gguf_set_decoder(pn_gguf_file *file, pn_gguf_decode_fn fn, void *ctx, int lanes);
 
 /**
- * Decode the picked tensors in place (each once; a tensor already acquired is kept), with
- * `threads` decode threads. A plain GGUF: nothing to do.
- * @return 0, or -1 (a tensor failed its hash or its decode; stderr names it; the tensors decoded
- *         before it stay acquired)
+ * Decode the picked tensors in place (each once; a tensor already acquired is kept): through the
+ * set decoder's lanes if any, then the CPU's share in one ingot_reader_decode_many call with
+ * `threads` decode threads (across tensors as well as inside them). A plain GGUF: nothing to do.
+ * @return 0, or -1 (a tensor failed its hash or its decode; stderr names it; tensors the set
+ *         decoder finished stay acquired, none of the CPU's share is)
  * Thread-safe: no (the file's tensor state)   Reentrant: yes   Signal-safe: no
  */
 int pn_gguf_acquire(pn_gguf_file *file, pn_gguf_tensor_pick pick, void *ctx, int threads);
