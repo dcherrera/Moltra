@@ -20,7 +20,8 @@
  *   window  - a handle with a prefill window (PN_Q4_MTP_HIST_W) drafts as the CPU block fed only
  *             each long prompt's last tokens;
  *   backlog - two sequences in pipelined steps past the head's backlog, then a draft each vs the CPU
- *             block;
+ *             block: the greedy draft, and the head's top pairs' values within 1e-3 of the CPU's
+ *             logits (a stale history row moves the values long before it moves an argmax);
  *   layouts - one die, and 2 TP2 stages + 2 engram dies (devices from QWEN4EXP_G3_DEVICES); KV fp32,
  *             f16, Q8_0.
  * Build (CUDA host): make USE_CUDA=1 tests/test_qwen4exp_mtp_cuda
@@ -509,6 +510,20 @@ static void run_window(const pn_qwen4exp_model *m, int n_stage, int n_rank, int 
  * in flight at once can deadlock here (they cannot on a die per context, as served). */
 #define N_PIPE 140
 #define CAP_PIPE (MAX_PROMPT + N_PIPE + 8)
+typedef struct {
+    int n;
+    int ids[PN_QWEN4EXP_CUDA_MTP_PAIRS];
+    float vals[PN_QWEN4EXP_CUDA_MTP_PAIRS];
+} pipe_pairs;
+/* draft_ex pick: keep the head's pairs, chain on its top. */
+static uint32_t pipe_pick(void *ctx, int i, const int *ids, const float *vals, int n) {
+    pipe_pairs *pp = ctx;
+    (void)i;
+    pp->n = n < PN_QWEN4EXP_CUDA_MTP_PAIRS ? n : PN_QWEN4EXP_CUDA_MTP_PAIRS;
+    memcpy(pp->ids, ids, (size_t)pp->n * sizeof(int));
+    memcpy(pp->vals, vals, (size_t)pp->n * sizeof(float));
+    return (uint32_t)ids[0];
+}
 static void run_pipe_backlog(const pn_qwen4exp_model *m) {
     pn_qwen4exp_cuda_opts o = layout(2, 2, 2, PN_QWEN4EXP_KV_FP32);
     o.cap = CAP_PIPE;
@@ -519,7 +534,8 @@ static void run_pipe_backlog(const pn_qwen4exp_model *m) {
     const int conv[2] = { 0, 3 };
     float *h = malloc((size_t)CAP_PIPE * HCD * sizeof(float)), lg[V];
     uint32_t ids[2][CAP_PIPE];
-    int failed = pn_qwen4exp_cuda_seqs(g, 2) != 0 || !h, same = 0, ties = 0, miss = 0;
+    int failed = pn_qwen4exp_cuda_seqs(g, 2) != 0 || !h, same = 0, ties = 0, miss = 0, off = 0;
+    float worst = 0;
     for (int s = 0; s < 2; s++) {
         for (int t = 0; t < PROMPT_LEN[conv[s]] + N_PIPE + 1; t++)
             ids[s][t] = token_of(conv[s], t);
@@ -545,9 +561,17 @@ static void run_pipe_backlog(const pn_qwen4exp_model *m) {
                       pn_qwen4exp_mtp_step(mt, ids[s][t], t ? h + (size_t)(t - 1) * HCD : zero, NULL,
                                            NULL) != 0;
         uint32_t d = 0;
-        if (!failed && pn_qwen4exp_cuda_mtp_draft(g, &s, &ids[s][p], 1, 1, &d) == 0 &&
+        pipe_pairs pp = { 0 };
+        const pn_qwen4exp_cuda_draft_opts dopt = { pipe_pick, &pp, NULL, NULL, NULL };
+        if (!failed && pn_qwen4exp_cuda_mtp_draft_ex(g, s, ids[s][p], 1, &d, &dopt) == 1 &&
             pn_qwen4exp_mtp_step(mt, ids[s][p], h + (size_t)(p - 1) * HCD, lg, NULL) == 0) {
             const int a = argmax(lg, V);
+            for (int j = 0; j < pp.n; j++) {
+                const float e = fabsf(pp.vals[j] - lg[pp.ids[j]]) / fmaxf(1.0f, fabsf(lg[pp.ids[j]]));
+                worst = fmaxf(worst, e);
+                off += e > 1e-3f;
+            }
+            off += pp.n == 0;
             if ((uint32_t)a == d)
                 same++;
             else if (lg[a] - lg[d] < 1e-3f * fmaxf(1.0f, fabsf(lg[a])))
@@ -563,10 +587,11 @@ static void run_pipe_backlog(const pn_qwen4exp_model *m) {
     long rows = 0, passes = 0;
     pn_qwen4exp_cuda_mtp_hist_stats(g, &rows, &passes, NULL, NULL);
     printf("  layout 2x2+2, pipelined steps %d x 2 with no draft: drafts vs CPU MTP %d equal, %d near "
-           "ties, %d differ; history rows %ld in %ld passes, %d calls failed\n", N_PIPE, same, ties,
-           miss, rows, passes, failed);
+           "ties, %d differ; top-pair values off %d (worst %.2e); history rows %ld in %ld passes, %d "
+           "calls failed\n", N_PIPE, same, ties, miss, off, worst, rows, passes, failed);
     ASSERT_INT_EQ(failed, 0);
     ASSERT_INT_EQ(miss, 0);
+    ASSERT_INT_EQ(off, 0);
     ASSERT_INT_EQ(same + ties, 2);
     ASSERT_TRUE(passes > 2);   /* the prompts' rows, then each backlog's catch-up */
     free(h);
