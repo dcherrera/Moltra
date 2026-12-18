@@ -240,7 +240,7 @@ static void print_serve_usage(void)
     printf("                        the port answers only POST /v1/chat/completions,\n");
     printf("                        GET /v1/models and GET /health/{live,ready}, with the\n");
     printf("                        gateway's bearer key; session keys are scoped to the\n");
-    printf("                        X-Pantheon-Tenant header and seats are evictable\n");
+    printf("                        X-Moltra-Tenant header and seats are evictable\n");
     printf("  --api-key-file <path> The gateway key (required with --gateway; chmod 600)\n");
     printf("  --admin-host <addr>   Gateway mode: admin/session routes on this address\n");
     printf("                        (default 127.0.0.1; needs --admin-port)\n");

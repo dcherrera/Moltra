@@ -33,13 +33,13 @@ static void print_local_usage(void)
     printf("       moltra local check-catalog <catalog.json> [<catalog.json.minisig>]\n\n");
     printf("Appliance mode: starts with no model, binds %s, is discoverable on the\n",
            PN_LOCAL_DEFAULT_HOST);
-    printf("LAN (_pantheon._tcp), pairs clients with a code printed here, and installs\n");
+    printf("LAN (_moltra._tcp), pairs clients with a code printed here, and installs\n");
     printf("signed catalog models.\n\n");
     printf("  --port <n>          Port (default %d)\n", PN_LOCAL_DEFAULT_PORT);
     printf("  --host <addr>       Bind address (default %s)\n", PN_LOCAL_DEFAULT_HOST);
     printf("  --state-dir <dir>   Keys, pairing code, catalog version, loaded set\n");
-    printf("                      (default ~/.pantheon/local)\n");
-    printf("  --store <dir>       Model store (default ~/.pantheon/models)\n");
+    printf("                      (default ~/.moltra/local)\n");
+    printf("  --store <dir>       Model store (default ~/.moltra/models)\n");
     printf("  --catalog-url <u>   Catalog manifest URL (signature at <u>.minisig);\n");
     printf("                      default %s,\n", PN_LOCAL_DEFAULT_CATALOG_URL);
     printf("                      '' = no catalog fetch\n");
