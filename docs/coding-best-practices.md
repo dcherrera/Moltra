@@ -73,7 +73,7 @@ reset to `None`.
 until that lands, CI enforces the rule on added files only.
 
 **Exempt:** test files, generated sources, and third-party-derived files (which keep their
-upstream attribution — a Pantheon block may go below it, never in place of it).
+upstream attribution — a Moltra block may go below it, never in place of it).
 
 ---
 
@@ -113,7 +113,7 @@ them is not. Internal helpers need docs only when the name and signature don't c
 (`die_manager.c`, not `dm.c`). One header + one source per logical unit. Tests mirror the
 source tree.
 
-Every public symbol carries its module prefix — `pn_` for Pantheon, `fc_`/`tm_`/`ft_` for
+Every public symbol carries its module prefix — `pn_` for Moltra, `fc_`/`tm_`/`ft_` for
 Foundry. Anything not declared in a header is `static`. No exceptions.
 
 ---

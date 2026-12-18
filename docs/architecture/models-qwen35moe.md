@@ -1,6 +1,6 @@
 # Qwen3.5-MoE Model Implementation
 
-Pantheon implementation of the Nex-N2-mini architecture: a 40-layer hybrid Gated-Delta-Net SSM / sparse GQA attention stack with 256-expert MoE on every layer.
+Moltra implementation of the Nex-N2-mini architecture: a 40-layer hybrid Gated-Delta-Net SSM / sparse GQA attention stack with 256-expert MoE on every layer.
 
 Source files:
 - `src/models/qwen35moe.c` — loader, config parser, GGUF weight mapping

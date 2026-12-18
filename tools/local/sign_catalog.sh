@@ -2,17 +2,19 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David (Corey) Herrera
 #
-# tools/local/sign_catalog.sh — sign a Pantheon Local catalog manifest.
+# tools/local/sign_catalog.sh — sign a Moltra Local catalog manifest.
 # Run on David's Mac. Everything secret stays inside minisign: this script never
 # reads, copies or prints the secret key file; it only passes its path to
 # `minisign -S` (the keys have no password, the same as TeamIDE's ~/.tauri updater key).
 #
 #   tools/local/sign_catalog.sh catalog.json                # current key
 #   tools/local/sign_catalog.sh catalog.json --backup       # backup key
-#   PANTHEON_CATALOG_KEY=/path/to/key tools/local/sign_catalog.sh catalog.json
+#   MOLTRA_CATALOG_KEY=/path/to/key tools/local/sign_catalog.sh catalog.json
+#   (the old name PANTHEON_CATALOG_KEY is read when MOLTRA_CATALOG_KEY is not set)
 #
 # Default key paths: ~/.minisign/pantheon-catalog.key (current) and
-# ~/.minisign/pantheon-catalog-backup.key (backup; keep it on separate media).
+# ~/.minisign/pantheon-catalog-backup.key (backup; keep it on separate media). The key
+# files keep their names after the rename to Moltra: same keys, same signatures.
 #
 # Keys (done 2026-10-27, no password, same pattern as TeamIDE's ~/.tauri key):
 #   minisign -G -W -p ~/.minisign/pantheon-catalog.pub        -s ~/.minisign/pantheon-catalog.key
@@ -29,11 +31,14 @@ set -euo pipefail
 manifest=${1:?usage: sign_catalog.sh <catalog.json> [--backup]}
 which_key=${2:-}
 here=$(cd "$(dirname "$0")/../.." && pwd)
-if [ "$which_key" = "--backup" ]; then
-    key=${PANTHEON_CATALOG_KEY:-$HOME/.minisign/pantheon-catalog-backup.key}
-else
-    key=${PANTHEON_CATALOG_KEY:-$HOME/.minisign/pantheon-catalog.key}
-fi
+
+# catalog_key [--backup]: MOLTRA_CATALOG_KEY, else PANTHEON_CATALOG_KEY, else the default path.
+catalog_key() {
+    local def=$HOME/.minisign/pantheon-catalog.key
+    [ "${1:-}" = "--backup" ] && def=$HOME/.minisign/pantheon-catalog-backup.key
+    echo "${MOLTRA_CATALOG_KEY:-${PANTHEON_CATALOG_KEY:-$def}}"
+}
+key=$(catalog_key "$which_key")
 
 command -v minisign > /dev/null || { echo "minisign is not installed (brew install minisign)"; exit 1; }
 [ -f "$key" ] || { echo "no secret key at $key (see the setup notes at the top of this script)"; exit 1; }

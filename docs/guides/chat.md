@@ -1,11 +1,11 @@
 # Chat Templates & Interactive Chat
 
-Pantheon v0.3.0 adds multi-turn interactive chat with automatic template detection. Each model family uses a different chat template — Pantheon detects the right one from GGUF metadata and formats messages with correct special tokens.
+Moltra has multi-turn interactive chat (since v0.3.0) with automatic template detection. Each model family uses a different chat template — Moltra detects the right one from GGUF metadata and formats messages with correct special tokens.
 
 ## Quick Start
 
 ```bash
-./pantheon --model ../models/base/SmolLM2-135M-Instruct-Q8_0.gguf \
+./moltra --model ../models/base/SmolLM2-135M-Instruct-Q8_0.gguf \
   --chat --system "You are a helpful assistant."
 ```
 
@@ -41,7 +41,7 @@ Chat mode commands:
 | Mistral | Mistral v0.x, Mixtral | No |
 | Phi-3 | Phi-3-mini | Yes |
 
-Detection is automatic — Pantheon reads the `tokenizer.chat_template` Jinja2 string from GGUF metadata and matches on key markers. Falls back to architecture-based detection if the template is missing.
+Detection is automatic — Moltra reads the `tokenizer.chat_template` Jinja2 string from GGUF metadata and matches on key markers. Falls back to architecture-based detection if the template is missing.
 
 ## How It Works
 
@@ -49,7 +49,7 @@ Detection is automatic — Pantheon reads the `tokenizer.chat_template` Jinja2 s
 
 BPE models (Qwen, SmolLM2) have "added tokens" like `<|im_start|>` that exist in the vocabulary but are **not produced by BPE merge rules**. Passing `"<|im_start|>user\nHello"` through the tokenizer splits `<|im_start|>` into individual characters — wrong.
 
-Pantheon solves this by splitting formatted messages into **special** and **text** segments internally. Special tokens are looked up by exact string via `ft_token_to_id()`, text segments are encoded normally. The result is a correct `uint32_t[]` token array.
+Moltra solves this by splitting formatted messages into **special** and **text** segments internally. Special tokens are looked up by exact string via `ft_token_to_id()`, text segments are encoded normally. The result is a correct `uint32_t[]` token array.
 
 SentencePiece models (Mistral, Phi-3) don't have this problem — their Viterbi algorithm matches special tokens from the vocab naturally.
 
@@ -128,7 +128,7 @@ pn_token_seq pn_chat_format_turn(pn_chat_style style, ft_tokenizer *tok,
 ### Embedding Chat in Your App
 
 ```c
-#include "pantheon.h"
+#include "moltra.h"
 #include "src/core/engine.h"
 #include "src/core/chat.h"
 

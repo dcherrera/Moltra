@@ -4,7 +4,7 @@ RWKV-X is a hybrid model architecture that interleaves RWKV-7 recurrent blocks (
 
 ## Source
 
-The RWKV-X engine in Pantheon (`src/models/rwkvx.c`, ~2,500 LOC) is copied from the battle-tested Foundry implementation (`foundry/rwkvx/rwkvx.c`), with Metal, CUDA, HybridMem, training, batch, instrumentation, and OpenMP support stripped. A thin adapter layer wraps it into Pantheon's `pn_model`/`pn_state`/`pn_forward_fn` interface.
+The RWKV-X engine in Moltra (`src/models/rwkvx.c`, ~2,500 LOC) is copied from the battle-tested Foundry implementation (`foundry/rwkvx/rwkvx.c`), with Metal, CUDA, HybridMem, training, batch, instrumentation, and OpenMP support stripped. A thin adapter layer wraps it into Moltra's `pn_model`/`pn_state`/`pn_forward_fn` interface.
 
 ## Model Architecture
 
@@ -97,9 +97,9 @@ All state is encapsulated in a single opaque struct. `pn_state_reset()` zeros bo
 
 ## Adapter API
 
-The adapter layer in `rwkvx.c` maps Pantheon's interface to internal RWKV-X functions:
+The adapter layer in `rwkvx.c` maps Moltra's interface to internal RWKV-X functions:
 
-| Pantheon API | Internal Function |
+| Moltra API | Internal Function |
 |-------------|-------------------|
 | `pn_rwkvx_load()` | `rx_model_load_internal()` |
 | `pn_rwkvx_free()` | `rx_model_free_internal()` + tokenizer free |
@@ -114,28 +114,28 @@ The adapter layer in `rwkvx.c` maps Pantheon's interface to internal RWKV-X func
 
 ```bash
 # FP32 inference
-./pantheon --model ../models/base/RWKV-X-0.2B-64k-Base.safetensors \
+./moltra --model ../models/base/RWKV-X-0.2B-64k-Base.safetensors \
   --vocab foundry/rwkvx/data/rwkv_vocab_v20230424.txt \
   --prompt "Hello world" --max-tokens 32
 
 # INT8 quantized inference (~3x faster decode on ARM)
-./pantheon --model ../models/base/RWKV-X-0.2B-64k-Base.safetensors \
+./moltra --model ../models/base/RWKV-X-0.2B-64k-Base.safetensors \
   --vocab foundry/rwkvx/data/rwkv_vocab_v20230424.txt \
   --prompt "Hello world" --max-tokens 32 --quantize
 ```
 
 ## What Was Stripped
 
-The Foundry RWKV-X engine has additional features not yet in Pantheon:
+The Foundry RWKV-X engine has additional features not yet in Moltra:
 
 | Feature | Why Stripped |
 |---------|-------------|
-| Metal GPU (`fm_*`) | Pantheon doesn't have Metal model integration yet |
-| CUDA GPU (`fc_*`) | Pantheon doesn't have CUDA model integration yet |
+| Metal GPU (`fm_*`) | Moltra doesn't have Metal model integration yet |
+| CUDA GPU (`fc_*`) | Moltra doesn't have CUDA model integration yet |
 | HybridMem (`hm_*`) | Separate feature, not part of base inference |
-| Training (`rx_forward_ex`, callbacks) | Training not in Pantheon scope yet |
+| Training (`rx_forward_ex`, callbacks) | Training not in Moltra scope yet |
 | Batch forward (`rx_forward_batch`) | Prefill optimization, add later |
 | Instrumentation (attn_log, embed_capture) | Debug tooling, add later |
-| OpenMP (`#pragma omp`) | Pantheon uses threadpool, not OpenMP |
+| OpenMP (`#pragma omp`) | Moltra uses threadpool, not OpenMP |
 
 These can be added incrementally in future phases.

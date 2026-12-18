@@ -163,7 +163,8 @@ int main(void)
     CHECK(lt_http(port, "GET", "/test/plain", NULL, NULL, &body) == 200 &&
           strstr(body, "plain"), "a hook answer of 1 still answers and closes");
     free(body);
-    CHECK(lt_http(port, "GET", "/", NULL, NULL, &body) == 200 && strstr(body, "pantheon"),
+    CHECK(lt_http(port, "GET", "/", NULL, NULL, &body) == 200 &&
+          strstr(body, "\"service\":\"moltra\""),
           "a hook answer of 0 falls through to the serve's own routes");
     free(body);
     CHECK(lt_http(port, "GET", "/local/hosts/c-0123456789ab/wait?since=3", NULL, NULL, &body) ==
