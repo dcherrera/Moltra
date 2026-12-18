@@ -1,6 +1,6 @@
-# Pantheon Local
+# Moltra Local
 
-`pantheon local` turns a machine with accelerator cards (K80s, a Tenstorrent p150)
+`moltra local` turns a machine with accelerator cards (K80s, a Tenstorrent p150)
 into a home inference appliance. It starts with no model, shows up on the LAN as
 `pantheon-<hostname>.local` (`_moltra._tcp`, and `_pantheon._tcp` for clients from
 before the rename), pairs with your apps, and installs models from a signed catalog
@@ -9,11 +9,11 @@ with settings tuned for your cards.
 ## Install
 
 Build for your cards (`make USE_CUDA=1` for K80s, `make USE_TT=1` for a p150, plain
-`make` for CPU) and run `./pantheon local`, or install it as a service:
+`make` for CPU) and run `./moltra local`, or install it as a service:
 [deploy/local/README.md](../../deploy/local/README.md). `curl` must be installed.
 
 ```
-./pantheon local [--port 8400] [--catalog-url <url>] [--store <dir>] [--state-dir <dir>]
+./moltra local [--port 8400] [--catalog-url <url>] [--store <dir>] [--state-dir <dir>]
 ```
 
 State and models go to `~/.moltra/local` and `~/.moltra/models`. A box set up before
@@ -113,7 +113,7 @@ remove them the same way.
 
 ## Peer-to-peer installs (TensorSwarm)
 
-Off by default. With `pantheon local --p2p` and `tswarm` (TensorSwarm,
+Off by default. With `moltra local --p2p` and `tswarm` (TensorSwarm,
 github.com/dcherrera/tensorswarm) on PATH or given by `--tswarm <path>`, a catalog file
 that carries a `root` is installed by a `tswarm get` child: from other boxes on the LAN
 (BEP 14 local discovery) plus the HF URL as a web seed, or from LAN boxes only when its
@@ -139,7 +139,7 @@ curl -s -H "Authorization: Bearer $INFERENCE_KEY" $BOX/v1/chat/completions \
      -d '{"model":"<model id>","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-Models outside the catalog can still be run by hand with `pantheon serve --model …`.
+Models outside the catalog can still be run by hand with `moltra serve --model …`.
 Catalog format and signing: [catalog.md](catalog.md).
 
 ## Updating a remote box

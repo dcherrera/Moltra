@@ -1,4 +1,4 @@
-# Pantheon — HTTP API Reference
+# Moltra — HTTP API Reference
 
 The server speaks HTTP/1.1 over TCP. Every response carries
 `Access-Control-Allow-Origin: *` and `Connection: close`. No authentication.
@@ -97,7 +97,7 @@ logical id per served name. The response does **not** include `live` or `free_sl
 | `max_sessions` | int | RESIDENCY: how many conversations may hold KV at once |
 | `max_concurrent` | int | CONCURRENCY: how many requests this model ACTUALLY decodes at once — the **served** value (`bs_get_load` capacity), not the configured cap. See below. |
 | `context_window` | int | **Per-session context window in tokens** — see below. Omitted when unknown. |
-| `tool_choice_required_with_thinking` | bool | `true` when `tool_choice: "required"` may be sent with thinking on: the think block is unconstrained and the turn ends in a parsed tool call (the think-gated grammar models ORNITH_JSON and QWEN_XML; `false` for MiniCPM's attribute dialect, which no grammar models, and for every model when `PANTHEON_TOOL_GRAMMAR=0`). |
+| `tool_choice_required_with_thinking` | bool | `true` when `tool_choice: "required"` may be sent with thinking on: the think block is unconstrained and the turn ends in a parsed tool call (the think-gated grammar models ORNITH_JSON and QWEN_XML; `false` for MiniCPM's attribute dialect, which no grammar models, and for every model when `MOLTRA_TOOL_GRAMMAR=0`). |
 | `think_history` | array | The request `think_history` values this model honours. Always present. `as_sent` on every backend; `drop_last` where a turn-start state is kept (CUDA batched turn checkpoints; the single-user qwen35 path's turn snapshot; the TT card's band checkpoint). |
 | `graphs` | object | **CUDA-graph residency** — see below. Omitted when the model has no graph slots. |
 | `attention` | object | **Attention-path residency** — see below. Omitted until the forward has reached an attention layer. |
@@ -114,7 +114,7 @@ completion text is identical either way, so nothing downstream can detect it
 from the output.
 
 The same values are on `GET /` (plus `dies_visible`), and out of band from
-`pantheon --backend`, which prints one lowercase token for a deploy script to
+`moltra --backend`, which prints one lowercase token for a deploy script to
 assert against.
 
 ### `max_concurrent` — the SERVED number, not the configured cap
@@ -157,7 +157,7 @@ Two properties clients depend on:
   special-case. An absent field means *undetected*; a client should fall back to
   a conservative window rather than guess.
 
-Field name: Pantheon emits `context_window`. Clients that detect the window from
+Field name: Moltra emits `context_window`. Clients that detect the window from
 other servers' spellings (`context_length`, `max_model_len`, `n_ctx`, ...) need
 to accept this one.
 
@@ -290,11 +290,11 @@ Includes reasoning (`<think>…</think>` split) and tool-call support.
 | `top_logprobs` | int | `0` | Alternatives per token; clamped to [0, 20]. |
 | `n` | int | `1` | Number of completions. Each is a full separate decode (only the first uses the session's prefix cache). Capped at 8; a larger `n` returns 8 and sets `n_status: "capped_to_8"`. |
 | `response_format` | object | `{"type":"text"}` | `json_object` constrains the answer to valid JSON. `json_schema` gets the same JSON constraint but the schema's shape is **not** enforced. See `response_format_status` below. |
-| `enable_thinking` | bool | unset | Think-style templates: `true` opens a think block, `false` prefills a closed one. Absent → the `PANTHEON_NO_THINK` env decides. |
+| `enable_thinking` | bool | unset | Think-style templates: `true` opens a think block, `false` prefills a closed one. Absent → the `MOLTRA_NO_THINK` env decides. |
 | `think_history` | string | unset | What the session's KV holds of earlier think blocks. `as_sent`: the KV must equal this request as rendered — the batched ladder skips every warm rung and resumes at the system-prefix snapshot (or cold); the single-user cache and the TT card checkpoint never resume past the request's first think block. `drop_last` (advertised where built): the client dropped the last turn's think block; the request resumes at that turn's start (batched: the turn checkpoint, when its KV is exactly the request's prefix; single-user: the turn snapshot saved at the start of the last request that carried `think_history`; TT: the card's band checkpoint, which a `think_history` request keeps at or below its turn start, ≤ 31 tokens back), else as `as_sent` (usage `resume` says which). Unknown values are ignored (logged once). Advertised per model in `GET /v1/models`. |
 | `reasoning_budget` | int | per-model | Force `</think>` after N reasoning tokens. Overrides the model's `--reasoning-budget`; `0` or negative disables it. `max_reasoning_tokens` is an alias (`reasoning_budget` wins). The cap run keeps the model's `--reasoning-reserve` of `max_tokens` for the answer and closes on a line end near the cap (see `--reasoning-budget`). |
 | `tools` | array | unset | OpenAI-format tool definitions. Rendered into a system turn in the model's tool dialect (below). Ignored when `tool_choice` is `"none"`. |
-| `tool_choice` | string or object | `"auto"` | `"none"` disables tools. `"required"` forces a call: the grammar is armed by default (`PANTHEON_TOOL_GRAMMAR=0` opts out). With thinking on the think block is unconstrained and the call is compelled from `</think>` (models advertising `tool_choice_required_with_thinking`). `{"type":"function","function":{"name":"X"}}` is enforced only when `PANTHEON_TOOL_GRAMMAR=1`; otherwise it behaves like `"auto"`. |
+| `tool_choice` | string or object | `"auto"` | `"none"` disables tools. `"required"` forces a call: the grammar is armed by default (`MOLTRA_TOOL_GRAMMAR=0` opts out). With thinking on the think block is unconstrained and the call is compelled from `</think>` (models advertising `tool_choice_required_with_thinking`). `{"type":"function","function":{"name":"X"}}` is enforced only when `MOLTRA_TOOL_GRAMMAR=1`; otherwise it behaves like `"auto"`. |
 | `session_id` | string | unset | Prefix-cache session key (overrides `X-Session-Id`). Enables delta prefill on later turns of the same session. |
 | `prompt_cache_key` / `promptCacheKey` | string | unset | Aliases for `session_id` (OpenAI's name; opencode's camelCase body field). Order: `session_id`, `prompt_cache_key`, `promptCacheKey`, then the `X-Session-Id` header. |
 | `replica` | int >= 1 | unset | Replica to bind a new session to (overrides `X-Moltra-Replica`). Absent → the least busy replica. See [Replicas](#replicas). |
@@ -303,7 +303,7 @@ Includes reasoning (`<think>…</think>` split) and tool-call support.
 
 One model name may be loaded several times (copies on different dies, possibly
 with different load options). Each copy has a number, `replica` in
-`GET /admin/models` (Pantheon Local: the same number as its loaded list).
+`GET /admin/models` (Moltra Local: the same number as its loaded list).
 
 - A new session (its first request, prewarm included) binds to the copy the
   request names, and only to it. A copy that is not loaded is
@@ -314,7 +314,7 @@ with different load options). Each copy has a number, `replica` in
 - A session already bound keeps its copy (its KV lives there); a later request
   naming another copy is served by the bound one, and the response header says so.
 - No `replica` = the least busy copy, as before.
-- `sessions_used` in `GET /admin/models` (and Pantheon Local's
+- `sessions_used` in `GET /admin/models` (and Moltra Local's
   `GET /local/models/loaded`) counts the sessions bound to each copy.
 - Every response after routing (JSON, SSE and errors) carries
   `X-Moltra-Replica: <serving copy>` and the same value as `X-Pantheon-Replica`.
@@ -335,7 +335,7 @@ template:
 | JSON | served names starting `ornith` | fenced or bare `{"function"\|"name": NAME, "arguments": {…}}` |
 
 The model's output is parsed into OpenAI `tool_calls`, with arguments typed from
-each tool's JSON schema. `PANTHEON_TOOL_GRAMMAR` decides which requests are
+each tool's JSON schema. `MOLTRA_TOOL_GRAMMAR` decides which requests are
 grammar-constrained:
 
 | Value | Constrained requests |
@@ -498,7 +498,7 @@ OpenAI-compatible text embeddings, from a model whose GGUF declares last-token p
 (`<arch>.pooling_type` = 3), e.g. Qwen3-Embedding. Load it like any other model:
 
 ```sh
-pantheon serve --model Qwen3-Embedding-0.6B-Q8_0.gguf --name qwen3-embedding-0.6b --ctx-cap 8192
+moltra serve --model Qwen3-Embedding-0.6B-Q8_0.gguf --name qwen3-embedding-0.6b --ctx-cap 8192
 curl -s localhost:8080/v1/embeddings -H 'Content-Type: application/json' \
     -d '{"model":"qwen3-embedding-0.6b","input":["first text","second text"]}'
 ```
@@ -646,7 +646,7 @@ Falls back to `{"status":"loaded"}` if the row cannot be found in the snapshot (
 | Status | `type` | Condition |
 |--------|--------|-----------|
 | 400 | `invalid_request_error` | Missing `path`, malformed JSON, too many dies |
-| 400 | `load_failed` | `dies` named on a serve with no accelerator backend compiled in, or with no dies visible. Not retryable — the fix is a different binary (`pantheon --backend`) or an omitted `dies`. |
+| 400 | `load_failed` | `dies` named on a serve with no accelerator backend compiled in, or with no dies visible. Not retryable — the fix is a different binary (`moltra --backend`) or an omitted `dies`. |
 | 409 | `load_failed` | Model already loaded / already unloading |
 | 507 | `load_failed` | Admission refused (VRAM or host), die binding conflict, registry full |
 | 404 | `load_failed` | File not found |

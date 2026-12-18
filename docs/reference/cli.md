@@ -1,18 +1,18 @@
-# Pantheon — CLI Reference
+# Moltra — CLI Reference
 
-Entry point: `cli/main.c`. `pantheon serve` runs the OpenAI-compatible server
-(`src/serve/serve_command.c`), `pantheon router` the multi-instance dispatch layer
+Entry point: `cli/main.c`. `moltra serve` runs the OpenAI-compatible server
+(`src/serve/serve_command.c`), `moltra router` the multi-instance dispatch layer
 (`src/serve/router_command.c`); anything else is the one-shot / interactive CLI.
 
 ---
 
-## `pantheon` (one-shot and chat)
+## `moltra` (one-shot and chat)
 
 ```
-pantheon --model <path> [--prompt <text> [--raw] | --chat [--system <text>]]
+moltra --model <path> [--prompt <text> [--raw] | --chat [--system <text>]]
          [--max-tokens <n>] [--temperature <f>] [--top-p <f>] [--top-k <n>]
          [--config <path>] [--vocab <path>] [--quantize] [--bench]
-pantheon --version | --backend | --help
+moltra --version | --backend | --help
 ```
 
 | Flag | Argument | Default | Effect |
@@ -30,16 +30,16 @@ pantheon --version | --backend | --help
 | `--vocab` | `<path>` | unset | RWKV World tokenizer vocab file. |
 | `--quantize` | *(flag)* | off | INT8-quantize weights at load time. |
 | `--bench` | *(flag)* | off | Report tok/s and memory. |
-| `--version` | *(flag)* | — | `Pantheon v<ver>` then `backend=<b> build=<commit>`. |
+| `--version` | *(flag)* | — | `Moltra v<ver> (formerly Pantheon)` then `backend=<b> build=<commit>`. |
 | `--backend` | *(flag)* | — | Prints only the compiled backend token (`cuda`, `tt`, `metal`, `cpu`). |
 | `-h` / `--help` | *(flag)* | — | Usage. |
 
 ---
 
-## `pantheon serve`
+## `moltra serve`
 
 ```
-pantheon serve --model <path> [--name <id>] [--dies <a[,b,...]>]
+moltra serve --model <path> [--name <id>] [--dies <a[,b,...]>]
                [--ctx-cap <n>] [--reasoning-budget <n>]
                [--max-sessions <n>] [--max-concurrent <n>]
                [--stream-include-usage]
@@ -90,7 +90,7 @@ used before any `--model` the server exits with an error.
 ### Multi-model semantics
 
 ```
-pantheon serve \
+moltra serve \
   --model /models/big.gguf   --name big   --dies 0,1 \
   --model /models/small.gguf --name small --dies 2
 ```
@@ -121,7 +121,7 @@ Repeating the **same `--name`** on different `--dies` creates a load-balanced re
 pool (`model_registry.c:117–119`):
 
 ```
-pantheon serve \
+moltra serve \
   --model /models/worker.gguf --name worker --dies 2 \
   --model /models/worker.gguf --name worker --dies 3
 ```
@@ -165,10 +165,10 @@ device numbers.**
 
 ---
 
-## `pantheon router`
+## `moltra router`
 
 ```
-pantheon router [--host <addr>] [--port <n>]
+moltra router [--host <addr>] [--port <n>]
 ```
 
 | Flag | Default | Effect |
@@ -176,8 +176,8 @@ pantheon router [--host <addr>] [--port <n>]
 | `--host` | `127.0.0.1` | Bind address. |
 | `--port` | `8100` | Port. |
 
-A host-side dispatch layer over several `pantheon serve` processes: no model loads, no
-GPU. Serve instances register themselves when `PANTHEON_REGISTRY_URL` points at the router,
+A host-side dispatch layer over several `moltra serve` processes: no model loads, no
+GPU. Serve instances register themselves when `MOLTRA_REGISTRY_URL` points at the router,
 then heartbeat; instances whose heartbeat lapses are evicted. Requests go to the
 least-busy live instance of the requested model, and a session (`X-Session-Id`) sticks to
 the instance that served it so its prefix cache is reused. No authentication: bind it to
@@ -194,7 +194,7 @@ a trusted interface.
 
 ---
 
-## `pantheon-convert` (cli/convert.c)
+## `moltra-convert` (cli/convert.c)
 
-A separate binary (`make pantheon-convert`), not a subcommand: converts PyTorch `.pth`
+A separate binary (`make moltra-convert`), not a subcommand: converts PyTorch `.pth`
 checkpoints to safetensors. See [`../guides/pth-convert.md`](../guides/pth-convert.md).

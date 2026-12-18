@@ -1,8 +1,8 @@
 # Serve Layer Architecture
 
-Pantheon's serve layer implements an OpenAI-compatible HTTP inference server.
+Moltra's serve layer implements an OpenAI-compatible HTTP inference server.
 Entry point: `src/serve/serve_command.c`. The serve layer sits above the engine
-(`src/core/engine.c`) and is reached via `pantheon serve`.
+(`src/core/engine.c`) and is reached via `moltra serve`.
 
 ---
 
@@ -450,7 +450,7 @@ prior load finishes — never stacks two 2.4 GB transients.
 
 ## Router Registration (`serve_registry.c`)
 
-**Gating:** fully off unless `PANTHEON_REGISTRY_URL` is set. `rc_enabled()` is checked at
+**Gating:** fully off unless `MOLTRA_REGISTRY_URL` is set. `rc_enabled()` is checked at
 `serve_registry_start` entry; with it unset the function returns immediately and the
 serve process is byte-for-byte unchanged (`serve_command.c:350`, `serve_registry.c:78`).
 
@@ -475,7 +475,7 @@ to one instance** at the router. The router sees one `ornith` endpoint, not two.
 
 This is correct and intentional: **in-instance replica load-balancing is handled
 entirely by `mr_acquire`** (least-busy across same-name entries — see above). The router
-is the **multi-instance dispatch layer** for tying separate `pantheon serve` processes
+is the **multi-instance dispatch layer** for tying separate `moltra serve` processes
 together. A single self-routing instance does not need it.
 
 > Cross-link: docs/README.md "Multi-Model Smart Routing" — "one instance is fully
@@ -496,9 +496,9 @@ together. A single self-routing instance does not need it.
 | `QWEN35_KV_Q4` | `1` | `0` disables Q4 KV quantization in admission math |
 | `QWEN35_GPU_FULL_LOGITS` | off | Refused at serve startup — forces 248k-vocab D2H copy |
 | `PN_ASYNC_POLL_US` | `500` | Max sleep between async forward-step event polls (µs) |
-| `PANTHEON_REGISTRY_URL` | unset | Set to enable router registration (`serve_registry.c:78`); unset = no-op |
-| `PANTHEON_NODE_ID` | `node0` | Node identifier sent in router registration (`serve_registry.c:83`) |
-| `PANTHEON_REGISTRY_TRANSPORT` | `local` | Transport hint sent to router on registration (`serve_registry.c:84`) |
+| `MOLTRA_REGISTRY_URL` | unset | Set to enable router registration (`serve_registry.c:78`); unset = no-op |
+| `MOLTRA_NODE_ID` | `node0` | Node identifier sent in router registration (`serve_registry.c:83`) |
+| `MOLTRA_REGISTRY_TRANSPORT` | `local` | Transport hint sent to router on registration (`serve_registry.c:84`) |
 
 ---
 

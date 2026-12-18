@@ -1,6 +1,6 @@
 # Engine Architecture
 
-The engine (`src/core/engine.c`) is Pantheon's central coordinator. It handles model loading, architecture dispatch, tokenization, sampling, and the generation loop.
+The engine (`src/core/engine.c`) is Moltra's central coordinator. It handles model loading, architecture dispatch, tokenization, sampling, and the generation loop.
 
 ## Model Loading Pipeline
 
@@ -92,7 +92,7 @@ Key parameters:
 
 ## Tokenizers
 
-Pantheon supports three tokenizer types, routing automatically based on model architecture.
+Moltra supports three tokenizer types, routing automatically based on model architecture.
 
 ### GGUF Tokenizer Extraction
 

@@ -1,6 +1,6 @@
 # Supported Models
 
-Models verified to load and generate correctly with Pantheon, with the config each one
+Models verified to load and generate correctly with Moltra, with the config each one
 needs and a runnable command. This list grows as architecture support lands and new
 GGUFs are tested.
 
@@ -33,7 +33,7 @@ Tesla K80"). Other `K80 GPU` rows ran on the card; they are not supported there.
 ```bash
 huggingface-cli download bartowski/SmolLM2-135M-Instruct-GGUF SmolLM2-135M-Instruct-Q8_0.gguf --local-dir models/base/
 
-./pantheon --model models/base/SmolLM2-135M-Instruct-Q8_0.gguf \
+./moltra --model models/base/SmolLM2-135M-Instruct-Q8_0.gguf \
   --prompt "Hello, my name is" --max-tokens 32
 ```
 
@@ -52,7 +52,7 @@ huggingface-cli download bartowski/SmolLM2-135M-Instruct-GGUF SmolLM2-135M-Instr
 ```bash
 huggingface-cli download Qwen/Qwen2.5-0.5B-Instruct-GGUF qwen2.5-0.5b-instruct-q8_0.gguf --local-dir models/base/
 
-./pantheon --model models/base/qwen2.5-0.5b-instruct-q8_0.gguf \
+./moltra --model models/base/qwen2.5-0.5b-instruct-q8_0.gguf \
   --prompt "Hello, how are you?" --max-tokens 32
 ```
 
@@ -74,14 +74,14 @@ huggingface-cli download Qwen/Qwen2.5-0.5B-Instruct-GGUF qwen2.5-0.5b-instruct-q
 huggingface-cli download bartowski/Mistral-7B-Instruct-v0.3-GGUF \
   Mistral-7B-Instruct-v0.3-Q4_K_M.gguf --local-dir models/base/
 
-./pantheon --model models/base/Mistral-7B-Instruct-v0.3-Q4_K_M.gguf \
+./moltra --model models/base/Mistral-7B-Instruct-v0.3-Q4_K_M.gguf \
   --prompt "Hello, how are you?" --max-tokens 32
 
 # v0.1 (SentencePiece, GGUF v2)
 huggingface-cli download TheBloke/Mistral-7B-Instruct-v0.1-GGUF \
   mistral-7b-instruct-v0.1.Q4_K_M.gguf --local-dir models/base/
 
-./pantheon --model models/base/mistral-7b-instruct-v0.1.Q4_K_M.gguf \
+./moltra --model models/base/mistral-7b-instruct-v0.1.Q4_K_M.gguf \
   --prompt "Hello" --max-tokens 32
 ```
 
@@ -101,7 +101,7 @@ huggingface-cli download TheBloke/Mistral-7B-Instruct-v0.1-GGUF \
 huggingface-cli download microsoft/Phi-3-mini-4k-instruct-gguf \
   Phi-3-mini-4k-instruct-Q4_K_M.gguf --local-dir models/base/
 
-./pantheon --model models/base/Phi-3-mini-4k-instruct-Q4_K_M.gguf \
+./moltra --model models/base/Phi-3-mini-4k-instruct-Q4_K_M.gguf \
   --prompt "The capital of France is" --max-tokens 32
 ```
 
@@ -127,7 +127,7 @@ huggingface-cli download microsoft/Phi-3-mini-4k-instruct-gguf \
 huggingface-cli download TheBloke/Mixtral_7Bx2_MoE-GGUF \
   mixtral_7bx2_moe.Q4_K_M.gguf --local-dir models/base/
 
-./pantheon --model models/base/mixtral_7bx2_moe.Q4_K_M.gguf \
+./moltra --model models/base/mixtral_7bx2_moe.Q4_K_M.gguf \
   --prompt "Hello" --max-tokens 32
 ```
 
@@ -157,12 +157,12 @@ huggingface-cli download howard-hou/RWKV-X \
   RWKV-X-3.6B-64k-Base.safetensors --local-dir models/base/
 
 # 0.2B FP32 inference
-./pantheon --model models/base/RWKV-X-0.2B-64k-Base.safetensors \
+./moltra --model models/base/RWKV-X-0.2B-64k-Base.safetensors \
   --vocab foundry/rwkvx/data/rwkv_vocab_v20230424.txt \
   --prompt "Hello world" --max-tokens 32
 
 # 3.6B INT8 inference (recommended)
-./pantheon --model models/base/RWKV-X-3.6B-64k-Base.safetensors \
+./moltra --model models/base/RWKV-X-3.6B-64k-Base.safetensors \
   --vocab foundry/rwkvx/data/rwkv_vocab_v20230424.txt \
   --prompt "The capital of France is" --max-tokens 64 --quantize
 ```
@@ -181,11 +181,11 @@ huggingface-cli download howard-hou/RWKV-X \
 
 | Model | Source Format | Params | Layers | Heads | Embd | Vocab | Tested | Notes |
 |-------|-------------|--------|--------|-------|------|-------|--------|-------|
-| RWKV-x070-World-0.1B-v2.8 | .pth → safetensors | 0.1B | 12 | 12 | 768 | 65,536 | M4 CPU | BF16, 399 tensors, converted via `pantheon-convert` |
+| RWKV-x070-World-0.1B-v2.8 | .pth → safetensors | 0.1B | 12 | 12 | 768 | 65,536 | M4 CPU | BF16, 399 tensors, converted via `moltra-convert` |
 
 **Source:** `BlinkDL/rwkv-7-world` on HuggingFace (original .pth format)
 
-**Conversion:** Requires `pantheon-convert` to convert from PyTorch .pth to safetensors first. The .pth reader is a sandboxed pickle interpreter in pure C — no Python needed.
+**Conversion:** Requires `moltra-convert` to convert from PyTorch .pth to safetensors first. The .pth reader is a sandboxed pickle interpreter in pure C — no Python needed.
 
 **Best config:** `make USE_BLAS=1` (small model, no threads needed)
 
@@ -198,11 +198,11 @@ huggingface-cli download BlinkDL/rwkv-7-world \
   --local-dir models/base/
 
 # Convert to safetensors (no Python needed)
-./pantheon-convert models/base/RWKV-x070-World-0.1B-v2.8-20241210-ctx4096.pth \
+./moltra-convert models/base/RWKV-x070-World-0.1B-v2.8-20241210-ctx4096.pth \
   -o models/base/RWKV-7-0.1B.safetensors
 
 # Run inference
-./pantheon --model models/base/RWKV-7-0.1B.safetensors \
+./moltra --model models/base/RWKV-7-0.1B.safetensors \
   --vocab foundry/rwkvx/data/rwkv_vocab_v20230424.txt \
   --prompt "Hello" --max-tokens 32
 ```
@@ -231,7 +231,7 @@ huggingface-cli download BlinkDL/rwkv-7-world \
 **Best config (M4, oracle):** `make USE_BLAS=1` (Accelerate) — the correctness reference, not a speed target.
 
 **Best config (Tesla K80, the speed path):** `make USE_CUDA=1`; run the 2-die GPU decode with
-`QWEN35_GPU_SPLIT_LAYER=20 QWEN35_GPU_DIE_A=0 QWEN35_GPU_DIE_B=1 ./pantheon --model <gguf> --prompt <text>`.
+`QWEN35_GPU_SPLIT_LAYER=20 QWEN35_GPU_DIE_A=0 QWEN35_GPU_DIE_B=1 ./moltra --model <gguf> --prompt <text>`.
 ~13.7 tok/s single-stream; bit-matching the oracle under `QWEN35_FUSE=0x37 QWEN35_FLASH=0`. Multi-card K80 hosts may need platform setup
 (PCI BAR sizing, NVIDIA driver options); Foundry's `barswap/k80_quirk/` documents it.
 
@@ -247,10 +247,10 @@ huggingface-cli download BlinkDL/rwkv-7-world \
 
 ```bash
 # Interactive (applies ChatML + <think>); --temperature 0 for oracle-style greedy
-./pantheon --model models/nex-agi_Nex-N2-mini-Q3_K_M.gguf --chat --temperature 0
+./moltra --model models/nex-agi_Nex-N2-mini-Q3_K_M.gguf --chat --temperature 0
 
 # One-shot (chat template applied automatically; --raw to send raw text)
-./pantheon --model models/nex-agi_Nex-N2-mini-Q3_K_M.gguf \
+./moltra --model models/nex-agi_Nex-N2-mini-Q3_K_M.gguf \
   --temperature 0 --max-tokens 90 --prompt "How much does the ball cost?"
 ```
 

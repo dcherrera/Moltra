@@ -14,7 +14,7 @@ device, before/after in tok/s, and the noise floor. Untested? Say so. -->
 - [ ] **I license this contribution under the CLA in [`CLA.md`](../CLA.md)** — my entry
       is in [`.cla/signatures.md`](../.cla/signatures.md). I keep my copyright.
 - [ ] Every commit signed off (`git commit -s`) — `./scripts/check-dco.sh`
-- [ ] Builds clean: `make USE_BLAS=1 pantheon`, zero warnings under `-Wall -Wextra`
+- [ ] Builds clean: `make USE_BLAS=1 moltra`, zero warnings under `-Wall -Wextra`
 - [ ] `make USE_BLAS=1 test` passes, and new functionality has tests
 - [ ] New files carry the SPDX pair and the `@file` header block
 - [ ] Docs updated if the public API changed
