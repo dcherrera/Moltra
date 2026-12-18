@@ -36,7 +36,7 @@
  *         with the re-render projection that replaced the byte-offset /
  *         wrapper-guessing projection.  The think prefill is now per-REQUEST
  *         (sg_thinking_suppressed) rather than only process-wide; the env
- *         PANTHEON_NO_THINK remains the default when a request says nothing.
+ *         MOLTRA_NO_THINK remains the default when a request says nothing.
  *         sg_encode_history_think_block extends the same one-encoder rule to
  *         the reasoning channel, so a client that resends `reasoning_content`
  *         resumes instead of re-prefilling.
@@ -71,7 +71,7 @@ struct pn_model;
 bool sg_chat_style_is_think(int chat_style);
 
 /**
- * No-Think mode (env PANTHEON_NO_THINK=1), read once and cached.  When set, a
+ * No-Think mode (env MOLTRA_NO_THINK=1), read once and cached.  When set, a
  * hybrid Think/No-Think reasoning model is prefilled with a CLOSED empty think
  * block so it acts directly instead of reasoning.
  *
@@ -178,7 +178,7 @@ uint32_t *sg_build_prompt_tokens_ex(struct pn_model *model,
 /**
  * Resolve a Qwen4 request's `enable_thinking` and `reasoning_effort` to one
  * sg_thinking_mode, by the official encoder's table: no effort and no switch =
- * DEFAULT (high, or off under PANTHEON_NO_THINK); `none` is `off`;
+ * DEFAULT (high, or off under MOLTRA_NO_THINK); `none` is `off`;
  * enable_thinking=false means off; a conflict or an unknown word is refused.
  *
  * @param enable_thinking  SG_THINKING_DEFAULT (absent), ON or OFF

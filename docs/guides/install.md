@@ -1,13 +1,13 @@
 # Install
 
-Build and run Pantheon on each supported platform. For a first run, see
+Build and run Moltra on each supported platform. For a first run, see
 [Quickstart](quickstart.md).
 
 ## Requirements
 
 - A C11 compiler and `make`.
 - Foundry. In the public repository it is a git submodule at `./foundry`; clone with
-  `git clone --recursive https://git.teamide.dev/David/Pantheon.git`; in an existing
+  `git clone --recursive https://github.com/dcherrera/Moltra.git`; in an existing
   clone run `git submodule update --init`. The Makefile looks for Foundry in this order:
   `FOUNDRY=/path/to/foundry`, then `./foundry` (the submodule, or a symlink in a development checkout), then
   `../foundry` (a sibling checkout). If none exists the build stops with
@@ -18,7 +18,7 @@ Build and run Pantheon on each supported platform. For a first run, see
 
 ```bash
 sudo apt install libopenblas-dev        # only for USE_BLAS=1
-make USE_BLAS=1 USE_THREADS=1 pantheon
+make USE_BLAS=1 USE_THREADS=1 moltra
 ```
 
 - `USE_BLAS=1` links OpenBLAS (`-lopenblas`).
@@ -27,8 +27,8 @@ make USE_BLAS=1 USE_THREADS=1 pantheon
 ## macOS
 
 ```bash
-make USE_BLAS=1 USE_THREADS=1 pantheon             # Accelerate
-make USE_BLAS=1 USE_THREADS=1 USE_METAL=1 pantheon # + Metal GPU backend
+make USE_BLAS=1 USE_THREADS=1 moltra               # Accelerate
+make USE_BLAS=1 USE_THREADS=1 USE_METAL=1 moltra   # + Metal GPU backend
 ```
 
 `USE_BLAS=1` uses Apple's Accelerate framework, so no extra install is needed.
@@ -38,7 +38,7 @@ Metal, MetalPerformanceShaders and Foundation frameworks.
 ## NVIDIA CUDA
 
 ```bash
-make USE_CUDA=1 USE_BLAS=1 pantheon    # Linux only
+make USE_CUDA=1 USE_BLAS=1 moltra    # Linux only
 ```
 
 - **No CUDA toolkit or `nvcc` needed to build.** The kernels are embedded as PTX
@@ -58,14 +58,14 @@ make USE_CUDA=1 USE_BLAS=1 pantheon    # Linux only
 are not supported. The quick way is the two scripts at the repo root:
 
 ```bash
-./install.sh       # build pantheon-tt, set up card access (udev rule; asks before sudo)
+./install.sh       # build moltra-tt, set up card access (udev rule; asks before sudo)
 ./run_ornith.sh    # download + check the model, serve on 127.0.0.1:8080
 ```
 
 By hand:
 
 ```bash
-make USE_TT=1 pantheon    # Linux only, Blackhole p150a
+make USE_TT=1 moltra    # Linux only, Blackhole p150a
 ```
 
 - **No TT software needed to build.** Tensix programs are embedded in the binary
@@ -80,18 +80,19 @@ make USE_TT=1 pantheon    # Linux only, Blackhole p150a
 
 ## Which binary you built
 
-Each backend writes its own file and `pantheon` is a symlink to the last one built:
+Each backend writes its own file and `moltra` is a symlink to the last one built (so are
+the old names `pantheon` and `pantheon-<backend>`, for scripts that call them):
 
 | Build | Binary |
 |---|---|
-| `make` | `pantheon-cpu` |
-| `make USE_CUDA=1` | `pantheon-cuda` |
-| `make USE_TT=1` | `pantheon-tt` |
-| `make USE_METAL=1` | `pantheon-metal` |
+| `make` | `moltra-cpu` |
+| `make USE_CUDA=1` | `moltra-cuda` |
+| `make USE_TT=1` | `moltra-tt` |
+| `make USE_METAL=1` | `moltra-metal` |
 
-Combined flags get combined names (e.g. `pantheon-cuda-tt`). Check what a binary is with
-`./pantheon --backend` (prints `cuda`, `tt`, `metal` or `cpu`). Restore the link without
-rebuilding: `ln -sfn pantheon-cuda pantheon`.
+Combined flags get combined names (e.g. `moltra-cuda-tt`). Check what a binary is with
+`./moltra --backend` (prints `cuda`, `tt`, `metal` or `cpu`). Restore the link without
+rebuilding: `ln -sfn moltra-cuda moltra`.
 
 ## Hardware notes
 
@@ -99,7 +100,7 @@ rebuilding: `ln -sfn pantheon-cuda pantheon`.
   built on an AVX2 machine dies with `Illegal instruction` (SIGILL) on an older CPU such as a
   no-AVX Pentium. `PORTABLE=1` builds a copyable binary instead (`-march=x86-64-v2` on x86-64,
   the compiler default elsewhere), at some cost in speed.
-- **Small hosts.** The `pantheon` binary is a single compiler invocation; `-j` only helps the
+- **Small hosts.** The `moltra` binary is a single compiler invocation; `-j` only helps the
   test build. On a 2-core host use `make -j2 ... test`.
 - **Host RAM.** 8 GB is the design point: weights are mmap'd, and after a GPU upload the CUDA
   paths drop the weight page cache (`QWEN35_DROP_WEIGHTS`, on by default).
@@ -117,7 +118,7 @@ Tests that need a model file print `[SKIP]` with the env var to set (e.g. `PN_QW
 | Symptom | Meaning / fix |
 |---|---|
 | `Illegal instruction` at start | Built on a newer CPU. Rebuild on the target machine. |
-| `serve: REFUSED to start — ... has NO accelerator backend compiled in` | `--dies` was given to a binary without that backend. Check `./pantheon --backend`; build with `USE_CUDA=1` / `USE_TT=1`, or drop `--dies` to serve on the CPU. |
+| `serve: REFUSED to start — ... has NO accelerator backend compiled in` | `--dies` was given to a binary without that backend. Check `./moltra --backend`; build with `USE_CUDA=1` / `USE_TT=1`, or drop `--dies` to serve on the CPU. |
 | `serve: REFUSED ... the die manager probed 0 dies` | Backend present but no device visible: driver not loaded, card missing, or `CUDA_VISIBLE_DEVICES` empty. |
 | HTTP `429 server_busy` with `Retry-After` | Every decode slot is busy and the queue is full (or a 30 s queue wait timed out). Retry after the given seconds. |
 | HTTP `429 model_at_session_capacity` | A new `session_id` while all `max_sessions` slots hold live sessions. Release idle sessions (`POST /session/release`) or raise `--max-sessions`. |

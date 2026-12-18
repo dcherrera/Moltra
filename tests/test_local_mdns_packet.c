@@ -2,7 +2,10 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
  * test_local_mdns_packet.c — Pantheon Local D1/D4: mDNS wire format.
- * A PTR query for _pantheon._tcp is answered with PTR + SRV/TXT/A; an A query
+ * A PTR query for _moltra._tcp, or the old _pantheon._tcp, is answered with
+ * PTR + SRV/TXT/A for that type's instance; the announcement and the probe carry
+ * both types (one A record); a response claiming either instance name is a
+ * conflict; a long label with a full TXT still fits one packet; an A query
  * only with A; unrelated names get nothing; a legacy (non-5353) query echoes
  * the id and question; compressed names parse; a probe carries our names; a
  * response that claims our name is a conflict and the next label is "-2".
@@ -81,6 +84,119 @@ static void test_ptr_query(void)
     CHECK(memmem(out, n, ip, 4) != NULL, "A carries the address");
 }
 
+static int count_answer(const pn_mdns_message *m, const char *name, uint16_t type)
+{
+    int k = 0;
+    for (int i = 0; i < m->n_answers; i++)
+        k += strcasecmp(m->answer_names[i], name) == 0 && m->answer_types[i] == type;
+    return k;
+}
+
+/* Append one more question (uncompressed) to a query built by make_query. */
+static size_t add_question(uint8_t *q, size_t n, const char *name, uint16_t type)
+{
+    uint8_t one[300];
+    size_t m = make_query(one, 0, name, type);
+    memcpy(q + n, one + 12, m - 12);
+    q[5]++;
+    return n + m - 12;
+}
+
+static void test_new_type(void)
+{
+    pn_mdns_service s = service();
+    uint8_t q[512], out[1500];
+    pn_mdns_message qm, am;
+
+    printf("new_type:\n");
+    size_t qn = make_query(q, 0, "_moltra._tcp.local", PN_DNS_TYPE_PTR);
+    pn_mdns_parse(q, qn, &qm);
+    size_t n = pn_mdns_build_answer(&s, &qm, false, out, sizeof(out));
+    CHECK(n > 0 && pn_mdns_parse(out, n, &am) == 0, "_moltra._tcp PTR answered");
+    CHECK(has_answer(&am, "_moltra._tcp.local", PN_DNS_TYPE_PTR), "PTR");
+    CHECK(has_answer(&am, "pantheon-lab-node-1._moltra._tcp.local", PN_DNS_TYPE_SRV), "SRV");
+    CHECK(has_answer(&am, "pantheon-lab-node-1._moltra._tcp.local", PN_DNS_TYPE_TXT), "TXT");
+    CHECK(count_answer(&am, "pantheon-lab-node-1.local", PN_DNS_TYPE_A) == 1, "one A");
+    CHECK(!has_answer(&am, "pantheon-lab-node-1._pantheon._tcp.local", PN_DNS_TYPE_SRV),
+          "only the asked type");
+    CHECK(((out[6] << 8) | out[7]) == 1, "PTR in answers, the rest additional");
+
+    qn = make_query(q, 0, "_moltra._tcp.local", PN_DNS_TYPE_PTR);
+    qn = add_question(q, qn, "_pantheon._tcp.local", PN_DNS_TYPE_PTR);
+    pn_mdns_parse(q, qn, &qm);
+    n = pn_mdns_build_answer(&s, &qm, false, out, sizeof(out));
+    CHECK(n > 0 && pn_mdns_parse(out, n, &am) == 0 && qm.n_questions == 2, "both types in one query");
+    CHECK(has_answer(&am, "_moltra._tcp.local", PN_DNS_TYPE_PTR) &&
+          has_answer(&am, "_pantheon._tcp.local", PN_DNS_TYPE_PTR), "both PTRs");
+    CHECK(count_answer(&am, "pantheon-lab-node-1.local", PN_DNS_TYPE_A) == 1, "still one A");
+
+    qn = make_query(q, 0, "_services._dns-sd._udp.local", PN_DNS_TYPE_PTR);
+    pn_mdns_parse(q, qn, &qm);
+    n = pn_mdns_build_answer(&s, &qm, false, out, sizeof(out));
+    CHECK(n > 0 && pn_mdns_parse(out, n, &am) == 0 &&
+          count_answer(&am, "_services._dns-sd._udp.local", PN_DNS_TYPE_PTR) == 2,
+          "service enumeration lists both types");
+    CHECK(memmem(out, n, "\x07_moltra", 8) && memmem(out, n, "\x09_pantheon", 10), "both named");
+
+    qn = make_query(q, 0x4243, "pantheon-lab-node-1._moltra._tcp.local", PN_DNS_TYPE_SRV);
+    pn_mdns_parse(q, qn, &qm);
+    n = pn_mdns_build_answer(&s, &qm, true, out, sizeof(out));
+    CHECK(n > 0 && pn_mdns_parse(out, n, &am) == 0 && am.id == 0x4243 &&
+          has_answer(&am, "pantheon-lab-node-1.local", PN_DNS_TYPE_A), "legacy SRV of the new type");
+
+    n = pn_mdns_build_announce(&s, false, out, sizeof(out));
+    CHECK(n > 0 && pn_mdns_parse(out, n, &am) == 0, "announce parses");
+    for (int t = 0; t < 2; t++) {
+        const char *type = t ? "_pantheon._tcp.local" : "_moltra._tcp.local";
+        char inst[128];
+        snprintf(inst, sizeof(inst), "pantheon-lab-node-1.%s", type);
+        CHECK(has_answer(&am, type, PN_DNS_TYPE_PTR) && has_answer(&am, inst, PN_DNS_TYPE_SRV) &&
+              has_answer(&am, inst, PN_DNS_TYPE_TXT), t ? "announce: old type" : "announce: new type");
+    }
+    CHECK(count_answer(&am, "pantheon-lab-node-1.local", PN_DNS_TYPE_A) == 1, "announce: one A");
+
+    n = pn_mdns_build_probe(&s, out, sizeof(out));
+    CHECK(n > 0 && pn_mdns_parse(out, n, &am) == 0 && am.n_questions == 3, "probe = host + 2 instances");
+    CHECK(strcmp(am.questions[1].name, "pantheon-lab-node-1._moltra._tcp.local") == 0 &&
+          strcmp(am.questions[2].name, "pantheon-lab-node-1._pantheon._tcp.local") == 0,
+          "probe asks both instance names");
+
+    /* An old box with our label announces only the old instance; a new one only the new. */
+    pn_mdns_message claim;
+    memset(&claim, 0, sizeof(claim));
+    claim.is_response = true;
+    claim.n_answers = 1;
+    claim.answer_types[0] = PN_DNS_TYPE_SRV;
+    snprintf(claim.answer_names[0], PN_MDNS_NAME_MAX, "pantheon-lab-node-1._pantheon._tcp.local");
+    CHECK(pn_mdns_conflicts(&claim, &s), "old instance name claimed: conflict");
+    snprintf(claim.answer_names[0], PN_MDNS_NAME_MAX, "pantheon-lab-node-1._moltra._tcp.local");
+    CHECK(pn_mdns_conflicts(&claim, &s), "new instance name claimed: conflict");
+}
+
+/* The longest label and a full TXT (as the box writes it) in one packet. */
+static void test_fits_one_packet(void)
+{
+    static const char *txt[] = { "txtvers=1", "v=2026.12.17-0123456789abcdef0123456789",
+                                 "port=65535", "cards=k80x16,p150x4,cpu-0123456789",
+                                 "backend=cuda-tt-metal", "pair=yes", "id=0123456789abcdef" };
+    pn_mdns_service s = service();
+    uint8_t q[512], out[1500];
+    pn_mdns_message qm;
+
+    printf("fits_one_packet:\n");
+    memset(s.label, 'x', PN_MDNS_LABEL_MAX);
+    s.label[PN_MDNS_LABEL_MAX] = '\0';
+    for (int i = 0; i < 7; i++)
+        s.txt[i] = txt[i];
+    s.n_txt = 7;
+    CHECK(pn_mdns_build_announce(&s, false, out, sizeof(out)) > 0, "announce fits 1500");
+    CHECK(pn_mdns_build_probe(&s, out, sizeof(out)) > 0, "probe fits 1500");
+    size_t qn = make_query(q, 0, "_moltra._tcp.local", PN_DNS_TYPE_PTR);
+    qn = add_question(q, qn, "_pantheon._tcp.local", PN_DNS_TYPE_PTR);
+    pn_mdns_parse(q, qn, &qm);
+    CHECK(pn_mdns_build_answer(&s, &qm, false, out, sizeof(out)) > 0, "both-type answer fits 1500");
+}
+
 static void test_a_query_and_miss(void)
 {
     pn_mdns_service s = service();
@@ -148,7 +264,7 @@ static void test_probe_and_conflict(void)
     printf("probe_and_conflict:\n");
     size_t n = pn_mdns_build_probe(&s, out, sizeof(out));
     CHECK(n > 0 && pn_mdns_parse(out, n, &m) == 0, "probe parses");
-    CHECK(!m.is_response && m.n_questions == 2, "probe = 2 questions");
+    CHECK(!m.is_response && m.n_questions >= 2, "probe = host + instance questions");
     CHECK(m.questions[0].type == PN_DNS_TYPE_ANY && m.questions[0].unicast_response, "ANY + QU");
     CHECK(!pn_mdns_conflicts(&m, &s), "our own probe is no conflict");
     n = pn_mdns_build_announce(&s, false, out, sizeof(out));
@@ -170,6 +286,8 @@ static void test_probe_and_conflict(void)
 int main(void)
 {
     test_ptr_query();
+    test_new_type();
+    test_fits_one_packet();
     test_a_query_and_miss();
     test_legacy_query();
     test_compressed_name();

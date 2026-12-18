@@ -1,11 +1,11 @@
 # Gateway mode
 
-`pantheon serve --gateway` runs the serve behind a trusted gateway that terminates customer TLS and
+`moltra serve --gateway` runs the serve behind a trusted gateway that terminates customer TLS and
 auth and forwards OpenAI requests on one shared key. Without `--gateway` nothing below applies and the
 serve behaves as before.
 
 ```sh
-pantheon serve --model model.gguf --name my-model --host 0.0.0.0 --port 8080 \
+moltra serve --model model.gguf --name my-model --host 0.0.0.0 --port 8080 \
     --gateway --api-key-file /etc/pantheon/gateway.key \
     --admin-port 8081            # optional; admin routes on 127.0.0.1:8081
 ```
@@ -40,15 +40,15 @@ The admin listener (`/admin/*`, `/session/*`, `/v1/session/release`) takes no ke
 | Header | Meaning |
 |---|---|
 | `Authorization: Bearer <key>` | The key in `--api-key-file`. |
-| `X-Pantheon-Tenant: <id>` | The customer. 1-48 characters of `A-Z a-z 0-9 . _ -`; anything else is `400 invalid_tenant`. Optional. |
+| `X-Moltra-Tenant: <id>` | The customer. 1-48 characters of `A-Z a-z 0-9 . _ -`; anything else is `400 invalid_tenant`. Optional. The old name `X-Pantheon-Tenant` still works; with both, `X-Moltra-Tenant` wins. |
 
-The client's `X-Session-Id` and `X-Pantheon-Replica` headers and the body `replica` field are ignored.
+The client's `X-Session-Id` and replica headers and the body `replica` field are ignored.
 
 ## Sessions
 
 A body session key (`session_id`, `prompt_cache_key`, `promptCacheKey`) is scoped to the tenant: the
 serve uses `<tenant>:<key>`, so two customers can never share, evict or probe each other's session. Without
-`X-Pantheon-Tenant` the key is ignored and the turn runs anonymously (full prefill).
+a tenant header the key is ignored and the turn runs anonymously (full prefill).
 
 A session seat is a cache, not a reservation. When a request needs a slot and every seat is held, the least
 recently used idle seat of another session is taken (that session re-prefills on its next turn). A seat

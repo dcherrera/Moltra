@@ -5,8 +5,9 @@
  * @brief  mDNS / DNS-SD wire format for the appliance (RFC 6762 / 6763), pure and
  *         socket-free so it is unit-tested: parse a message (questions + the
  *         names of its answer records), build the probe, the response to a
- *         query (PTR / SRV / TXT / A for `_pantheon._tcp`), the announcement and
- *         the goodbye, detect a name conflict, and pick the name for the next attempt (`-2`).
+ *         query (PTR / SRV / TXT / A for `_moltra._tcp` and the old `_pantheon._tcp`,
+ *         one instance under each type), the announcement and the goodbye, detect a
+ *         name conflict, and pick the name for the next attempt (`-2`).
  *
  * @status None
  * @issues Names are written without compression (responses stay well under
@@ -27,7 +28,9 @@ extern "C" {
 
 #define PN_MDNS_PORT         5353
 #define PN_MDNS_GROUP        "224.0.0.251"
-#define PN_MDNS_SERVICE      "_pantheon._tcp.local"
+#define PN_MDNS_SERVICE      "_moltra._tcp.local"
+#define PN_MDNS_SERVICE_OLD  "_pantheon._tcp.local"   /* still answered: clients from before the rename */
+#define PN_MDNS_N_SERVICES   2
 #define PN_MDNS_ENUM         "_services._dns-sd._udp.local"
 #define PN_MDNS_NAME_MAX     256
 #define PN_MDNS_LABEL_MAX    63

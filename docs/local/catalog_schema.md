@@ -1,7 +1,7 @@
-# Pantheon Local catalog — `catalog.json` schema (schema 1)
+# Moltra Local catalog — `catalog.json` schema (schema 1)
 
 The box parses this with `src/local/catalog_manifest.c` and refuses the whole
-manifest on the first bad field. `pantheon local check-catalog catalog.json` runs the
+manifest on the first bad field. `moltra local check-catalog catalog.json` runs the
 same parser.
 
 ```json
@@ -69,7 +69,7 @@ same parser.
 | `hardware.count` | 1–8 units; `same_card` puts them on one card |
 | `hardware.per_card` | optional: whole cards, this many units on each (`count` 4, `per_card` 2 = two K80 boards, both GPUs of each; idle boards first, units in card order). Must divide `count`; not with `same_card`. |
 | `hardware.min_mem_per_unit`, `min_host_ram` | bytes, 0 = no minimum |
-| `load.*` | as `pantheon serve` `--ctx-cap`, `--max-sessions`, `--max-concurrent`, `--reasoning-budget`, `--mtp`. On a p150, `mtp: false` loads with no MTP head (`PN_TT_SPEC=0` for that load); `mtp: true` keeps the TT default |
+| `load.*` | as `moltra serve` `--ctx-cap`, `--max-sessions`, `--max-concurrent`, `--reasoning-budget`, `--mtp`. On a p150, `mtp: false` loads with no MTP head (`PN_TT_SPEC=0` for that load); `mtp: true` keeps the TT default |
 | `load.reasoning_reserve` | optional: tokens of `max_tokens` kept for the answer after a forced close (`--reasoning-reserve`). Absent = the serve default, 3072. Older boxes ignore it |
 | `load.mtp_drafts` | optional, p150 only, with `mtp: true`: MTP drafts a step, 1–15 (`PN_TT_SPEC=<n>` for that load; the load reserves that many verify rows). Absent = the TT default. Older boxes ignore it |
 | `options` | optional (load options, Phase L). Without it the profile loads with its fixed `load` settings. |

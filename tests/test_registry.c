@@ -89,6 +89,8 @@ int main(void)
         CHECK(count_occurrences(models, "\"id\":\"ornith\"") == 1,
               "ornith appears once");
         CHECK(contains(models, "\"live\":2"), "ornith live count = 2");
+        CHECK(count_occurrences(models, "\"owned_by\":\"moltra\"") == 4,
+              "owned_by is moltra");
         free(models);
     }
 

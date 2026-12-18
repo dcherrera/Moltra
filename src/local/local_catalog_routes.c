@@ -186,7 +186,7 @@ static void handle_refresh(int cfd, pn_local_ctx *ctx)
     char err[256], out[64];
 
     if (!ctx->catalog_url[0]) {
-        hs_send_error(cfd, 400, "no_catalog_url", "this Pantheon Local was started with --catalog-url '' (no catalog)");
+        hs_send_error(cfd, 400, "no_catalog_url", "this Moltra Local was started with --catalog-url '' (no catalog)");
         return;
     }
     if (pn_catalog_refresh(ctx->catalog, ctx->catalog_url, protocols_of(ctx), err,

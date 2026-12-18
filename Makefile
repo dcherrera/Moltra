@@ -66,6 +66,9 @@ endif
 PN_BUILD_COMMIT := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 PN_BUILD_DIRTY  := $(shell git diff --quiet HEAD 2>/dev/null || echo -dirty)
 CFLAGS += -DPN_BUILD_COMMIT='"$(PN_BUILD_COMMIT)$(PN_BUILD_DIRTY)"'
+# The tree still includes include/pantheon.h (the old name of moltra.h); this keeps its
+# "now moltra.h" note for programs built outside the tree.
+CFLAGS += -DMOLTRA_IN_TREE
 
 # pthread thread pool (opt-in: make USE_THREADS=1)
 ifdef USE_THREADS
@@ -404,6 +407,10 @@ PN_SRC = \
 	src/models/gpu_graph_capture_tracker.c \
 	src/models/qwen35moe_mtp_ring.c \
 	src/models/qwen35moe.c \
+	src/models/inkling2_load.c \
+	src/models/inkling2_ops.c \
+	src/models/inkling2_forward.c \
+	src/models/inkling2_engine.c \
 	src/models/qwen4exp_load.c \
 	src/models/qwen4exp_ple.c \
 	src/models/qwen4exp_hc.c \
@@ -468,7 +475,7 @@ PN_SRC = \
 # Oracle numerics (src/oracle/, the qwen4exp oracle blocks): llama.cpp's CPU rounding, bit for
 # bit. An archive with its own flags — never -ffast-math, no FP contraction (a fused multiply-add
 # or a reassociated sum changes the bits) — listed last in PN_SRC so every link resolves it.
-# Switching build configs needs `rm -rf build`, as for libpantheon.a.
+# Switching build configs needs `rm -rf build`, as for libmoltra.a.
 ORACLE_OBJDIR = build/oracle
 ORACLE_LIB    = $(ORACLE_OBJDIR)/libpn_oracle.a
 ORACLE_SRC    = $(wildcard src/oracle/*.c) $(wildcard src/models/qwen4exp_oracle*.c)
@@ -552,7 +559,7 @@ SERVE_SRC = \
 # The codec calls foundry's safetensors.c, which is NOT in the archive: GNU ld pulls archive members
 # in command-line order, so a copy here clashed with FOUNDRY_SRC's (multiple definition of
 # fs_writer_save). Links that use the archive without FOUNDRY_SRC add safetensors.c themselves.
-# Switching build configs needs `rm -rf build`, as for libpantheon.a.
+# Switching build configs needs `rm -rf build`, as for libmoltra.a.
 INGOT_OBJDIR = build/ingot
 INGOT_LIB    = $(INGOT_OBJDIR)/libpn_ingot.a
 # Every codec source foundry's ingot/ has (a new foundry file links without a Makefile change).
@@ -600,7 +607,7 @@ endif
 # with stale hand-maintained link lines).  It is deliberately over-approximate:
 # these targets recompile every .c on every build anyway, so per-target
 # precision would buy nothing.  The one place objects ARE compiled separately
-# (libpantheon.a) uses real -MMD -MP depfiles instead.
+# (libmoltra.a) uses real -MMD -MP depfiles instead.
 #
 # `pantheon` and `pantheon-convert` are .PHONY and so always rebuild — that is
 # deliberate and is what keeps a flag change (USE_CUDA=1 etc., which make
@@ -670,23 +677,27 @@ ifeq ($(PN_BACKEND_SUFFIX),)
   PN_BACKEND_SUFFIX := -cpu
 endif
 
-PN_BIN        := pantheon$(PN_BACKEND_SUFFIX)
-PN_COMPAT_BIN := pantheon
+# The engine is Moltra (formerly Pantheon). The binary is moltra-<backend>; every old
+# name (pantheon-<backend>, ./pantheon, pantheon-convert) is a symlink to the new one,
+# so deploy scripts, units and installs that call the old names keep working.
+PN_BIN            := moltra$(PN_BACKEND_SUFFIX)
+PN_OLD_BIN        := pantheon$(PN_BACKEND_SUFFIX)
+PN_COMPAT_BIN     := moltra
+PN_OLD_COMPAT_BIN := pantheon
 
 # Every per-backend name this build system can emit — `clean` has to remove all
 # of them, not just the one the current flags select, or a stale binary from
 # another configuration outlives the clean that was supposed to remove it.
-PN_ALL_BINS := pantheon-cpu pantheon-cuda pantheon-tt pantheon-metal \
-	pantheon-cuda-tt pantheon-cuda-metal pantheon-tt-metal \
-	pantheon-cuda-tt-metal
+PN_BACKENDS := cpu cuda tt metal cuda-tt cuda-metal tt-metal cuda-tt-metal
+PN_ALL_BINS := $(foreach b,$(PN_BACKENDS),moltra-$(b) pantheon-$(b))
 
 # ============================================================
 # Targets
 # ============================================================
 
-.PHONY: all clean test pantheon pantheon-convert $(PN_BIN)
+.PHONY: all clean test moltra pantheon moltra-convert pantheon-convert $(PN_BIN) $(PN_OLD_BIN)
 
-all: pantheon
+all: moltra
 
 # CLI binary, named for its backend.  PHONY (as `pantheon` always was): make
 # cannot see a flag change, so a rebuild is the only thing that keeps
@@ -696,22 +707,27 @@ $(PN_BIN): cli/main.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(PN_PTX_HEADER)
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 	@echo "built $@ (backend $(PN_BACKEND_SUFFIX:-%=%), commit $(PN_BUILD_COMMIT)$(PN_BUILD_DIRTY))"
 
-# Back-compat: `make pantheon` still works and still leaves something runnable
-# at ./pantheon — now a symlink, so the OTHER backends' binaries survive it.
-# rm-then-ln rather than `ln -sfn`: the deployed ./pantheon is a regular FILE
-# until the first build after this change, and rm-then-ln replaces both a file
-# and a link identically on GNU and BSD.
-pantheon: $(PN_BIN)
-	@rm -f $(PN_COMPAT_BIN)
+# `make moltra` leaves something runnable at ./moltra — a symlink, so the OTHER
+# backends' binaries survive it. It also points the old names at the new binary:
+# ./pantheon-<backend> and ./pantheon. rm-then-ln rather than `ln -sfn`: a deployed
+# ./pantheon or ./pantheon-cuda is a regular FILE until the first build after the
+# rename, and rm-then-ln replaces both a file and a link identically on GNU and BSD.
+# `make pantheon` and `make pantheon-<backend>` still work and do the same.
+moltra: $(PN_BIN)
+	@rm -f $(PN_COMPAT_BIN) $(PN_OLD_BIN) $(PN_OLD_COMPAT_BIN)
 	@ln -s $(PN_BIN) $(PN_COMPAT_BIN)
-	@echo "./$(PN_COMPAT_BIN) -> $(PN_BIN)  (verify with: ./$(PN_COMPAT_BIN) --backend)"
+	@ln -s $(PN_BIN) $(PN_OLD_BIN)
+	@ln -s $(PN_BIN) $(PN_OLD_COMPAT_BIN)
+	@echo "./$(PN_COMPAT_BIN), ./$(PN_OLD_BIN), ./$(PN_OLD_COMPAT_BIN) -> $(PN_BIN)  (verify with: ./$(PN_COMPAT_BIN) --backend)"
+
+pantheon $(PN_OLD_BIN): moltra
 
 # `make pantheon-cuda` WITHOUT USE_CUDA=1 must not quietly produce a CPU binary
 # wearing a CUDA name — that is precisely the confusion the rename exists to
 # remove, and it would be worse than the original bug because the file name
 # would now be an active lie. Every backend name that is not the one these flags
 # select refuses and prints the flag it wanted.
-PN_WRONG_FLAG_BINS := $(filter-out $(PN_BIN),$(PN_ALL_BINS))
+PN_WRONG_FLAG_BINS := $(filter-out $(PN_BIN) $(PN_OLD_BIN),$(PN_ALL_BINS))
 .PHONY: $(PN_WRONG_FLAG_BINS)
 $(PN_WRONG_FLAG_BINS):
 	@echo "make: '$@' needs its backend flag — these flags build $(PN_BIN)." >&2
@@ -722,8 +738,9 @@ $(PN_WRONG_FLAG_BINS):
 # ============================================================
 # Static library for embedding in another program — same objects as the CLI
 # minus cli/main.c. Build with the SAME flags you intend to link against, e.g.:
-#   make USE_BLAS=1 USE_THREADS=1 libpantheon.a
-# then link: -lpantheon <Accelerate/Metal/openblas as used> -lm
+#   make USE_BLAS=1 USE_THREADS=1 libmoltra.a
+# then link: -lmoltra <Accelerate/Metal/openblas as used> -lm
+# libpantheon.a (-lpantheon) is a symlink to it, and include/pantheon.h includes moltra.h.
 # ============================================================
 LIB_OBJDIR = build/lib
 LIB_C_ONLY = $(filter %.c,$(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC))
@@ -751,10 +768,16 @@ $(LIB_OBJDIR)/%.m.o: %.m
 
 -include $(LIB_DEPS)
 
-libpantheon.a: $(LIB_OBJS)
+libmoltra.a: $(LIB_OBJS)
 	ar rcs $@ $(LIB_OBJS)
-	@echo "built $@ (public header: include/pantheon.h)"
-	@echo "link with: -lpantheon $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA) -lm"
+	@rm -f libpantheon.a
+	@ln -s libmoltra.a libpantheon.a
+	@echo "built $@ (public header: include/moltra.h)"
+	@echo "link with: -lmoltra $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA) -lm"
+
+libpantheon.a: libmoltra.a
+	@rm -f $@
+	@ln -s libmoltra.a $@
 
 # The Ingot archive (INGOT_SRC above), with the codec's own flags.
 define INGOT_OBJ_RULE
@@ -780,24 +803,16 @@ $(ORACLE_LIB): $(ORACLE_OBJS)
 	@rm -f $@
 	ar rcs $@ $(ORACLE_OBJS)
 
-# Pantheon Local tests, defined before test: so its prerequisite list sees them
-# (a rule's prerequisites expand when the rule is read).
+# Pantheon Local tests that link the whole serve (their link rule is below); the suite finds them by
+# pattern like every other test.
 LOCAL_TESTS_FULL = tests/test_local_empty_start tests/test_local_hw_report tests/test_local_keys \
 	tests/test_local_flow tests/test_local_reload_placement tests/test_local_replicas \
 	tests/test_local_load_progress tests/test_load_guard tests/test_local_unit_types \
 	tests/test_load_budget_release tests/test_local_replica_pin tests/test_replica_pin_serve \
 	tests/test_local_pairing_devices tests/test_local_people_routes tests/test_local_hook_adopt \
-	tests/test_local_host_routes tests/test_local_session_routes tests/test_local_relay_routes
-LOCAL_TESTS = tests/test_sampling_defaults tests/test_local_unit_place tests/test_local_mdns_packet tests/test_local_pick_port \
-	tests/test_local_minisign tests/test_local_catalog tests/test_local_download \
-	tests/test_local_loaded_set tests/test_local_load_options tests/test_replica_route \
-	tests/test_local_store_cleanup tests/test_local_people_store tests/test_local_key_migration \
-	tests/test_local_route_classes tests/test_local_session_registry tests/test_local_hosts_hub \
-	tests/test_local_attach_ticket tests/test_local_hub_relays $(LOCAL_TESTS_FULL)
-# .ingot catalog downloads.
-LOCAL_TESTS += tests/test_local_ingot
-# P2P downloads + seeding (fake tswarm), two boxes over the LAN (real tswarm).
-LOCAL_TESTS += tests/test_local_p2p_unit
+	tests/test_local_host_routes tests/test_local_session_routes tests/test_local_relay_routes \
+	tests/test_local_state_root
+# P2P downloads + seeding, two boxes over the LAN (real tswarm).
 LOCAL_TESTS_FULL += tests/test_local_p2p
 # Box identity key + signed challenge.
 LOCAL_TESTS_FULL += tests/test_local_box_identity
@@ -805,206 +820,107 @@ LOCAL_TESTS_FULL += tests/test_local_box_identity
 LOCAL_TESTS_FULL += tests/test_local_loads_by_person tests/test_local_serve_principal \
 	tests/test_local_seats
 
-# Build + run tests
-test: tests/test_backend_guard tests/test_build tests/test_gguf tests/test_gguf_layer_bytes tests/test_admission_reserve tests/test_context_budget tests/test_reasoning_budget tests/test_host_admission tests/test_host_admit_serve tests/test_serve_nonstream_disconnect tests/test_die_scratch_ctx tests/test_qwen35_die_projection tests/test_die_layer_split tests/test_tp_head_split_flags tests/test_arena tests/test_qmv tests/test_tiled_fast_decode tests/test_simd tests/test_simd_props tests/test_chat tests/test_tool_calling tests/test_tool_call_defects tests/test_tool_call_truncation tests/test_empty_argument tests/test_frame_capture tests/test_json_value_grammar tests/test_tool_grammar tests/test_tool_grammar_json tests/test_tool_grammar_reasoned tests/test_tool_grammar_json_reasoned tests/test_field_pattern tests/test_tool_grammar_field_patterns tests/test_tool_grammar_json_field_patterns tests/test_tool_grammar_no_repeat_keys tests/test_field_pattern_steer tests/test_tool_grammar_forced_close_call tests/test_grammar_spec_chooser tests/test_grammar_mask_shortlist tests/test_grammar_topn_sampler tests/test_grammar_repeat_penalty tests/test_topn_surgery tests/test_grammar_exact_bound tests/test_grammar_dense_shortlist tests/test_grammar_select_shortlist tests/test_sampler_margin_draw tests/test_sampler_short_row tests/test_response_format_grammar tests/test_sampling_modifiers tests/test_chat_request tests/test_serve_emitter tests/test_serve_utf8_json tests/test_tool_call_stream tests/test_repetition_loop_detector tests/test_serve_spec_lookup tests/test_registry tests/test_base64 tests/test_embeddings_request tests/test_gateway_mode tests/test_prefix_cache_sys tests/test_host_heap_churn tests/test_sampler_thread_scratch tests/test_llama_state_snapshot tests/test_prefix_projection tests/test_think_history_as_sent tests/test_think_history_drop_last tests/test_template_parity_qwen tests/test_template_parity_qwen4 tests/test_session_watch tests/test_session_affinity tests/test_bs_load tests/test_bs_finalize_yield tests/test_bs_retire_waits_step tests/test_request_timing_line tests/test_bs_prefill_share tests/test_bs_prefill_rr tests/test_decode_budget tests/test_bs_pd_budget tests/test_decode_watchdog tests/test_think_flip_backlog tests/test_bpe_pretokenize tests/test_pretok_props tests/test_dequant_props tests/test_rwkvx tests/test_qwen35moe tests/test_qwen35_prefill_causality tests/test_qwen35moe_metal_coverage tests/test_qwen35moe_metal_coverage_fake tests/test_die_manager tests/test_model_registry tests/test_model_unload_reclaim tests/test_unload_closes_watch tests/test_embed_row tests/test_embed_model tests/test_tt_column_runs tests/test_qwen35_ckpt_band tests/test_tt_name_list tests/test_tt_core_list tests/test_tt_q38_decode_defaults tests/test_tt_gdn_state_slices tests/test_tt_gdn_ckpt_gate tests/test_tt_gdn_round tests/test_tt_eltwise_split tests/test_tt_norm_schedule tests/test_tt_norm_role tests/test_tt_role_table tests/test_tt_descriptor_census tests/test_tt_timeline tests/test_tt_timeline_e2e tests/test_tt_idle_window tests/test_tt_q38_mixw_fit tests/test_tt_q38_fit_banks tests/test_tt_q38_fit_levers tests/test_tt_weight_view tests/test_tt_gate_tables tests/test_tt_reader_runs tests/test_tt_grid_msplit tests/test_tt_grid_amc tests/test_tt_grid_marks tests/test_tt_grid_idle tests/test_qwen35_ov_plan tests/test_qwen35_prefill_embed tests/test_tt_attn_splitk tests/test_tt_dispatch_shape_key tests/test_tt_attn_fast tests/test_tt_attn_deep tests/test_tt_lend_ledger tests/test_tt_dispatch_hoist tests/test_tt_precondition tests/test_tt_gdn_conv_split tests/test_tt_kv_rows tests/test_tt_matmul_rows tests/test_tt_stage_pipeline tests/test_graph_capture_retry tests/test_attn_ring_retry tests/test_mtp_ring_clear tests/test_serve_shutdown tests/test_spec_depth tests/test_spec_draft_aim tests/test_spec_sampling_rule tests/test_spec_rule_grammar tests/test_spec_mtp_couple tests/test_spec_grammar_draw tests/test_spec_grammar_draw_short tests/test_mtp_tool_defaults tests/test_qwen35_tp_forget tests/test_qwen35_pcie_stage tests/test_qwen35_tp_restore_sync tests/test_load_env_scope tests/test_qwen35_decode_split tests/test_qwen4exp_hparams tests/test_qwen4exp_names tests/test_qwen4exp_engram tests/test_qwen4exp_engram_ingot tests/test_gguf_ingot tests/test_qwen4exp_tokenizer tests/test_qwen4exp_ple tests/test_qwen4exp_hc tests/test_qwen4exp_layouts tests/test_qwen4exp_idx_f16 tests/test_qwen4exp_replay tests/test_qwen4exp_kv tests/test_qwen4exp_engine tests/test_qwen4exp_slots tests/test_qwen4exp_prefix tests/test_qwen4exp_prefill tests/test_qwen4exp_finite tests/test_qwen4exp_sigmoid tests/test_oracle_matvec_pool $(LOCAL_TESTS)
-	./tests/test_backend_guard
-	./tests/test_build
-	./tests/test_gguf
-	./tests/test_gguf_layer_bytes
-	./tests/test_admission_reserve
-	./tests/test_context_budget
-	./tests/test_reasoning_budget
-	./tests/test_host_admission
-	./tests/test_host_admit_serve
-	./tests/test_serve_nonstream_disconnect
-	./tests/test_die_scratch_ctx
-	./tests/test_qwen35_die_projection
-	./tests/test_die_layer_split
-	./tests/test_tp_head_split_flags
-	./tests/test_arena
-	./tests/test_qmv
-	./tests/test_tiled_fast_decode
-	PN_TILED_RED=1 ./tests/test_tiled_fast_decode
-	./tests/test_simd
-	./tests/test_simd_props
-	./tests/test_chat
-	./tests/test_tool_calling
-	./tests/test_tool_call_defects
-	./tests/test_tool_call_truncation
-	./tests/test_empty_argument
-	./tests/test_frame_capture
-	./tests/test_json_value_grammar
-	./tests/test_tool_grammar
-	./tests/test_tool_grammar_json
-	./tests/test_tool_grammar_reasoned
-	./tests/test_tool_grammar_json_reasoned
-	./tests/test_field_pattern
-	./tests/test_tool_grammar_field_patterns
-	./tests/test_tool_grammar_json_field_patterns
-	./tests/test_tool_grammar_no_repeat_keys
-	./tests/test_field_pattern_steer
-	./tests/test_tool_grammar_forced_close_call
-	./tests/test_grammar_spec_chooser
-	./tests/test_grammar_mask_shortlist
-	./tests/test_grammar_topn_sampler
-	./tests/test_grammar_repeat_penalty
-	./tests/test_topn_surgery
-	./tests/test_topn_surgery --selftest
-	./tests/test_grammar_exact_bound
-	./tests/test_grammar_exact_bound --red
-	./tests/test_grammar_exact_bound --selftest
-	./tests/test_grammar_dense_shortlist
-	./tests/test_grammar_dense_shortlist --red
-	./tests/test_grammar_dense_shortlist --selftest
-	./tests/test_grammar_dense_shortlist --red-hint
-	./tests/test_grammar_select_shortlist
-	./tests/test_grammar_select_shortlist --selftest
-	./tests/test_sampler_margin_draw
-	./tests/test_sampler_margin_draw --selftest
-	./tests/test_sampler_margin_draw --red-wrong
-	./tests/test_sampler_short_row
-	./tests/test_sampler_short_row --selftest
-	./tests/test_sampler_short_row --red-margin
-	./tests/test_sampler_short_row --red-greedy
-	./tests/test_grammar_topn_sampler --selftest
-	./tests/test_response_format_grammar
-	./tests/test_sampling_modifiers
-	./tests/test_chat_request
-	./tests/test_serve_emitter
-	./tests/test_serve_utf8_json
-	./tests/test_tool_call_stream
-	./tests/test_repetition_loop_detector
-	./tests/test_spec_depth
-	./tests/test_spec_draft_aim
-	! PN_TT_RED=aim_wrong_pair ./tests/test_spec_draft_aim > /dev/null
-	./tests/test_spec_sampling_rule
-	./tests/test_spec_sampling_rule --selftest
-	./tests/test_spec_rule_grammar
-	! PN_TT_RED=spec_q_unmasked ./tests/test_spec_rule_grammar > /dev/null
-	! PN_TT_RED=gspec_draft_unstepped ./tests/test_spec_rule_grammar > /dev/null
-	./tests/test_spec_mtp_couple
-	./tests/test_spec_mtp_couple --selftest
-	./tests/test_spec_grammar_draw
-	./tests/test_spec_grammar_draw --selftest
-	./tests/test_spec_grammar_draw_short
-	./tests/test_spec_grammar_draw_short --selftest
-	./tests/test_mtp_tool_defaults
-	./tests/test_qwen35_tp_forget
-	./tests/test_qwen35_pcie_stage
-	./tests/test_qwen35_tp_restore_sync
-	./tests/test_load_env_scope
-	./tests/test_qwen35_decode_split
-	./tests/test_registry
-	./tests/test_base64
-	./tests/test_embeddings_request
-	./tests/test_gateway_mode
-	./tests/test_prefix_cache_sys
-	./tests/test_host_heap_churn
-	./tests/test_sampler_thread_scratch
-	./tests/test_llama_state_snapshot
-	./tests/test_prefix_projection
-	./tests/test_think_history_as_sent
-	./tests/test_think_history_drop_last
-	./tests/test_template_parity_qwen
-	./tests/test_template_parity_qwen4
-	./tests/test_session_watch
-	./tests/test_session_affinity
-	./tests/test_bs_load
-	./tests/test_bs_finalize_yield
-	./tests/test_bs_retire_waits_step
-	./tests/test_request_timing_line
-	./tests/test_bs_prefill_share
-	./tests/test_decode_budget
-	QWEN35_BS_TURN_SHORTEST=0 ./tests/test_bs_prefill_rr
-	QWEN35_BS_TURN_SHORTEST=0 QWEN35_BS_PREFILL_RR_MS=50 ./tests/test_bs_prefill_rr
-	./tests/test_bs_prefill_rr
-	QWEN35_BS_PREFILL_RR_MS=50 ./tests/test_bs_prefill_rr
-	./tests/test_bs_pd_budget
-	./tests/test_decode_watchdog
-	./tests/test_think_flip_backlog
-	./tests/test_think_flip_backlog --red
-	./tests/test_bpe_pretokenize
-	./tests/test_pretok_props
-	./tests/test_dequant_props
-	./tests/test_rwkvx
-	./tests/test_qwen35moe
-	./tests/test_qwen4exp_hparams
-	./tests/test_qwen4exp_names
-	./tests/test_qwen4exp_engram
-	./tests/test_qwen4exp_engram_ingot
-	./tests/test_gguf_ingot
-	./tests/test_qwen4exp_tokenizer
-	./tests/test_qwen4exp_ple
-	./tests/test_qwen4exp_hc
-	./tests/test_qwen4exp_layouts
-	./tests/test_qwen4exp_idx_f16
-	./tests/test_qwen4exp_replay
-	./tests/test_qwen4exp_kv
-	./tests/test_qwen4exp_engine
-	./tests/test_qwen4exp_slots
-	./tests/test_qwen4exp_prefix
-	./tests/test_qwen4exp_prefill
-	./tests/test_qwen4exp_finite
-	./tests/test_qwen4exp_sigmoid
-	./tests/test_oracle_matvec_pool
-	./tests/test_qwen35_prefill_causality
-	./tests/test_qwen35moe_metal_coverage
-	./tests/test_qwen35moe_metal_coverage_fake
-	./tests/test_die_manager
-	./tests/test_model_registry
-	./tests/test_model_unload_reclaim
-	./tests/test_unload_closes_watch
-	./tests/test_embed_row
-	./tests/test_embed_model
-	./tests/test_tt_column_runs
-	./tests/test_qwen35_ckpt_band
-	./tests/test_tt_eltwise_split
-	./tests/test_tt_norm_schedule
-	./tests/test_tt_norm_role
-	./tests/test_tt_role_table
-	./tests/test_tt_descriptor_census
-	./tests/test_tt_timeline
-	./tests/test_tt_timeline_e2e off
-	./tests/test_tt_timeline_e2e on
-	./tests/test_tt_timeline_e2e red
-	./tests/test_tt_timeline_e2e full
-	./tests/test_tt_idle_window
-	./tests/test_tt_q38_mixw_fit
-	./tests/test_tt_q38_fit_banks
-	./tests/test_tt_q38_fit_levers
-	./tests/test_tt_weight_view
-	./tests/test_tt_gate_tables
-	./tests/test_tt_reader_runs
-	./tests/test_tt_grid_msplit
-	./tests/test_tt_grid_amc
-	./tests/test_tt_grid_marks
-	./tests/test_tt_grid_idle
-	./tests/test_qwen35_ov_plan
-	./tests/test_qwen35_prefill_embed
-	./tests/test_tt_core_list
-	./tests/test_tt_q38_decode_defaults
-	./tests/test_tt_gdn_state_slices
-	./tests/test_tt_gdn_ckpt_gate
-	./tests/test_tt_gdn_round
-	./tests/test_tt_attn_splitk
-	./tests/test_tt_dispatch_shape_key
-	./tests/test_tt_attn_fast
+# Build + run tests. Every tests/test_*.c is a host test that `make test` builds and runs, except
+# TESTS_NOT_IN_SUITE (run by hand: GPU, TT card, model file or long runs) and TESTS_BUILD_ONLY. A new
+# test needs only its build rule. A test run with flags or env (selftests, red runs) lists its
+# commands in TEST_RUNS_<name>, in order, joined with &&.
+TESTS_NOT_IN_SUITE = \
+	test_2die_swap \
+	test_batch_decode_correct \
+	test_batch_decoder \
+	test_batch_verify_exact \
+	test_chat_parity_gate \
+	test_cuda_dense_slots \
+	test_cuda_spec_step \
+	test_fttw_oracle \
+	test_gdn_layout \
+	test_gdnc_compact \
+	test_gen_bench \
+	test_gen_threads \
+	test_grammar_arm_window \
+	test_graph_capture_concurrency \
+	test_kernel_parity \
+	test_memwatch \
+	test_pd_overlap_engine_qwen35 \
+	test_prefill \
+	test_prefill_abort_resume_qwen35 \
+	test_prefix_cache_qwen35 \
+	test_q6k_parity \
+	test_qmv_threads \
+	test_qwen35_slots_fused \
+	test_qwen4exp_forward_cuda \
+	test_qwen4exp_hc_cuda \
+	test_qwen4exp_mtp_cuda \
+	test_qwen4exp_ple_cuda \
+	test_qwen4exp_prefill_cuda \
+	test_qwen4exp_slots_cuda \
+	test_sampler_parity \
+	test_sampler_row_hint \
+	test_serve_sched_prefix_cache \
+	test_serve_sched_qwen35 \
+	test_serve_sched_session_switch \
+	test_slot_free_bind_qwen35 \
+	test_sparse_sampler_identity \
+	test_spec_batch \
+	test_spec_decode \
+	test_spec_generate \
+	test_spec_qwen35 \
+	test_topn_row_exact \
+	test_topn_tail_sampler \
+	test_tt_boot_guard_leftover \
+	test_tt_family_guard \
+	test_tt_gdn_verify_slots \
+	test_tt_group_pull \
+	test_tt_inkling_moe \
+	test_tt_kv_append_split \
+	test_tt_kv_rotate \
+	test_tt_mixw_arm \
+	test_tt_oncard_dispatch \
+	test_tt_prefill_parity \
+	test_tt_q38_conv_share \
+	test_tt_q38_fit \
+	test_tt_q38_l2 \
+	test_tt_q38_reserve \
+	test_tt_swiglu_fuse \
+	test_turn_checkpoint_qwen35 \
+	test_two_pass_parity_gate \
+	test_users_qwen35 \
+	test_verify_batch
+# Built, not run.
+TESTS_BUILD_ONLY = test_serve_spec_lookup test_tt_name_list test_tt_stage_pipeline
+HOST_TESTS = $(filter-out $(addprefix tests/,$(TESTS_NOT_IN_SUITE)),$(patsubst %.c,%,$(sort $(wildcard tests/test_*.c)))) \
+	tests/test_qwen35moe_metal_coverage_fake
+HOST_TEST_RUNS = $(filter-out $(addprefix tests/,$(TESTS_BUILD_ONLY)),$(HOST_TESTS))
 
-	./tests/test_tt_attn_deep
-	./tests/test_tt_lend_ledger
-	./tests/test_tt_dispatch_hoist
-	./tests/test_tt_precondition
-	./tests/test_tt_gdn_conv_split
-	./tests/test_tt_kv_rows
-	./tests/test_tt_matmul_rows
-	./tests/test_graph_capture_retry
-	./tests/test_graph_capture_retry --latch
-	./tests/test_attn_ring_retry
-	./tests/test_attn_ring_retry --latch
-	./tests/test_mtp_ring_clear
-	./tests/test_mtp_ring_clear --no-clear
-	./tests/test_serve_shutdown
-	@for t in $(LOCAL_TESTS); do echo "./$$t"; ./$$t || exit 1; done
+TEST_RUNS_test_tiled_fast_decode = ./tests/test_tiled_fast_decode && PN_TILED_RED=1 ./tests/test_tiled_fast_decode
+TEST_RUNS_test_grammar_topn_sampler = ./tests/test_grammar_topn_sampler && ./tests/test_grammar_topn_sampler --selftest
+TEST_RUNS_test_topn_surgery = ./tests/test_topn_surgery && ./tests/test_topn_surgery --selftest
+TEST_RUNS_test_grammar_exact_bound = ./tests/test_grammar_exact_bound && ./tests/test_grammar_exact_bound --red && ./tests/test_grammar_exact_bound --selftest
+TEST_RUNS_test_grammar_dense_shortlist = ./tests/test_grammar_dense_shortlist && ./tests/test_grammar_dense_shortlist --red && ./tests/test_grammar_dense_shortlist --selftest && ./tests/test_grammar_dense_shortlist --red-hint
+TEST_RUNS_test_grammar_select_shortlist = ./tests/test_grammar_select_shortlist && ./tests/test_grammar_select_shortlist --selftest
+TEST_RUNS_test_sampler_margin_draw = ./tests/test_sampler_margin_draw && ./tests/test_sampler_margin_draw --selftest && ./tests/test_sampler_margin_draw --red-wrong
+TEST_RUNS_test_sampler_short_row = ./tests/test_sampler_short_row && ./tests/test_sampler_short_row --selftest && ./tests/test_sampler_short_row --red-margin && ./tests/test_sampler_short_row --red-greedy
+TEST_RUNS_test_spec_draft_aim = ./tests/test_spec_draft_aim && ! PN_TT_RED=aim_wrong_pair ./tests/test_spec_draft_aim > /dev/null
+TEST_RUNS_test_spec_sampling_rule = ./tests/test_spec_sampling_rule && ./tests/test_spec_sampling_rule --selftest
+TEST_RUNS_test_spec_rule_grammar = ./tests/test_spec_rule_grammar && ! PN_TT_RED=spec_q_unmasked ./tests/test_spec_rule_grammar > /dev/null && ! PN_TT_RED=gspec_draft_unstepped ./tests/test_spec_rule_grammar > /dev/null
+TEST_RUNS_test_spec_mtp_couple = ./tests/test_spec_mtp_couple && ./tests/test_spec_mtp_couple --selftest
+TEST_RUNS_test_spec_grammar_draw = ./tests/test_spec_grammar_draw && ./tests/test_spec_grammar_draw --selftest
+TEST_RUNS_test_spec_grammar_draw_short = ./tests/test_spec_grammar_draw_short && ./tests/test_spec_grammar_draw_short --selftest
+TEST_RUNS_test_bs_prefill_rr = QWEN35_BS_TURN_SHORTEST=0 ./tests/test_bs_prefill_rr && QWEN35_BS_TURN_SHORTEST=0 QWEN35_BS_PREFILL_RR_MS=50 ./tests/test_bs_prefill_rr && ./tests/test_bs_prefill_rr && QWEN35_BS_PREFILL_RR_MS=50 ./tests/test_bs_prefill_rr
+TEST_RUNS_test_think_flip_backlog = ./tests/test_think_flip_backlog && ./tests/test_think_flip_backlog --red
+TEST_RUNS_test_tt_timeline_e2e = ./tests/test_tt_timeline_e2e off && ./tests/test_tt_timeline_e2e on && ./tests/test_tt_timeline_e2e red && ./tests/test_tt_timeline_e2e full
+TEST_RUNS_test_graph_capture_retry = ./tests/test_graph_capture_retry && ./tests/test_graph_capture_retry --latch
+TEST_RUNS_test_attn_ring_retry = ./tests/test_attn_ring_retry && ./tests/test_attn_ring_retry --latch
+TEST_RUNS_test_mtp_ring_clear = ./tests/test_mtp_ring_clear && ./tests/test_mtp_ring_clear --no-clear
+
+test_runs = $(or $(TEST_RUNS_$(notdir $(1))),./$(1))
+define newline
+
+
+endef
+
+test: $(HOST_TESTS)
+	$(foreach t,$(HOST_TEST_RUNS),$(call test_runs,$(t))$(newline))
 
 tests/test_build: tests/test_build.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_build.c $(PN_SRC) $(FOUNDRY_SRC) \
@@ -1253,6 +1169,10 @@ tests/test_serve_spec_lookup: tests/test_serve_spec_lookup.c src/serve/serve_spe
 tests/test_repetition_loop_detector: tests/test_repetition_loop_detector.c src/serve/repetition_loop_detector.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_repetition_loop_detector.c \
 		src/serve/repetition_loop_detector.c -lm $(LDFLAGS)
+
+# MOLTRA_* env names with the PANTHEON_* fallback (src/core/pn_env.h, header only).
+tests/test_pn_env: tests/test_pn_env.c src/core/pn_env.h
+	$(CC) $(CFLAGS) -o $@ tests/test_pn_env.c $(LDFLAGS)
 
 # Dispatch-layer registry unit test (Phase G1). Links only the registry + the
 # two JSON modules — no engine/model/CUDA. Host-side, deterministic (injected
@@ -1970,7 +1890,13 @@ tests/gen_inkling2_tiny: tests/gen_inkling2_tiny.c $(INKLING2_TINY_SRC) tests/in
 
 tests/inkling2_logits_diff: tests/inkling2_logits_diff.c
 	$(CC) $(CFLAGS) -o $@ tests/inkling2_logits_diff.c -lm
-INKLING2_SRC = src/models/inkling2_load.c src/models/inkling2_ops.c src/models/inkling2_forward.c
+# The CPU reference is in PN_SRC (the engine runs it); kept empty so rules naming it still link once.
+INKLING2_SRC =
+# Inkling 2 Mini in the engine (pn_load / pn_state / pn_generate) on the tiny model vs the CPU reference.
+tests/test_inkling2_engine: tests/test_inkling2_engine.c tests/inkling2_tiny.c tests/qwen4exp_tiny_meta.c $(PN_SRC) \
+		$(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_inkling2_engine.c tests/inkling2_tiny.c tests/qwen4exp_tiny_meta.c \
+		$(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 tests/inkling2_tiny_gate: tests/inkling2_tiny_gate.c $(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/inkling2_tiny_gate.c $(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(LDFLAGS)
 
@@ -2804,14 +2730,18 @@ tests/gen_golden_qwen35: tests/gen_golden_qwen35.c $(PN_SRC) $(FOUNDRY_SRC) $(AL
 golden: tests/gen_golden_qwen35
 	./tests/gen_golden_qwen35
 
-# Converter CLI
-pantheon-convert: cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c
+# Converter CLI (pantheon-convert: the old name, a symlink)
+moltra-convert: cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c
 	$(CC) $(CFLAGS) -o $@ cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c -lm
+	@rm -f pantheon-convert
+	@ln -s moltra-convert pantheon-convert
+
+pantheon-convert: moltra-convert
 
 # Clean. Test/bench/debug binaries go by pattern (sources are .c/.h), the same rule as
 # .gitignore, so a new test cannot be missed.
 clean:
-	rm -f pantheon pantheon-convert libpantheon.a $(foreach b,cpu cuda tt metal cuda-tt cuda-metal tt-metal cuda-tt-metal,pantheon-$(b))
+	rm -f moltra pantheon moltra-convert pantheon-convert libmoltra.a libpantheon.a $(PN_ALL_BINS)
 	find tests -maxdepth 1 -type f \( -name 'test_*' -o -name 'bench_*' -o -name 'gen_golden_*' \) ! -name '*.c' ! -name '*.h' ! -name '*.py' -delete
 	rm -rf *.dSYM tests/*.dSYM
 	rm -f *.o src/core/*.o src/formats/*.o src/models/*.o src/memory/*.o src/accel/*.o
@@ -2824,7 +2754,7 @@ clean:
 # LOCAL_TESTS_FULL link the whole serve (they fork a `pantheon local` child);
 # the rest link only the module under test.
 # ============================================================
-# LOCAL_TESTS / LOCAL_TESTS_FULL are defined above the test: rule.
+# LOCAL_TESTS_FULL is defined above the test: rule.
 
 $(LOCAL_TESTS_FULL): tests/%: tests/%.c tests/local_test_support.h $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ $< $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \

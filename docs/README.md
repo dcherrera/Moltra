@@ -1,12 +1,14 @@
-# Pantheon Documentation
+# Moltra Documentation
 
-Pantheon is a pure-C11 inference engine and OpenAI-compatible model server, built on Foundry (a git submodule in the public repository). Beyond Foundry it needs libc, libm, pthreads and libdl; BLAS and the Metal backend's Apple frameworks are optional.
+> Pantheon is now **Moltra**: what changed and what still works is in [rename.md](rename.md).
+
+Moltra (formerly Pantheon) is a pure-C11 inference engine and OpenAI-compatible model server, built on Foundry (a git submodule in the public repository). Beyond Foundry it needs libc, libm, pthreads and libdl; BLAS and the Metal backend's Apple frameworks are optional.
 
 ## ⭐ Multi-Model Smart Routing — the flagship feature
 
-Pantheon is a **memory-aware, multi-model server**. A **single running instance** hosts **several models across several GPUs at once** and routes every request intelligently — so a tiny host (e.g. 2 cores / 8 GB RAM) can drive a fleet of cards and run models on hardware they were never meant for. Tying *multiple* instances together is a separate future **gateway**; **one instance is fully self-routing** and needs nothing in front of it.
+Moltra is a **memory-aware, multi-model server**. A **single running instance** hosts **several models across several GPUs at once** and routes every request intelligently — so a tiny host (e.g. 2 cores / 8 GB RAM) can drive a fleet of cards and run models on hardware they were never meant for. Tying *multiple* instances together is a separate future **gateway**; **one instance is fully self-routing** and needs nothing in front of it.
 
-**How routing works (all inside one `pantheon serve` process):**
+**How routing works (all inside one `moltra serve` process):**
 
 - One process binds **one port**. Each `--model` is an independent registry slot with its own weights, state, and die placement. A request picks its model by the **`model` field** in the JSON body, matched to each model's `--name` (one model loaded ⇒ the field is ignored).
 
@@ -19,7 +21,7 @@ Pantheon is a **memory-aware, multi-model server**. A **single running instance*
 **Launch it** — one instance, an orchestrator plus a worker replicated across two dies:
 
 ```bash
-./pantheon serve \
+./moltra serve \
   --model /models/orchestrator.gguf --name orch   --dies 0,1 \
   --model /models/worker.gguf       --name worker --dies 2 \
   --model /models/worker.gguf       --name worker --dies 3 \
@@ -37,7 +39,7 @@ The authoritative, code-audited reference (2026-07-12) — every environment fla
 
 - [**Environment Flags**](reference/env-flags.md) — all `QWEN35_*` / `PN_*` / `FC_*` + distributed vars (\~40 flags)
 
-- [**CLI Flags**](reference/cli.md) — `pantheon serve` global + per-model flags, `--dies` semantics, multi-model binding
+- [**CLI Flags**](reference/cli.md) — `moltra serve` global + per-model flags, `--dies` semantics, multi-model binding
 
 - [**HTTP API**](reference/http-api.md) — `/v1/models`, `/v1/chat/completions` (SSE), `/admin/models/*`, `/admin/dies`
 
@@ -94,7 +96,7 @@ The serving architecture itself is documented in [architecture/serve.md](archite
 
 ## API Reference
 
-- [`include/pantheon.h`](../include/pantheon.h) — Public C API (opaque types, generation, sampling, vision-language describe, and the continuous-batch VLM decoder)
+- [`include/moltra.h`](../include/moltra.h) — Public C API (opaque types, generation, sampling, vision-language describe, and the continuous-batch VLM decoder)
 
 - [`src/core/engine.h`](../src/core/engine.h) — Internal types: config, architecture registry, state, `pn_load_opts`
 
