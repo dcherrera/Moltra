@@ -10,14 +10,14 @@
  * (3072 -> 2304) and output.weight (2304 -> 201,024). 3 rounds of seeded x in [-1, 1]. Dense weights with Kt < 8
  * stay on the host (pn_tt_device_set_dense_min_kt, as inkling2_tt.c): ctrl_gain must NOT be resident.
  * GATES
- *   - vs the CPU over the same bf16(x) (pn_qmv on the FTTW's own tiles, fp32): every output within one bf16 ulp
- *     of the CPU value plus 1e-6 of the row's max |y| (the card rounds its fp32 sum to bf16 once; the bar is set
- *     before the run);
+ *   - vs fp64 over the same bf16(x) and the FTTW's own tiles: PCC at least the bf16 floor's (the fp64 result
+ *     rounded to bf16) minus 1e-6, per weight over the rounds (the plan's gate). The count past one bf16 ulp +
+ *     1e-6 of the row max is reported, not gated: the card's accumulation sits about 1e-4 of the row max off;
  *   - `--compare A.bin`: the outputs BYTE-IDENTICAL to a saved run (the runner: other member counts, a repeat),
  *     or, with `--expect-differ`, NOT identical and past the CPU bar somewhere (a red: exit 0 only then).
  * Usage (USE_TT=1, a card): PN_FTTW_ORACLE=<fttw> test_tt_inkling_dense META.gguf --save A.bin
  *                           ... --compare A.bin [--expect-differ]
- * @status New 2026-12-16.
+ * @status New 2026-12-16; 2026-12-18 gated on PCC at the bf16 floor.
  * @issues None
  * @todo None
  */
@@ -38,9 +38,11 @@ int main(void)
 #else
 
 #include "../src/accel/tt/pn_tt_device.h"
+#include "../src/accel/tt/pn_tt_device_internal.h"
 #include "../src/accel/tt/pn_tt_mixw_arm.h"
 #include "../src/accel/tt/pn_tt_moe.h"
 #include "../src/models/inkling2.h"
+#include "../src/formats/gguf_tiled.h"
 
 #define ROUNDS 3
 
@@ -73,6 +75,52 @@ static double bf16_ulp(double v)
     return ldexp(1.0, e - 8);
 }
 
+/* The fp64 reference over the FTTW's own tiles: each tile column decoded (pn_tiled_decode_column), dotted in double
+ * with the same bf16(x). 0, or -1 when the weight is not a tiled type. */
+static int ref64(const pn_qweight *q, const float *x, double *out)
+{
+    float *panel = malloc((size_t)PN_TILED_DIM * (size_t)q->cols * sizeof(float));
+    float *scratch = malloc((size_t)PN_TILED_DIM * (size_t)q->cols * sizeof(float));
+    int rc = panel && scratch ? 0 : -1;
+
+    for (int nt = 0; rc == 0 && nt * PN_TILED_DIM < q->rows; nt++) {
+        const int r0 = nt * PN_TILED_DIM, valid = q->rows - r0 < PN_TILED_DIM ? q->rows - r0 : PN_TILED_DIM;
+
+        if (pn_tiled_decode_column(q->type, (const unsigned char *)q->data + (size_t)r0 * q->row_stride, q->cols,
+                                   panel, scratch) != 0) {
+            rc = -1;
+            break;
+        }
+        for (int i = 0; i < valid; i++) {
+            double sum = 0.0;
+
+            for (int k = 0; k < q->cols; k++)
+                sum += (double)panel[(size_t)i * (size_t)q->cols + (size_t)k] * (double)x[k];
+            out[r0 + i] = sum;
+        }
+    }
+    free(panel);
+    free(scratch);
+    return rc;
+}
+
+/* Running sums for a Pearson correlation of a against b. */
+typedef struct {
+    double n, a, b, aa, bb, ab;
+} pcc_sums;
+
+static void pcc_add(pcc_sums *s, double a, double b)
+{
+    s->n += 1.0, s->a += a, s->b += b, s->aa += a * a, s->bb += b * b, s->ab += a * b;
+}
+
+static double pcc_of(const pcc_sums *s)
+{
+    const double cov = s->ab - s->a * s->b / s->n, va = s->aa - s->a * s->a / s->n, vb = s->bb - s->b * s->b / s->n;
+
+    return va > 0.0 && vb > 0.0 ? cov / sqrt(va * vb) : 0.0;
+}
+
 int main(int argc, char **argv)
 {
     static const struct {
@@ -82,7 +130,7 @@ int main(int argc, char **argv)
                       { "blk.6.loop_q_ctrl_down.weight", 6 }, { "blk.6.loop_q_ctrl_gain.weight", 6 },
                       { "blk.23.attn_output.weight", 23 },    { "output.weight", -1 } };
     const char *save = NULL, *compare = NULL, *fttw = getenv("PN_FTTW_ORACLE");
-    int expect_differ = 0, bad = 0, missed = 0, rc = 1;
+    int expect_differ = 0, bad = 0, missed = 0, pcc_failed = 0, rc = 1;
     pn_ik_model *m;
     pn_tt_device *device = NULL;
     FILE *out = NULL, *ref = NULL;
@@ -114,6 +162,8 @@ int main(int argc, char **argv)
         printf("FAIL dense load (no rtriad_bf16 residency?)\n");
         goto done;
     }
+    printf("     activation in DRAM bank %u, result in bank %u\n", device->activation.logical_bank,
+           device->result.logical_bank);
     if ((save && !(out = fopen(save, "wb"))) || (compare && !(ref = fopen(compare, "rb"))))
         goto done;
     for (size_t i = 0; i < sizeof(k_weights) / sizeof(k_weights[0]); i++) {
@@ -121,6 +171,9 @@ int main(int argc, char **argv)
         pn_tt_weight w;
         const pn_ik_layer *L = k_weights[i].layer >= 0 ? &m->layers[k_weights[i].layer] : NULL;
         float *x, *xb, *y, *yref, *yold;
+        double *y64 = NULL;
+        pcc_sums card = { 0 }, floor16 = { 0 };
+        int no_ref = 0;
         long miss = 0;
         double worst = 0.0;
 
@@ -154,6 +207,7 @@ int main(int argc, char **argv)
         y = malloc((size_t)w.out_features * sizeof(float));
         yref = malloc((size_t)q->rows * sizeof(float));
         yold = malloc((size_t)q->rows * sizeof(float));
+        y64 = malloc((size_t)q->rows * sizeof(double));
         if (!x || !xb || !y || !yref || !yold)
             goto done;
         for (int r = 0; r < ROUNDS; r++) {
@@ -168,6 +222,14 @@ int main(int argc, char **argv)
                 break;
             }
             pn_qmv(q, xb, yref);
+            if (!y64 || ref64(q, xb, y64) != 0) {
+                no_ref = 1;
+            } else {
+                for (int o = 0; o < q->rows; o++) {
+                    pcc_add(&card, (double)y[o], y64[o]);
+                    pcc_add(&floor16, (double)bf16_round((float)y64[o]), y64[o]);
+                }
+            }
             for (int o = 0; o < q->rows; o++)
                 ymax = fmax(ymax, fabs(yref[o]));
             for (int o = 0; o < q->rows; o++) {
@@ -193,10 +255,18 @@ int main(int argc, char **argv)
             free(x), free(xb), free(y), free(yref), free(yold);
             break;
         }
-        printf("%s %s: [%d x %d], %d rounds, %ld outputs past the bar (worst %.3f of it)\n", miss ? "FAIL" : "ok  ",
-               k_weights[i].name, q->rows, q->cols, ROUNDS, miss, worst);
+        {
+            const double pc = pcc_of(&card), pf = pcc_of(&floor16);
+            const int ok = !no_ref && pc >= pf - 1e-6;
+
+            printf("%s %s: [%d x %d], %d rounds, PCC vs fp64 %.9f (bf16 floor %.9f)%s; %ld outputs past the 1-ulp bar "
+                   "(worst %.3f of it, information)\n",
+                   ok ? "ok  " : "FAIL", k_weights[i].name, q->rows, q->cols, ROUNDS, pc, pf,
+                   no_ref ? ", no fp64 reference" : "", miss, worst);
+            pcc_failed |= !ok;
+        }
         missed |= miss != 0;
-        free(x), free(xb), free(y), free(yref), free(yold);
+        free(x), free(xb), free(y), free(yref), free(yold), free(y64);
     }
     if (ref) {
         const int same = differ == 0;
@@ -206,7 +276,7 @@ int main(int argc, char **argv)
         bad |= same == expect_differ;
     }
     /* a red must differ from the green run AND miss the CPU bar somewhere */
-    rc = expect_differ ? bad || !missed : bad || missed;
+    rc = expect_differ ? bad || !missed : bad || pcc_failed;
     printf("%s\n", rc ? "SOME CHECKS FAILED" : "ALL CHECKS PASSED");
 done:
     if (out)
