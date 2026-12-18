@@ -298,6 +298,8 @@ static void test_served_concurrency(void)
               "/v1/models states THIS backend");
         CHECK(strstr(body, "\"build\":") != NULL,
               "/v1/models states the build commit");
+        CHECK(strstr(body, "\"owned_by\":\"moltra\"") != NULL,
+              "/v1/models: owned_by is moltra");
         free(body);
     }
 

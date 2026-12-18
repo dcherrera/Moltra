@@ -153,7 +153,7 @@ static void dispatch(int cfd, router_ctx *ctx, const hs_request *req)
     }
     if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/") == 0) {
         hs_send_json(cfd, 200,
-                     "{\"service\":\"pantheon-router\",\"status\":\"ok\"}");
+                     "{\"service\":\"moltra-router\",\"status\":\"ok\"}");
         return;
     }
     hs_send_error(cfd, 404, "not_found", "unknown route");

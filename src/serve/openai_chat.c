@@ -1251,7 +1251,7 @@ void oai_handle_models(int client_fd, mr_registry *reg)
          * chat hit the per-model trylock and came back 429. The configured cap
          * is still visible to an OPERATOR on /admin/models — same split as
          * context_window vs context_window_configured, for the same reason. */
-        jw_printf(&jw, ",\"object\":\"model\",\"created\":0,\"owned_by\":\"pantheon\""
+        jw_printf(&jw, ",\"object\":\"model\",\"created\":0,\"owned_by\":\"moltra\""
                   ",\"max_sessions\":%d,\"max_concurrent\":%d",
                   info[i].max_sessions, info[i].served_concurrency);
         /* `context_window` — the per-session window a client may actually use,

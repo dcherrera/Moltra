@@ -276,7 +276,7 @@ char *reg_models_json(reg_registry *r)
         if (emitted++) jw_raw(&jw, ",");
         jw_raw(&jw, "{\"id\":");
         jw_string(&jw, r->inst[i].model_id);
-        jw_printf(&jw, ",\"object\":\"model\",\"created\":0,\"owned_by\":\"pantheon\","
+        jw_printf(&jw, ",\"object\":\"model\",\"created\":0,\"owned_by\":\"moltra\","
                        "\"live\":%d,\"free_slots\":%d", live, total_free);
         if (window_known && min_window > 0)
             jw_printf(&jw, ",\"context_window\":%d", min_window);
