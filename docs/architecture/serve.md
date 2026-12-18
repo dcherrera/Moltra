@@ -26,7 +26,7 @@ straight O(route-count) `strcmp` chain (`serve_command.c:124`):
 | `POST` | `/admin/models/load` | `ma_handle_load` |
 | `POST` | `/admin/models/unload` | `ma_handle_unload` |
 | `GET` | `/admin/dies` | `ma_handle_dies` |
-| `GET` | `/` | health: `{"service":"pantheon","status":"ok"}` |
+| `GET` | `/` | health: `{"service":"moltra","status":"ok"}` |
 
 `GET /v1/models` and admin routes never touch any generation lock; they can
 respond concurrently with an in-flight generation on any model.

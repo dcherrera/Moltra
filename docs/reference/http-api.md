@@ -35,7 +35,7 @@ Health check. Always 200.
 
 **Response:**
 ```json
-{"service":"pantheon","status":"ok","backend":"cuda",
+{"service":"moltra","status":"ok","backend":"cuda",
  "build":"5d818bfd1c9a","accelerator":true,"dies_visible":8}
 ```
 
@@ -75,7 +75,7 @@ logical id per served name. The response does **not** include `live` or `free_sl
       "id": "my-model",
       "object": "model",
       "created": 0,
-      "owned_by": "pantheon",
+      "owned_by": "moltra",
       "max_sessions": 4,
       "max_concurrent": 4,
       "context_window": 32000,

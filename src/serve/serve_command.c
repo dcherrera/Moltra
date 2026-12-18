@@ -514,7 +514,7 @@ static int dispatch(int cfd, serve_ctx *ctx, const hs_request *req)
          * the route stays allocation-free and never blocks. */
         char health[256];
         snprintf(health, sizeof(health),
-                 "{\"service\":\"pantheon\",\"status\":\"ok\",\"backend\":\"%s\","
+                 "{\"service\":\"moltra\",\"status\":\"ok\",\"backend\":\"%s\","
                  "\"build\":\"%s\",\"accelerator\":%s,\"dies_visible\":%d}",
                  pn_backend_token(), pn_backend_build_commit(),
                  pn_backend_has_accelerator() ? "true" : "false", pn_dm_count());
