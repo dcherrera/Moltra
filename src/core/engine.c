@@ -4077,6 +4077,9 @@ char* pn_generate(pn_model *model, pn_state *state,
         params->dense_row = pn_qwen35moe_tt_dense_row;
         params->tail_counts = pn_qwen35moe_tt_tail_counts;
         params->dense_ctx = model;
+    } else if (pn_inkling2_select_rows(model, params, false) > 0u) {
+        params->dense_row = pn_inkling2_dense_row;
+        params->dense_ctx = model;
     }
 #endif
 
@@ -4269,6 +4272,9 @@ int pn_stream(pn_model *model, pn_state *state,
     if (pn_qwen35moe_tt_select_rows(model, params, false) > 0u) {
         params->dense_row = pn_qwen35moe_tt_dense_row;
         params->tail_counts = pn_qwen35moe_tt_tail_counts;
+        params->dense_ctx = model;
+    } else if (pn_inkling2_select_rows(model, params, false) > 0u) {
+        params->dense_row = pn_inkling2_dense_row;
         params->dense_ctx = model;
     }
 #endif
@@ -5347,6 +5353,9 @@ int pn_stream_tokens(pn_model *model, pn_state *state,
     if (pn_qwen35moe_tt_select_rows(model, params, false) > 0u) {
         params->dense_row = pn_qwen35moe_tt_dense_row;
         params->tail_counts = pn_qwen35moe_tt_tail_counts;
+        params->dense_ctx = model;
+    } else if (pn_inkling2_select_rows(model, params, false) > 0u) {
+        params->dense_row = pn_inkling2_dense_row;
         params->dense_ctx = model;
     }
 #endif

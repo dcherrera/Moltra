@@ -381,6 +381,15 @@ int pn_tt_device_artifact_tensor_tiles(const pn_tt_device *device, const char *n
                                        uint32_t *tile_rows, uint32_t *tile_cols,
                                        uint32_t *tile_bytes);
 
+/**
+ * Stage the artifact's N-major `source_name` WHOLE (one bank) with its K padded to `tile_rows` tiles: each column's
+ * source tiles then zero tiles. For a weight too short in K for the resident depth (Kt 2 against depth 8): fed an
+ * input strip whose tiles past the source's K are zero, it computes the same sum.
+ * @return 0, or -1 with the reason on stderr
+ */
+int pn_tt_device_stage_weight_kpad(pn_tt_device *device, const char *source_name, uint32_t tile_rows,
+                                   pn_tt_weight *out_weight);
+
 int pn_tt_device_stage_weight_columns(pn_tt_device *device, const char *source_name,
                                       const pn_tt_column_run *runs, uint32_t run_count,
                                       pn_tt_weight *out_weight);
@@ -1042,6 +1051,13 @@ int pn_tt_mul(pn_tt_device *device, const pn_tt_activation *a, const pn_tt_activ
  *  packer's own rounding differs from it on ties). Needs a program blob with FT_TT_OP_VECTOR_FN_MUL_RNE. */
 int pn_tt_mul_rne(pn_tt_device *device, const pn_tt_activation *a, const pn_tt_activation *b,
                   const pn_tt_activation *output);
+
+/** out = tanh(a) * b and out = b - tanh(a) * b, in fp32 on the SFPU, packed bf16 (Inkling's loop-controller gates).
+ *  Need a program blob with FT_TT_OP_VECTOR_FN_TANH_MUL / _ONE_MINUS_TANH_MUL. */
+int pn_tt_tanh_mul(pn_tt_device *device, const pn_tt_activation *a, const pn_tt_activation *b,
+                   const pn_tt_activation *output);
+int pn_tt_one_minus_tanh_mul(pn_tt_device *device, const pn_tt_activation *a, const pn_tt_activation *b,
+                             const pn_tt_activation *output);
 
 /**
  * out = sigmoid(gate) * b, on the card — Ornith's ATTENTION output gate.

@@ -23,7 +23,10 @@ struct pn_ik_engine {
     pn_gguf_file *gguf; /* the engine's handle (tokenizer, chat template); the model maps its own */
     int ctx;
     pn_ik_tt *tt;   /* the card backend (PN_IK_CARD), installed on `model`; NULL on the CPU */
+    int head;       /* the head is on the card (PN_IK_TT_HEAD): top-N rows can be asked for */
 };
+
+#define IK_GREEDY_TOPN 8
 
 /* What a pn_state's kv_cache holds: the per-visit state and the engine it belongs to (a reset rebuilds it). */
 typedef struct {
@@ -44,11 +47,25 @@ pn_ik_engine *pn_inkling2_engine_open(pn_gguf_file *gguf, const char *path, int 
     e->ctx = ctx;
 #ifdef USE_TT
     {
-        const char *card = getenv("PN_IK_CARD"), *fttw = getenv("PN_FTTW_ORACLE");
+        const char *card = getenv("PN_IK_CARD"), *fttw = getenv("PN_FTTW_ORACLE"), *head = getenv("PN_IK_TT_HEAD");
+        const int dense = card && strcmp(card, "dense") == 0;
+        const unsigned flags = dense ? PN_IK_TT_DENSE | (head && strcmp(head, "0") == 0 ? 0u : PN_IK_TT_HEAD) : 0u;
 
-        if (card && *card && strcmp(card, "0") != 0 &&
-            (!fttw || !(e->tt = pn_ik_tt_open(e->model, fttw, strcmp(card, "dense") == 0 ? PN_IK_TT_DENSE : 0u)))) {
+        if (card && *card && strcmp(card, "0") != 0 && (!fttw || !(e->tt = pn_ik_tt_open(e->model, fttw, flags)))) {
             fprintf(stderr, "inkling2: PN_IK_CARD=%s: no card backend (needs PN_FTTW_ORACLE and the card)\n", card);
+            pn_ik_model_free(e->model);
+            pn_gguf_close(gguf);
+            free(e);
+            return NULL;
+        }
+        e->head = e->tt && (flags & PN_IK_TT_HEAD);
+        /* PN_IK_TT_ATTN=1: every visit's attention on the card too */
+        if (e->tt && dense && getenv("PN_IK_TT_ATTN") && strcmp(getenv("PN_IK_TT_ATTN"), "0") != 0 &&
+            (pn_ik_tt_attention(e->tt, ctx, getenv("PN_IK_TT_PRE") && strcmp(getenv("PN_IK_TT_PRE"), "0") != 0) != 0 ||
+             (getenv("PN_IK_TT_PROJ") && strcmp(getenv("PN_IK_TT_PROJ"), "0") != 0 &&
+              pn_ik_tt_projections(e->tt) != 0))) {
+            fprintf(stderr, "inkling2: PN_IK_TT_ATTN: the card's attention did not arm\n");
+            pn_ik_tt_close(e->tt);
             pn_ik_model_free(e->model);
             pn_gguf_close(gguf);
             free(e);
@@ -164,4 +181,30 @@ tm_tensor *pn_inkling2_forward(pn_model *model, uint32_t token, pn_state *state)
     memcpy(tm_data_f32(out), c->logits, (size_t)e->model->hp.vocab * sizeof(float));
     state->pos++;
     return out;
+}
+
+uint32_t pn_inkling2_select_rows(pn_model *model, const pn_sampling_params *params, bool needs_full_logits) {
+    pn_ik_engine *e = model && model->forward == pn_inkling2_forward ? model->weights : NULL;
+    int n = 0;
+
+    if (!e || !e->head || !params)
+        return 0u;
+    if (!needs_full_logits && params->temperature <= 0.0f && !params->tool_grammar && !params->logprobs &&
+        !(params->logit_bias && params->n_logit_bias > 0) && params->presence_penalty == 0.0f &&
+        params->frequency_penalty == 0.0f)
+        n = IK_GREEDY_TOPN;
+    e->model->head_topn = n;
+    return (uint32_t)n;
+}
+
+int pn_inkling2_dense_row(void *model_ctx, float *out, int n_vocab) {
+    pn_model *model = model_ctx;
+    pn_ik_engine *e = model && model->forward == pn_inkling2_forward ? model->weights : NULL;
+
+#ifdef USE_TT
+    return e && e->head ? pn_ik_tt_dense_row(e->tt, out, n_vocab) : -1;
+#else
+    (void)e, (void)out, (void)n_vocab;
+    return -1;
+#endif
 }

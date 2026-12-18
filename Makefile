@@ -218,6 +218,7 @@ ifdef USE_TT
 	$(FOUNDRY)/tt/ft_tt_op_vector.c \
 	$(FOUNDRY)/tt/ft_tt_op_norm_role.c \
 	$(FOUNDRY)/tt/ft_tt_op_attention.c \
+	$(FOUNDRY)/tt/ft_tt_op_ikattn.c \
 	$(FOUNDRY)/tt/ft_tt_op_gdn.c \
 	$(FOUNDRY)/tt/ft_tt_op_gdnc.c \
 	$(FOUNDRY)/tt/ft_tt_op_replicas.c \
@@ -324,6 +325,7 @@ PN_SRC = \
 	src/accel/tt/pn_tt_role_table.c \
 	src/accel/tt/pn_tt_reader.c \
 	src/accel/tt/pn_tt_attention.c \
+	src/accel/tt/pn_tt_ikattn.c \
 	src/accel/tt/pn_tt_attention_lanes.c \
 	src/accel/tt/pn_tt_attention_splitk.c \
 	src/accel/tt/pn_tt_attention_grid.c \

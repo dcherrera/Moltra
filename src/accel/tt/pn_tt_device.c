@@ -1464,6 +1464,56 @@ int pn_tt_device_stage_weight_columns(pn_tt_device *device, const char *source_n
                                                    &device->weight_bank_cursor, out_weight);
 }
 
+int pn_tt_device_stage_weight_kpad(pn_tt_device *device, const char *source_name, uint32_t tile_rows,
+                                   pn_tt_weight *out_weight)
+{
+    const ft_tt_artifact_entry *entry;
+    uint64_t src_column, dst_column;
+    ft_tt_buffer buffer;
+
+    if (!device || !source_name || !out_weight || !device->artifact_open)
+        return -1;
+    entry = ft_tt_fttw_find(&device->artifact, source_name);
+    if (!entry || entry->layout != FT_TT_LAYOUT_MATMUL_NMAJOR || entry->tile_rows == 0u ||
+        entry->tile_rows > tile_rows) {
+        fprintf(stderr, "pn_tt: %s is not an N-major matmul weight of at most %u K tiles\n", source_name,
+                tile_rows);
+        return -1;
+    }
+    memset(out_weight, 0, sizeof(*out_weight));
+    out_weight->tile_rows = tile_rows;
+    out_weight->tile_cols = entry->tile_cols;
+    out_weight->tile_bytes = ft_tt_fttw_tile_bytes(entry->format);
+    out_weight->in_features = tile_rows * PN_TT_TILE_DIM;
+    out_weight->out_features = entry->tile_cols * PN_TT_TILE_DIM;
+    if (out_weight->tile_bytes == 0u || pn_tt_program_for(device, out_weight->tile_bytes) == NULL)
+        return -1;
+    /* N-major: a column is its K tiles back to back, so each source column lands at the head of a longer
+     * destination column whose tail stays zero (input tiles past the source's K multiply zeros: the same sum). */
+    src_column = (uint64_t)entry->tile_rows * out_weight->tile_bytes;
+    dst_column = (uint64_t)tile_rows * out_weight->tile_bytes;
+    if (pn_tt_dram_alloc_any(device, (size_t)(dst_column * entry->tile_cols), &buffer) != 0 ||
+        pn_tt_zero_dram(device, buffer.logical_bank, (uint32_t)buffer.address,
+                        (size_t)(dst_column * entry->tile_cols)) != 0)
+        return -1;
+    for (uint32_t n = 0; n < entry->tile_cols; n++)
+        if (ft_tt_fttw_upload_range(&device->artifact, entry, (uint64_t)n * src_column, src_column,
+                                    &device->runtime.bulk_dram, (uint16_t)device->dram[buffer.logical_bank].x,
+                                    (uint16_t)device->dram[buffer.logical_bank].y,
+                                    (uint32_t)(buffer.address + (uint64_t)n * dst_column), 0u) != FT_TT_OK)
+            return -1;
+    out_weight->bank = buffer.logical_bank;
+    out_weight->address = (uint32_t)buffer.address;
+    out_weight->shard_count = 1u;
+    out_weight->shard_tile_cols[0] = out_weight->tile_cols;
+    out_weight->shard_address[0] = out_weight->address;
+    out_weight->shard_x[0] = (uint16_t)device->dram[buffer.logical_bank].x;
+    out_weight->shard_y[0] = (uint16_t)device->dram[buffer.logical_bank].y;
+    out_weight->shard_bank[0] = buffer.logical_bank;
+    device->bytes_written += dst_column * entry->tile_cols;
+    return 0;
+}
+
 int pn_tt_device_view_weight_columns(const pn_tt_device *device, const pn_tt_weight *source,
                                      const pn_tt_column_run *runs, uint32_t run_count,
                                      pn_tt_weight *out_weight)

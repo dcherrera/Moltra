@@ -394,9 +394,9 @@ static void blocks_copy(block_list *dst, const block_list *src, int from, int n_
         blocks_push(dst, src->v[i], n_embd);
 }
 
-/* The attention input of each role (q, k, v), normed. */
-static void attn_inputs(const pn_ik_model *m, const pn_ik_layer *L, int il, const float *cur, const block_list *blocks,
-                        const float *msgs, float *in[3]) {
+/* The attention input of each role (q, k, v) before the controllers: the depth mix. */
+static void attn_mix(const pn_ik_model *m, const pn_ik_layer *L, int il, const float *cur, const block_list *blocks,
+                     float *in[3]) {
     const int E = m->hp.n_embd, swa = m->hp.is_swa[il];
     float *mixed = zalloc((size_t)(3 * E));
     for (int j = 0; j < 3; j++)
@@ -406,6 +406,15 @@ static void attn_inputs(const pn_ik_model *m, const pn_ik_layer *L, int il, cons
         for (int j = 0; j < 3; j++)
             memcpy(in[j], mixed + (swa ? 0 : j) * E, (size_t)E * sizeof(float));
     }
+    free(mixed);
+}
+
+/* The attention input of each role (q, k, v), normed. */
+static void attn_inputs(const pn_ik_model *m, const pn_ik_layer *L, int il, const float *cur, const block_list *blocks,
+                        const float *msgs, float *in[3]) {
+    const int E = m->hp.n_embd, swa = m->hp.is_swa[il];
+    float *mixed = zalloc((size_t)(3 * E));
+    attn_mix(m, L, il, cur, blocks, in);
     if (msgs)
         for (int j = 0; j < 3; j++) {
             control(m, L, j, in[j], msgs + j * E, mixed);
@@ -427,8 +436,8 @@ static void attn_inputs(const pn_ik_model *m, const pn_ik_layer *L, int il, cons
 }
 
 /* The attention branch of one visit: returns the post-conv attention output in `a` [E]. */
-static void attention(const pn_ik_model *m, const pn_ik_layer *L, int il, int slot, pn_ik_slot *sl, int pos,
-                      float tau, float *const in[3], float *a) {
+static void attention(const pn_ik_model *m, const pn_ik_state *s, const pn_ik_layer *L, int il, int slot,
+                      pn_ik_slot *sl, int pos, float tau, float *const in[3], const float *msgs, float *a) {
     const pn_ik_hparams *hp = &m->hp;
     const int E = hp->n_embd, hd = hp->head_dim, QD = hd * hp->n_head, KD = hd * hp->n_head_kv;
     const int global = !hp->is_swa[il], NR = hp->n_rel * hp->n_head;
@@ -437,14 +446,39 @@ static void attention(const pn_ik_model *m, const pn_ik_layer *L, int il, int sl
     float *tk = global ? zalloc((size_t)(hp->conv * hp->n_head_kv)) : NULL, *tv = global ? zalloc((size_t)(hp->conv * hp->n_head_kv)) : NULL;
     float *k = sl->k + (size_t)pos * (size_t)KD, *v = sl->v + (size_t)pos * (size_t)KD;
 
+    if (m->visit_fn) { /* the whole attention side there: in[] are the pre-controller inputs */
+        float *in3 = zalloc((size_t)(3 * E));
+        for (int j = 0; j < 3; j++)
+            memcpy(in3 + (size_t)j * (size_t)E, in[j], (size_t)E * sizeof(float));
+        prof_enter(P_ATTEND);
+        if (m->visit_fn(m->visit_user, s, il, slot, pos, in3, msgs, tau, wo) != 0)
+            g_mv_failed = 1;
+        prof_leave();
+        free(in3);
+        prof_enter(P_GATE_O);
+        pn_ik_conv(wo, L->post_conv, sl->ha, hp->conv, E, NULL, 0, a);
+        prof_leave();
+        TRACE("attn_out", slot, a, E);
+        free(q), free(kp), free(vp), free(r), free(sink), free(o), free(gate), free(wo), free(tk), free(tv);
+        return;
+    }
     prof_enter(P_QKV);
-    mv(m, &L->wq, in[0], q);
-    mv(m, &L->wk, in[1], kp);
-    mv(m, &L->wv, in[2], vp);
-    mv(m, &L->wrel, in[0], r);
-    if (global) {
-        mv(m, &L->wk_dyn, in[1], tk);
-        mv(m, &L->wv_dyn, in[2], tv);
+    if (m->qkv_fn) { /* in[] are the pre-controller inputs: controllers, norms and projections there */
+        float *in3 = zalloc((size_t)(3 * E));
+        for (int j = 0; j < 3; j++)
+            memcpy(in3 + (size_t)j * (size_t)E, in[j], (size_t)E * sizeof(float));
+        if (m->qkv_fn(m->qkv_user, il, in3, msgs, q, kp, vp, r, sink, tk, tv) != 0)
+            g_mv_failed = 1;
+        free(in3);
+    } else {
+        mv(m, &L->wq, in[0], q);
+        mv(m, &L->wk, in[1], kp);
+        mv(m, &L->wv, in[2], vp);
+        mv(m, &L->wrel, in[0], r);
+        if (global) {
+            mv(m, &L->wk_dyn, in[1], tk);
+            mv(m, &L->wv_dyn, in[2], tv);
+        }
     }
     prof_leave();
     prof_enter(P_KV_OPS);
@@ -470,8 +504,21 @@ static void attention(const pn_ik_model *m, const pn_ik_layer *L, int il, int sl
     TRACE("Rcur", slot, r, NR);
     prof_leave();
     prof_enter(P_QKV);
-    mv(m, &L->wsink, in[0], sink);
+    if (!m->qkv_fn)
+        mv(m, &L->wsink, in[0], sink);
     prof_leave();
+    if (m->attn_fn) { /* attention, gate and the output projection on the backend */
+        prof_enter(P_ATTEND);
+        if (m->attn_fn(m->attn_user, s, il, slot, pos, in[0], q, r, sink, k, v, wo) != 0)
+            g_mv_failed = 1;
+        prof_leave();
+        prof_enter(P_GATE_O);
+        pn_ik_conv(wo, L->post_conv, sl->ha, hp->conv, E, NULL, 0, a);
+        prof_leave();
+        TRACE("attn_out", slot, a, E);
+        free(q), free(kp), free(vp), free(r), free(sink), free(o), free(gate), free(wo), free(tk), free(tv);
+        return;
+    }
     prof_enter(P_ATTEND);
     attend(m, L, il, sl, pos, q, r, sink, o);
     prof_leave();
@@ -499,9 +546,12 @@ static int layer_visit(const pn_ik_model *m, int il, int slot, int ip, pn_ik_sta
     int rc;
 
     prof_enter(P_ATTN_IN);
-    attn_inputs(m, L, il, cur, blocks, msgs, in);
+    if (m->qkv_fn || m->visit_fn)
+        attn_mix(m, L, il, cur, blocks, in);
+    else
+        attn_inputs(m, L, il, cur, blocks, msgs, in);
     prof_leave();
-    attention(m, L, il, slot, sl, s->n_pos, tau, in, a);
+    attention(m, s, L, il, slot, sl, s->n_pos, tau, in, msgs, a);
     prof_enter(P_FFN_IN);
     if (ip % m->hp.block == 0) {
         blocks_push(blocks, cur, E);
@@ -511,11 +561,16 @@ static int layer_visit(const pn_ik_model *m, int il, int slot, int ip, pn_ik_sta
     }
     TRACE("ffn_inp", slot, a, E);
     pn_ik_mix((const float *const *)blocks->v, blocks->n, a, L->ffn_query, 1, E, x);
-    if (msgs) {
-        control(m, L, 3, x, msgs + 3 * E, y);
-        memcpy(x, y, (size_t)E * sizeof(float));
+    if (msgs && m->ffn_fn) { /* the FFN controller + norm there; the MoE backend reads its own input */
+        if (m->ffn_fn(m->ffn_user, il, x, msgs + 3 * E) != 0)
+            g_mv_failed = 1;
+    } else {
+        if (msgs) {
+            control(m, L, 3, x, msgs + 3 * E, y);
+            memcpy(x, y, (size_t)E * sizeof(float));
+        }
+        pn_ik_rmsnorm(x, L->ffn_norm, E, m->hp.eps, x);
     }
-    pn_ik_rmsnorm(x, L->ffn_norm, E, m->hp.eps, x);
     prof_leave();
     prof_enter(P_MOE);
     rc = moe(m, L, il, slot, x, y);
@@ -531,6 +586,11 @@ static int layer_visit(const pn_ik_model *m, int il, int slot, int ip, pn_ik_sta
     prof_leave();
     free(in[0]), free(in[1]), free(in[2]), free(a), free(x), free(y), free(yc);
     return rc;
+}
+
+/* The final logit softcap (none at 0). */
+static float softcap(const pn_ik_hparams *hp, float x) {
+    return hp->softcap != 0.0f ? tanhf(x * (1.0f / hp->softcap)) * hp->softcap : x;
 }
 
 static void embed_row(const pn_qweight *w, int token, float *out) {
@@ -582,9 +642,24 @@ int pn_ik_step(const pn_ik_model *m, pn_ik_state *s, int token, float *logits) {
         pn_ik_mix((const float *const *)blocks.v, blocks.n, cur, m->out_query, 1, E, out);
         pn_ik_rmsnorm(out, m->out_norm, E, hp->eps, out);
         TRACE("result_norm", -1, out, E);
-        mv(m, &m->output, out, full);
-        for (int i = 0; i < hp->vocab; i++)
-            logits[i] = hp->softcap != 0.0f ? tanhf(full[i] * (1.0f / hp->softcap)) * hp->softcap : full[i];
+        if (m->head_fn && m->head_topn > 0 && m->head_topn <= PN_IK_HEAD_MAX_N) {
+            int ids[PN_IK_HEAD_MAX_N];
+            float vals[PN_IK_HEAD_MAX_N];
+
+            if (m->head_fn(m->head_user, out, m->head_topn, ids, vals) != 0) {
+                g_mv_failed = 1;
+            } else {
+                for (int i = 0; i < hp->vocab; i++)
+                    logits[i] = -INFINITY;
+                for (int t = 0; t < m->head_topn; t++)
+                    if (ids[t] >= 0 && ids[t] < hp->vocab)
+                        logits[ids[t]] = softcap(hp, vals[t]);
+            }
+        } else {
+            mv(m, &m->output, out, full);
+            for (int i = 0; i < hp->vocab; i++)
+                logits[i] = softcap(hp, full[i]);
+        }
         prof_leave();
         if (g_mv_failed)
             rc = -1;

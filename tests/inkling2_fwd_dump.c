@@ -11,13 +11,19 @@
  *                   the best unchosen key (fp32; 0 on the card, which does not report them).
  *
  *   inkling2_fwd_dump MODEL.gguf TOKENS OUT POSITIONS [--threads N] [--bf16-moe] [--bf16-dense] [--card] [--dense]
+ *                     [--topn N] [--attn] [--proj] [--pre]
  *
  * MODEL: the metadata GGUF with PN_FTTW_ORACLE=<release .fttw>. TOKENS: ids or a ".txt" prompt
  * (inkling2_tokens.h). --bf16-moe: the CPU forward rounds the MoE operands as the card does (the bf16-operand
  * floor). --bf16-dense: the dense matmuls' inputs and outputs too (the stage-B floor). --card: the MoE of every
  * visit runs on the p150 (inkling2_tt.h; USE_TT builds), over the same FTTW; --dense with it: the dense matmuls
- * too (PN_IK_TT_DENSE).
- * Prints tokens/s and the logits fnv64 (two runs over the same tokens must print the same).
+ * too (PN_IK_TT_DENSE); --topn N with both: the head on the card too (PN_IK_TT_HEAD), only its top N crossing (the
+ * logits rows are -inf outside them, so their fnv64 is the top-N arm's own); --attn with both: every visit's
+ * attention, gate and output projection on the card too (pn_ik_tt_attention); --proj with --attn: the loop
+ * controllers, attention norms and projections too (pn_ik_tt_projections); --pre with --proj: the convs, clips,
+ * norms, K / V cache and history too (ikattn_pre), the whole attention side of every visit.
+ * Prints tokens/s, the logits fnv64 and the argmax fnv64 (two runs over the same tokens must print the same; a
+ * top-N arm's argmax fnv64 equals the whole-row arm's when its greedy tokens do).
  */
 #include <math.h>
 #include <stdint.h>
@@ -115,9 +121,9 @@ int main(int argc, char **argv) {
     pn_ik_model *m;
     pn_ik_state *s;
     route_sink route = {0};
-    int n = 0, *tokens, positions, card = 0, dense = 0, threads = 1, failed = 0;
+    int n = 0, *tokens, positions, card = 0, dense = 0, topn = 0, attn = 0, proj = 0, pre = 0, threads = 1, failed = 0;
     float *logits;
-    uint64_t h = 0xcbf29ce484222325ull;
+    uint64_t h = 0xcbf29ce484222325ull, ha = 0xcbf29ce484222325ull;
     struct timespec t0, t1;
     char path[4096];
     FILE *fpos, *flog;
@@ -126,8 +132,8 @@ int main(int argc, char **argv) {
 #endif
 
     if (argc < 5) {
-        fprintf(stderr, "usage: %s MODEL.gguf TOKENS OUT POSITIONS [--threads N] [--bf16-moe] [--bf16-dense] [--card] [--dense]\n",
-                argv[0]);
+        fprintf(stderr, "usage: %s MODEL.gguf TOKENS OUT POSITIONS [--threads N] [--bf16-moe] [--bf16-dense] [--card] [--dense] "
+                        "[--topn N] [--attn] [--proj] [--pre]\n", argv[0]);
         return 2;
     }
     positions = atoi(argv[4]);
@@ -145,6 +151,14 @@ int main(int argc, char **argv) {
             card = 1;
         else if (strcmp(argv[a], "--dense") == 0)
             dense = 1;
+        else if (strcmp(argv[a], "--topn") == 0 && a + 1 < argc)
+            topn = atoi(argv[++a]);
+        else if (strcmp(argv[a], "--attn") == 0)
+            attn = 1;
+        else if (strcmp(argv[a], "--proj") == 0)
+            proj = 1;
+        else if (strcmp(argv[a], "--pre") == 0)
+            pre = 1;
         else
             return fprintf(stderr, "unknown option %s\n", argv[a]), 2;
     }
@@ -158,11 +172,22 @@ int main(int argc, char **argv) {
 #ifdef USE_TT
         const char *fttw = getenv("PN_FTTW_ORACLE");
 
-        if (m->moe_bf16 || m->dense_bf16 || !(tt = pn_ik_tt_open(m, fttw, dense ? PN_IK_TT_DENSE : 0u)))
-            return fprintf(stderr, "--card: needs PN_FTTW_ORACLE, no --bf16-*, and the card\n"), 1;
+        if (m->moe_bf16 || m->dense_bf16 || (topn && (!dense || topn > PN_IK_HEAD_MAX_N)) ||
+            !(tt = pn_ik_tt_open(m, fttw, dense ? PN_IK_TT_DENSE | (topn ? PN_IK_TT_HEAD : 0u) : 0u)))
+            return fprintf(stderr, "--card: needs PN_FTTW_ORACLE, no --bf16-*, --topn 1-64 only with --dense, and the "
+                                   "card\n"), 1;
+        m->head_topn = topn;
+        if (pre && !proj)
+            return fprintf(stderr, "--pre: needs --attn --proj\n"), 1;
+        if (attn && (!dense || pn_ik_tt_attention(tt, positions + 1, pre) != 0))
+            return fprintf(stderr, "--attn: needs --dense and the card's attention to arm\n"), 1;
+        if (proj && (!attn || pn_ik_tt_projections(tt) != 0))
+            return fprintf(stderr, "--proj: needs --attn and the projections to arm\n"), 1;
 #else
         return fprintf(stderr, "--card: built without USE_TT\n"), 2;
 #endif
+    } else if (topn || attn || proj || pre) {
+        return fprintf(stderr, "--topn / --attn: need --card --dense\n"), 2;
     }
     tokens = inkling2_tokens(m, argv[2], &n);
     if (!tokens || n == 0)
@@ -201,6 +226,8 @@ int main(int argc, char **argv) {
         failed |= fwrite(logits, sizeof(float), (size_t)m->hp.vocab, flog) != (size_t)m->hp.vocab;
         for (size_t i = 0; i < (size_t)m->hp.vocab * sizeof(float); i++)
             h = (h ^ ((const unsigned char *)logits)[i]) * 0x100000001b3ull;
+        for (size_t i = 0; i < sizeof(rec.argmax); i++)
+            ha = (ha ^ ((const unsigned char *)&rec.argmax)[i]) * 0x100000001b3ull;
         clock_gettime(CLOCK_MONOTONIC, &t1);
         fprintf(stderr, "position %d: argmax %d target %d, %.3f tok/s\n", p, rec.argmax, rec.target_token,
                 (p + 1) / ((double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec)));
@@ -208,11 +235,14 @@ int main(int argc, char **argv) {
     clock_gettime(CLOCK_MONOTONIC, &t1);
     pn_ik_set_trace(NULL, NULL);
     failed |= route.bad | (fclose(fpos) != 0) | (fclose(flog) != 0) | (fclose(route.f) != 0);
-    printf("positions %d, %s%s%s, %.3f tok/s, logits fnv64 %016llx: %s\n", positions,
-           card ? (dense ? "card MoE + dense" : "card MoE") : "CPU", m->moe_bf16 ? " (bf16-operand MoE)" : "",
-           m->dense_bf16 ? " (bf16-operand dense)" : "",
+    printf("positions %d, %s%s%s%s, %.3f tok/s, logits fnv64 %016llx, argmax fnv64 %016llx: %s\n", positions,
+           card ? (dense ? "card MoE + dense" : "card MoE") : "CPU",
+           topn && attn ? (pre ? " + head top-N + the whole visit" : proj ? " + head top-N + attention + projections"
+                                                                          : " + head top-N + attention")
+                        : topn ? " + head top-N" : attn ? " + attention" : "",
+           m->moe_bf16 ? " (bf16-operand MoE)" : "", m->dense_bf16 ? " (bf16-operand dense)" : "",
            positions / ((double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec)),
-           (unsigned long long)h, failed ? "FAIL" : "ok");
+           (unsigned long long)h, (unsigned long long)ha, failed ? "FAIL" : "ok");
     pn_ik_profile_report(stderr, positions);
     pn_ik_set_profile(0);
 #ifdef USE_TT
