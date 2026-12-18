@@ -9,14 +9,15 @@
 #          on     --mtp-file <mtp>: a solo decoding seat speculates
 #          d1     on, QWEN35_MTP_DMAX=1: depth pinned to 1 (vs the controller's pick)
 #          nogram on, PN_MTP_GRAMMAR=0: a tool turn decodes plain
-#          red    on, PN_MTP_RED=1: drafts kept unchecked (its hashes MUST differ from off)
+#          pin    on, PN_MTP_PIN_D=$PIN_D: every cycle drafts (the controller may decode plain all along)
+#          red    pin, PN_MTP_RED=1: drafts kept unchecked (its hashes MUST differ from off)
 #          soff / son / sd1  off / on / d1 at the real sampling defaults: the client sends no temperature,
 #                 the serve has SAMPLING as the model's defaults (Qwen4's catalog profile); their speeds
 #                 are the real-use numbers. Each also sends 3 seeded requests (reproducible; with TOOLS
 #                 2 more, seeded tool turns under the tool grammar): son / sd1
 #                 must match soff's hashes (exact under sampling). stopk = son with PN_Q4_VERIFY_RED=topk
-#                 (top-k verify rows + the plain row's refill), information only. sred = son with
-#                 PN_MTP_RED=1: its seeded hashes MUST differ from soff (the sampled check can fail).
+#                 (top-k verify rows + the plain row's refill), information only. sred (below): its
+#                 seeded hashes MUST differ from soff (the sampled check can fail).
 #          sold   son on the PR 313 schedule (history row by row, qwen35 priors, no confidence cut, argmax
 #                 drafts, every prompt row: PN_Q4_MTP_HIST_ROWS=1 PN_Q4_MTP_PRIORS=0 PN_Q4_MTP_CUT=0
 #                 QWEN35_MTP_COUPLE=0 PN_Q4_MTP_HIST_W=0)
@@ -25,12 +26,15 @@
 #                 kind and rows, in gate.txt
 #          sprobe / gprobe  son / on with PN_MTP_PROBE=1 (per-draft acceptance: live, argmax, coupled,
 #                 rejection-sampling bound; the probe's host work slows them, so their speeds are not used)
+#          spin   son with PN_MTP_PIN_D=$PIN_D (seeded exactness with drafts in every request); sred = spin
+#                 with PN_MTP_RED=1
 #        Phases: solo  seats s1..s4 each alone, a ~1.7k-token prompt, N_GEN tokens;
 #                tool  two tool turns on s3 alone with TOOLS (a JSON tool-schema array; the tool grammar
 #                      is live);
 #                k=2   s1, s2 together (two seats: plain decode, pipelined).
 #        Every request's greedy token hash (PN_SERVE_TOKEN_HASH) goes to <out>/<arm>/hashes.txt. GATE PASS
-#        needs: every arm but red identical to off; red different; "on" ran MTP cycles that kept drafts
+#        needs: every arm but red identical to off; red different; the pinned arms and reds ran MTP cycles
+#        that kept drafts
 #        ([spec] mtp-cuda request lines); no failed cycle or refusal in a serve log. Per arm and phase the
 #        decode tok/s, TTFT and the turn's total time go to <out>/speeds.txt.
 #        MTP file "-": the model's own MTP head (--mtp; Qwen3.6), for the same arms on another model.
@@ -39,7 +43,7 @@
 #   ARGUS_BENCH=<bench_stream> CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=4,5,6,7,8,9 \
 #     tests/local/serve_mtp_gate_k80.sh <model> <mtp file> <dies> <out dir>
 # Optional: ARMS ("off on nogram red"), PORT (8417), CTX (32768), KV (f16), N_GEN (128), TOOLS (file).
-#           SAMPLING ("0.6,0.95,20": temperature, top_p, top_k), HIST_W (0)
+#           SAMPLING ("0.6,0.95,20": temperature, top_p, top_k), HIST_W (0), PIN_D (3)
 set -u
 cd "$(dirname "$0")/../.." || exit 1
 model=${1:?model}; mtp=${2:?mtp file}; dies=${3:?dies}; out=${4:?out dir}
@@ -48,6 +52,7 @@ ARMS=${ARMS:-off on nogram red}; PORT=${PORT:-8417}; CTX=${CTX:-32768}; KV=${KV:
 TOOLS=${TOOLS:-}
 SAMPLING=${SAMPLING:-0.6,0.95,20}
 HIST_W=${HIST_W:-0}
+PIN_D=${PIN_D:-3}
 head=(--mtp-file "$mtp")
 [ "$mtp" = - ] && head=(--mtp)
 mkdir -p "$out" || exit 2
@@ -76,14 +81,16 @@ run_arm() {  # run_arm <arm>: one serve, every phase; hashes into $out/<arm>/has
         on) extra=("${head[@]}") ;;
         d1) extra=("${head[@]}"); envs=(QWEN35_MTP_DMAX=1) ;;
         nogram) extra=("${head[@]}"); envs=(PN_MTP_GRAMMAR=0) ;;
-        red) extra=("${head[@]}"); envs=(PN_MTP_RED=1) ;;
+        pin) extra=("${head[@]}"); envs=(PN_MTP_PIN_D="$PIN_D") ;;
+        red) extra=("${head[@]}"); envs=(PN_MTP_RED=1 PN_MTP_PIN_D="$PIN_D") ;;
         onw) extra=("${head[@]}"); envs=(PN_Q4_MTP_HIST_W="$HIST_W") ;;
         gprobe) extra=("${head[@]}"); envs=(PN_MTP_PROBE=1) ;;
         soff) temp=(--temperature -1) ;;
         son) extra=("${head[@]}"); temp=(--temperature -1) ;;
         sd1) extra=("${head[@]}"); envs=(QWEN35_MTP_DMAX=1); temp=(--temperature -1) ;;
         stopk) extra=("${head[@]}"); envs=(PN_Q4_VERIFY_RED=topk); temp=(--temperature -1) ;;
-        sred) extra=("${head[@]}"); envs=(PN_MTP_RED=1); temp=(--temperature -1) ;;
+        spin) extra=("${head[@]}"); envs=(PN_MTP_PIN_D="$PIN_D"); temp=(--temperature -1) ;;
+        sred) extra=("${head[@]}"); envs=(PN_MTP_RED=1 PN_MTP_PIN_D="$PIN_D"); temp=(--temperature -1) ;;
         sold) extra=("${head[@]}"); temp=(--temperature -1)
               envs=(PN_Q4_MTP_HIST_ROWS=1 PN_Q4_MTP_PRIORS=0 PN_Q4_MTP_CUT=0 QWEN35_MTP_COUPLE=0 PN_Q4_MTP_HIST_W=0) ;;
         sw) extra=("${head[@]}"); envs=(PN_Q4_MTP_HIST_W="$HIST_W"); temp=(--temperature -1) ;;
@@ -199,7 +206,7 @@ run_arm() {  # run_arm <arm>: one serve, every phase; hashes into $out/<arm>/has
     [ "$(cat "$d/sampling.txt")" = "\"sampling_defaults\":{\"temperature\":$t,\"top_p\":$p,\"top_k\":$k}" ] ||
         { note "$arm: FAIL serve sampling defaults '$(cat "$d/sampling.txt")' are not $SAMPLING"; return 1; }
     case $arm in
-        on | d1 | red | son | sd1 | stopk | sred | onw | gprobe | sw | sprobe | sold | sled)
+        pin | red | spin | sred | stopk | sold)
             [ "$cycles" -gt 0 ] && [ "$kept" -gt 0 ] || { note "$arm: FAIL no MTP cycle kept a draft"; return 1; } ;;
         off | soff) [ "$cycles" = 0 ] || { note "$arm: FAIL MTP cycles without a head"; return 1; } ;;
     esac

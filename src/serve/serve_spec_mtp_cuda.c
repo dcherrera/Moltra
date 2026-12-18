@@ -178,9 +178,23 @@ static int mtp_cuda_drafts(sg_mtp_cuda *mtp, pn_model *model, pn_state *state, u
     return nd;
 }
 
+/* PN_MTP_PIN_D=<d> (gates only): every choice is d drafts (within dmax), so a gate's compare runs
+ * on drafts where the controller would decode plain. */
+static int mtp_pin_d(void)
+{
+    static int v = -2;
+    if (v == -2) {
+        const char *e = getenv("PN_MTP_PIN_D");
+        v = e && e[0] ? atoi(e) : -1;
+    }
+    return v;
+}
+
 int sg_mtp_cuda_choose(sg_mtp_cuda *mtp, int pos, int cap)
 {
-    int d = pn_spec_depth_choose(&mtp->depth, pos);
+    const int pin = mtp_pin_d();
+    int d = pin >= 0 ? (pin < mtp->depth.dmax ? pin : mtp->depth.dmax)
+                     : pn_spec_depth_choose(&mtp->depth, pos);
 
     if (d > cap)
         d = cap > 0 ? cap : 0;
