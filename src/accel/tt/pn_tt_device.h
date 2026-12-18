@@ -1038,6 +1038,11 @@ int pn_tt_silu_mul(pn_tt_device *device, const pn_tt_activation *a, const pn_tt_
 int pn_tt_mul(pn_tt_device *device, const pn_tt_activation *a, const pn_tt_activation *b,
               const pn_tt_activation *output);
 
+/** out = bf16(a * b) rounded nearest-even by the SFPU before the pack: the host's bf16 multiply exactly (the
+ *  packer's own rounding differs from it on ties). Needs a program blob with FT_TT_OP_VECTOR_FN_MUL_RNE. */
+int pn_tt_mul_rne(pn_tt_device *device, const pn_tt_activation *a, const pn_tt_activation *b,
+                  const pn_tt_activation *output);
+
 /**
  * out = sigmoid(gate) * b, on the card — Ornith's ATTENTION output gate.
  *

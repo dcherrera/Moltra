@@ -38,7 +38,8 @@ struct pn_ik_tt {
     pn_tt_moe_stack gate_up[PN_IK_MAX_LAYERS], down[PN_IK_MAX_LAYERS];
     pn_tt_activation normed, act, scaled, out;
     float *act_host, *scaled_host, *ones;
-    int card_scale;        /* PN_IK_TT_SCALE: A = act x scale strip on the card (pn_tt_mul), not staged on the host */
+    int card_scale;        /* PN_IK_TT_SCALE: A = act x scale strip on the card, not staged on the host: 1 nearest-even
+                            * (pn_tt_mul_rne), 2 the packer's rounding (pn_tt_mul) */
     int scale_check;       /* PN_IK_TT_SCALE_CHECK: the card's scale strip and A vs the host staging, every visit */
     uint64_t chk_n, chk_eq, chk_dn, chk_up, chk_other, chk_w_eq, chk_w_n;
     uint64_t chk_ties, chk_up_tie, chk_eq_tie; /* exact fp32 products halfway between two bf16 */
@@ -150,7 +151,9 @@ static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int
             sel[r] = (int)index[r];
         }
         t1b = t1a; /* no act down: the multiply is charged to the A step */
-        if ((step = "scale", pn_tt_mul(t->device, &t->act, pn_tt_moe_scale_strip(t->device), &t->scaled)) != 0)
+        if ((step = "scale", (t->card_scale == 2 ? pn_tt_mul : pn_tt_mul_rne)(t->device, &t->act,
+                                                                             pn_tt_moe_scale_strip(t->device),
+                                                                             &t->scaled)) != 0)
             goto fail;
         if (t->scale_check && (step = ik_tt_scale_check(t, weight)) != NULL)
             goto fail;
@@ -386,7 +389,10 @@ pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags) {
         fprintf(stderr, "inkling2_tt: the MoE block did not arm\n");
         goto fail;
     }
-    t->card_scale = getenv("PN_IK_TT_SCALE") && strcmp(getenv("PN_IK_TT_SCALE"), "0") != 0;
+    /* PN_IK_TT_SCALE=1: the nearest-even multiply (the host staging exactly); =plain: the packer-rounded one, the
+     * red (it differs on ties). */
+    if (getenv("PN_IK_TT_SCALE") && strcmp(getenv("PN_IK_TT_SCALE"), "0") != 0)
+        t->card_scale = strcmp(getenv("PN_IK_TT_SCALE"), "plain") == 0 ? 2 : 1;
     t->scale_check = t->card_scale && getenv("PN_IK_TT_SCALE_CHECK") != NULL;
     if (t->card_scale && ik_tt_arm_scale(t, shape.k * E_tiles, H_tiles) != 0)
         goto fail;
