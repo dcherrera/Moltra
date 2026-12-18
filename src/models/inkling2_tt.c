@@ -37,6 +37,7 @@ struct pn_ik_tt {
     pn_tt_moe_stack gate_up[PN_IK_MAX_LAYERS], down[PN_IK_MAX_LAYERS];
     pn_tt_activation normed, act, scaled, out;
     float *act_host, *scaled_host, *ones;
+    int card_scale;        /* PN_IK_TT_SCALE: A = act x scale strip on the card (pn_tt_mul), not staged on the host */
     uint64_t visits;
     double link_s, card_s; /* host wall: transfers + host staging, and the awaited card descriptors */
     double slot_s, act_s, stage_s, out_s; /* link_s by step: slot read, act down, host A + upload, out down */
@@ -82,6 +83,20 @@ static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int
     if ((step = "read slot", pn_tt_moe_read_slot(t->device, index, weight)) != 0)
         goto fail;
     t1a = ik_now();
+    if (t->card_scale) { /* the router's scale strip holds bf16(w x T2) per rank */
+        for (int r = 0; r < k; r++) {
+            if (index[r] >= (uint32_t)hp->n_expert) {
+                step = "slot index";
+                goto fail;
+            }
+            sel[r] = (int)index[r];
+        }
+        t1b = t1a; /* no act down: the multiply is charged to the A step */
+        if ((step = "scale", pn_tt_mul(t->device, &t->act, pn_tt_moe_scale_strip(t->device), &t->scaled)) != 0)
+            goto fail;
+        t2 = ik_now();
+        goto down;
+    }
     if ((step = "download act", pn_tt_activation_download(t->device, &t->act, t->act_host, (uint32_t)(k * F))) != 0)
         goto fail;
     t1b = ik_now();
@@ -99,6 +114,7 @@ static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int
     if ((step = "upload A", pn_tt_activation_upload(t->device, &t->scaled, t->scaled_host, (uint32_t)(k * F))) != 0)
         goto fail;
     t2 = ik_now();
+down:
     if ((step = "down", pn_tt_moe_down(t->device, &t->down[il], &t->scaled, &t->out)) != 0 ||
         (step = "down await", pn_tt_moe_await(t->device)) != 0)
         goto fail;
@@ -197,6 +213,24 @@ static int ik_tt_bind_all_dense(pn_ik_tt *t) {
     return bad ? -1 : 0;
 }
 
+/* PN_IK_TT_SCALE: the elementwise family alone (the one width k x expert tiles), for the down input's scale
+ * multiply; the other on-card families stay off. Asked for and not armed is a refusal. */
+static int ik_tt_arm_scale(pn_ik_tt *t, uint32_t scale_tiles, uint32_t hidden_tiles) {
+    static const pn_tt_oncard_op off[] = {PN_TT_ONCARD_NORM, PN_TT_ONCARD_RESIDUAL, PN_TT_ONCARD_TOPK,
+                                          PN_TT_ONCARD_ATTENTION, PN_TT_ONCARD_GDN};
+
+    for (size_t i = 0; i < sizeof(off) / sizeof(off[0]); i++)
+        pn_tt_device_oncard_default(t->device, off[i], false);
+    pn_tt_device_oncard_default(t->device, PN_TT_ONCARD_SWIGLU, true);
+    if (pn_tt_device_arm_oncard(t->device, hidden_tiles, &scale_tiles, 1u, 0u) != 0 ||
+        !pn_tt_device_oncard(t->device, PN_TT_ONCARD_SWIGLU)) {
+        fprintf(stderr, "inkling2_tt: PN_IK_TT_SCALE: the elementwise residency did not arm (PN_TT_CORE_ELTWISE: a "
+                        "free core)\n");
+        return -1;
+    }
+    return 0;
+}
+
 /* Router + side block (bias; T2, T13 of an NVFP4 layer, 1.0 on an MXFP8 one) and the two expert stacks of il. */
 static int ik_tt_place_layer(pn_ik_tt *t, int il, int *format) {
     const pn_ik_layer *L = &t->m->layers[il];
@@ -292,6 +326,9 @@ pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags) {
         fprintf(stderr, "inkling2_tt: the MoE block did not arm\n");
         goto fail;
     }
+    t->card_scale = getenv("PN_IK_TT_SCALE") && strcmp(getenv("PN_IK_TT_SCALE"), "0") != 0;
+    if (t->card_scale && ik_tt_arm_scale(t, shape.k * E_tiles, H_tiles) != 0)
+        goto fail;
     if (pn_tt_activation_alloc(t->device, H_tiles, &t->normed) != 0 ||
         pn_tt_activation_alloc(t->device, shape.k * E_tiles, &t->act) != 0 ||
         pn_tt_activation_alloc(t->device, shape.k * E_tiles, &t->scaled) != 0 ||
@@ -341,8 +378,9 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
     fprintf(stderr, "inkling2_tt: %llu visits, %.4f s/token card (route + gate/up + down awaited), %.4f s/token link "
                     "(slot, act down, A up, out down)\n",
             (unsigned long long)t->visits, t->card_s / tokens, t->link_s / tokens);
-    fprintf(stderr, "inkling2_tt: link by step, s/token: slot %.4f, act down %.4f, A staged + up %.4f, out down %.4f\n",
-            t->slot_s / tokens, t->act_s / tokens, t->stage_s / tokens, t->out_s / tokens);
+    fprintf(stderr, "inkling2_tt: link by step, s/token: slot %.4f, act down %.4f, A %s %.4f, out down %.4f\n",
+            t->slot_s / tokens, t->act_s / tokens, t->card_scale ? "card multiply" : "staged + up", t->stage_s / tokens,
+            t->out_s / tokens);
     if (t->n_dense)
         fprintf(stderr, "inkling2_tt: %llu dense matvecs, %.4f s/token (host wall, upload + card + readback): upload "
                         "%.4f, dispatch %.4f, readback %.4f\n",
