@@ -396,6 +396,7 @@ pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags) {
     fprintf(stderr, "inkling2_tt: %d layers placed, MoE block ARMED on %u members (NVFP4 stride %u, MXFP8 stride %u), "
                     "%d dense weights on the card, %.1f s\n",
             hp->n_layer, pn_tt_moe_member_count(t->device), nv_stride, mx_stride, t->n_dense, ik_now() - t0);
+    pn_tt_device_report_dram(t->device, "inkling2 loaded"); /* what is left for KV and a hot set */
     return t;
 fail:
     pn_ik_tt_close(t);
