@@ -1,11 +1,11 @@
 # Gateway mode
 
-`pantheon serve --gateway` runs the serve behind a trusted gateway that terminates customer TLS and
+`moltra serve --gateway` runs the serve behind a trusted gateway that terminates customer TLS and
 auth and forwards OpenAI requests on one shared key. Without `--gateway` nothing below applies and the
 serve behaves as before.
 
 ```sh
-pantheon serve --model model.gguf --name my-model --host 0.0.0.0 --port 8080 \
+moltra serve --model model.gguf --name my-model --host 0.0.0.0 --port 8080 \
     --gateway --api-key-file /etc/pantheon/gateway.key \
     --admin-port 8081            # optional; admin routes on 127.0.0.1:8081
 ```

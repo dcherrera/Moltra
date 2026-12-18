@@ -1,8 +1,9 @@
-# Pantheon
+# Moltra
 
 **An inference engine that assumes you don't have enough.**
 
-Pantheon is a memory-aware inference engine and OpenAI-compatible model server in pure
+Moltra (MOL-truh; formerly Pantheon, see [`docs/rename.md`](docs/rename.md)) is a
+memory-aware inference engine and OpenAI-compatible model server in pure
 C11, built for a small host, older or mixed cards, and several models per process: not
 enough VRAM, host RAM, cores, context, or budget for current-generation GPUs.
 
@@ -13,13 +14,13 @@ enough VRAM, host RAM, cores, context, or budget for current-generation GPUs.
   [details](#qwen36-35b-a3b-q8_0-on-two-k80s)).
 - **Degrades instead of failing:** a ranked memory ladder, admission checked against live
   host RAM and VRAM, and a context-over-budget error that tells the client the real numbers.
-- **Quick start:** `git clone --recursive https://github.com/dcherrera/Pantheon.git && cd Pantheon && make USE_BLAS=1 pantheon`
+- **Quick start:** `git clone --recursive https://github.com/dcherrera/Moltra.git && cd Moltra && make USE_BLAS=1 moltra`
   ([steps](#quick-start)).
 
 It builds on [Foundry](https://github.com/dcherrera/Foundry), its
 companion tensor library (a git submodule in this repository). Beyond Foundry it needs only
 libc, libm, pthreads and libdl, plus vendored Monocypher (BSD-2-Clause, see NOTICE);
-Pantheon Local also runs the system `curl` for model downloads. BLAS (Accelerate on macOS, OpenBLAS on Linux) is
+Moltra Local also runs the system `curl` for model downloads. BLAS (Accelerate on macOS, OpenBLAS on Linux) is
 optional, and the optional Metal backend links Apple's frameworks. Each backend builds
 to a single binary.
 
@@ -27,7 +28,7 @@ to a single binary.
 
 ## What "memory-aware" actually means
 
-A common behavior when an engine runs out of memory is that the request fails. Pantheon
+A common behavior when an engine runs out of memory is that the request fails. Moltra
 treats running out as the *normal operating condition* and degrades on a ranked ladder,
 least-harmful first (`src/core/mem/pn_ladder.h`):
 
@@ -50,7 +51,7 @@ explicit `--ctx-cap` / `PN_SESSION_MAX_CTX` that does not fit is refused at load
 numbers; a new session the host cannot hold gets a 503 `server_memory_constrained`.
 `PN_HOST_RESERVE_MB` sets the reserve (default 1536), `PN_HOST_ADMIT=0` disables it.
 For an ad-hoc job on a shared box, a kernel-enforced backstop on top:
-`systemd-run --user --scope -p MemoryMax=5G ./pantheon ...`.
+`systemd-run --user --scope -p MemoryMax=5G ./moltra ...`.
 
 **It tells the client the truth.** A prompt past the context cap is refused with a typed
 `context_over_budget` carrying the actual KV numbers, so the caller can compact and
@@ -113,22 +114,22 @@ an older one. To build a binary you can copy between x86-64 machines, add `PORTA
 (`-march=x86-64-v2`, no AVX). Per-platform details: [`docs/guides/install.md`](docs/guides/install.md).
 
 ```bash
-git clone --recursive https://github.com/dcherrera/Pantheon.git pantheon
-cd pantheon && make USE_BLAS=1 pantheon
+git clone --recursive https://github.com/dcherrera/Moltra.git moltra
+cd moltra && make USE_BLAS=1 moltra
 # already cloned without --recursive?  git submodule update --init
 # mirror: https://git.teamide.dev/David/Pantheon.git
 
 hf download bartowski/SmolLM2-135M-Instruct-GGUF \
   SmolLM2-135M-Instruct-Q8_0.gguf --local-dir models/
 
-./pantheon --model models/SmolLM2-135M-Instruct-Q8_0.gguf \
+./moltra --model models/SmolLM2-135M-Instruct-Q8_0.gguf \
   --prompt "Hello, my name is" --max-tokens 32
 ```
 
 Interactive chat, with the model's own template detected automatically:
 
 ```bash
-./pantheon --model models/SmolLM2-135M-Instruct-Q8_0.gguf --chat
+./moltra --model models/SmolLM2-135M-Instruct-Q8_0.gguf --chat
 ```
 
 ### Ornith 1.5 on a Tenstorrent card
@@ -137,8 +138,8 @@ Ornith 1.5 9B is the only model supported on Tenstorrent cards for now. On Linux
 Blackhole p150a:
 
 ```bash
-git clone --recursive https://github.com/dcherrera/Pantheon.git pantheon
-cd pantheon && ./install.sh     # build pantheon-tt, set up card access (asks before sudo)
+git clone --recursive https://github.com/dcherrera/Moltra.git moltra
+cd moltra && ./install.sh       # build moltra-tt, set up card access (asks before sudo)
 ./run_ornith.sh                 # download the model (~10 GB, once), serve on 127.0.0.1:8080
 ```
 
@@ -154,8 +155,8 @@ On Linux with a Tesla K80 and the NVIDIA 470 driver. **Supported K80 models: Qwe
 and Nex-N2-mini (both Q3_K_M), one model per card** (both dies):
 
 ```bash
-git clone --recursive https://github.com/dcherrera/Pantheon.git pantheon
-cd pantheon && ./install.sh --k80   # build pantheon-cuda (no CUDA toolkit needed)
+git clone --recursive https://github.com/dcherrera/Moltra.git moltra
+cd moltra && ./install.sh --k80     # build moltra-cuda (no CUDA toolkit needed)
 ./k80_qwen36.sh                     # or ./k80_nexn2.sh; downloads ~17 GB once, serves on 127.0.0.1
 ```
 
@@ -180,7 +181,7 @@ spot. Options are in each script's header.
 
 ### Qwen3.6-35B-A3B Q8_0 on two K80s
 
-Pantheon Local profile `k80-two-boards`: Qwen3.6-35B-A3B at Q8_0, tensor-parallel across two
+Moltra Local profile `k80-two-boards`: Qwen3.6-35B-A3B at Q8_0, tensor-parallel across two
 K80 cards (four dies), 65,536 context × 4 slots, Q4 KV cache, in the same 2-core / 8 GB host.
 
 **Real use, measured 2026-11-25** on the live server through real agent traffic (read-only
@@ -210,7 +211,7 @@ code tasks; tool-call turns, so no MTP). Decode tok/s, median per request, one u
 One model, no GPU required:
 
 ```bash
-./pantheon serve --model models/SmolLM2-135M-Instruct-Q8_0.gguf --port 8080
+./moltra serve --model models/SmolLM2-135M-Instruct-Q8_0.gguf --port 8080
 ```
 
 That's a complete OpenAI-compatible server. Point any client at
@@ -221,7 +222,7 @@ CUDA-only — omit it and the engine places the model itself. Repeat `--model` t
 several from one process:
 
 ```bash
-./pantheon serve \
+./moltra serve \
   --model models/big.gguf   --name chat  --ctx-cap 32768 \
   --model models/small.gguf --name draft \
   --port 8080
@@ -232,7 +233,7 @@ box you can pin placement, and repeating a `--name` on another device makes it a
 **replica** that load-balances least-busy:
 
 ```bash
-./pantheon serve \
+./moltra serve \
   --model models/big.gguf   --name chat   --dies 0,1 \
   --model models/small.gguf --name worker --dies 2 \
   --model models/small.gguf --name worker --dies 3 \
@@ -279,7 +280,7 @@ line accepts can be set per manifest line.
 | **Structured output** | grammar-constrained decoding for tool calls and `response_format` |
 | **Ops** | load/unload without restart; `/v1/models` stays live |
 
-A `pantheon router` subcommand fans across separate serve processes.
+A `moltra router` subcommand fans across separate serve processes.
 
 ## Supported models
 
@@ -319,31 +320,32 @@ make DEBUG=1 USE_BLAS=1 pantheon
 
 ### The CLI binary is named for its backend
 
-Each accelerator backend writes its **own** file, and `pantheon` is a symlink to whichever
-was built last:
+Each accelerator backend writes its **own** file, and `moltra` is a symlink to whichever
+was built last. The old names `pantheon` and `pantheon-<backend>` are symlinks to the same
+file, so scripts and services that call them keep working:
 
-| Build | Binary | `pantheon` symlink |
+| Build | Binary | Symlinks |
 |---|---|---|
-| `make` | `pantheon-cpu` | → `pantheon-cpu` |
-| `make USE_CUDA=1` | `pantheon-cuda` | → `pantheon-cuda` |
-| `make USE_TT=1` | `pantheon-tt` | → `pantheon-tt` |
-| `make USE_METAL=1` | `pantheon-metal` | → `pantheon-metal` |
+| `make` | `moltra-cpu` | `moltra`, `pantheon`, `pantheon-cpu` |
+| `make USE_CUDA=1` | `moltra-cuda` | `moltra`, `pantheon`, `pantheon-cuda` |
+| `make USE_TT=1` | `moltra-tt` | `moltra`, `pantheon`, `pantheon-tt` |
+| `make USE_METAL=1` | `moltra-metal` | `moltra`, `pantheon`, `pantheon-metal` |
 
 They used to be one file, so the last build silently owned the deployed path — which is
 how a CPU-only binary came to serve a 35B MoE with every GPU die idle. A build for one
 backend can no longer overwrite another's binary; at worst it re-points the symlink, and
-`ln -sfn pantheon-cuda pantheon` puts that back with no rebuild.
+`ln -sfn moltra-cuda moltra` puts that back with no rebuild.
 
 Ask a binary what it is rather than inferring it from its path:
 
 ```bash
-./pantheon --backend                        # -> cuda|tt|metal|cpu (one token, for scripts)
-./pantheon --version                        # -> Pantheon v0.4.0 / backend=cuda build=<commit>
-curl -s localhost:8080/ | jq .backend       # a running serve
-scripts/assert_backend.sh ./pantheon cuda   # deploy-time assertion; exit 1 on mismatch
+./moltra --backend                       # -> cuda|tt|metal|cpu (one token, for scripts)
+./moltra --version                       # -> Moltra v0.4.0 (formerly Pantheon) / backend=cuda build=<commit>
+curl -s localhost:8080/ | jq .backend    # a running serve
+scripts/assert_backend.sh ./moltra cuda  # deploy-time assertion; exit 1 on mismatch
 ```
 
-`pantheon serve` prints `backend=... build=... accelerator=...` as its first line and the
+`moltra serve` prints `backend=... build=... accelerator=...` as its first line and the
 visible die count as its second, and it **refuses to start** when `--dies` names dies this
 binary has no backend for. To serve on the CPU deliberately, simply do not pass `--dies`.
 
@@ -354,7 +356,7 @@ Pantheon is a library first and a CLI second. The public API is
 rather than exceptions, no global state. Link `libpantheon.a` from C or any language with
 a C FFI.
 
-## What Pantheon is not
+## What Moltra is not
 
 Being clear about this saves everyone time:
 
@@ -369,7 +371,7 @@ Being clear about this saves everyone time:
 
 ## Traffic recording
 
-Pantheon ships no way to record users' traffic: no prompt or response logging, no
+Moltra ships no way to record users' traffic: no prompt or response logging, no
 hidden-state or logit dumps, no request-body capture.
 
 Other engines offer such options, each documented by its project:
@@ -399,7 +401,7 @@ just see no reason to make it easy.
 
 ## Built on Foundry
 
-Pantheon uses **Foundry** for tensor compute, safetensors, tokenization, quantization,
+Moltra uses **Foundry** for tensor compute, safetensors, tokenization, quantization,
 attention primitives and the CUDA layer. Same author, same license.
 
 In the public repository Foundry is a git submodule at `foundry/`
