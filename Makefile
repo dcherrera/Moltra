@@ -448,6 +448,8 @@ PN_SRC = \
 	src/models/qwen35moe_pcie_stage.c \
 	src/models/qwen35moe_step_ledger.c \
 	src/models/qwen35moe_forward.c \
+	src/models/qwen35moe_cuda_megak.c \
+	src/models/qwen35moe_cuda_devxfer.c \
 	src/models/qwen35moe_forward_cuda.c \
 	src/models/qwen35moe_forward_tt.c \
 	src/models/qwen35moe_resident_tt.c \
