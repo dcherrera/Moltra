@@ -38,5 +38,8 @@ jobs:
       - name: Build
         run: make -j4 PORTABLE=1 USE_BLAS=1 pantheon
 
+      - name: Binary names (moltra + the old pantheon names)
+        run: sh tests/binary_names.sh
+
       - name: Host tests
         run: make -j4 PORTABLE=1 USE_BLAS=1 test

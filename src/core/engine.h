@@ -34,6 +34,7 @@ typedef enum {
     PN_ARCH_QWEN3,        /* appended to keep existing enum values stable */
     PN_ARCH_BONSAI,       /* PrismML Bonsai-27B: qwen35-family hybrid, dense SwiGLU FFN + native ternary (own forward entry, shares qwen35moe blocks) */
     PN_ARCH_QWEN4EXP,     /* Qwen4 (GGUF arch "qwen4exp"): hyper-connection streams, sparse attention, n-gram engram */
+    PN_ARCH_INKLING2,     /* Inkling 2 Mini (GGUF arch "inkling2_loop"): looped core, attention residuals, sigmoid MoE */
     PN_ARCH_UNKNOWN,
 } pn_arch;
 

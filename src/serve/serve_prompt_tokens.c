@@ -21,6 +21,7 @@
 #include "../core/engine.h"
 #include "json_reader.h"
 #include "tokenizer/tokenizer.h"
+#include "../core/pn_env.h"
 
 /* ============================================================
  * Token builder — mirrors src/core/chat.c's ChatML(+think) layout, but over a
@@ -309,7 +310,7 @@ bool sg_no_think_enabled(void)
 {
     static int cached = -1;
     if (cached < 0) {
-        const char *e = getenv("PANTHEON_NO_THINK");
+        const char *e = pn_env("NO_THINK");
         cached = (e && e[0] == '1') ? 1 : 0;
     }
     return cached != 0;
@@ -348,7 +349,7 @@ static int tb_push_generation_prefill(token_builder *tb, ft_tokenizer *tok,
          * enable_thinking=false serialization ("<think>\n\n</think>\n\n"), which
          * is the only reasoning control that family's template exposes — hence a
          * BINARY switch and not a graded effort level.  Requested per-request via
-         * `enable_thinking`, or process-wide via PANTHEON_NO_THINK. */
+         * `enable_thinking`, or process-wide via MOLTRA_NO_THINK. */
         tb_push_special(tb, tok, "<think>");
         tb_push_text(tb, tok, "\n\n");
         tb_push_special(tb, tok, "</think>");
