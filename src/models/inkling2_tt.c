@@ -54,6 +54,7 @@ struct pn_ik_tt {
     double dense_up_s, dense_disp_s, dense_rb_s; /* dense_s by phase (the device's own counters) */
     /* PN_IK_TT_HEAD: the head's input and logit strips, its weight, and the top-N's count / host wall */
     int head;
+    uint32_t head_tiles, head_pad; /* the top-N's tiles: the real vocabulary's, and the padding ids in the last */
     pn_tt_weight head_w;
     pn_tt_activation head_in, logits;
     int head_check;        /* PN_IK_TT_HEAD_CHECK: every top-N against the whole row read back */
@@ -239,7 +240,7 @@ static void ik_tt_head_check(pn_ik_tt *t, int n, const int *ids, const float *va
     unsigned char *in = calloc((size_t)V, 1);
     uint64_t bad = 0;
 
-    if (!in || pn_tt_activation_download(t->device, &t->logits, t->head_row, (uint32_t)V) != 0) {
+    if (!in || pn_tt_activation_download(t->device, &t->logits, t->head_row, t->head_w.out_features) != 0) {
         free(in);
         t->chk_head_bad++;
         return;
@@ -256,21 +257,33 @@ static void ik_tt_head_check(pn_ik_tt *t, int n, const int *ids, const float *va
     free(in);
 }
 
-/* PN_IK_TT_HEAD: logits = W_out x on the card, its exact top-n there; only the pairs come back. */
+/* PN_IK_TT_HEAD: logits = W_out x on the card, its exact top-n there; only the pairs come back. The top-N runs
+ * over the real vocabulary's tiles (the padding rows past them never compete) and asks for the last tile's padding
+ * ids more, which are dropped here. */
 static int ik_tt_head(void *user, const float *x, int n, int *ids, float *vals) {
     pn_ik_tt *t = user;
+    const uint32_t ask = (uint32_t)n + t->head_pad;
     uint32_t idx[PN_IK_HEAD_MAX_N], got = 0;
+    float v[PN_IK_HEAD_MAX_N];
     const double t0 = ik_now();
+    int kept = 0;
 
-    if (n <= 0 || n > PN_IK_HEAD_MAX_N ||
+    if (n <= 0 || ask > PN_IK_HEAD_MAX_N ||
         pn_tt_activation_upload(t->device, &t->head_in, x, (uint32_t)t->m->hp.n_embd) != 0 ||
         pn_tt_matvec_resident(t->device, &t->head_w, &t->head_in, &t->logits) != 0 ||
-        pn_tt_topk(t->device, &t->logits, (uint32_t)n, idx, vals, &got) != 0 || got != (uint32_t)n) {
+        pn_tt_topk(t->device, &t->logits, ask, idx, v, &got) != 0 || got != ask) {
         fprintf(stderr, "inkling2_tt: the head's top-%d failed on the card\n", n);
         return -1;
     }
-    for (int i = 0; i < n; i++)
-        ids[i] = (int)idx[i];
+    for (uint32_t i = 0; i < got && kept < n; i++)
+        if (idx[i] < (uint32_t)t->m->hp.vocab) {
+            ids[kept] = (int)idx[i];
+            vals[kept++] = v[i];
+        }
+    if (kept != n) {
+        fprintf(stderr, "inkling2_tt: the head's top-%d came back with %d real ids\n", n, kept);
+        return -1;
+    }
     if (t->head_check)
         ik_tt_head_check(t, n, ids, vals);
     t->head_calls++;
@@ -281,10 +294,12 @@ static int ik_tt_head(void *user, const float *x, int n, int *ids, float *vals) 
 int pn_ik_tt_dense_row(pn_ik_tt *t, float *out, int n) {
     const pn_ik_hparams *hp = t ? &t->m->hp : NULL;
 
-    if (!t || !t->head || n != hp->vocab || pn_tt_activation_download(t->device, &t->logits, out, (uint32_t)n) != 0)
+    /* whole tiles cross: the padded row, then its first `n` */
+    if (!t || !t->head || n != hp->vocab ||
+        pn_tt_activation_download(t->device, &t->logits, t->head_row, t->head_w.out_features) != 0)
         return -1;
     for (int i = 0; i < n; i++)
-        out[i] = hp->softcap != 0.0f ? tanhf(out[i] * (1.0f / hp->softcap)) * hp->softcap : out[i];
+        out[i] = hp->softcap != 0.0f ? tanhf(t->head_row[i] * (1.0f / hp->softcap)) * hp->softcap : t->head_row[i];
     return 0;
 }
 
@@ -488,8 +503,9 @@ pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags) {
         fprintf(stderr, "inkling2_tt: PN_IK_TT_HEAD: the head weight is not on the card (needs PN_IK_TT_DENSE)\n");
         goto fail;
     }
-    if ((t->card_scale || t->head) &&
-        ik_tt_arm_oncard(t, shape.k * E_tiles, H_tiles, t->head_w.out_features / IK_TT_TILE) != 0)
+    t->head_tiles = (uint32_t)(hp->vocab + IK_TT_TILE - 1) / IK_TT_TILE;
+    t->head_pad = t->head_tiles * IK_TT_TILE - (uint32_t)hp->vocab;
+    if ((t->card_scale || t->head) && ik_tt_arm_oncard(t, shape.k * E_tiles, H_tiles, t->head_tiles) != 0)
         goto fail;
     if (pn_tt_activation_alloc(t->device, H_tiles, &t->normed) != 0 ||
         pn_tt_activation_alloc(t->device, shape.k * E_tiles, &t->act) != 0 ||
