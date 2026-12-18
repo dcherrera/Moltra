@@ -240,8 +240,11 @@ int pn_tt_ikattn_run(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t po
 
             o->x = (uint16_t)a->device->dram[region->logical_bank].x;
             o->y = (uint16_t)a->device->dram[region->logical_bank].y;
+            /* RED PROOF `ikattn_group`: every group reads KV head 0's cache (both live, same size: only which
+             * head each group attends to changes) */
             o->address = (uint32_t)(region->address +
-                                    ft_tt_kv_cache_tile_offset(&a->layout, g, first_tile * PN_TT_TILE_DIM, 0u));
+                                    ft_tt_kv_cache_tile_offset(&a->layout, pn_tt_red("ikattn_group") ? 0u : g,
+                                                               first_tile * PN_TT_TILE_DIM, 0u));
             o->tile_bytes = PN_TT_TILE_BF16;
         }
         r.constants.x = (uint16_t)a->device->dram[L->bank].x;
