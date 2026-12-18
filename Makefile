@@ -411,6 +411,7 @@ PN_SRC = \
 	src/models/inkling2_ops.c \
 	src/models/inkling2_forward.c \
 	src/models/inkling2_engine.c \
+	src/models/inkling2_tt.c \
 	src/models/qwen4exp_load.c \
 	src/models/qwen4exp_ple.c \
 	src/models/qwen4exp_hc.c \
@@ -1933,7 +1934,7 @@ tests/inkling2_route_dump: tests/inkling2_route_dump.c tests/inkling2_tokens.h $
 tests/inkling2_fwd_dump: tests/inkling2_fwd_dump.c tests/inkling2_tokens.h src/models/inkling2_tt.c src/models/inkling2_tt.h \
 		$(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -Wno-attributes -o $@ tests/inkling2_fwd_dump.c \
-		src/models/inkling2_tt.c $(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+		$(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # Inkling 2 Mini on p150: rtriad_bf16 over the release FTTW's BF16 dense weights vs the CPU, member-count identity
 # (the runner), a red. Needs USE_TT=1, a card and the artifact.
 tests/test_tt_inkling_dense: tests/test_tt_inkling_dense.c $(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)

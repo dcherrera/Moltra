@@ -13,6 +13,8 @@
 #ifndef PN_INKLING2_ENGINE_H
 #define PN_INKLING2_ENGINE_H
 
+#include <stdbool.h>
+
 #include "../core/engine.h"
 #include "../formats/gguf.h"
 
@@ -25,6 +27,9 @@ typedef struct pn_ik_engine pn_ik_engine;
  */
 pn_ik_engine *pn_inkling2_engine_open(pn_gguf_file *gguf, const char *path, int ctx, pn_config *config);
 void pn_inkling2_engine_close(pn_ik_engine *e);
+
+/** True when the card backend (PN_IK_CARD) runs this engine's MoE: the model is on an accelerator. */
+bool pn_inkling2_engine_on_card(const pn_ik_engine *e);
 
 /** A fresh per-state cache in `state->kv_cache`; 0, or -1 (nothing attached). */
 int pn_inkling2_state_attach(const pn_ik_engine *e, pn_state *state);
