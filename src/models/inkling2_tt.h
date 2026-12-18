@@ -9,9 +9,10 @@
  *         softcapped SwiGLU on the card), the down input A = bf16(act x bf16(w T2)) staged on the host from
  *         the slot, the K-concat down, the bf16 sum read back. Experts from the release FTTW, one w13 + w2
  *         stack a layer.
- * @status New 2026-12-16 (the MoE; the dense matmuls with PN_IK_TT_DENSE). Decode only, one row.
- * @issues The scale multiply and the down input cross the link (act down, A up). Every dense matmul is a host
- *         round trip (pn_tt_matvec). Attention and the small ops stay on the host.
+ * @status New 2026-12-16 (the MoE; the dense matmuls with PN_IK_TT_DENSE). 2026-12-18: the head on the card
+ *         (PN_IK_TT_HEAD). Decode only, one row.
+ * @issues Every dense matmul but the head's is a host round trip (pn_tt_matvec); the MoE sum is read back.
+ *         Attention and the small ops stay on the host.
  * @todo   None
  */
 #ifndef PN_INKLING2_TT_H
@@ -25,6 +26,8 @@ typedef struct pn_ik_tt pn_ik_tt;
 #define PN_IK_TT_DENSE 1u /**< also upload the dense BF16 weights and run every dense matmul (attention,
                            *   loop controllers, head) on the card: the resident `rtriad_bf16` triad with
                            *   PN_TT_BF16_RESIDENT=1, else one-shot dispatch */
+#define PN_IK_TT_HEAD 2u  /**< with PN_IK_TT_DENSE: the head's logits stay on the card and an exact top-N runs
+                           *   there (pn_tt_topk) when the model's head_topn asks; only the pairs cross */
 
 /**
  * Open the card, place every layer's router (+ bias, T2, T13 side block) and expert stacks from the FTTW at
@@ -37,6 +40,10 @@ pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags);
 
 /** Uninstall the backend from its model, retire the block, close the card. NULL is a no-op. */
 void pn_ik_tt_close(pn_ik_tt *t);
+
+/** The last token's whole logit row from the card (PN_IK_TT_HEAD), softcapped as pn_ik_step writes it:
+ *  `n` = vocab floats. 0, or -1 (no head on the card). */
+int pn_ik_tt_dense_row(pn_ik_tt *t, float *out, int n);
 
 /** One line: visits run, host seconds by phase (link, card), the MoE block's own report. */
 void pn_ik_tt_report(const pn_ik_tt *t, double tokens);

@@ -66,6 +66,12 @@ typedef int (*pn_ik_moe_fn)(void *user, int layer, int slot, const float *x, flo
  *  runs it), -1 failed (the token fails). */
 typedef int (*pn_ik_mv_fn)(void *user, const pn_qweight *w, const float *x, float *y);
 
+/** A head backend: the unembedding of `x` (the normed head input, [n_embd]) and its top `n` raw logits (before
+ *  the softcap) as (id, value) pairs, best first, the lowest id on a tie. 0, or -1 (the token fails). */
+typedef int (*pn_ik_head_fn)(void *user, const float *x, int n, int *ids, float *vals);
+
+#define PN_IK_HEAD_MAX_N 64
+
 typedef struct {
     pn_ik_hparams hp;
     pn_gguf_file *gguf;
@@ -84,6 +90,11 @@ typedef struct {
     void *mv_user;
     /* CPU only, the stage-B floor: dense matmul inputs and outputs rounded to bf16 (the card's operands). */
     int dense_bf16;
+    /* head_fn with head_topn in 1..PN_IK_HEAD_MAX_N: the head's matmul and a top-N run there, and pn_ik_step's
+     * logits row is -inf outside those N ids (their softcapped values on them); 0: the whole row (mv_fn / CPU). */
+    pn_ik_head_fn head_fn;
+    void *head_user;
+    int head_topn;
 } pn_ik_model;
 
 /** Per cache slot: K, V for every position, the conv inputs of the last conv-1 tokens. */
@@ -108,8 +119,8 @@ void pn_ik_model_free(pn_ik_model *m);
 pn_ik_state *pn_ik_state_new(const pn_ik_model *m, int ctx);
 void pn_ik_state_free(pn_ik_state *s);
 
-/** Run one token at position s->n_pos; logits [vocab] (unpadded). 0, or -1 past the context or when the MoE
- *  backend fails. */
+/** Run one token at position s->n_pos; logits [vocab] (unpadded; a top-N row under head_topn). 0, or -1 past the
+ *  context or when a backend fails. */
 int pn_ik_step(const pn_ik_model *m, pn_ik_state *s, int token, float *logits);
 
 /**

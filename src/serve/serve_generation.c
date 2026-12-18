@@ -97,6 +97,7 @@
 #include "../models/qwen35moe.h"   /* pn_qwen35moe_forward_batch_cuda (L1) */
 #include "../models/qwen4exp_serve.h"   /* pn_qwen4exp_prefill */
 #include "../models/llama.h"       /* pn_llama_prefill_tt */
+#include "../models/inkling2_engine.h" /* pn_inkling2_select_rows */
 #include "../core/pn_env.h"
 
 /* ============================================================
@@ -3452,6 +3453,9 @@ int sg_run_completion(pn_model *model, pn_state *state,
         sp.dense_row = pn_qwen35moe_tt_dense_row;
         sp.tail_counts = pn_qwen35moe_tt_tail_counts;
         sp.dense_chunks = pn_qwen35moe_tt_dense_chunks;
+        sp.dense_ctx = model;
+    } else if (pn_inkling2_select_rows(model, &sp, sg_may_need_full_logits(params)) > 0u) {
+        sp.dense_row = pn_inkling2_dense_row;
         sp.dense_ctx = model;
     }
 #endif

@@ -52,6 +52,14 @@ struct pn_ik_tt {
     uint64_t dense_calls;
     double dense_s;
     double dense_up_s, dense_disp_s, dense_rb_s; /* dense_s by phase (the device's own counters) */
+    /* PN_IK_TT_HEAD: the head's input and logit strips, its weight, and the top-N's count / host wall */
+    int head;
+    pn_tt_weight head_w;
+    pn_tt_activation head_in, logits;
+    int head_check;        /* PN_IK_TT_HEAD_CHECK: every top-N against the whole row read back */
+    float *head_row;
+    uint64_t head_calls, chk_head_n, chk_head_bad;
+    double head_s;
 };
 
 static double ik_now(void) {
@@ -223,6 +231,63 @@ static int ik_tt_mv(void *user, const pn_qweight *w, const float *x, float *y) {
     return 1;
 }
 
+/* PN_IK_TT_HEAD_CHECK: the pairs against the row they came from: each value is its id's, best first with the lowest
+ * id on a tie, and nothing outside them beats the last. The bad pairs + misses, counted. */
+static void ik_tt_head_check(pn_ik_tt *t, int n, const int *ids, const float *vals) {
+    const int V = t->m->hp.vocab;
+    const float last = vals[n - 1];
+    unsigned char *in = calloc((size_t)V, 1);
+    uint64_t bad = 0;
+
+    if (!in || pn_tt_activation_download(t->device, &t->logits, t->head_row, (uint32_t)V) != 0) {
+        free(in);
+        t->chk_head_bad++;
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        bad += ik_bits(t->head_row[ids[i]]) != ik_bits(vals[i]);
+        bad += i > 0 && (vals[i] > vals[i - 1] || (vals[i] == vals[i - 1] && ids[i] < ids[i - 1]));
+        in[ids[i]] = 1;
+    }
+    for (int v = 0; v < V; v++)
+        bad += !in[v] && (t->head_row[v] > last || (t->head_row[v] == last && v < ids[n - 1]));
+    t->chk_head_n++;
+    t->chk_head_bad += bad != 0;
+    free(in);
+}
+
+/* PN_IK_TT_HEAD: logits = W_out x on the card, its exact top-n there; only the pairs come back. */
+static int ik_tt_head(void *user, const float *x, int n, int *ids, float *vals) {
+    pn_ik_tt *t = user;
+    uint32_t idx[PN_IK_HEAD_MAX_N], got = 0;
+    const double t0 = ik_now();
+
+    if (n <= 0 || n > PN_IK_HEAD_MAX_N ||
+        pn_tt_activation_upload(t->device, &t->head_in, x, (uint32_t)t->m->hp.n_embd) != 0 ||
+        pn_tt_matvec_resident(t->device, &t->head_w, &t->head_in, &t->logits) != 0 ||
+        pn_tt_topk(t->device, &t->logits, (uint32_t)n, idx, vals, &got) != 0 || got != (uint32_t)n) {
+        fprintf(stderr, "inkling2_tt: the head's top-%d failed on the card\n", n);
+        return -1;
+    }
+    for (int i = 0; i < n; i++)
+        ids[i] = (int)idx[i];
+    if (t->head_check)
+        ik_tt_head_check(t, n, ids, vals);
+    t->head_calls++;
+    t->head_s += ik_now() - t0;
+    return 0;
+}
+
+int pn_ik_tt_dense_row(pn_ik_tt *t, float *out, int n) {
+    const pn_ik_hparams *hp = t ? &t->m->hp : NULL;
+
+    if (!t || !t->head || n != hp->vocab || pn_tt_activation_download(t->device, &t->logits, out, (uint32_t)n) != 0)
+        return -1;
+    for (int i = 0; i < n; i++)
+        out[i] = hp->softcap != 0.0f ? tanhf(out[i] * (1.0f / hp->softcap)) * hp->softcap : out[i];
+    return 0;
+}
+
 /* The artifact's resident twin of the model weight `q` named `name`; refused unless the shape agrees. */
 static int ik_tt_bind_dense(pn_ik_tt *t, const char *name, const pn_qweight *q) {
     pn_tt_weight w;
@@ -247,6 +312,8 @@ static int ik_tt_bind_all_dense(pn_ik_tt *t) {
     int bad = 0;
 
     bad |= ik_tt_bind_dense(t, "output.weight", &m->output);
+    if (t->n_dense && t->dense[t->n_dense - 1].data == m->output.data)
+        t->head_w = t->dense[t->n_dense - 1].w;
     for (int il = 0; il < m->hp.n_layer; il++) {
         const pn_ik_layer *L = &m->layers[il];
         const struct {
@@ -276,19 +343,27 @@ static int ik_tt_bind_all_dense(pn_ik_tt *t) {
     return bad ? -1 : 0;
 }
 
-/* PN_IK_TT_SCALE: the elementwise family alone (the one width k x expert tiles), for the down input's scale
- * multiply; the other on-card families stay off. Asked for and not armed is a refusal. */
-static int ik_tt_arm_scale(pn_ik_tt *t, uint32_t scale_tiles, uint32_t hidden_tiles) {
-    static const pn_tt_oncard_op off[] = {PN_TT_ONCARD_NORM, PN_TT_ONCARD_RESIDUAL, PN_TT_ONCARD_TOPK,
-                                          PN_TT_ONCARD_ATTENTION, PN_TT_ONCARD_GDN};
+/* The on-card families this run asks for: PN_IK_TT_SCALE the elementwise one (the one width k x expert tiles,
+ * the down input's scale multiply), PN_IK_TT_HEAD the top-N over the `vocab_tiles` logit row; the others stay
+ * off. Asked for and not armed is a refusal. */
+static int ik_tt_arm_oncard(pn_ik_tt *t, uint32_t scale_tiles, uint32_t hidden_tiles, uint32_t vocab_tiles) {
+    static const pn_tt_oncard_op off[] = {PN_TT_ONCARD_NORM, PN_TT_ONCARD_RESIDUAL, PN_TT_ONCARD_ATTENTION,
+                                          PN_TT_ONCARD_GDN};
 
     for (size_t i = 0; i < sizeof(off) / sizeof(off[0]); i++)
         pn_tt_device_oncard_default(t->device, off[i], false);
-    pn_tt_device_oncard_default(t->device, PN_TT_ONCARD_SWIGLU, true);
-    if (pn_tt_device_arm_oncard(t->device, hidden_tiles, &scale_tiles, 1u, 0u) != 0 ||
-        !pn_tt_device_oncard(t->device, PN_TT_ONCARD_SWIGLU)) {
+    pn_tt_device_oncard_default(t->device, PN_TT_ONCARD_SWIGLU, t->card_scale != 0);
+    pn_tt_device_oncard_default(t->device, PN_TT_ONCARD_TOPK, t->head != 0);
+    if (pn_tt_device_arm_oncard(t->device, hidden_tiles, &scale_tiles, 1u, t->head ? vocab_tiles : 0u) != 0)
+        return -1;
+    if (t->card_scale && !pn_tt_device_oncard(t->device, PN_TT_ONCARD_SWIGLU)) {
         fprintf(stderr, "inkling2_tt: PN_IK_TT_SCALE: the elementwise residency did not arm (PN_TT_CORE_ELTWISE: a "
                         "free core)\n");
+        return -1;
+    }
+    if (t->head && !pn_tt_device_oncard(t->device, PN_TT_ONCARD_TOPK)) {
+        fprintf(stderr, "inkling2_tt: PN_IK_TT_HEAD: the top-N residency did not arm (PN_TT_CORE_SAMPLE: a free "
+                        "core)\n");
         return -1;
     }
     return 0;
@@ -394,7 +469,19 @@ pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags) {
     if (getenv("PN_IK_TT_SCALE") && strcmp(getenv("PN_IK_TT_SCALE"), "0") != 0)
         t->card_scale = strcmp(getenv("PN_IK_TT_SCALE"), "plain") == 0 ? 2 : 1;
     t->scale_check = t->card_scale && getenv("PN_IK_TT_SCALE_CHECK") != NULL;
-    if (t->card_scale && ik_tt_arm_scale(t, shape.k * E_tiles, H_tiles) != 0)
+    if ((flags & PN_IK_TT_HEAD) && t->head_w.out_features) {
+        t->head = 1;
+        t->head_check = getenv("PN_IK_TT_HEAD_CHECK") != NULL;
+        t->head_row = calloc((size_t)hp->vocab_padded + IK_TT_TILE, sizeof(float));
+        if (!t->head_row || pn_tt_activation_alloc(t->device, H_tiles, &t->head_in) != 0 ||
+            pn_tt_activation_alloc(t->device, t->head_w.out_features / IK_TT_TILE, &t->logits) != 0)
+            goto fail;
+    } else if (flags & PN_IK_TT_HEAD) {
+        fprintf(stderr, "inkling2_tt: PN_IK_TT_HEAD: the head weight is not on the card (needs PN_IK_TT_DENSE)\n");
+        goto fail;
+    }
+    if ((t->card_scale || t->head) &&
+        ik_tt_arm_oncard(t, shape.k * E_tiles, H_tiles, t->head_w.out_features / IK_TT_TILE) != 0)
         goto fail;
     if (pn_tt_activation_alloc(t->device, H_tiles, &t->normed) != 0 ||
         pn_tt_activation_alloc(t->device, shape.k * E_tiles, &t->act) != 0 ||
@@ -406,6 +493,10 @@ pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags) {
     if (t->n_dense) {
         m->mv_fn = ik_tt_mv;
         m->mv_user = t;
+    }
+    if (t->head) {
+        m->head_fn = ik_tt_head;
+        m->head_user = t;
     }
     fprintf(stderr, "inkling2_tt: %d layers placed, MoE block ARMED on %u members (NVFP4 stride %u, MXFP8 stride %u), "
                     "%d dense weights on the card, %.1f s\n",
@@ -428,6 +519,10 @@ void pn_ik_tt_close(pn_ik_tt *t) {
         t->m->mv_fn = NULL;
         t->m->mv_user = NULL;
     }
+    if (t->m && t->m->head_user == t) {
+        t->m->head_fn = NULL;
+        t->m->head_user = NULL;
+    }
     if (t->device) {
         pn_tt_moe_release(t->device);
         pn_tt_device_close(t->device);
@@ -437,6 +532,7 @@ void pn_ik_tt_close(pn_ik_tt *t) {
     free(t->ones);
     free(t->dense);
     free(t->dense_out);
+    free(t->head_row);
     free(t);
 }
 
@@ -461,6 +557,12 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
                         "%.4f, dispatch %.4f, readback %.4f\n",
                 (unsigned long long)t->dense_calls, t->dense_s / tokens, t->dense_up_s / tokens,
                 t->dense_disp_s / tokens, t->dense_rb_s / tokens);
+    if (t->head_calls)
+        fprintf(stderr, "inkling2_tt: head on the card: %llu top-N, %.4f s/token (upload + matmul + top-N + pairs)%s\n",
+                (unsigned long long)t->head_calls, t->head_s / tokens, t->head_check ? "" : "; unchecked");
+    if (t->head_check)
+        fprintf(stderr, "inkling2_tt: head check: %llu of %llu top-N disagree with the row read back\n",
+                (unsigned long long)t->chk_head_bad, (unsigned long long)t->chk_head_n);
     pn_tt_moe_report(t->device, tokens);
 }
 

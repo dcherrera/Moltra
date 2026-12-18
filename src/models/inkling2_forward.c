@@ -533,6 +533,11 @@ static int layer_visit(const pn_ik_model *m, int il, int slot, int ip, pn_ik_sta
     return rc;
 }
 
+/* The final logit softcap (none at 0). */
+static float softcap(const pn_ik_hparams *hp, float x) {
+    return hp->softcap != 0.0f ? tanhf(x * (1.0f / hp->softcap)) * hp->softcap : x;
+}
+
 static void embed_row(const pn_qweight *w, int token, float *out) {
     pn_dequantize((const unsigned char *)w->data + (size_t)token * w->row_stride, out, (size_t)w->cols, w->type);
 }
@@ -582,9 +587,24 @@ int pn_ik_step(const pn_ik_model *m, pn_ik_state *s, int token, float *logits) {
         pn_ik_mix((const float *const *)blocks.v, blocks.n, cur, m->out_query, 1, E, out);
         pn_ik_rmsnorm(out, m->out_norm, E, hp->eps, out);
         TRACE("result_norm", -1, out, E);
-        mv(m, &m->output, out, full);
-        for (int i = 0; i < hp->vocab; i++)
-            logits[i] = hp->softcap != 0.0f ? tanhf(full[i] * (1.0f / hp->softcap)) * hp->softcap : full[i];
+        if (m->head_fn && m->head_topn > 0 && m->head_topn <= PN_IK_HEAD_MAX_N) {
+            int ids[PN_IK_HEAD_MAX_N];
+            float vals[PN_IK_HEAD_MAX_N];
+
+            if (m->head_fn(m->head_user, out, m->head_topn, ids, vals) != 0) {
+                g_mv_failed = 1;
+            } else {
+                for (int i = 0; i < hp->vocab; i++)
+                    logits[i] = -INFINITY;
+                for (int t = 0; t < m->head_topn; t++)
+                    if (ids[t] >= 0 && ids[t] < hp->vocab)
+                        logits[ids[t]] = softcap(hp, vals[t]);
+            }
+        } else {
+            mv(m, &m->output, out, full);
+            for (int i = 0; i < hp->vocab; i++)
+                logits[i] = softcap(hp, full[i]);
+        }
         prof_leave();
         if (g_mv_failed)
             rc = -1;
