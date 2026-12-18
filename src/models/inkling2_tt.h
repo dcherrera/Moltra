@@ -41,6 +41,14 @@ pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags);
 /** Uninstall the backend from its model, retire the block, close the card. NULL is a no-op. */
 void pn_ik_tt_close(pn_ik_tt *t);
 
+/**
+ * Every visit's attention, output gate and output projection on the card (pn_tt_ikattn.h: the biased, sinked
+ * flash decode, one core a KV group), the K / V caches of all 48 visits in card DRAM for `ctx` positions. Needs
+ * PN_IK_TT_DENSE and the card scale. The CPU still computes q, k, v (convs, clips, norms) and the post-attention
+ * conv; only W_o's row comes back. One sequence at a time. 0, or -1 (nothing installed).
+ */
+int pn_ik_tt_attention(pn_ik_tt *t, int ctx);
+
 /** The last token's whole logit row from the card (PN_IK_TT_HEAD), softcapped as pn_ik_step writes it:
  *  `n` = vocab floats. 0, or -1 (no head on the card). */
 int pn_ik_tt_dense_row(pn_ik_tt *t, float *out, int n);

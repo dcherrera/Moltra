@@ -59,6 +59,16 @@ pn_ik_engine *pn_inkling2_engine_open(pn_gguf_file *gguf, const char *path, int 
             return NULL;
         }
         e->head = e->tt && (flags & PN_IK_TT_HEAD);
+        /* PN_IK_TT_ATTN=1: every visit's attention on the card too */
+        if (e->tt && dense && getenv("PN_IK_TT_ATTN") && strcmp(getenv("PN_IK_TT_ATTN"), "0") != 0 &&
+            pn_ik_tt_attention(e->tt, ctx) != 0) {
+            fprintf(stderr, "inkling2: PN_IK_TT_ATTN: the card's attention did not arm\n");
+            pn_ik_tt_close(e->tt);
+            pn_ik_model_free(e->model);
+            pn_gguf_close(gguf);
+            free(e);
+            return NULL;
+        }
     }
 #else
     if (getenv("PN_IK_CARD") && strcmp(getenv("PN_IK_CARD"), "0") != 0)

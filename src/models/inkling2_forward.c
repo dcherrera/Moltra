@@ -427,8 +427,8 @@ static void attn_inputs(const pn_ik_model *m, const pn_ik_layer *L, int il, cons
 }
 
 /* The attention branch of one visit: returns the post-conv attention output in `a` [E]. */
-static void attention(const pn_ik_model *m, const pn_ik_layer *L, int il, int slot, pn_ik_slot *sl, int pos,
-                      float tau, float *const in[3], float *a) {
+static void attention(const pn_ik_model *m, const pn_ik_state *s, const pn_ik_layer *L, int il, int slot,
+                      pn_ik_slot *sl, int pos, float tau, float *const in[3], float *a) {
     const pn_ik_hparams *hp = &m->hp;
     const int E = hp->n_embd, hd = hp->head_dim, QD = hd * hp->n_head, KD = hd * hp->n_head_kv;
     const int global = !hp->is_swa[il], NR = hp->n_rel * hp->n_head;
@@ -472,6 +472,18 @@ static void attention(const pn_ik_model *m, const pn_ik_layer *L, int il, int sl
     prof_enter(P_QKV);
     mv(m, &L->wsink, in[0], sink);
     prof_leave();
+    if (m->attn_fn) { /* attention, gate and the output projection on the backend */
+        prof_enter(P_ATTEND);
+        if (m->attn_fn(m->attn_user, s, il, slot, pos, in[0], q, r, sink, k, v, wo) != 0)
+            g_mv_failed = 1;
+        prof_leave();
+        prof_enter(P_GATE_O);
+        pn_ik_conv(wo, L->post_conv, sl->ha, hp->conv, E, NULL, 0, a);
+        prof_leave();
+        TRACE("attn_out", slot, a, E);
+        free(q), free(kp), free(vp), free(r), free(sink), free(o), free(gate), free(wo), free(tk), free(tv);
+        return;
+    }
     prof_enter(P_ATTEND);
     attend(m, L, il, sl, pos, q, r, sink, o);
     prof_leave();
@@ -501,7 +513,7 @@ static int layer_visit(const pn_ik_model *m, int il, int slot, int ip, pn_ik_sta
     prof_enter(P_ATTN_IN);
     attn_inputs(m, L, il, cur, blocks, msgs, in);
     prof_leave();
-    attention(m, L, il, slot, sl, s->n_pos, tau, in, a);
+    attention(m, s, L, il, slot, sl, s->n_pos, tau, in, a);
     prof_enter(P_FFN_IN);
     if (ip % m->hp.block == 0) {
         blocks_push(blocks, cur, E);

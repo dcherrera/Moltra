@@ -1,0 +1,58 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   pn_tt_ikattn.h
+ * @brief  Inkling 2's attention on the card: the biased, sinked flash decode (foundry ft_tt_op_ikattn.h) on one
+ *         residency per KV group, every visit's K / V cache in card DRAM, and each stored layer's bias table
+ *         (relative bias by distance, the sliding window as the table's mask column) in its constants operand.
+ * One call per visit runs every group's descriptor at once (one core each) and awaits them. The cache holds the
+ * positions in order (no ring yet): a sliding-window visit reads from the window's first position tile, so its
+ * cost stays at <= window + 31 positions however long the context.
+ * @status New 2026-12-18. The K / V rows come from the host (pn_tt_ikattn_append).
+ * @issues One sequence at a time (the caller binds it); positions in order, ctx positions a visit.
+ * @todo   None
+ */
+#ifndef PN_TT_IKATTN_H
+#define PN_TT_IKATTN_H
+
+#include <stdint.h>
+
+#include "pn_tt_device.h"
+
+typedef struct pn_tt_ikattn pn_tt_ikattn;
+
+/** One stored layer's bias: rel_bias [rel_rows][16] fp32 (distance-major), `window` 0 (global) or the sliding
+ *  window (positions at distance >= window are masked). */
+typedef struct {
+    const float *rel_bias;
+    uint32_t rel_rows;
+    uint32_t window;
+} pn_tt_ikattn_layer;
+
+/**
+ * Arm `kv_heads` residencies of the `ikattn` program (cores from PN_IK_TT_ATTN_CORES, a list or range, default
+ * 100-107), allocate `slots` caches of `ctx` positions, and build + upload `layers` bias tables.
+ * @return the handle, or NULL with the reason on stderr (nothing left armed)
+ */
+pn_tt_ikattn *pn_tt_ikattn_arm(pn_tt_device *device, uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim,
+                               uint32_t ctx, uint32_t slots, const pn_tt_ikattn_layer *layers, uint32_t layer_count);
+
+/** Write position `pos`'s K and V rows ([kv_heads * head_dim] each, fp32 -> bf16) into slot `slot`'s cache. */
+int pn_tt_ikattn_append(pn_tt_ikattn *a, uint32_t slot, uint32_t pos, const float *k, const float *v);
+
+/**
+ * Attention of the query at `pos` over slot `slot`'s positions 0..pos with stored layer `layer`'s bias:
+ * `query` [q_heads * head_dim] (row 0), `aux` (tile 0 the sinks, then the relative queries; ft_tt_op_ikattn.h),
+ * `output` [q_heads * head_dim]. Every group at once, then awaited.
+ * @return 0, or -1 with the reason on stderr
+ */
+int pn_tt_ikattn_run(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t pos, const pn_tt_activation *query,
+                     const pn_tt_activation *aux, const pn_tt_activation *output);
+
+/** One line: descriptors run, host wall a token. */
+void pn_tt_ikattn_report(const pn_tt_ikattn *a, double tokens);
+
+/** Retire the residencies (by asking). NULL is a no-op. The DRAM stays with the device. */
+void pn_tt_ikattn_release(pn_tt_ikattn *a);
+
+#endif /* PN_TT_IKATTN_H */

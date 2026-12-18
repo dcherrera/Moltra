@@ -18,9 +18,11 @@
 #include <time.h>
 
 #include "../accel/tt/pn_tt_device.h"
+#include "../accel/tt/pn_tt_ikattn.h"
 #include "../accel/tt/pn_tt_moe.h"
 
 #define IK_TT_TILE 32
+#define IK_TT_TILE_BYTES 2048u
 #define IK_TT_MAX_DENSE 1024
 /* Dense weights with fewer K tiles stay on the host: the loop controllers' gain / forget (Kt 2) would set the
  * residency's one prefetch depth to 2 (the Kt gcd); with them off the card it is 8 (gcd 24). */
@@ -61,6 +63,15 @@ struct pn_ik_tt {
     float *head_row;
     uint64_t head_calls, chk_head_n, chk_head_bad;
     double head_s;
+    /* pn_ik_tt_attention: every visit's attention, gate and output projection on the card */
+    pn_tt_ikattn *attn;
+    const void *attn_seq;     /* the sequence the card's caches hold */
+    int attn_pos;             /* its next position */
+    pn_tt_weight w_gate[PN_IK_MAX_LAYERS], w_o[PN_IK_MAX_LAYERS];
+    pn_tt_activation qa, q_view, aux_view, att_out, gin, gate, scratch, gated, wo_out;
+    float *aux_host;
+    uint64_t attn_calls;
+    double attn_s;
 };
 
 static double ik_now(void) {
@@ -303,6 +314,103 @@ int pn_ik_tt_dense_row(pn_ik_tt *t, float *out, int n) {
     return 0;
 }
 
+/* `n` tiles of `a` from tile `first`, the same bank (a one-strip view). */
+static pn_tt_activation ik_tt_view(const pn_tt_activation *a, uint32_t first, uint32_t n) {
+    pn_tt_activation v = *a;
+
+    v.address += first * IK_TT_TILE_BYTES;
+    v.replica_count = 1u;
+    v.replica_bank[0] = v.bank;
+    v.replica_address[0] = v.address;
+    v.tile_count = n;
+    return v;
+}
+
+/* pn_ik_tt_attention: q and the aux operand (sinks, relative queries) up, K / V rows into the slot's cache, the
+ * biased + sinked attention, W_gate in0, sigmoid(gate) * attention, W_o: only W_o's row comes back. */
+static int ik_tt_attn(void *user, const void *seq, int il, int slot, int pos, const float *in0, const float *q,
+                      const float *r, const float *sink, const float *k, const float *v, float *wo) {
+    pn_ik_tt *t = user;
+    const pn_ik_hparams *hp = &t->m->hp;
+    const int QD = hp->n_head * hp->head_dim, E = hp->n_embd, NR = hp->n_head * hp->n_rel;
+    const double t0 = ik_now();
+    const char *step;
+
+    if (seq != t->attn_seq) { /* one sequence's caches at a time: a new one starts at position 0 */
+        if (pos != 0) {
+            fprintf(stderr, "inkling2_tt: a second sequence at position %d: the card holds one sequence's caches\n",
+                    pos);
+            return -1;
+        }
+        t->attn_seq = seq;
+    }
+    memset(t->aux_host, 0, (size_t)t->aux_view.tile_count * IK_TT_TILE * sizeof(float));
+    memcpy(t->aux_host, sink, (size_t)hp->n_head * sizeof(float));
+    memcpy(t->aux_host + IK_TT_TILE, r, (size_t)NR * sizeof(float));
+    if ((step = "q up", pn_tt_activation_upload(t->device, &t->q_view, q, (uint32_t)QD)) != 0 ||
+        (step = "aux up", pn_tt_activation_upload(t->device, &t->aux_view, t->aux_host,
+                                                  t->aux_view.tile_count * IK_TT_TILE)) != 0 ||
+        (step = "kv append", pn_tt_ikattn_append(t->attn, (uint32_t)slot, (uint32_t)pos, k, v)) != 0 ||
+        (step = "attention", pn_tt_ikattn_run(t->attn, (uint32_t)slot, (uint32_t)il, (uint32_t)pos, &t->q_view,
+                                              &t->aux_view, &t->att_out)) != 0 ||
+        (step = "gate input up", pn_tt_activation_upload(t->device, &t->gin, in0, (uint32_t)E)) != 0 ||
+        (step = "gate", pn_tt_matvec_resident(t->device, &t->w_gate[il], &t->gin, &t->gate)) != 0 ||
+        (step = "sigmoid gate", pn_tt_sigmoid_mul(t->device, &t->gate, &t->att_out, &t->scratch, &t->gated)) != 0 ||
+        (step = "output projection", pn_tt_matvec_resident(t->device, &t->w_o[il], &t->gated, &t->wo_out)) != 0 ||
+        (step = "out down", pn_tt_activation_download(t->device, &t->wo_out, wo, (uint32_t)E)) != 0) {
+        fprintf(stderr, "inkling2_tt: layer %d slot %d position %d: attention step '%s' failed\n", il, slot, pos,
+                step);
+        return -1;
+    }
+    t->attn_calls++;
+    t->attn_s += ik_now() - t0;
+    return 0;
+}
+
+int pn_ik_tt_attention(pn_ik_tt *t, int ctx) {
+    const pn_ik_hparams *hp = &t->m->hp;
+    const uint32_t QT = (uint32_t)(hp->n_head * hp->head_dim / IK_TT_TILE), ET = (uint32_t)(hp->n_embd / IK_TT_TILE);
+    const uint32_t AT = 1u + (uint32_t)((hp->n_head * hp->n_rel + IK_TT_TILE - 1) / IK_TT_TILE);
+    pn_tt_ikattn_layer layers[PN_IK_MAX_LAYERS];
+    char n[96];
+
+    if (!t || ctx <= 0 || !t->n_dense || !t->card_scale || hp->n_rel != 16 || hp->n_head > 32 ||
+        (hp->n_head * hp->head_dim) % IK_TT_TILE) {
+        fprintf(stderr, "inkling2_tt: attention on the card needs the dense weights and the card scale "
+                        "(PN_IK_TT_SCALE), a 16-wide relative bias and <= 32 heads\n");
+        return -1;
+    }
+    for (int il = 0; il < hp->n_layer; il++) {
+        const pn_ik_layer *L = &t->m->layers[il];
+
+        layers[il].rel_bias = L->rel_bias;
+        layers[il].rel_rows = (uint32_t)L->rel_rows;
+        layers[il].window = hp->is_swa[il] ? (uint32_t)hp->swa : 0u;
+        snprintf(n, sizeof n, "blk.%d.attn_gate.weight", il);
+        if (pn_tt_device_find_weight(t->device, n, &t->w_gate[il]) != 0)
+            return fprintf(stderr, "inkling2_tt: %s is not on the card\n", n), -1;
+        snprintf(n, sizeof n, "blk.%d.attn_output.weight", il);
+        if (pn_tt_device_find_weight(t->device, n, &t->w_o[il]) != 0)
+            return fprintf(stderr, "inkling2_tt: %s is not on the card\n", n), -1;
+    }
+    t->aux_host = calloc((size_t)AT * IK_TT_TILE, sizeof(float));
+    if (!t->aux_host || pn_tt_activation_alloc(t->device, QT + AT, &t->qa) != 0 ||
+        pn_tt_activation_alloc(t->device, QT, &t->att_out) != 0 || pn_tt_activation_alloc(t->device, ET, &t->gin) != 0 ||
+        pn_tt_activation_alloc(t->device, QT, &t->gate) != 0 || pn_tt_activation_alloc(t->device, QT, &t->scratch) != 0 ||
+        pn_tt_activation_alloc(t->device, QT, &t->gated) != 0 || pn_tt_activation_alloc(t->device, ET, &t->wo_out) != 0)
+        return -1;
+    t->q_view = ik_tt_view(&t->qa, 0u, QT);
+    t->aux_view = ik_tt_view(&t->qa, QT, AT);
+    t->attn = pn_tt_ikattn_arm(t->device, (uint32_t)hp->n_head, (uint32_t)hp->n_head_kv, (uint32_t)hp->head_dim,
+                               (uint32_t)ctx, (uint32_t)hp->n_slot, layers, (uint32_t)hp->n_layer);
+    if (!t->attn)
+        return -1;
+    t->m->attn_fn = ik_tt_attn;
+    t->m->attn_user = t;
+    pn_tt_device_report_dram(t->device, "inkling2 attention armed");
+    return 0;
+}
+
 /* The artifact's resident twin of the model weight `q` named `name`; refused unless the shape agrees. */
 static int ik_tt_bind_dense(pn_ik_tt *t, const char *name, const pn_qweight *q) {
     pn_tt_weight w;
@@ -361,7 +469,9 @@ static int ik_tt_bind_all_dense(pn_ik_tt *t) {
 /* The on-card families this run asks for: PN_IK_TT_SCALE the elementwise one (the one width k x expert tiles,
  * the down input's scale multiply), PN_IK_TT_HEAD the top-N over the `vocab_tiles` logit row; the others stay
  * off. Asked for and not armed is a refusal. */
-static int ik_tt_arm_oncard(pn_ik_tt *t, uint32_t scale_tiles, uint32_t hidden_tiles, uint32_t vocab_tiles) {
+static int ik_tt_arm_oncard(pn_ik_tt *t, uint32_t scale_tiles, uint32_t gate_tiles, uint32_t hidden_tiles,
+                            uint32_t vocab_tiles) {
+    const uint32_t counts[2] = {scale_tiles, gate_tiles};
     static const pn_tt_oncard_op off[] = {PN_TT_ONCARD_NORM, PN_TT_ONCARD_RESIDUAL, PN_TT_ONCARD_ATTENTION,
                                           PN_TT_ONCARD_GDN};
 
@@ -369,7 +479,7 @@ static int ik_tt_arm_oncard(pn_ik_tt *t, uint32_t scale_tiles, uint32_t hidden_t
         pn_tt_device_oncard_default(t->device, off[i], false);
     pn_tt_device_oncard_default(t->device, PN_TT_ONCARD_SWIGLU, t->card_scale != 0);
     pn_tt_device_oncard_default(t->device, PN_TT_ONCARD_TOPK, t->head != 0);
-    if (pn_tt_device_arm_oncard(t->device, hidden_tiles, &scale_tiles, 1u, t->head ? vocab_tiles : 0u) != 0)
+    if (pn_tt_device_arm_oncard(t->device, hidden_tiles, counts, gate_tiles ? 2u : 1u, t->head ? vocab_tiles : 0u) != 0)
         return -1;
     if (t->card_scale && !pn_tt_device_oncard(t->device, PN_TT_ONCARD_SWIGLU)) {
         fprintf(stderr, "inkling2_tt: PN_IK_TT_SCALE: the elementwise residency did not arm (PN_TT_CORE_ELTWISE: a "
@@ -505,7 +615,9 @@ pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags) {
     }
     t->head_tiles = (uint32_t)(hp->vocab + IK_TT_TILE - 1) / IK_TT_TILE;
     t->head_pad = t->head_tiles * IK_TT_TILE - (uint32_t)hp->vocab;
-    if ((t->card_scale || t->head) && ik_tt_arm_oncard(t, shape.k * E_tiles, H_tiles, t->head_tiles) != 0)
+    if ((t->card_scale || t->head) &&
+        ik_tt_arm_oncard(t, shape.k * E_tiles, t->n_dense ? (uint32_t)(hp->n_head * hp->head_dim / IK_TT_TILE) : 0u,
+                         H_tiles, t->head_tiles) != 0)
         goto fail;
     if (pn_tt_activation_alloc(t->device, H_tiles, &t->normed) != 0 ||
         pn_tt_activation_alloc(t->device, shape.k * E_tiles, &t->act) != 0 ||
@@ -547,6 +659,11 @@ void pn_ik_tt_close(pn_ik_tt *t) {
         t->m->head_fn = NULL;
         t->m->head_user = NULL;
     }
+    if (t->m && t->m->attn_user == t) {
+        t->m->attn_fn = NULL;
+        t->m->attn_user = NULL;
+    }
+    pn_tt_ikattn_release(t->attn);
     if (t->device) {
         pn_tt_moe_release(t->device);
         pn_tt_device_close(t->device);
@@ -557,6 +674,7 @@ void pn_ik_tt_close(pn_ik_tt *t) {
     free(t->dense);
     free(t->dense_out);
     free(t->head_row);
+    free(t->aux_host);
     free(t);
 }
 
@@ -587,6 +705,10 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
     if (t->head_check)
         fprintf(stderr, "inkling2_tt: head check: %llu of %llu top-N disagree with the row read back\n",
                 (unsigned long long)t->chk_head_bad, (unsigned long long)t->chk_head_n);
+    if (t->attn_calls)
+        fprintf(stderr, "inkling2_tt: attention on the card: %llu visits, %.4f s/token (q + aux up, KV rows, attention, "
+                        "gate, sigmoid, W_o, out down)\n", (unsigned long long)t->attn_calls, t->attn_s / tokens);
+    pn_tt_ikattn_report(t->attn, tokens);
     pn_tt_moe_report(t->device, tokens);
 }
 

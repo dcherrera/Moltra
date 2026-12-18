@@ -72,6 +72,16 @@ typedef int (*pn_ik_head_fn)(void *user, const float *x, int n, int *ids, float 
 
 #define PN_IK_HEAD_MAX_N 64
 
+/**
+ * An attention backend for one visit (the card): the visit's attention and its output gate + projection.
+ * In: q [n_head * head_dim] and r [n_head * n_rel] (clipped, tau applied), sink [n_head], the position's k, v
+ * [n_head_kv * head_dim] (after the convs, the clip and the norm), in0 [n_embd] (the gate's input); `seq` the
+ * sequence (its state), `pos` the position. Out: wo [n_embd] = W_o (sigmoid(W_gate in0) * attention). 0, or -1.
+ */
+typedef int (*pn_ik_attn_fn)(void *user, const void *seq, int layer, int slot, int pos, const float *in0,
+                             const float *q, const float *r, const float *sink, const float *k, const float *v,
+                             float *wo);
+
 typedef struct {
     pn_ik_hparams hp;
     pn_gguf_file *gguf;
@@ -95,6 +105,8 @@ typedef struct {
     pn_ik_head_fn head_fn;
     void *head_user;
     int head_topn;
+    pn_ik_attn_fn attn_fn; /* non-NULL: every visit's attention, gate and output projection run there */
+    void *attn_user;
 } pn_ik_model;
 
 /** Per cache slot: K, V for every position, the conv inputs of the last conv-1 tokens. */
