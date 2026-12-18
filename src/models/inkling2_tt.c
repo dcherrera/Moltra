@@ -13,6 +13,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include <string.h>
 #include <time.h>
 
@@ -38,6 +39,8 @@ struct pn_ik_tt {
     pn_tt_activation normed, act, scaled, out;
     float *act_host, *scaled_host, *ones;
     int card_scale;        /* PN_IK_TT_SCALE: A = act x scale strip on the card (pn_tt_mul), not staged on the host */
+    int scale_check;       /* PN_IK_TT_SCALE_CHECK: the card's scale strip and A vs the host staging, every visit */
+    uint64_t chk_n, chk_eq, chk_dn, chk_up, chk_other, chk_w_eq, chk_w_n;
     uint64_t visits;
     double link_s, card_s; /* host wall: transfers + host staging, and the awaited card descriptors */
     double slot_s, act_s, stage_s, out_s; /* link_s by step: slot read, act down, host A + upload, out down */
@@ -62,6 +65,53 @@ static float ik_bf16(float v) {
     b = (b + 0x7FFFu + ((b >> 16) & 1u)) & 0xFFFF0000u;
     memcpy(&v, &b, sizeof(v));
     return v;
+}
+
+static uint32_t ik_bits(float v) {
+    uint32_t b;
+    memcpy(&b, &v, sizeof(b));
+    return b;
+}
+
+/* PN_IK_TT_SCALE_CHECK: the card's scale strip (one value a rank) against bf16(slot weight), and the card's A
+ * against the host staging bf16(act x bf16(w)), counted by bf16 ulp: equal, one below (toward zero), one above,
+ * other. NULL, or the failed step. */
+static const char *ik_tt_scale_check(pn_ik_tt *t, const float *weight) {
+    const int k = t->m->hp.n_expert_used, F = t->m->hp.expert_ff;
+    const uint32_t n = (uint32_t)(k * F);
+    float *strip = t->scaled_host; /* scratch: the strip, then the card's A */
+
+    if (pn_tt_activation_download(t->device, &t->act, t->act_host, n) != 0)
+        return "check act down";
+    if (pn_tt_activation_download(t->device, pn_tt_moe_scale_strip(t->device), strip, n) != 0)
+        return "check strip down";
+    for (int r = 0; r < k; r++) {
+        t->chk_w_n++;
+        t->chk_w_eq += ik_bits(strip[r * F]) == ik_bits(ik_bf16(weight[r]));
+    }
+    if (pn_tt_activation_download(t->device, &t->scaled, strip, n) != 0)
+        return "check A down";
+    for (int r = 0; r < k; r++) {
+        const float w = ik_bf16(weight[r]);
+
+        for (int i = 0; i < F; i++) {
+            const float host = ik_bf16(t->act_host[r * F + i] * w), card = strip[r * F + i];
+            const int64_t d = (int64_t)(ik_bits(fabsf(card)) >> 16) - (int64_t)(ik_bits(fabsf(host)) >> 16);
+
+            t->chk_n++;
+            if (ik_bits(card) == ik_bits(host))
+                t->chk_eq++;
+            else if ((ik_bits(card) ^ ik_bits(host)) >> 31)
+                t->chk_other++;
+            else if (d == -1)
+                t->chk_dn++;
+            else if (d == 1)
+                t->chk_up++;
+            else
+                t->chk_other++;
+        }
+    }
+    return NULL;
 }
 
 static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int *sel) {
@@ -93,6 +143,8 @@ static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int
         }
         t1b = t1a; /* no act down: the multiply is charged to the A step */
         if ((step = "scale", pn_tt_mul(t->device, &t->act, pn_tt_moe_scale_strip(t->device), &t->scaled)) != 0)
+            goto fail;
+        if (t->scale_check && (step = ik_tt_scale_check(t, weight)) != NULL)
             goto fail;
         t2 = ik_now();
         goto down;
@@ -327,6 +379,7 @@ pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags) {
         goto fail;
     }
     t->card_scale = getenv("PN_IK_TT_SCALE") && strcmp(getenv("PN_IK_TT_SCALE"), "0") != 0;
+    t->scale_check = t->card_scale && getenv("PN_IK_TT_SCALE_CHECK") != NULL;
     if (t->card_scale && ik_tt_arm_scale(t, shape.k * E_tiles, H_tiles) != 0)
         goto fail;
     if (pn_tt_activation_alloc(t->device, H_tiles, &t->normed) != 0 ||
@@ -381,6 +434,12 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
     fprintf(stderr, "inkling2_tt: link by step, s/token: slot %.4f, act down %.4f, A %s %.4f, out down %.4f\n",
             t->slot_s / tokens, t->act_s / tokens, t->card_scale ? "card multiply" : "staged + up", t->stage_s / tokens,
             t->out_s / tokens);
+    if (t->scale_check)
+        fprintf(stderr, "inkling2_tt: scale check: strip == bf16(w) %llu / %llu ranks; A %llu values: equal %llu, "
+                        "1 ulp toward zero %llu, 1 ulp away %llu, other %llu\n",
+                (unsigned long long)t->chk_w_eq, (unsigned long long)t->chk_w_n, (unsigned long long)t->chk_n,
+                (unsigned long long)t->chk_eq, (unsigned long long)t->chk_dn, (unsigned long long)t->chk_up,
+                (unsigned long long)t->chk_other);
     if (t->n_dense)
         fprintf(stderr, "inkling2_tt: %llu dense matvecs, %.4f s/token (host wall, upload + card + readback): upload "
                         "%.4f, dispatch %.4f, readback %.4f\n",
