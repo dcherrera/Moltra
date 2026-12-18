@@ -246,8 +246,8 @@ static void *responder_main(void *arg)
     struct pollfd pf[2] = { { r->sock, POLLIN, 0 }, { r->wake[0], POLLIN, 0 } };
 
     probe_name(r);
-    fprintf(stderr, "local: discoverable as %s.local (_pantheon._tcp port %u)\n", r->label,
-            (unsigned)r->port);
+    fprintf(stderr, "local: discoverable as %s.local (_moltra._tcp and _pantheon._tcp port %u)\n",
+            r->label, (unsigned)r->port);
     announce_all(r, false);
     for (int second = 0;; second++) {
         if (second == 1)

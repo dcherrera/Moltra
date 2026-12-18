@@ -1333,7 +1333,7 @@ static void step_char(tg_state *st, char c) {
          * silently.  This floor binds the bytes between "<parameter=KEY>" and
          * "</parameter>" and nothing else, so an empty value still reaches the
          * client when:
-         *   • the grammar is off — PANTHEON_TOOL_GRAMMAR is off by default, and a
+         *   • the grammar is off — MOLTRA_TOOL_GRAMMAR is off by default, and a
          *     request carrying no tools never builds one;
          *   • the schema declares no floor — a client that does not send
          *     minLength has not asked for one, and inventing it would forbid the

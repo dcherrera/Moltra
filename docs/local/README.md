@@ -2,8 +2,9 @@
 
 `pantheon local` turns a machine with accelerator cards (K80s, a Tenstorrent p150)
 into a home inference appliance. It starts with no model, shows up on the LAN as
-`pantheon-<hostname>.local` (`_pantheon._tcp`), pairs with your apps, and installs
-models from a signed catalog with settings tuned for your cards.
+`pantheon-<hostname>.local` (`_moltra._tcp`, and `_pantheon._tcp` for clients from
+before the rename), pairs with your apps, and installs models from a signed catalog
+with settings tuned for your cards.
 
 ## Install
 
@@ -14,6 +15,11 @@ Build for your cards (`make USE_CUDA=1` for K80s, `make USE_TT=1` for a p150, pl
 ```
 ./pantheon local [--port 8400] [--catalog-url <url>] [--store <dir>] [--state-dir <dir>]
 ```
+
+State and models go to `~/.moltra/local` and `~/.moltra/models`. A box set up before
+the rename keeps using `~/.pantheon` in place (nothing is copied or moved) as long as
+`~/.moltra` does not exist; it says so once on stderr. `--state-dir` and `--store`
+override both.
 
 With no `--catalog-url` the box uses our signed catalog at
 `https://huggingface.co/TeamIDE/pantheon-catalog/resolve/main/catalog.json` (signature

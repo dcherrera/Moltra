@@ -55,7 +55,8 @@ int pn_replica_pin_parse(const jr_value *body, const char *header_value, int *re
     if (header_value && *header_value) {
         int n = parse_header_number(header_value);
         if (n < 0) {
-            snprintf(err, errlen, PN_REPLICA_HEADER " must be an integer >= 1");
+            snprintf(err, errlen, PN_REPLICA_HEADER " / " PN_REPLICA_HEADER_OLD
+                     " must be an integer >= 1");
             return -1;
         }
         *replica_out = n;
@@ -65,13 +66,14 @@ int pn_replica_pin_parse(const jr_value *body, const char *header_value, int *re
 
 void pn_replica_pin_announce(const mr_entry *entry)
 {
-    char line[64];
+    char line[96];
 
     if (!entry) {
         hs_set_thread_response_headers(NULL);
         return;
     }
-    snprintf(line, sizeof(line), PN_REPLICA_HEADER ": %d\r\n", entry->replica);
+    snprintf(line, sizeof(line), PN_REPLICA_HEADER ": %d\r\n" PN_REPLICA_HEADER_OLD ": %d\r\n",
+             entry->replica, entry->replica);
     hs_set_thread_response_headers(line);
 }
 

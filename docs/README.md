@@ -1,5 +1,7 @@
 # Pantheon Documentation
 
+> Pantheon is now **Moltra**: what changed and what still works is in [rename.md](rename.md).
+
 Pantheon is a pure-C11 inference engine and OpenAI-compatible model server, built on Foundry (a git submodule in the public repository). Beyond Foundry it needs libc, libm, pthreads and libdl; BLAS and the Metal backend's Apple frameworks are optional.
 
 ## ⭐ Multi-Model Smart Routing — the flagship feature

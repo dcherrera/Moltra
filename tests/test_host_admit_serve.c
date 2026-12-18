@@ -29,6 +29,7 @@
 #include "../src/serve/model_admin.h"
 #include "../src/serve/model_registry.h"
 #include "../src/serve/openai_chat.h"
+#include "../src/core/pn_env.h"
 
 static int g_failed = 0;
 
@@ -43,7 +44,7 @@ static int g_failed = 0;
 
 static const char *model_path(void)
 {
-    const char *env = getenv("PANTHEON_TEST_MODEL");
+    const char *env = pn_env("TEST_MODEL");
     return (env && *env) ? env : "models/qwen3-0.6b-Q8_0.gguf";
 }
 

@@ -38,7 +38,7 @@
  *         id to a per-turn cycle detector (repetition_loop_detector.h); a
  *         confirmed loop ends the turn with finish_reason
  *         SG_FINISH_REPETITION_LOOP and one "[repetition] STOP" log line.
- *         ON by default, PANTHEON_REPETITION_STOP=0 disables.
+ *         ON by default, MOLTRA_REPETITION_STOP=0 disables.
  * @issues The single-user path (sg_run_completion) has no think-elision — the
  *         two paths have diverged again.  The deployed fleet runs batched.
  *         A model that emits a BARE "<function=" with no wrapper (possible in
@@ -97,6 +97,7 @@
 #include "../models/qwen35moe.h"   /* pn_qwen35moe_forward_batch_cuda (L1) */
 #include "../models/qwen4exp_serve.h"   /* pn_qwen4exp_prefill */
 #include "../models/llama.h"       /* pn_llama_prefill_tt */
+#include "../core/pn_env.h"
 
 /* ============================================================
  * Prefill-throughput counter
@@ -276,7 +277,7 @@ static void sg_recent_push(uint32_t *recent, int max_recent, int *n_recent,
  * is how this file has diverged before.
  * ============================================================ */
 
-/* Arm the per-turn detector.  Left INERT when PANTHEON_REPETITION_STOP=0 or the
+/* Arm the per-turn detector.  Left INERT when MOLTRA_REPETITION_STOP=0 or the
  * ring allocation fails: an unguarded turn is the pre-existing behaviour, so a
  * detector that cannot start must never be able to fail a completion. */
 static void sg_reploop_arm(rld_detector *rd)
@@ -304,7 +305,7 @@ static void sg_reploop_log(const rld_detector *rd, const sg_gen_params *params,
  * Grammar-constrained tool decoding glue
  *
  * Enabled when sg_tool_grammar_arms() says so (tool_choice "required" by
- * default; every tool request with PANTHEON_TOOL_GRAMMAR=1; nothing with =0);
+ * default; every tool request with MOLTRA_TOOL_GRAMMAR=1; nothing with =0);
  * otherwise sg_tg_setup returns a zeroed (inert) context and the sampler hook
  * pointer stays NULL, so generation is byte-identical to before.
  *
@@ -333,10 +334,10 @@ static void sg_reploop_log(const rld_detector *rd, const sg_gen_params *params,
  * harmless SECONDARY trigger (whichever fires first engages the constraint).
  * In forced mode tg_mask_active() is also true in the post-reasoning FREE state,
  * so prose/JSON are masked out.  AUTO mode is unchanged (and byte-identical
- * unless PANTHEON_TOOL_GRAMMAR=1 — the hook pointer stays NULL).
+ * unless MOLTRA_TOOL_GRAMMAR=1 — the hook pointer stays NULL).
  * ============================================================ */
 
-/* Does this request arm the tool-call grammar?  PANTHEON_TOOL_GRAMMAR:
+/* Does this request arm the tool-call grammar?  MOLTRA_TOOL_GRAMMAR:
  *   "0"            off for every request (explicit opt-out);
  *   "1"            every request that carries tools (AUTO engages on an opener,
  *                  "required"/named function compel a call) — the old opt-in;
@@ -347,7 +348,7 @@ static void sg_reploop_log(const rld_detector *rd, const sg_gen_params *params,
 bool sg_tool_grammar_arms(const sg_gen_params *params)
 {
     if (!params || !params->tools) return false;
-    const char *env = getenv("PANTHEON_TOOL_GRAMMAR");
+    const char *env = pn_env("TOOL_GRAMMAR");
     if (env && env[0] == '0') return false;
     if (env && env[0] == '1') return true;
     return params->tool_choice == SG_TOOL_CHOICE_REQUIRED;
@@ -358,7 +359,7 @@ bool sg_tool_grammar_arms(const sg_gen_params *params)
  * constrained decoding chooses it, and a masked step the top-N cannot decide refills
  * the dense row (row 0) or ends the cycle (a later row).  "required" since
  * 2026-10-13; `PN_TT_SPEC_GRAMMAR` (default 1) extends it to every armed shape — an
- * AUTO or named-function tool grammar (PANTHEON_TOOL_GRAMMAR=1) and response_format
+ * AUTO or named-function tool grammar (MOLTRA_TOOL_GRAMMAR=1) and response_format
  * json_object.  `PN_TT_SPEC_GRAMMAR=0`: only "required"; the others keep the dense row
  * and plain decode, exactly as before. */
 #ifdef USE_TT
@@ -385,7 +386,7 @@ static bool sg_response_format_speculates(const sg_gen_params *params)
  * MiniCPM's attribute form is not modelled, so it cannot claim the guarantee. */
 bool sg_tool_choice_required_with_thinking(tc_dialect dialect)
 {
-    const char *env = getenv("PANTHEON_TOOL_GRAMMAR");
+    const char *env = pn_env("TOOL_GRAMMAR");
     return tc_dialect_grammar_models(dialect) && !(env && env[0] == '0');
 }
 
@@ -421,7 +422,7 @@ typedef struct {
                                * reported alongside a DEAD verdict, because AUTO
                                * and FORCED fail in opposite directions and the
                                * log has to say which one this turn was */
-    bool        verbose;      /* PANTHEON_TOOL_GRAMMAR_DEBUG=1 → per-step trace */
+    bool        verbose;      /* MOLTRA_TOOL_GRAMMAR_DEBUG=1 → per-step trace */
     /* ── Full-logits arming window (see the block comment above
      * sg_arm_full_logits).  `fl_always` is a turn-lifetime requirement that has
      * nothing to do with the grammar walk (logit_bias / logprobs); `fl_pending`
@@ -695,7 +696,7 @@ static void sg_tg_setup(sg_tg_ctx *c, pn_model *model,
     memset(c, 0, sizeof(*c));
 
     /* Tool-call constraint — see sg_tool_grammar_arms for the policy. */
-    const char *env = getenv("PANTHEON_TOOL_GRAMMAR");
+    const char *env = pn_env("TOOL_GRAMMAR");
     bool tool_grammar_on = sg_tool_grammar_arms(params);
     /* Response-format constraint: NOT env-gated.  `response_format` is a
      * standard OpenAI field a client sends expecting a guarantee; honouring it
@@ -740,7 +741,7 @@ static void sg_tg_setup(sg_tg_ctx *c, pn_model *model,
             if (decade)
                 fprintf(stderr, "[tool_grammar] UNCONSTRAINED: this request "
                         "carries tools but no decoding constraint is armed "
-                        "(PANTHEON_TOOL_GRAMMAR=%s, %s) — tool-call syntax is "
+                        "(MOLTRA_TOOL_GRAMMAR=%s, %s) — tool-call syntax is "
                         "whatever the model emits [turns=%lu]\n",
                         env ? env : "unset",
                         !tool_grammar_on ? "feature off"
@@ -796,7 +797,7 @@ static void sg_tg_setup(sg_tg_ctx *c, pn_model *model,
     }
     c->enabled = true;
     c->forced  = forced;
-    const char *dbg = getenv("PANTHEON_TOOL_GRAMMAR_DEBUG");
+    const char *dbg = pn_env("TOOL_GRAMMAR_DEBUG");
     c->verbose = (dbg && dbg[0] == '1');
     if (c->kind == SG_GRAMMAR_RESPONSE_JSON) {
         fprintf(stderr, "[response_format] constrained decoding ENABLED "
@@ -1486,7 +1487,7 @@ static void sg_tg_report_tool_call(const sg_tg_ctx *c, sg_result *result)
                     "(grammar still inside the skeleton) — refusing to emit it\n");
 }
 
-/* Per-step trace (PANTHEON_TOOL_GRAMMAR_DEBUG=1): dump the sampled piece and the
+/* Per-step trace (MOLTRA_TOOL_GRAMMAR_DEBUG=1): dump the sampled piece and the
  * grammar's live gating flags so the forced-decode can be watched on the K80 test machine. */
 static void sg_tg_trace(const sg_tg_ctx *c, int step, uint32_t tok,
                         const char *piece) {

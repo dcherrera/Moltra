@@ -120,7 +120,7 @@ typedef struct {
 /**
  * Is loop detection enabled for this process?
  *
- * ON by default; `PANTHEON_REPETITION_STOP=0` turns it off.  On by default
+ * ON by default; `MOLTRA_REPETITION_STOP=0` turns it off.  On by default
  * because at these thresholds a trip means the model has already emitted 576+
  * tokens of byte-identical, back-to-back repeated content with no novel token
  * in it — output that is worthless to the caller whether or not the model was
@@ -138,9 +138,9 @@ bool rld_enabled(void);
 /**
  * Fill `cfg` with the process-wide thresholds, resolved once from the
  * environment and clamped to sane ranges:
- *   PANTHEON_REPETITION_MIN_PERIOD   (default 48, min 1)
- *   PANTHEON_REPETITION_MAX_PERIOD   (default 512, clamped to [min_period, 4096])
- *   PANTHEON_REPETITION_MIN_REPEATS  (default 12, min 2)
+ *   MOLTRA_REPETITION_MIN_PERIOD   (default 48, min 1)
+ *   MOLTRA_REPETITION_MAX_PERIOD   (default 512, clamped to [min_period, 4096])
+ *   MOLTRA_REPETITION_MIN_REPEATS  (default 12, min 2)
  *
  * @param cfg  Output; untouched when NULL.
  *

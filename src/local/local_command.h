@@ -24,7 +24,8 @@ extern "C" {
 
 /**
  * Fill `c` with the appliance defaults (port 8400, host 0.0.0.0, state and
- * store under ~/.pantheon, the built-in catalog URL) and apply the flags in
+ * store under ~/.moltra, or ~/.pantheon when only that exists, the built-in
+ * catalog URL) and apply the flags in
  * argv[first..argc).
  * @return 0, 1 for --help, -1 on a bad flag (reported on stderr)
  *

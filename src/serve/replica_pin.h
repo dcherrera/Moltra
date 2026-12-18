@@ -27,15 +27,17 @@
 extern "C" {
 #endif
 
-/* The request and response header name. */
-#define PN_REPLICA_HEADER "X-Pantheon-Replica"
+/* The request and response header name, and the old one: both are sent, the new one is
+ * read first. */
+#define PN_REPLICA_HEADER     "X-Moltra-Replica"
+#define PN_REPLICA_HEADER_OLD "X-Pantheon-Replica"
 
 /**
  * The copy a request names: the body's "replica" (an integer >= 1) wins over
  * the header value (decimal >= 1). Neither present = 0.
  *
  * @param body          parsed request body (may be NULL)
- * @param header_value  X-Pantheon-Replica value (may be NULL)
+ * @param header_value  X-Moltra-Replica / X-Pantheon-Replica value (may be NULL)
  * @param replica_out   the copy, 0 = none named
  * @param err           why it is invalid
  * @return 0, or -1 (invalid value) with a reason in err
@@ -46,7 +48,7 @@ int pn_replica_pin_parse(const jr_value *body, const char *header_value, int *re
                          char *err, size_t errlen);
 
 /**
- * mr_acquire_session_on for a request: on success set X-Pantheon-Replica for
+ * mr_acquire_session_on for a request: on success set the replica headers for
  * every response this thread sends (pn_replica_pin_announce). A requested copy
  * that is not loaded is answered here (404 replica_not_found, naming the model,
  * the copy and the copies loaded). An unknown model is NOT answered: NULL with
@@ -59,8 +61,8 @@ mr_entry *pn_replica_pin_acquire(int client_fd, mr_registry *reg, const char *na
                                  const char *sid, mr_route *route);
 
 /**
- * Set X-Pantheon-Replica: <entry's copy> on every response this thread sends
- * (hs_set_thread_response_headers). NULL clears it.
+ * Set X-Moltra-Replica and X-Pantheon-Replica: <entry's copy> on every response this
+ * thread sends (hs_set_thread_response_headers). NULL clears it.
  *
  * Thread-safe: yes (thread-local). Reentrant: yes. Signal-safe: no
  */

@@ -33,9 +33,9 @@ typedef struct {
                         * the prefix-cache session key (PC0.1). */
     char  *authorization; /* optional Authorization header value (owned), or
                            * NULL. Read only by the auth hook; never logged. */
-    char  *replica;    /* optional X-Pantheon-Replica header value (owned), or
+    char  *replica;    /* optional X-Moltra-Replica (else X-Pantheon-Replica) value (owned), or
                         * NULL: the copy a new session asks to bind to. */
-    char  *tenant;     /* optional X-Pantheon-Tenant header value (owned), or
+    char  *tenant;     /* optional X-Moltra-Tenant (else X-Pantheon-Tenant) value (owned), or
                         * NULL: the customer a trusted gateway names
                         * (gateway_mode.h; read only in gateway mode). */
 } hs_request;

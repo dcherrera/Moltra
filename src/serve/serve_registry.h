@@ -8,7 +8,7 @@
  *        startup, a background heartbeat thread reporting live load from
  *        batch_sched, and a best-effort deregister on controlled shutdown.
  *
- *        FULLY GATED on PANTHEON_REGISTRY_URL (via rc_enabled()): with it unset
+ *        FULLY GATED on MOLTRA_REGISTRY_URL (via rc_enabled()): with it unset
  *        every function here is a no-op and the serve process is byte-for-byte
  *        unchanged (no registration, no heartbeat thread spawned, no network).
  *

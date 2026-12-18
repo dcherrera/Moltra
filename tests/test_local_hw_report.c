@@ -20,6 +20,7 @@
 #include "../src/accel/die_manager.h"
 #include "../src/core/load_progress.h"
 #include "../src/local/hw_mem_poller.h"
+#include "../src/local/host_info.h"
 #include "../src/local/hw_report.h"
 #include "../src/local/unit_place.h"
 
@@ -303,8 +304,40 @@ static void test_live_load_bytes(void)
     pn_dm_shutdown();
 }
 
+/* The host block names the build under "moltra" and, the same, under the old "pantheon". */
+static void test_host_engine_keys(void)
+{
+    pn_host_info h;
+    json_writer jw;
+
+    printf("host_engine_keys:\n");
+    memset(&h, 0, sizeof(h));
+    snprintf(h.hostname, sizeof(h.hostname), "lab");
+    snprintf(h.build, sizeof(h.build), "0123abcd");
+    snprintf(h.backend, sizeof(h.backend), "cuda");
+    h.uptime_s = 42;
+    jw_init(&jw);
+    jw_raw(&jw, "{");
+    pn_host_info_write_json(&jw, &h);
+    jw_raw(&jw, "}");
+    jr_value *root = jr_parse(jw.data);
+    const jr_value *host = jr_object_get(root, "host");
+    CHECK(host != NULL, "json: host parses");
+    for (int i = 0; i < 2; i++) {
+        const char *key = i ? "pantheon" : "moltra";
+        const jr_value *e = jr_object_get(host, key);
+        CHECK(e && strcmp(jr_as_string(jr_object_get(e, "build")), "0123abcd") == 0 &&
+                  strcmp(jr_as_string(jr_object_get(e, "backend")), "cuda") == 0,
+              i ? "host.pantheon: build + backend" : "host.moltra: build + backend");
+    }
+    CHECK(jr_as_number(jr_object_get(host, "uptime_s"), 0) == 42, "uptime_s still in host");
+    jr_free(root);
+    jw_free(&jw);
+}
+
 int main(void)
 {
+    test_host_engine_keys();
     test_k80_bank();
     test_p150();
     test_cpu_only();
