@@ -3,7 +3,8 @@
 /**
  * @file   inkling2_engine.c
  * @brief  Inkling 2 Mini in the engine (see inkling2_engine.h).
- * @status New 2026-12-17. CPU only.
+ * @status New 2026-12-17. 2026-12-18: PN_IK_CARD runs the MoE (moe) or the MoE and the dense matmuls
+ *         (dense) on a Tenstorrent card (inkling2_tt.h), weights from PN_FTTW_ORACLE.
  * @issues None
  * @todo   None
  */
@@ -14,12 +15,14 @@
 #include <string.h>
 
 #include "inkling2.h"
+#include "inkling2_tt.h"
 #include "tensor/tensor.h"
 
 struct pn_ik_engine {
     pn_ik_model *model;
     pn_gguf_file *gguf; /* the engine's handle (tokenizer, chat template); the model maps its own */
     int ctx;
+    pn_ik_tt *tt;   /* the card backend (PN_IK_CARD), installed on `model`; NULL on the CPU */
 };
 
 /* What a pn_state's kv_cache holds: the per-visit state and the engine it belongs to (a reset rebuilds it). */
@@ -39,6 +42,23 @@ pn_ik_engine *pn_inkling2_engine_open(pn_gguf_file *gguf, const char *path, int 
     }
     e->gguf = gguf;
     e->ctx = ctx;
+#ifdef USE_TT
+    {
+        const char *card = getenv("PN_IK_CARD"), *fttw = getenv("PN_FTTW_ORACLE");
+
+        if (card && *card && strcmp(card, "0") != 0 &&
+            (!fttw || !(e->tt = pn_ik_tt_open(e->model, fttw, strcmp(card, "dense") == 0 ? PN_IK_TT_DENSE : 0u)))) {
+            fprintf(stderr, "inkling2: PN_IK_CARD=%s: no card backend (needs PN_FTTW_ORACLE and the card)\n", card);
+            pn_ik_model_free(e->model);
+            pn_gguf_close(gguf);
+            free(e);
+            return NULL;
+        }
+    }
+#else
+    if (getenv("PN_IK_CARD") && strcmp(getenv("PN_IK_CARD"), "0") != 0)
+        fprintf(stderr, "inkling2: PN_IK_CARD set, built without USE_TT: on the CPU\n");
+#endif
     {
         const pn_ik_hparams *hp = &e->model->hp;
 
@@ -62,6 +82,9 @@ pn_ik_engine *pn_inkling2_engine_open(pn_gguf_file *gguf, const char *path, int 
 void pn_inkling2_engine_close(pn_ik_engine *e) {
     if (!e)
         return;
+#ifdef USE_TT
+    pn_ik_tt_close(e->tt);
+#endif
     pn_ik_model_free(e->model);
     pn_gguf_close(e->gguf);
     free(e);

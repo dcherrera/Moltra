@@ -113,6 +113,7 @@ read once into a static cache on first call and never re-read.
 | `PN_BATCH_GPU` | any | unset | presence check | (llama/Metal, batch≤32) Upload Q4\_K decoder weights for GPU-based batched GEMM decode. Experimental. | `llama.c:2398` |
 | `PN_TT_AVOID_DRAM_BANKS` | bank list, e.g. `1` or `1,5` | unset (every bank used) | comma-separated bank numbers; a list naming every bank is ignored | (Tenstorrent) Hold the named card DRAM banks' free space at device open so activation staging and weight placement skip them; prints the MiB held. For a card whose DRAM bank returns wrong data to core traffic while host reads and writes look clean. Costs that bank's capacity. | `pn_tt_device.c:485` |
 | `PN_TT_BF16_RESIDENT` | `1` | unset (off) | `atoi == 1` | (Tenstorrent) Place BF16 dense weights as resident `rtriad_bf16` matvecs instead of keeping them on the host. | `pn_tt_mixw_arm.c` |
+| `PN_IK_CARD` | `moe`, `dense`, `0` | unset (CPU) | string compare | (Tenstorrent, Inkling 2) `moe`: every visit's router and experts on the card; `dense`: the dense matmuls too (with `PN_TT_BF16_RESIDENT=1`, resident). Weights from the FTTW at `PN_FTTW_ORACLE`; the load fails if the card backend does not open. | `inkling2_engine.c` |
 
 ---
 
