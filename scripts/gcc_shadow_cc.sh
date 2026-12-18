@@ -41,14 +41,23 @@ done
 
 if [ ${#srcs[@]} -gt 0 ]; then
     command -v "$gcc" >/dev/null || { echo "gcc_shadow_cc: no $gcc (brew install gcc)" >&2; exit 2; }
-    sysroot=()
-    [ "$(uname -s)" = Darwin ] && sysroot=(-isysroot "$(xcrun --show-sdk-path)")
     cache=${SHADOW_CACHE:-build/gcc-shadow}
     mkdir -p "$cache"
+    sysroot=()
+    if [ "$(uname -s)" = Darwin ]; then
+        # Linux's PATH_MAX (4096; macOS has 1024): gcc sizes path buffers as the Linux build does,
+        # so its truncation checks give the Linux build's verdicts.
+        lim=$cache/linux_limits.h
+        if [ ! -f "$lim" ]; then
+            printf '#include <limits.h>\n#undef PATH_MAX\n#define PATH_MAX 4096\n' > "$lim.$$"
+            mv "$lim.$$" "$lim"
+        fi
+        sysroot=(-isysroot "$(xcrun --show-sdk-path)" -include "$lim")
+    fi
     extra=(${SHADOW_EXTRA:-})
     bad=0
     for s in "${srcs[@]}"; do
-        key=$(printf '%s\n' "$PWD" "$s" ${flags[@]+"${flags[@]}"} ${extra[@]+"${extra[@]}"} | shasum | cut -c1-40)
+        key=$(printf '%s\n' "$PWD" "$s" ${sysroot[@]+"${sysroot[@]}"} ${flags[@]+"${flags[@]}"} ${extra[@]+"${extra[@]}"} | shasum | cut -c1-40)
         stamp=$cache/$key
         if [ -f "$stamp.ok" ] && [ -f "$stamp.deps" ]; then
             fresh=1
