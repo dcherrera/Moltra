@@ -590,6 +590,27 @@ int pn_ik_tt_projections(pn_ik_tt *t) {
     return 0;
 }
 
+/* PN_IK_TT_ATTN_CHECK=1: the attention output read back and its non-finite values counted (the first visit with
+ * any is named). 0, or -1 (the read failed). */
+static int ik_tt_attn_check(pn_ik_tt *t, int il, int slot, int pos) {
+    static int on = -1, named;
+    const int QD = t->m->hp.n_head * t->m->hp.head_dim;
+    int bad = 0;
+
+    if (on < 0)
+        on = getenv("PN_IK_TT_ATTN_CHECK") != NULL;
+    if (!on)
+        return 0;
+    if (pn_tt_activation_download(t->device, &t->att_out, t->dense_out, (uint32_t)QD) != 0)
+        return -1;
+    for (int i = 0; i < QD; i++)
+        bad += !(t->dense_out[i] == t->dense_out[i]) || t->dense_out[i] > 1e30f || t->dense_out[i] < -1e30f;
+    if (bad && !named++)
+        fprintf(stderr, "inkling2_tt: attention check: layer %d slot %d position %d: %d of %d values non-finite\n",
+                il, slot, pos, bad, QD);
+    return 0;
+}
+
 /* pn_ik_tt_attention: q and the aux operand (sinks, relative queries) up, K / V rows into the slot's cache, the
  * biased + sinked attention, W_gate in0, sigmoid(gate) * attention, W_o: only W_o's row comes back. */
 static int ik_tt_attn(void *user, const void *seq, int il, int slot, int pos, const float *in0, const float *q,
@@ -617,6 +638,7 @@ static int ik_tt_attn(void *user, const void *seq, int il, int slot, int pos, co
         (step = "kv append", pn_tt_ikattn_append(t->attn, (uint32_t)slot, (uint32_t)pos, k, v)) != 0 ||
         (step = "attention", pn_tt_ikattn_run(t->attn, (uint32_t)slot, (uint32_t)il, (uint32_t)pos, &t->q_view,
                                               &t->aux_view, &t->att_out)) != 0 ||
+        (step = "attention check", ik_tt_attn_check(t, il, slot, pos)) != 0 ||
         (step = "gate input up", t->proj ? 0 : pn_tt_activation_upload(t->device, &t->gin, in0, (uint32_t)E)) != 0 ||
         (step = "gate", pn_tt_matvec_resident(t->device, &t->w_gate[il], t->proj ? &t->nrm[0] : &t->gin,
                                               &t->gate)) != 0 ||

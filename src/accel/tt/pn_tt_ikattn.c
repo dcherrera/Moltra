@@ -170,7 +170,13 @@ pn_tt_ikattn *pn_tt_ikattn_arm(pn_tt_device *device, uint32_t q_heads, uint32_t 
     for (uint32_t s = 0; s < slots; s++)
         if (pn_tt_dram_alloc_any(device, (size_t)a->layout.region_bytes, &a->slot[s].k) != 0 ||
             pn_tt_dram_alloc_any(device, (size_t)a->layout.region_bytes, &a->slot[s].v) != 0 ||
-            (pre && pn_tt_dram_alloc_any(device, (size_t)kv_heads * 6u * head_dim * 4u, &a->slot[s].hist) != 0)) {
+            (pre && pn_tt_dram_alloc_any(device, (size_t)kv_heads * 6u * head_dim * 4u, &a->slot[s].hist) != 0) ||
+            /* ZEROED: the padded read window covers tiles past the live end, and a NaN pattern there survives the
+             * mask (NaN + -1e30, 0 x NaN). A previous sequence's rows are finite; never-written DRAM need not be. */
+            pn_tt_zero_dram(device, a->slot[s].k.logical_bank, (uint32_t)a->slot[s].k.address,
+                            (size_t)a->layout.region_bytes) != 0 ||
+            pn_tt_zero_dram(device, a->slot[s].v.logical_bank, (uint32_t)a->slot[s].v.address,
+                            (size_t)a->layout.region_bytes) != 0) {
             fprintf(stderr, "pn_tt: ikattn: the KV caches do not fit (%u slots x %u positions)\n", slots,
                     a->layout.capacity_positions);
             goto fail;
