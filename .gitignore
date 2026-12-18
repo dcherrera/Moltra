@@ -1,9 +1,20 @@
 # Binaries.
-# `pantheon` is now a SYMLINK to the per-backend binary the last build produced
+# `moltra` is a SYMLINK to the per-backend binary the last build produced
 # (Makefile: PN_BIN / PN_COMPAT_BIN); each backend also writes its own file, so
-# a TT build can no longer overwrite a deployed CUDA one. All of them are
-# ignored, and the combination names too, so a `make USE_CUDA=1 USE_TT=1` tree
-# stays clean.
+# a TT build can no longer overwrite a deployed CUDA one. The old pantheon* names
+# are symlinks to the new binaries. All of them are ignored, and the combination
+# names too, so a `make USE_CUDA=1 USE_TT=1` tree stays clean.
+moltra
+moltra-cpu
+moltra-cuda
+moltra-tt
+moltra-metal
+moltra-cuda-tt
+moltra-cuda-metal
+moltra-tt-metal
+moltra-cuda-tt-metal
+moltra-convert
+pantheon-convert
 pantheon
 pantheon-cpu
 pantheon-cuda

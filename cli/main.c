@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include "../include/pantheon.h"
 #include "../src/accel/backend_identity.h"
 #include "../src/core/bench.h"
@@ -17,7 +18,7 @@
 #define PN_VERSION "0.4.0"
 
 static void print_usage(const char *prog) {
-    printf("Pantheon v%s — Pure C Model Hosting Engine\n\n", PN_VERSION);
+    printf("Moltra v%s — Pure C Model Hosting Engine\n\n", PN_VERSION);
     printf("Usage: %s [options]\n\n", prog);
     printf("Options:\n");
     printf("  --model <path>        Model file (GGUF or safetensors)\n");
@@ -46,6 +47,20 @@ static void print_usage(const char *prog) {
     printf("                        fleet manifest expects\n");
 }
 
+/* Run under an old name (pantheon, pantheon-cuda, ...: symlinks to the moltra binary),
+ * say once on stderr that the name changed. Not for --backend / --version, whose output
+ * scripts read (some merge stderr in). stdout is never touched. */
+static void note_old_name(int argc, char **argv) {
+    const char *base = strrchr(argv[0], '/');
+    base = base ? base + 1 : argv[0];
+    if (strncasecmp(base, "pantheon", 8) != 0)
+        return;
+    for (int i = 1; i < argc; i++)
+        if (strcmp(argv[i], "--backend") == 0 || strcmp(argv[i], "--version") == 0)
+            return;
+    fprintf(stderr, "pantheon is now moltra; this name keeps working\n");
+}
+
 static void stream_print_cb(const char *token, void *user_data) {
     (void)user_data;
     printf("%s", token);
@@ -54,7 +69,8 @@ static void stream_print_cb(const char *token, void *user_data) {
 
 int main(int argc, char **argv) {
     pn_sample_profiler_start(); /* PN_PROFILE=<file>: a SIGPROF sample profile, dumped at exit */
-    /* Subcommand dispatch. `pantheon serve ...` starts the OpenAI HTTP server;
+    note_old_name(argc, argv);
+    /* Subcommand dispatch. `moltra serve ...` starts the OpenAI HTTP server;
      * everything else is the original flag-driven CLI below. */
     if (argc > 1 && strcmp(argv[1], "serve") == 0)
         return pn_serve_main(argc - 1, argv + 1);
@@ -98,9 +114,9 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (strcmp(argv[i], "--version") == 0) {
-            /* First line byte-identical to what it always was — scripts parse
-             * it. The backend goes on a SECOND line rather than into that one. */
-            printf("Pantheon v%s\n", PN_VERSION);
+            /* First line: name and version (the backend goes on a SECOND line
+             * rather than into this one; scripts read that line). */
+            printf("Moltra v%s (formerly Pantheon)\n", PN_VERSION);
             printf("backend=%s build=%s\n", pn_backend_token(),
                    pn_backend_build_commit());
             return 0;
@@ -146,7 +162,7 @@ int main(int argc, char **argv) {
 
     /* If no model specified, just print version and verify Foundry links */
     if (!model_path) {
-        printf("Pantheon v%s\n", PN_VERSION);
+        printf("Moltra v%s (formerly Pantheon)\n", PN_VERSION);
         printf("backend=%s build=%s\n", pn_backend_token(),
                pn_backend_build_commit());
         printf("Built on Foundry tensor library.\n\n");

@@ -674,23 +674,27 @@ ifeq ($(PN_BACKEND_SUFFIX),)
   PN_BACKEND_SUFFIX := -cpu
 endif
 
-PN_BIN        := pantheon$(PN_BACKEND_SUFFIX)
-PN_COMPAT_BIN := pantheon
+# The engine is Moltra (formerly Pantheon). The binary is moltra-<backend>; every old
+# name (pantheon-<backend>, ./pantheon, pantheon-convert) is a symlink to the new one,
+# so deploy scripts, units and installs that call the old names keep working.
+PN_BIN            := moltra$(PN_BACKEND_SUFFIX)
+PN_OLD_BIN        := pantheon$(PN_BACKEND_SUFFIX)
+PN_COMPAT_BIN     := moltra
+PN_OLD_COMPAT_BIN := pantheon
 
 # Every per-backend name this build system can emit — `clean` has to remove all
 # of them, not just the one the current flags select, or a stale binary from
 # another configuration outlives the clean that was supposed to remove it.
-PN_ALL_BINS := pantheon-cpu pantheon-cuda pantheon-tt pantheon-metal \
-	pantheon-cuda-tt pantheon-cuda-metal pantheon-tt-metal \
-	pantheon-cuda-tt-metal
+PN_BACKENDS := cpu cuda tt metal cuda-tt cuda-metal tt-metal cuda-tt-metal
+PN_ALL_BINS := $(foreach b,$(PN_BACKENDS),moltra-$(b) pantheon-$(b))
 
 # ============================================================
 # Targets
 # ============================================================
 
-.PHONY: all clean test pantheon pantheon-convert $(PN_BIN)
+.PHONY: all clean test moltra pantheon moltra-convert pantheon-convert $(PN_BIN) $(PN_OLD_BIN)
 
-all: pantheon
+all: moltra
 
 # CLI binary, named for its backend.  PHONY (as `pantheon` always was): make
 # cannot see a flag change, so a rebuild is the only thing that keeps
@@ -700,22 +704,27 @@ $(PN_BIN): cli/main.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(PN_PTX_HEADER)
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 	@echo "built $@ (backend $(PN_BACKEND_SUFFIX:-%=%), commit $(PN_BUILD_COMMIT)$(PN_BUILD_DIRTY))"
 
-# Back-compat: `make pantheon` still works and still leaves something runnable
-# at ./pantheon — now a symlink, so the OTHER backends' binaries survive it.
-# rm-then-ln rather than `ln -sfn`: the deployed ./pantheon is a regular FILE
-# until the first build after this change, and rm-then-ln replaces both a file
-# and a link identically on GNU and BSD.
-pantheon: $(PN_BIN)
-	@rm -f $(PN_COMPAT_BIN)
+# `make moltra` leaves something runnable at ./moltra — a symlink, so the OTHER
+# backends' binaries survive it. It also points the old names at the new binary:
+# ./pantheon-<backend> and ./pantheon. rm-then-ln rather than `ln -sfn`: a deployed
+# ./pantheon or ./pantheon-cuda is a regular FILE until the first build after the
+# rename, and rm-then-ln replaces both a file and a link identically on GNU and BSD.
+# `make pantheon` and `make pantheon-<backend>` still work and do the same.
+moltra: $(PN_BIN)
+	@rm -f $(PN_COMPAT_BIN) $(PN_OLD_BIN) $(PN_OLD_COMPAT_BIN)
 	@ln -s $(PN_BIN) $(PN_COMPAT_BIN)
-	@echo "./$(PN_COMPAT_BIN) -> $(PN_BIN)  (verify with: ./$(PN_COMPAT_BIN) --backend)"
+	@ln -s $(PN_BIN) $(PN_OLD_BIN)
+	@ln -s $(PN_BIN) $(PN_OLD_COMPAT_BIN)
+	@echo "./$(PN_COMPAT_BIN), ./$(PN_OLD_BIN), ./$(PN_OLD_COMPAT_BIN) -> $(PN_BIN)  (verify with: ./$(PN_COMPAT_BIN) --backend)"
+
+pantheon $(PN_OLD_BIN): moltra
 
 # `make pantheon-cuda` WITHOUT USE_CUDA=1 must not quietly produce a CPU binary
 # wearing a CUDA name — that is precisely the confusion the rename exists to
 # remove, and it would be worse than the original bug because the file name
 # would now be an active lie. Every backend name that is not the one these flags
 # select refuses and prints the flag it wanted.
-PN_WRONG_FLAG_BINS := $(filter-out $(PN_BIN),$(PN_ALL_BINS))
+PN_WRONG_FLAG_BINS := $(filter-out $(PN_BIN) $(PN_OLD_BIN),$(PN_ALL_BINS))
 .PHONY: $(PN_WRONG_FLAG_BINS)
 $(PN_WRONG_FLAG_BINS):
 	@echo "make: '$@' needs its backend flag — these flags build $(PN_BIN)." >&2
@@ -2821,14 +2830,18 @@ tests/gen_golden_qwen35: tests/gen_golden_qwen35.c $(PN_SRC) $(FOUNDRY_SRC) $(AL
 golden: tests/gen_golden_qwen35
 	./tests/gen_golden_qwen35
 
-# Converter CLI
-pantheon-convert: cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c
+# Converter CLI (pantheon-convert: the old name, a symlink)
+moltra-convert: cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c
 	$(CC) $(CFLAGS) -o $@ cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c -lm
+	@rm -f pantheon-convert
+	@ln -s moltra-convert pantheon-convert
+
+pantheon-convert: moltra-convert
 
 # Clean. Test/bench/debug binaries go by pattern (sources are .c/.h), the same rule as
 # .gitignore, so a new test cannot be missed.
 clean:
-	rm -f pantheon pantheon-convert libpantheon.a $(foreach b,cpu cuda tt metal cuda-tt cuda-metal tt-metal cuda-tt-metal,pantheon-$(b))
+	rm -f moltra pantheon moltra-convert pantheon-convert libpantheon.a $(PN_ALL_BINS)
 	find tests -maxdepth 1 -type f \( -name 'test_*' -o -name 'bench_*' -o -name 'gen_golden_*' \) ! -name '*.c' ! -name '*.h' ! -name '*.py' -delete
 	rm -rf *.dSYM tests/*.dSYM
 	rm -f *.o src/core/*.o src/formats/*.o src/models/*.o src/memory/*.o src/accel/*.o
