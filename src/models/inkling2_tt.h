@@ -49,6 +49,14 @@ void pn_ik_tt_close(pn_ik_tt *t);
  */
 int pn_ik_tt_attention(pn_ik_tt *t, int ctx);
 
+/**
+ * With the attention on the card: every visit's loop controllers (gain / forget K-padded to the resident depth,
+ * the gates by TANH_MUL / ONE_MINUS_TANH_MUL), attention norms and projections there too, and a loop visit's FFN
+ * controller + norm as the MoE's input. The host keeps the depth mixes, the convs, clips, the attention's K / V
+ * norm and the residual stream. 0, or -1 (nothing installed).
+ */
+int pn_ik_tt_projections(pn_ik_tt *t);
+
 /** The last token's whole logit row from the card (PN_IK_TT_HEAD), softcapped as pn_ik_step writes it:
  *  `n` = vocab floats. 0, or -1 (no head on the card). */
 int pn_ik_tt_dense_row(pn_ik_tt *t, float *out, int n);

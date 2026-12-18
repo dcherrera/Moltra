@@ -2163,6 +2163,18 @@ int pn_tt_mul_rne(pn_tt_device *device, const pn_tt_activation *a, const pn_tt_a
     return pn_tt_eltwise(device, FT_TT_OP_VECTOR_FN_MUL_RNE, a, b, output);
 }
 
+int pn_tt_tanh_mul(pn_tt_device *device, const pn_tt_activation *a, const pn_tt_activation *b,
+                   const pn_tt_activation *output)
+{
+    return pn_tt_eltwise(device, FT_TT_OP_VECTOR_FN_TANH_MUL, a, b, output);
+}
+
+int pn_tt_one_minus_tanh_mul(pn_tt_device *device, const pn_tt_activation *a, const pn_tt_activation *b,
+                             const pn_tt_activation *output)
+{
+    return pn_tt_eltwise(device, FT_TT_OP_VECTOR_FN_ONE_MINUS_TANH_MUL, a, b, output);
+}
+
 int pn_tt_sigmoid_mul(pn_tt_device *device, const pn_tt_activation *gate,
                       const pn_tt_activation *b, const pn_tt_activation *scratch,
                       const pn_tt_activation *output)

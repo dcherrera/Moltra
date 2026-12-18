@@ -72,6 +72,16 @@ struct pn_ik_tt {
     float *aux_host;
     uint64_t attn_calls;
     double attn_s;
+    /* pn_ik_tt_projections: the controllers, attention norms, projections and the FFN controller on the card */
+    int proj;
+    int normed_ready;         /* the FFN hook left the MoE's input on the card */
+    pn_tt_norm_constants n_unit, n_attn[PN_IK_MAX_LAYERS][3], n_ffn[PN_IK_MAX_LAYERS];
+    pn_tt_weight w_proj[PN_IK_MAX_LAYERS][7];  /* q, k, v, rel, sink, k_dyn, v_dyn (absent: tile_cols 0) */
+    pn_tt_weight w_down[PN_IK_MAX_LAYERS][PN_IK_CTRL], w_gain[PN_IK_MAX_LAYERS][PN_IK_CTRL],
+        w_forget[PN_IK_MAX_LAYERS][PN_IK_CTRL];
+    pn_tt_activation in_s[3], msg_s, g, g0, g1, d, gain, forget, xs, ys, ctl, nrm[3], o_s[7];
+    uint64_t proj_calls, ffn_calls;
+    double proj_s, ffn_s;
 };
 
 static double ik_now(void) {
@@ -153,11 +163,12 @@ static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int
     const char *step;
 
     (void)slot;
-    if ((step = "upload", pn_tt_activation_upload(t->device, &t->normed, x, (uint32_t)E)) != 0 ||
+    if ((step = "upload", t->normed_ready ? 0 : pn_tt_activation_upload(t->device, &t->normed, x, (uint32_t)E)) != 0 ||
         (step = "route", pn_tt_moe_route(t->device, &t->router[il], &t->normed)) != 0 ||
         (step = "gate/up", pn_tt_moe_gate_up_act(t->device, &t->gate_up[il], &t->normed, &t->act)) != 0 ||
         (step = "gate/up await", pn_tt_moe_await(t->device)) != 0)
         goto fail;
+    t->normed_ready = 0;
     t1 = ik_now();
     if ((step = "read slot", pn_tt_moe_read_slot(t->device, index, weight)) != 0)
         goto fail;
@@ -326,6 +337,179 @@ static pn_tt_activation ik_tt_view(const pn_tt_activation *a, uint32_t first, ui
     return v;
 }
 
+/* One loop controller on the card: out = (cur - tanh(F d) cur) + tanh(G d) msg, d = Down [rms(cur); rms(msg)]; cur
+ * and msg already on the card. */
+static const char *ik_tt_control(pn_ik_tt *t, int il, int c, const pn_tt_activation *cur,
+                                 const pn_tt_activation *msg, const pn_tt_activation *out) {
+    if (pn_tt_rms_norm(t->device, &t->n_unit, cur, &t->g0) != 0 || pn_tt_rms_norm(t->device, &t->n_unit, msg, &t->g1) != 0)
+        return "control norms";
+    if (pn_tt_matvec_resident(t->device, &t->w_down[il][c], &t->g, &t->d) != 0)
+        return "control down";
+    if (pn_tt_matvec_enqueue(t->device, &t->w_gain[il][c], &t->d, &t->gain) != 0 ||
+        pn_tt_matvec_enqueue(t->device, &t->w_forget[il][c], &t->d, &t->forget) != 0 ||
+        pn_tt_matvec_flush(t->device) != 0)
+        return "control gain / forget";
+    if (pn_tt_one_minus_tanh_mul(t->device, &t->forget, cur, &t->xs) != 0 ||
+        pn_tt_tanh_mul(t->device, &t->gain, msg, &t->ys) != 0 || pn_tt_add(t->device, &t->xs, &t->ys, out) != 0)
+        return "control gates";
+    return NULL;
+}
+
+/* pn_ik_tt_projections: the visit's three mixed inputs (and messages) up; the controllers, the attention norms
+ * (attn_norm on a sliding-window layer, q / k / v norms on a global one) and every projection on the card; only the
+ * projections' rows come back. nrm[0] stays as the gate's input. */
+static int ik_tt_qkv(void *user, int il, const float *in3, const float *msgs, float *q, float *kp, float *vp,
+                     float *r, float *sink, float *tk, float *tv) {
+    pn_ik_tt *t = user;
+    const pn_ik_hparams *hp = &t->m->hp;
+    const int E = hp->n_embd, swa = hp->is_swa[il], roles = (swa && !msgs) ? 1 : 3;
+    float *out[7] = {q, kp, vp, r, sink, tk, tv};
+    const int rows[7] = {hp->n_head * hp->head_dim, hp->n_head_kv * hp->head_dim, hp->n_head_kv * hp->head_dim,
+                         hp->n_head * hp->n_rel, hp->n_head, hp->conv * hp->n_head_kv, hp->conv * hp->n_head_kv};
+    static const int input_of[7] = {0, 1, 2, 0, 0, 1, 2};
+    const double t0 = ik_now();
+    const char *step = NULL;
+
+    for (int j = 0; j < roles && !step; j++) {
+        const pn_tt_activation *src = &t->in_s[j];
+
+        if (pn_tt_activation_upload(t->device, &t->in_s[j], in3 + (size_t)j * (size_t)E, (uint32_t)E) != 0)
+            step = "input up";
+        else if (msgs) {
+            if (pn_tt_activation_upload(t->device, &t->msg_s, msgs + (size_t)j * (size_t)E, (uint32_t)E) != 0)
+                step = "message up";
+            else if ((step = ik_tt_control(t, il, j, &t->in_s[j], &t->msg_s, &t->ctl)) == NULL)
+                src = &t->ctl;
+        }
+        if (!step && pn_tt_rms_norm(t->device, &t->n_attn[il][swa ? 0 : j], src, &t->nrm[j]) != 0)
+            step = "attention norm";
+    }
+    for (int w = 0; w < 7 && !step; w++) {
+        const pn_tt_activation *in = &t->nrm[roles == 1 ? 0 : input_of[w]];
+
+        if (t->w_proj[il][w].tile_cols && pn_tt_matvec_enqueue(t->device, &t->w_proj[il][w], in, &t->o_s[w]) != 0)
+            step = "projection";
+    }
+    if (!step && pn_tt_matvec_flush(t->device) != 0)
+        step = "projections";
+    for (int w = 0; w < 7 && !step; w++)
+        if (t->w_proj[il][w].tile_cols &&
+            pn_tt_activation_download(t->device, &t->o_s[w], t->dense_out, t->w_proj[il][w].out_features) != 0)
+            step = "projection down";
+        else if (t->w_proj[il][w].tile_cols)
+            memcpy(out[w], t->dense_out, (size_t)rows[w] * sizeof(float));
+    if (step) {
+        fprintf(stderr, "inkling2_tt: layer %d: projections step '%s' failed\n", il, step);
+        return -1;
+    }
+    t->proj_calls++;
+    t->proj_s += ik_now() - t0;
+    return 0;
+}
+
+/* pn_ik_tt_projections, a loop visit's FFN side: the controller and the FFN norm, into the MoE's input strip. */
+static int ik_tt_ffn(void *user, int il, const float *x, const float *msg) {
+    pn_ik_tt *t = user;
+    const int E = t->m->hp.n_embd;
+    const double t0 = ik_now();
+    const char *step = NULL;
+
+    if (pn_tt_activation_upload(t->device, &t->in_s[0], x, (uint32_t)E) != 0 ||
+        pn_tt_activation_upload(t->device, &t->msg_s, msg, (uint32_t)E) != 0)
+        step = "up";
+    else if ((step = ik_tt_control(t, il, 3, &t->in_s[0], &t->msg_s, &t->ctl)) == NULL &&
+             pn_tt_rms_norm(t->device, &t->n_ffn[il], &t->ctl, &t->normed) != 0)
+        step = "ffn norm";
+    if (step) {
+        fprintf(stderr, "inkling2_tt: layer %d: FFN controller step '%s' failed\n", il, step);
+        return -1;
+    }
+    t->normed_ready = 1;
+    t->ffn_calls++;
+    t->ffn_s += ik_now() - t0;
+    return 0;
+}
+
+int pn_ik_tt_projections(pn_ik_tt *t) {
+    const pn_ik_hparams *hp = &t->m->hp;
+    const uint32_t ET = (uint32_t)(hp->n_embd / IK_TT_TILE);
+    static const char *const proj[7] = {"attn_q", "attn_k", "attn_v", "attn_rel", "attn_sink_proj",
+                                        "attn_k_conv_proj", "attn_v_conv_proj"};
+    static const char *const ctrl[PN_IK_CTRL] = {"q", "k", "v", "ffn"};
+    float *ones;
+    char n[96];
+    int rc = 0;
+
+    if (!t || !t->attn || !pn_tt_device_oncard(t->device, PN_TT_ONCARD_NORM)) {
+        fprintf(stderr, "inkling2_tt: the projections on the card need the attention there and the norm family\n");
+        return -1;
+    }
+    ones = malloc((size_t)hp->n_embd * sizeof(float));
+    if (!ones)
+        return -1;
+    for (int i = 0; i < hp->n_embd; i++)
+        ones[i] = 1.0f;
+    rc |= pn_tt_norm_constants_upload(t->device, ones, (uint32_t)hp->n_embd, 1e-6f, &t->n_unit);
+    free(ones);
+    for (int il = 0; il < hp->n_layer && rc == 0; il++) {
+        const pn_ik_layer *L = &t->m->layers[il];
+
+        if (hp->is_swa[il])
+            rc |= pn_tt_norm_constants_upload(t->device, L->attn_norm, (uint32_t)hp->n_embd, hp->eps, &t->n_attn[il][0]);
+        else {
+            rc |= pn_tt_norm_constants_upload(t->device, L->q_norm, (uint32_t)hp->n_embd, hp->eps, &t->n_attn[il][0]);
+            rc |= pn_tt_norm_constants_upload(t->device, L->k_norm, (uint32_t)hp->n_embd, hp->eps, &t->n_attn[il][1]);
+            rc |= pn_tt_norm_constants_upload(t->device, L->v_norm, (uint32_t)hp->n_embd, hp->eps, &t->n_attn[il][2]);
+        }
+        rc |= pn_tt_norm_constants_upload(t->device, L->ffn_norm, (uint32_t)hp->n_embd, hp->eps, &t->n_ffn[il]);
+        for (int w = 0; w < 7; w++) {
+            snprintf(n, sizeof n, "blk.%d.%s.weight", il, proj[w]);
+            if (pn_tt_device_find_weight(t->device, n, &t->w_proj[il][w]) != 0)
+                memset(&t->w_proj[il][w], 0, sizeof(t->w_proj[il][w]));
+        }
+        if (!t->w_proj[il][0].tile_cols || !t->w_proj[il][1].tile_cols || !t->w_proj[il][2].tile_cols ||
+            !t->w_proj[il][3].tile_cols || !t->w_proj[il][4].tile_cols ||
+            (!hp->is_swa[il] && (!t->w_proj[il][5].tile_cols || !t->w_proj[il][6].tile_cols))) {
+            fprintf(stderr, "inkling2_tt: layer %d: a projection is not on the card\n", il);
+            return -1;
+        }
+        if (il < hp->core_start || il >= hp->core_end)
+            continue;
+        for (int c = 0; c < PN_IK_CTRL && rc == 0; c++) {
+            snprintf(n, sizeof n, "blk.%d.loop_%s_ctrl_down.weight", il, ctrl[c]);
+            rc |= pn_tt_device_find_weight(t->device, n, &t->w_down[il][c]);
+            snprintf(n, sizeof n, "blk.%d.loop_%s_ctrl_gain.weight", il, ctrl[c]);
+            rc |= pn_tt_device_stage_weight_kpad(t->device, n, IK_TT_DENSE_MIN_KT, &t->w_gain[il][c]);
+            snprintf(n, sizeof n, "blk.%d.loop_%s_ctrl_forget.weight", il, ctrl[c]);
+            rc |= pn_tt_device_stage_weight_kpad(t->device, n, IK_TT_DENSE_MIN_KT, &t->w_forget[il][c]);
+        }
+    }
+    for (int j = 0; j < 3 && rc == 0; j++)
+        rc |= pn_tt_activation_alloc(t->device, ET, &t->in_s[j]) | pn_tt_activation_alloc(t->device, ET, &t->nrm[j]);
+    rc |= pn_tt_activation_alloc(t->device, ET, &t->msg_s) | pn_tt_activation_alloc(t->device, 2u * ET, &t->g) |
+          pn_tt_activation_alloc(t->device, IK_TT_DENSE_MIN_KT, &t->d) | pn_tt_activation_alloc(t->device, ET, &t->gain) |
+          pn_tt_activation_alloc(t->device, ET, &t->forget) | pn_tt_activation_alloc(t->device, ET, &t->xs) |
+          pn_tt_activation_alloc(t->device, ET, &t->ys) | pn_tt_activation_alloc(t->device, ET, &t->ctl);
+    for (int w = 0; w < 7 && rc == 0; w++)
+        rc |= pn_tt_activation_alloc(t->device, t->w_proj[hp->n_layer - 1][w].tile_cols
+                                                    ? t->w_proj[hp->n_layer - 1][w].tile_cols
+                                                    : t->w_proj[hp->core_start][w].tile_cols ? t->w_proj[hp->core_start][w].tile_cols : 1u,
+                                     &t->o_s[w]);
+    if (rc != 0) {
+        fprintf(stderr, "inkling2_tt: the projections' weights or strips did not place\n");
+        return -1;
+    }
+    t->g0 = ik_tt_view(&t->g, 0u, ET);
+    t->g1 = ik_tt_view(&t->g, ET, ET);
+    t->proj = 1;
+    t->m->qkv_fn = ik_tt_qkv;
+    t->m->qkv_user = t;
+    t->m->ffn_fn = ik_tt_ffn;
+    t->m->ffn_user = t;
+    pn_tt_device_report_dram(t->device, "inkling2 projections armed");
+    return 0;
+}
+
 /* pn_ik_tt_attention: q and the aux operand (sinks, relative queries) up, K / V rows into the slot's cache, the
  * biased + sinked attention, W_gate in0, sigmoid(gate) * attention, W_o: only W_o's row comes back. */
 static int ik_tt_attn(void *user, const void *seq, int il, int slot, int pos, const float *in0, const float *q,
@@ -353,8 +537,9 @@ static int ik_tt_attn(void *user, const void *seq, int il, int slot, int pos, co
         (step = "kv append", pn_tt_ikattn_append(t->attn, (uint32_t)slot, (uint32_t)pos, k, v)) != 0 ||
         (step = "attention", pn_tt_ikattn_run(t->attn, (uint32_t)slot, (uint32_t)il, (uint32_t)pos, &t->q_view,
                                               &t->aux_view, &t->att_out)) != 0 ||
-        (step = "gate input up", pn_tt_activation_upload(t->device, &t->gin, in0, (uint32_t)E)) != 0 ||
-        (step = "gate", pn_tt_matvec_resident(t->device, &t->w_gate[il], &t->gin, &t->gate)) != 0 ||
+        (step = "gate input up", t->proj ? 0 : pn_tt_activation_upload(t->device, &t->gin, in0, (uint32_t)E)) != 0 ||
+        (step = "gate", pn_tt_matvec_resident(t->device, &t->w_gate[il], t->proj ? &t->nrm[0] : &t->gin,
+                                              &t->gate)) != 0 ||
         (step = "sigmoid gate", pn_tt_sigmoid_mul(t->device, &t->gate, &t->att_out, &t->scratch, &t->gated)) != 0 ||
         (step = "output projection", pn_tt_matvec_resident(t->device, &t->w_o[il], &t->gated, &t->wo_out)) != 0 ||
         (step = "out down", pn_tt_activation_download(t->device, &t->wo_out, wo, (uint32_t)E)) != 0) {
@@ -471,15 +656,17 @@ static int ik_tt_bind_all_dense(pn_ik_tt *t) {
  * off. Asked for and not armed is a refusal. */
 static int ik_tt_arm_oncard(pn_ik_tt *t, uint32_t scale_tiles, uint32_t gate_tiles, uint32_t hidden_tiles,
                             uint32_t vocab_tiles) {
-    const uint32_t counts[2] = {scale_tiles, gate_tiles};
-    static const pn_tt_oncard_op off[] = {PN_TT_ONCARD_NORM, PN_TT_ONCARD_RESIDUAL, PN_TT_ONCARD_ATTENTION,
-                                          PN_TT_ONCARD_GDN};
+    const uint32_t counts[3] = {scale_tiles, gate_tiles, hidden_tiles};
+    static const pn_tt_oncard_op off[] = {PN_TT_ONCARD_ATTENTION, PN_TT_ONCARD_GDN};
 
     for (size_t i = 0; i < sizeof(off) / sizeof(off[0]); i++)
         pn_tt_device_oncard_default(t->device, off[i], false);
     pn_tt_device_oncard_default(t->device, PN_TT_ONCARD_SWIGLU, t->card_scale != 0);
+    /* the norms and the residual adds with the dense weights (the projections' controllers and norms) */
+    pn_tt_device_oncard_default(t->device, PN_TT_ONCARD_NORM, gate_tiles != 0);
+    pn_tt_device_oncard_default(t->device, PN_TT_ONCARD_RESIDUAL, gate_tiles != 0);
     pn_tt_device_oncard_default(t->device, PN_TT_ONCARD_TOPK, t->head != 0);
-    if (pn_tt_device_arm_oncard(t->device, hidden_tiles, counts, gate_tiles ? 2u : 1u, t->head ? vocab_tiles : 0u) != 0)
+    if (pn_tt_device_arm_oncard(t->device, hidden_tiles, counts, gate_tiles ? 3u : 1u, t->head ? vocab_tiles : 0u) != 0)
         return -1;
     if (t->card_scale && !pn_tt_device_oncard(t->device, PN_TT_ONCARD_SWIGLU)) {
         fprintf(stderr, "inkling2_tt: PN_IK_TT_SCALE: the elementwise residency did not arm (PN_TT_CORE_ELTWISE: a "
@@ -663,6 +850,12 @@ void pn_ik_tt_close(pn_ik_tt *t) {
         t->m->attn_fn = NULL;
         t->m->attn_user = NULL;
     }
+    if (t->m && t->m->qkv_user == t) {
+        t->m->qkv_fn = NULL;
+        t->m->qkv_user = NULL;
+        t->m->ffn_fn = NULL;
+        t->m->ffn_user = NULL;
+    }
     pn_tt_ikattn_release(t->attn);
     if (t->device) {
         pn_tt_moe_release(t->device);
@@ -708,6 +901,10 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
     if (t->attn_calls)
         fprintf(stderr, "inkling2_tt: attention on the card: %llu visits, %.4f s/token (q + aux up, KV rows, attention, "
                         "gate, sigmoid, W_o, out down)\n", (unsigned long long)t->attn_calls, t->attn_s / tokens);
+    if (t->proj_calls)
+        fprintf(stderr, "inkling2_tt: projections on the card: %llu visits %.4f s/token, %llu FFN controllers %.4f "
+                        "s/token\n", (unsigned long long)t->proj_calls, t->proj_s / tokens,
+                (unsigned long long)t->ffn_calls, t->ffn_s / tokens);
     pn_tt_ikattn_report(t->attn, tokens);
     pn_tt_moe_report(t->device, tokens);
 }

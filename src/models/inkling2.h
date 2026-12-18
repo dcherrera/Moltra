@@ -78,6 +78,20 @@ typedef int (*pn_ik_head_fn)(void *user, const float *x, int n, int *ids, float 
  * [n_head_kv * head_dim] (after the convs, the clip and the norm), in0 [n_embd] (the gate's input); `seq` the
  * sequence (its state), `pos` the position. Out: wo [n_embd] = W_o (sigmoid(W_gate in0) * attention). 0, or -1.
  */
+/**
+ * A projections backend for one visit (the card): from the visit's three mixed attention inputs in3 [3][n_embd]
+ * (the q, k, v roles before the loop controllers) and, on a loop visit, its messages msgs [4][n_embd] (NULL
+ * otherwise): the controllers, the attention norms and every projection of the normed inputs. Out: q [n_head *
+ * head_dim], kp, vp [n_head_kv * head_dim], r [n_head * n_rel], sink [n_head], and on a global layer tk, tv
+ * [conv * n_head_kv]. The gate's normed input stays there for the attention backend. 0, or -1.
+ */
+typedef int (*pn_ik_qkv_fn)(void *user, int layer, const float *in3, const float *msgs, float *q, float *kp,
+                            float *vp, float *r, float *sink, float *tk, float *tv);
+
+/** An FFN-input backend for a loop visit: the FFN controller of x (the mixed FFN input [n_embd]) and msg
+ *  [n_embd], then the FFN norm, left on the backend as the MoE's input (the MoE backend then ignores its x). 0/-1. */
+typedef int (*pn_ik_ffn_fn)(void *user, int layer, const float *x, const float *msg);
+
 typedef int (*pn_ik_attn_fn)(void *user, const void *seq, int layer, int slot, int pos, const float *in0,
                              const float *q, const float *r, const float *sink, const float *k, const float *v,
                              float *wo);
@@ -107,6 +121,10 @@ typedef struct {
     int head_topn;
     pn_ik_attn_fn attn_fn; /* non-NULL: every visit's attention, gate and output projection run there */
     void *attn_user;
+    pn_ik_qkv_fn qkv_fn;   /* non-NULL (with attn_fn): the controllers, attention norms and projections there */
+    void *qkv_user;
+    pn_ik_ffn_fn ffn_fn;   /* non-NULL (with qkv_fn): a loop visit's FFN controller + norm there */
+    void *ffn_user;
 } pn_ik_model;
 
 /** Per cache slot: K, V for every position, the conv inputs of the last conv-1 tokens. */

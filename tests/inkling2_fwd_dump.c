@@ -11,7 +11,7 @@
  *                   the best unchosen key (fp32; 0 on the card, which does not report them).
  *
  *   inkling2_fwd_dump MODEL.gguf TOKENS OUT POSITIONS [--threads N] [--bf16-moe] [--bf16-dense] [--card] [--dense]
- *                     [--topn N] [--attn]
+ *                     [--topn N] [--attn] [--proj]
  *
  * MODEL: the metadata GGUF with PN_FTTW_ORACLE=<release .fttw>. TOKENS: ids or a ".txt" prompt
  * (inkling2_tokens.h). --bf16-moe: the CPU forward rounds the MoE operands as the card does (the bf16-operand
@@ -19,7 +19,8 @@
  * visit runs on the p150 (inkling2_tt.h; USE_TT builds), over the same FTTW; --dense with it: the dense matmuls
  * too (PN_IK_TT_DENSE); --topn N with both: the head on the card too (PN_IK_TT_HEAD), only its top N crossing (the
  * logits rows are -inf outside them, so their fnv64 is the top-N arm's own); --attn with both: every visit's
- * attention, gate and output projection on the card too (pn_ik_tt_attention).
+ * attention, gate and output projection on the card too (pn_ik_tt_attention); --proj with --attn: the loop
+ * controllers, attention norms and projections too (pn_ik_tt_projections).
  * Prints tokens/s, the logits fnv64 and the argmax fnv64 (two runs over the same tokens must print the same; a
  * top-N arm's argmax fnv64 equals the whole-row arm's when its greedy tokens do).
  */
@@ -119,7 +120,7 @@ int main(int argc, char **argv) {
     pn_ik_model *m;
     pn_ik_state *s;
     route_sink route = {0};
-    int n = 0, *tokens, positions, card = 0, dense = 0, topn = 0, attn = 0, threads = 1, failed = 0;
+    int n = 0, *tokens, positions, card = 0, dense = 0, topn = 0, attn = 0, proj = 0, threads = 1, failed = 0;
     float *logits;
     uint64_t h = 0xcbf29ce484222325ull, ha = 0xcbf29ce484222325ull;
     struct timespec t0, t1;
@@ -131,7 +132,7 @@ int main(int argc, char **argv) {
 
     if (argc < 5) {
         fprintf(stderr, "usage: %s MODEL.gguf TOKENS OUT POSITIONS [--threads N] [--bf16-moe] [--bf16-dense] [--card] [--dense] "
-                        "[--topn N] [--attn]\n", argv[0]);
+                        "[--topn N] [--attn] [--proj]\n", argv[0]);
         return 2;
     }
     positions = atoi(argv[4]);
@@ -153,6 +154,8 @@ int main(int argc, char **argv) {
             topn = atoi(argv[++a]);
         else if (strcmp(argv[a], "--attn") == 0)
             attn = 1;
+        else if (strcmp(argv[a], "--proj") == 0)
+            proj = 1;
         else
             return fprintf(stderr, "unknown option %s\n", argv[a]), 2;
     }
@@ -173,10 +176,12 @@ int main(int argc, char **argv) {
         m->head_topn = topn;
         if (attn && (!dense || pn_ik_tt_attention(tt, positions + 1) != 0))
             return fprintf(stderr, "--attn: needs --dense and the card's attention to arm\n"), 1;
+        if (proj && (!attn || pn_ik_tt_projections(tt) != 0))
+            return fprintf(stderr, "--proj: needs --attn and the projections to arm\n"), 1;
 #else
         return fprintf(stderr, "--card: built without USE_TT\n"), 2;
 #endif
-    } else if (topn || attn) {
+    } else if (topn || attn || proj) {
         return fprintf(stderr, "--topn / --attn: need --card --dense\n"), 2;
     }
     tokens = inkling2_tokens(m, argv[2], &n);
@@ -227,7 +232,8 @@ int main(int argc, char **argv) {
     failed |= route.bad | (fclose(fpos) != 0) | (fclose(flog) != 0) | (fclose(route.f) != 0);
     printf("positions %d, %s%s%s%s, %.3f tok/s, logits fnv64 %016llx, argmax fnv64 %016llx: %s\n", positions,
            card ? (dense ? "card MoE + dense" : "card MoE") : "CPU",
-           topn && attn ? " + head top-N + attention" : topn ? " + head top-N" : attn ? " + attention" : "",
+           topn && attn ? (proj ? " + head top-N + attention + projections" : " + head top-N + attention")
+                        : topn ? " + head top-N" : attn ? " + attention" : "",
            m->moe_bf16 ? " (bf16-operand MoE)" : "", m->dense_bf16 ? " (bf16-operand dense)" : "",
            positions / ((double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec)),
            (unsigned long long)h, (unsigned long long)ha, failed ? "FAIL" : "ok");
