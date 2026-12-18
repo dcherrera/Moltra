@@ -7,6 +7,8 @@
  * @issues See pn_tt_ikattn.h.
  * @todo   None
  */
+#ifdef USE_TT
+
 #include "pn_tt_ikattn.h"
 
 #include <stdio.h>
@@ -288,3 +290,5 @@ void pn_tt_ikattn_release(pn_tt_ikattn *a) {
     free(a->row);
     free(a);
 }
+
+#endif /* USE_TT */
