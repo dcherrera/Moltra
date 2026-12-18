@@ -45,9 +45,11 @@ void pn_ik_tt_close(pn_ik_tt *t);
  * Every visit's attention, output gate and output projection on the card (pn_tt_ikattn.h: the biased, sinked
  * flash decode, one core a KV group), the K / V caches of all 48 visits in card DRAM for `ctx` positions. Needs
  * PN_IK_TT_DENSE and the card scale. The CPU still computes q, k, v (convs, clips, norms) and the post-attention
- * conv; only W_o's row comes back. One sequence at a time. 0, or -1 (nothing installed).
+ * conv; only W_o's row comes back. One sequence at a time. `pre`: the `ikattn_pre` program instead, the convs,
+ * clips, norms, K / V cache and history ring in its reader (IEEE fp32 in the reference's order); its whole visit is
+ * installed by pn_ik_tt_projections. 0, or -1 (nothing installed).
  */
-int pn_ik_tt_attention(pn_ik_tt *t, int ctx);
+int pn_ik_tt_attention(pn_ik_tt *t, int ctx, int pre);
 
 /**
  * With the attention on the card: every visit's loop controllers (gain / forget K-padded to the resident depth,

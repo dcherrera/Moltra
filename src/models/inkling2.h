@@ -92,6 +92,15 @@ typedef int (*pn_ik_qkv_fn)(void *user, int layer, const float *in3, const float
  *  [n_embd], then the FFN norm, left on the backend as the MoE's input (the MoE backend then ignores its x). 0/-1. */
 typedef int (*pn_ik_ffn_fn)(void *user, int layer, const float *x, const float *msg);
 
+/**
+ * A whole-visit attention backend (the card): from the visit's three mixed inputs in3 [3][n_embd] (before the loop
+ * controllers) and its messages (NULL off the loop), everything up to the output projection: controllers, norms,
+ * projections, the convs, clips and norms of q / k / v / r, the K / V cache and history, the attention, the gate.
+ * Out: wo [n_embd]. `tau` the global layers' scale (applied there). 0, or -1.
+ */
+typedef int (*pn_ik_visit_fn)(void *user, const void *seq, int layer, int slot, int pos, const float *in3,
+                              const float *msgs, float tau, float *wo);
+
 typedef int (*pn_ik_attn_fn)(void *user, const void *seq, int layer, int slot, int pos, const float *in0,
                              const float *q, const float *r, const float *sink, const float *k, const float *v,
                              float *wo);
@@ -123,8 +132,10 @@ typedef struct {
     void *attn_user;
     pn_ik_qkv_fn qkv_fn;   /* non-NULL (with attn_fn): the controllers, attention norms and projections there */
     void *qkv_user;
-    pn_ik_ffn_fn ffn_fn;   /* non-NULL (with qkv_fn): a loop visit's FFN controller + norm there */
+    pn_ik_ffn_fn ffn_fn;   /* non-NULL (with qkv_fn or visit_fn): a loop visit's FFN controller + norm there */
     void *ffn_user;
+    pn_ik_visit_fn visit_fn; /* non-NULL: the whole attention side of every visit there (the CPU's caches unused) */
+    void *visit_user;
 } pn_ik_model;
 
 /** Per cache slot: K, V for every position, the conv inputs of the last conv-1 tokens. */

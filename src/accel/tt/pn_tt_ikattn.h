@@ -27,6 +27,10 @@ typedef struct {
     const float *rel_bias;
     uint32_t rel_rows;
     uint32_t window;
+    /* the pre-ops' constants (pn_tt_ikattn_arm with `pre`): conv taps [kv_heads * head_dim][4], the q and
+     * relative-query clip scales, the thresholds */
+    const float *k_conv, *v_conv, *q_clip, *rel_clip_scale;
+    float qk_clip, rel_clip, eps;
 } pn_tt_ikattn_layer;
 
 /**
@@ -35,7 +39,8 @@ typedef struct {
  * @return the handle, or NULL with the reason on stderr (nothing left armed)
  */
 pn_tt_ikattn *pn_tt_ikattn_arm(pn_tt_device *device, uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim,
-                               uint32_t ctx, uint32_t slots, const pn_tt_ikattn_layer *layers, uint32_t layer_count);
+                               uint32_t ctx, uint32_t slots, const pn_tt_ikattn_layer *layers, uint32_t layer_count,
+                               int pre);
 
 /** Write position `pos`'s K and V rows ([kv_heads * head_dim] each, fp32 -> bf16) into slot `slot`'s cache. */
 int pn_tt_ikattn_append(pn_tt_ikattn *a, uint32_t slot, uint32_t pos, const float *k, const float *v);
@@ -48,6 +53,21 @@ int pn_tt_ikattn_append(pn_tt_ikattn *a, uint32_t slot, uint32_t pos, const floa
  */
 int pn_tt_ikattn_run(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t pos, const pn_tt_activation *query,
                      const pn_tt_activation *aux, const pn_tt_activation *output);
+
+/** The raw strip's layout for pn_tt_ikattn_run_pre: tile offsets of k, v, r, the sink and the two tap tiles after
+ *  q at tile 0. */
+typedef struct {
+    uint32_t k, v, r, sink, tk, tv;
+} pn_tt_ikattn_raw;
+
+/**
+ * The `pre` arm's call (the `ikattn_pre` program): the pre-ops of every group in its reader from `raw` (the visit's
+ * projections as the matmuls wrote them), then the attention, as pn_tt_ikattn_run. The K / V rows and the history
+ * ring are the card's; nothing is appended by the host. `global`: dynamic taps and tau.
+ * @return 0, or -1 with the reason on stderr
+ */
+int pn_tt_ikattn_run_pre(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t pos, const pn_tt_activation *raw,
+                         const pn_tt_ikattn_raw *layout, int global, float tau, const pn_tt_activation *output);
 
 /** One line: descriptors run, host wall a token. */
 void pn_tt_ikattn_report(const pn_tt_ikattn *a, double tokens);

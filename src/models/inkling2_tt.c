@@ -80,6 +80,10 @@ struct pn_ik_tt {
     pn_tt_weight w_down[PN_IK_MAX_LAYERS][PN_IK_CTRL], w_gain[PN_IK_MAX_LAYERS][PN_IK_CTRL],
         w_forget[PN_IK_MAX_LAYERS][PN_IK_CTRL];
     pn_tt_activation in_s[3], msg_s, g, g0, g1, d, gain, forget, xs, ys, ctl, nrm[3], o_s[7];
+    /* the whole visit on the card (pn_ik_tt_attention with pre): the raw projections, one strip */
+    int attn_pre;
+    pn_tt_activation raw, raw_view[7];
+    pn_tt_ikattn_raw raw_layout;
     uint64_t proj_calls, ffn_calls;
     double proj_s, ffn_s;
 };
@@ -358,16 +362,12 @@ static const char *ik_tt_control(pn_ik_tt *t, int il, int c, const pn_tt_activat
 /* pn_ik_tt_projections: the visit's three mixed inputs (and messages) up; the controllers, the attention norms
  * (attn_norm on a sliding-window layer, q / k / v norms on a global one) and every projection on the card; only the
  * projections' rows come back. nrm[0] stays as the gate's input. */
-static int ik_tt_qkv(void *user, int il, const float *in3, const float *msgs, float *q, float *kp, float *vp,
-                     float *r, float *sink, float *tk, float *tv) {
-    pn_ik_tt *t = user;
+/* The controllers, the attention norms and the projections of one visit into `dst` [7] (q, k, v, rel, sink,
+ * k_dyn, v_dyn), all on the card, flushed. NULL, or the failed step. */
+static const char *ik_tt_project(pn_ik_tt *t, int il, const float *in3, const float *msgs, const pn_tt_activation *dst) {
     const pn_ik_hparams *hp = &t->m->hp;
     const int E = hp->n_embd, swa = hp->is_swa[il], roles = (swa && !msgs) ? 1 : 3;
-    float *out[7] = {q, kp, vp, r, sink, tk, tv};
-    const int rows[7] = {hp->n_head * hp->head_dim, hp->n_head_kv * hp->head_dim, hp->n_head_kv * hp->head_dim,
-                         hp->n_head * hp->n_rel, hp->n_head, hp->conv * hp->n_head_kv, hp->conv * hp->n_head_kv};
     static const int input_of[7] = {0, 1, 2, 0, 0, 1, 2};
-    const double t0 = ik_now();
     const char *step = NULL;
 
     for (int j = 0; j < roles && !step; j++) {
@@ -387,11 +387,24 @@ static int ik_tt_qkv(void *user, int il, const float *in3, const float *msgs, fl
     for (int w = 0; w < 7 && !step; w++) {
         const pn_tt_activation *in = &t->nrm[roles == 1 ? 0 : input_of[w]];
 
-        if (t->w_proj[il][w].tile_cols && pn_tt_matvec_enqueue(t->device, &t->w_proj[il][w], in, &t->o_s[w]) != 0)
+        if (t->w_proj[il][w].tile_cols && pn_tt_matvec_enqueue(t->device, &t->w_proj[il][w], in, &dst[w]) != 0)
             step = "projection";
     }
     if (!step && pn_tt_matvec_flush(t->device) != 0)
         step = "projections";
+    return step;
+}
+
+static int ik_tt_qkv(void *user, int il, const float *in3, const float *msgs, float *q, float *kp, float *vp,
+                     float *r, float *sink, float *tk, float *tv) {
+    pn_ik_tt *t = user;
+    const pn_ik_hparams *hp = &t->m->hp;
+    float *out[7] = {q, kp, vp, r, sink, tk, tv};
+    const int rows[7] = {hp->n_head * hp->head_dim, hp->n_head_kv * hp->head_dim, hp->n_head_kv * hp->head_dim,
+                         hp->n_head * hp->n_rel, hp->n_head, hp->conv * hp->n_head_kv, hp->conv * hp->n_head_kv};
+    const double t0 = ik_now();
+    const char *step = ik_tt_project(t, il, in3, msgs, t->o_s);
+
     for (int w = 0; w < 7 && !step; w++)
         if (t->w_proj[il][w].tile_cols &&
             pn_tt_activation_download(t->device, &t->o_s[w], t->dense_out, t->w_proj[il][w].out_features) != 0)
@@ -427,6 +440,46 @@ static int ik_tt_ffn(void *user, int il, const float *x, const float *msg) {
     t->normed_ready = 1;
     t->ffn_calls++;
     t->ffn_s += ik_now() - t0;
+    return 0;
+}
+
+/* pn_ik_tt_attention with pre: the whole attention side of a visit on the card. The projections land in the raw
+ * strip, ikattn_pre does the convs / clips / norms / cache / ring and the attention, then the gate and W_o: only
+ * W_o's row comes back. */
+static int ik_tt_visit(void *user, const void *seq, int il, int slot, int pos, const float *in3, const float *msgs,
+                       float tau, float *wo) {
+    pn_ik_tt *t = user;
+    const int E = t->m->hp.n_embd;
+    const double t0 = ik_now();
+    const char *step;
+
+    if (seq != t->attn_seq) {
+        if (pos != 0) {
+            fprintf(stderr, "inkling2_tt: a second sequence at position %d: the card holds one sequence's caches\n",
+                    pos);
+            return -1;
+        }
+        t->attn_seq = seq;
+    }
+    if ((step = ik_tt_project(t, il, in3, msgs, t->raw_view)) == NULL) {
+        if (pn_tt_ikattn_run_pre(t->attn, (uint32_t)slot, (uint32_t)il, (uint32_t)pos, &t->raw, &t->raw_layout,
+                                 !t->m->hp.is_swa[il], tau, &t->att_out) != 0)
+            step = "attention";
+        else if (pn_tt_matvec_resident(t->device, &t->w_gate[il], &t->nrm[0], &t->gate) != 0)
+            step = "gate";
+        else if (pn_tt_sigmoid_mul(t->device, &t->gate, &t->att_out, &t->scratch, &t->gated) != 0)
+            step = "sigmoid gate";
+        else if (pn_tt_matvec_resident(t->device, &t->w_o[il], &t->gated, &t->wo_out) != 0)
+            step = "output projection";
+        else if (pn_tt_activation_download(t->device, &t->wo_out, wo, (uint32_t)E) != 0)
+            step = "out down";
+    }
+    if (step) {
+        fprintf(stderr, "inkling2_tt: layer %d slot %d position %d: visit step '%s' failed\n", il, slot, pos, step);
+        return -1;
+    }
+    t->attn_calls++;
+    t->attn_s += ik_now() - t0;
     return 0;
 }
 
@@ -502,6 +555,33 @@ int pn_ik_tt_projections(pn_ik_tt *t) {
     t->g0 = ik_tt_view(&t->g, 0u, ET);
     t->g1 = ik_tt_view(&t->g, ET, ET);
     t->proj = 1;
+    if (t->attn_pre) { /* q | k | v | rel | sink | k_dyn | v_dyn in one strip, each projection's tiles */
+        uint32_t tiles[7], at = 0u;
+
+        for (int w = 0; w < 7; w++)
+            tiles[w] = t->o_s[w].tile_count;
+        for (int w = 0; w < 7; w++)
+            at += tiles[w];
+        if (pn_tt_activation_alloc(t->device, at, &t->raw) != 0)
+            return -1;
+        at = 0u;
+        for (int w = 0; w < 7; w++) {
+            t->raw_view[w] = ik_tt_view(&t->raw, at, tiles[w]);
+            at += tiles[w];
+        }
+        t->raw_layout.k = tiles[0];
+        t->raw_layout.v = tiles[0] + tiles[1];
+        t->raw_layout.r = tiles[0] + tiles[1] + tiles[2];
+        t->raw_layout.sink = t->raw_layout.r + tiles[3];
+        t->raw_layout.tk = t->raw_layout.sink + tiles[4];
+        t->raw_layout.tv = t->raw_layout.tk + tiles[5];
+        t->m->visit_fn = ik_tt_visit;
+        t->m->visit_user = t;
+        t->m->ffn_fn = ik_tt_ffn;
+        t->m->ffn_user = t;
+        pn_tt_device_report_dram(t->device, "inkling2 visit on the card armed");
+        return 0;
+    }
     t->m->qkv_fn = ik_tt_qkv;
     t->m->qkv_user = t;
     t->m->ffn_fn = ik_tt_ffn;
@@ -552,7 +632,7 @@ static int ik_tt_attn(void *user, const void *seq, int il, int slot, int pos, co
     return 0;
 }
 
-int pn_ik_tt_attention(pn_ik_tt *t, int ctx) {
+int pn_ik_tt_attention(pn_ik_tt *t, int ctx, int pre) {
     const pn_ik_hparams *hp = &t->m->hp;
     const uint32_t QT = (uint32_t)(hp->n_head * hp->head_dim / IK_TT_TILE), ET = (uint32_t)(hp->n_embd / IK_TT_TILE);
     const uint32_t AT = 1u + (uint32_t)((hp->n_head * hp->n_rel + IK_TT_TILE - 1) / IK_TT_TILE);
@@ -571,6 +651,13 @@ int pn_ik_tt_attention(pn_ik_tt *t, int ctx) {
         layers[il].rel_bias = L->rel_bias;
         layers[il].rel_rows = (uint32_t)L->rel_rows;
         layers[il].window = hp->is_swa[il] ? (uint32_t)hp->swa : 0u;
+        layers[il].k_conv = L->k_conv;
+        layers[il].v_conv = L->v_conv;
+        layers[il].q_clip = L->q_clip;
+        layers[il].rel_clip_scale = L->rel_clip;
+        layers[il].qk_clip = hp->qk_clip;
+        layers[il].rel_clip = hp->rel_clip;
+        layers[il].eps = hp->eps;
         snprintf(n, sizeof n, "blk.%d.attn_gate.weight", il);
         if (pn_tt_device_find_weight(t->device, n, &t->w_gate[il]) != 0)
             return fprintf(stderr, "inkling2_tt: %s is not on the card\n", n), -1;
@@ -587,11 +674,14 @@ int pn_ik_tt_attention(pn_ik_tt *t, int ctx) {
     t->q_view = ik_tt_view(&t->qa, 0u, QT);
     t->aux_view = ik_tt_view(&t->qa, QT, AT);
     t->attn = pn_tt_ikattn_arm(t->device, (uint32_t)hp->n_head, (uint32_t)hp->n_head_kv, (uint32_t)hp->head_dim,
-                               (uint32_t)ctx, (uint32_t)hp->n_slot, layers, (uint32_t)hp->n_layer);
+                               (uint32_t)ctx, (uint32_t)hp->n_slot, layers, (uint32_t)hp->n_layer, pre);
     if (!t->attn)
         return -1;
-    t->m->attn_fn = ik_tt_attn;
-    t->m->attn_user = t;
+    t->attn_pre = pre;
+    if (!pre) { /* with pre the whole visit is installed by pn_ik_tt_projections */
+        t->m->attn_fn = ik_tt_attn;
+        t->m->attn_user = t;
+    }
     pn_tt_device_report_dram(t->device, "inkling2 attention armed");
     return 0;
 }
@@ -853,8 +943,14 @@ void pn_ik_tt_close(pn_ik_tt *t) {
     if (t->m && t->m->qkv_user == t) {
         t->m->qkv_fn = NULL;
         t->m->qkv_user = NULL;
+    }
+    if (t->m && t->m->ffn_user == t) {
         t->m->ffn_fn = NULL;
         t->m->ffn_user = NULL;
+    }
+    if (t->m && t->m->visit_user == t) {
+        t->m->visit_fn = NULL;
+        t->m->visit_user = NULL;
     }
     pn_tt_ikattn_release(t->attn);
     if (t->device) {

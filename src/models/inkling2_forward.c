@@ -446,6 +446,22 @@ static void attention(const pn_ik_model *m, const pn_ik_state *s, const pn_ik_la
     float *tk = global ? zalloc((size_t)(hp->conv * hp->n_head_kv)) : NULL, *tv = global ? zalloc((size_t)(hp->conv * hp->n_head_kv)) : NULL;
     float *k = sl->k + (size_t)pos * (size_t)KD, *v = sl->v + (size_t)pos * (size_t)KD;
 
+    if (m->visit_fn) { /* the whole attention side there: in[] are the pre-controller inputs */
+        float *in3 = zalloc((size_t)(3 * E));
+        for (int j = 0; j < 3; j++)
+            memcpy(in3 + (size_t)j * (size_t)E, in[j], (size_t)E * sizeof(float));
+        prof_enter(P_ATTEND);
+        if (m->visit_fn(m->visit_user, s, il, slot, pos, in3, msgs, tau, wo) != 0)
+            g_mv_failed = 1;
+        prof_leave();
+        free(in3);
+        prof_enter(P_GATE_O);
+        pn_ik_conv(wo, L->post_conv, sl->ha, hp->conv, E, NULL, 0, a);
+        prof_leave();
+        TRACE("attn_out", slot, a, E);
+        free(q), free(kp), free(vp), free(r), free(sink), free(o), free(gate), free(wo), free(tk), free(tv);
+        return;
+    }
     prof_enter(P_QKV);
     if (m->qkv_fn) { /* in[] are the pre-controller inputs: controllers, norms and projections there */
         float *in3 = zalloc((size_t)(3 * E));
@@ -530,7 +546,7 @@ static int layer_visit(const pn_ik_model *m, int il, int slot, int ip, pn_ik_sta
     int rc;
 
     prof_enter(P_ATTN_IN);
-    if (m->qkv_fn)
+    if (m->qkv_fn || m->visit_fn)
         attn_mix(m, L, il, cur, blocks, in);
     else
         attn_inputs(m, L, il, cur, blocks, msgs, in);
