@@ -42,8 +42,8 @@ enum { P_OTHER, P_EMBED, P_ATTN_IN, P_CTRL, P_QKV, P_KV_OPS, P_ATTEND, P_GATE_O,
 static const char *const g_prof_name[P_N] = {"other",  "embed",   "attn_in", "ctrl", "qkv",     "kv_ops",
                                              "attend", "gate_o", "ffn_in",  "moe",  "ffn_out", "head"};
 static int g_prof_on, g_prof_cur, g_prof_stack[8], g_prof_depth;
-static double g_prof_s[P_N], g_prof_mv_s[P_N], g_prof_mark;
-static long g_prof_mv_n[P_N];
+static double g_prof_s[P_N], g_prof_mv_s[P_N], g_prof_mv_host_s[P_N], g_prof_mark;
+static long g_prof_mv_n[P_N], g_prof_mv_host_n[P_N];
 
 static double prof_now(void) {
     struct timespec ts;
@@ -79,6 +79,8 @@ void pn_ik_set_profile(int on) {
     memset(g_prof_s, 0, sizeof(g_prof_s));
     memset(g_prof_mv_s, 0, sizeof(g_prof_mv_s));
     memset(g_prof_mv_n, 0, sizeof(g_prof_mv_n));
+    memset(g_prof_mv_host_s, 0, sizeof(g_prof_mv_host_s));
+    memset(g_prof_mv_host_n, 0, sizeof(g_prof_mv_host_n));
     g_prof_on = on, g_prof_cur = P_OTHER, g_prof_depth = 0;
     g_prof_mark = prof_now();
 }
@@ -92,12 +94,13 @@ void pn_ik_profile_report(FILE *f, double tokens) {
     for (int b = 0; b < P_N; b++)
         total += g_prof_s[b];
     fprintf(f, "inkling2 profile: %.1f ms/token host wall over %.0f tokens; family ms/token (of it in dense mv, "
-               "mv calls/token):\n", 1e3 * total / tokens, tokens);
+               "mv calls/token; of those on the CPU):\n", 1e3 * total / tokens, tokens);
     for (int b = 0; b < P_N; b++)
         if (g_prof_s[b] > 0.0)
-            fprintf(f, "inkling2 profile:   %-8s %8.2f ms  (mv %8.2f ms, %6.1f calls)  %5.1f %%\n", g_prof_name[b],
-                    1e3 * g_prof_s[b] / tokens, 1e3 * g_prof_mv_s[b] / tokens, (double)g_prof_mv_n[b] / tokens,
-                    100.0 * g_prof_s[b] / total);
+            fprintf(f, "inkling2 profile:   %-8s %8.2f ms  (mv %8.2f ms, %6.1f calls; cpu %8.2f ms, %6.1f calls)  "
+                       "%5.1f %%\n", g_prof_name[b], 1e3 * g_prof_s[b] / tokens, 1e3 * g_prof_mv_s[b] / tokens,
+                    (double)g_prof_mv_n[b] / tokens, 1e3 * g_prof_mv_host_s[b] / tokens,
+                    (double)g_prof_mv_host_n[b] / tokens, 100.0 * g_prof_s[b] / total);
 }
 
 static float *zalloc(size_t n) {
@@ -161,13 +164,14 @@ static void bf16_all(float *v, int n) {
  * fails the token), else the CPU, with bf16 operands and output under the floor model. */
 static int g_mv_failed;
 
-static void mv_run(const pn_ik_model *m, const pn_qweight *w, const float *x, float *y) {
+/* 1 when the CPU ran it. */
+static int mv_run(const pn_ik_model *m, const pn_qweight *w, const float *x, float *y) {
     const int rc = m->mv_fn ? m->mv_fn(m->mv_user, w, x, y) : 1;
 
     if (rc < 0)
         g_mv_failed = 1;
     if (rc != 1)
-        return;
+        return 0;
     if (m->dense_bf16) {
         float *xb = zalloc((size_t)w->cols);
         for (int i = 0; i < w->cols; i++)
@@ -175,22 +179,29 @@ static void mv_run(const pn_ik_model *m, const pn_qweight *w, const float *x, fl
         pn_qmv(w, xb, y);
         bf16_all(y, w->rows);
         free(xb);
-        return;
+        return 1;
     }
     pn_qmv(w, x, y);
+    return 1;
 }
 
 static void mv(const pn_ik_model *m, const pn_qweight *w, const float *x, float *y) {
-    double t0;
+    double t0, dt;
+    int cpu;
 
     if (!g_prof_on) {
-        mv_run(m, w, x, y);
+        (void)mv_run(m, w, x, y);
         return;
     }
     t0 = prof_now();
-    mv_run(m, w, x, y);
-    g_prof_mv_s[g_prof_cur] += prof_now() - t0;
+    cpu = mv_run(m, w, x, y);
+    dt = prof_now() - t0;
+    g_prof_mv_s[g_prof_cur] += dt;
     g_prof_mv_n[g_prof_cur]++;
+    if (cpu) {
+        g_prof_mv_host_s[g_prof_cur] += dt;
+        g_prof_mv_host_n[g_prof_cur]++;
+    }
 }
 
 /* (1 - tanh(F d)) * cur + tanh(G d) * msg, d = Down [rms(cur); rms(msg)] */
