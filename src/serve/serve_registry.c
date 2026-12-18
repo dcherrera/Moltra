@@ -3,7 +3,7 @@
 /**
  * @file serve_registry.c
  * @brief Implementation of the serve-side dispatch self-registration lifecycle
- *        (see serve_registry.h). Fully gated on rc_enabled() (PANTHEON_REGISTRY_URL):
+ *        (see serve_registry.h). Fully gated on rc_enabled() (MOLTRA_REGISTRY_URL):
  *        with it unset serve_registry_start() returns immediately having done
  *        nothing — no registration, no thread, and serve_registry_deregister_all()
  *        is likewise a no-op — so the serve process is byte-for-byte unchanged.
@@ -25,6 +25,7 @@
 #include "batch_sched.h"
 #include "registry_client.h"
 #include "registry_wire.h"
+#include "../core/pn_env.h"
 
 /* Registered-instance table. Seeded by serve_registry_start(), then mutated at
  * runtime by serve_registry_add()/_remove() (an /admin load/unload). Guarded by
@@ -45,7 +46,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static const char *env_or(const char *name, const char *fallback)
 {
-    const char *v = getenv(name);
+    const char *v = pn_env(name);
     return (v && v[0]) ? v : fallback;
 }
 
@@ -62,10 +63,10 @@ static void sr_register_model(const char *name)
     rc_identity id = {0};
     snprintf(id.model_id,    sizeof id.model_id,    "%s", name);
     snprintf(id.instance_id, sizeof id.instance_id, "%s:%d:%s", g_host, g_port, name);
-    snprintf(id.node_id,     sizeof id.node_id,     "%s", env_or("PANTHEON_NODE_ID", "node0"));
+    snprintf(id.node_id,     sizeof id.node_id,     "%s", env_or("NODE_ID", "node0"));
     snprintf(id.endpoint,    sizeof id.endpoint,    "http://%s:%d", g_host, g_port);
     snprintf(id.transport,   sizeof id.transport,   "%s",
-             env_or("PANTHEON_REGISTRY_TRANSPORT", RW_TRANSPORT_LOCAL));
+             env_or("REGISTRY_TRANSPORT", RW_TRANSPORT_LOCAL));
 
     /* Dedupe + capacity guard (quick, under lock). */
     pthread_mutex_lock(&g_lock);
@@ -160,7 +161,7 @@ static void *heartbeat_thread(void *arg)
 
 void serve_registry_start(mr_registry *reg, const char *host, int port)
 {
-    if (!rc_enabled())          /* PANTHEON_REGISTRY_URL unset ⇒ fully off */
+    if (!rc_enabled())          /* MOLTRA_REGISTRY_URL unset ⇒ fully off */
         return;
 
     g_reg  = reg;

@@ -78,7 +78,7 @@
  * (tests/test_tool_grammar_json.c) without the forward path.
  *
  * @status Module — armed per sg_tool_grammar_arms (tool_choice
- *         "required" by default, every tool request with PANTHEON_TOOL_GRAMMAR=1)
+ *         "required" by default, every tool request with MOLTRA_TOOL_GRAMMAR=1)
  *         and selected by dialect (TC_DIALECT_ORNITH_JSON) in sg_tg_setup.
  *         "required" uses the think-gated walk (tgj_state_new_required).
  * @issues None

@@ -263,6 +263,7 @@ tests/test_qwen4exp_slots_cuda
 # Inkling 2 Mini CPU reference test binaries
 tests/gen_inkling2_tiny
 tests/inkling2_tiny_gate
+tests/test_inkling2_engine
 tests/inkling2_logits_diff
 tests/inkling2_release_gate
 tests/inkling2_route_dump

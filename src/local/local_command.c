@@ -22,6 +22,7 @@
 #include "../serve/serve_command.h"
 #include "catalog.h"
 #include "local_service.h"
+#include "state_root.h"
 
 static pn_local_ctx g_local;   /* lives for the process */
 
@@ -59,18 +60,28 @@ static void print_local_usage(void)
     printf("\n  pair-code           Print the current pairing code (same user as the box)\n");
 }
 
-/* Fill the default state/store dirs under $HOME/.pantheon. */
+/* Fill the default state/store dirs under $HOME/.moltra, or $HOME/.pantheon when
+ * only that one exists (state_root.h); said once on stderr. */
 static int set_default_dirs(pn_local_ctx *c)
 {
+    static int noted;
     const char *home = getenv("HOME");
+    char root[PN_LOCAL_PATH_MAX];
+    int old = 0;
 
     if (!home || !*home)
         home = ".";
-    if (snprintf(c->state_dir, sizeof(c->state_dir), "%s/.pantheon/local", home)
+    if (pn_local_state_root(home, root, sizeof(root), &old) != 0 ||
+        snprintf(c->state_dir, sizeof(c->state_dir), "%s/local", root)
             >= (int)sizeof(c->state_dir) ||
-        snprintf(c->store_dir, sizeof(c->store_dir), "%s/.pantheon/models", home)
+        snprintf(c->store_dir, sizeof(c->store_dir), "%s/models", root)
             >= (int)sizeof(c->store_dir))
         return -1;
+    if (old && !noted) {
+        noted = 1;
+        fprintf(stderr, "local: using %s (no %s/.moltra yet); state is read in place\n",
+                root, home);
+    }
     return 0;
 }
 
