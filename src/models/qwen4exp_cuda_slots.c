@@ -378,13 +378,42 @@ static int slots_side_logits(pn_q4c *g, int n, float *logits) {
 /* The rows' head after the last stage (rows in X[cur] there) and their logits read back. all: sync
  * every die first (a whole step); else only the last stage's and the shards' (the pipelined step,
  * whose next group still runs on the stages before). 0 or -1. */
+/* PN_Q4_MTP_RED=hasync (read once, gates only): a step's residual copy is queued before the head
+ * mixer writes them, so the head's history takes stale rows and the drafts must differ. 1 on, else 0. */
+static int hasync_red(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("PN_Q4_MTP_RED");
+        on = v && strcmp(v, "hasync") == 0;
+        if (on)
+            fprintf(stderr, "qwen4exp cuda: RED PN_Q4_MTP_RED=hasync (gates only)\n");
+    }
+    return on;
+}
+
+/* A step that asked (mtp_h_want) gets its n rows' residuals (X[1 - cur] of the last stage's rank 0)
+ * copied into the page-locked mtp_hpin on that die's stream, so the drain covers the copy and
+ * mtp_history needs no blocking read of its own. */
+static void mtp_h_issue(pn_q4c *g, int cur, int n) {
+    const size_t bytes = (size_t)n * (size_t)g->m->hp.hc_count * (size_t)g->m->hp.n_embd * sizeof(float);
+    g->mtp_h_queued = 0;
+    if (g->mtp_h_want && g->mtp_hpin && n <= PN_Q4C_MAX_SEQ &&
+        fc_buffer_to_cpu_n_async(g->die[g->n_stage - 1][0].sc.X[1 - cur], g->mtp_hpin, bytes) == 0)
+        g->mtp_h_queued = n;
+}
+
 int pn_q4c_slots_finish(pn_q4c *g, int cur, int n, float *logits, int all) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     const int last = g->n_stage - 1;
     pn_q4c_slog_gpu(g, last, 1);
+    if (hasync_red())
+        mtp_h_issue(g, cur, n);
     if (pn_q4c_slots_head(g, cur, n, logits != NULL) != 0 ||
         (logits && g->side && slots_side_logits(g, n, logits) != 0))
         return -1;
+    if (!hasync_red())
+        mtp_h_issue(g, cur, n);
+    g->mtp_h_want = 0;
     pn_q4c_slog_gpu(g, last, 2);
     pn_q4c_slog_lap(g, PN_Q4L_HEAD);
     if (all) {
@@ -417,7 +446,11 @@ static int mtp_history(pn_q4c *g, const int *seqs, const uint32_t *tokens, int c
     if (!hm)
         return 0;
     const size_t hcd = (size_t)g->m->hp.hc_count * (size_t)g->m->hp.n_embd;
-    fc_buffer_to_cpu_n(g->die[g->n_stage - 1][0].sc.X[1 - cur], hm, (size_t)n * hcd * sizeof(float));
+    if (g->mtp_h_queued == n)   /* copied before the drain (mtp_h_issue) */
+        hm = g->mtp_hpin;
+    else
+        fc_buffer_to_cpu_n(g->die[g->n_stage - 1][0].sc.X[1 - cur], hm, (size_t)n * hcd * sizeof(float));
+    g->mtp_h_queued = 0;
     if (pn_q4c_mtp_take(g, seqs, tokens, hm, n) == 0)
         return 0;
     for (int t = 0; t < n; t++)
@@ -461,6 +494,7 @@ int pn_qwen4exp_cuda_step_slots(pn_qwen4exp_cuda *g, const int *seqs, const uint
     if (hp->ple_layer >= 0 && pn_q4c_engram_issue(g, tokens, n) != 0)
         goto fail;
     pn_q4c_slog_lap(g, PN_Q4L_ENGRAM);
+    g->mtp_h_want = g->mtp != 0;
     if (pn_q4c_trunk(g, tokens, n, 0, &cur, 0) != 0 || pn_q4c_slots_finish(g, cur, n, logits, 1) != 0)
         goto fail;
     pn_q4c_slog_end(g);
@@ -560,6 +594,7 @@ int pn_qwen4exp_cuda_step_pipe(pn_qwen4exp_cuda *g, const int *seqs, const uint3
     }
     if (nx > 0) {
         g->row_seq = g->pipe_seqs;
+        g->mtp_h_want = g->mtp != 0;
         if (pn_q4c_slots_finish(g, x->cur, nx, logits, 0) != 0)
             goto fail;
         for (int t = 0; t < nx; t++)

@@ -19,6 +19,8 @@
 #   noend    (PN_Q4_MTP_TEST_RED) a prompt in several calls without its end told: each call windows
 #   pipe     (PN_Q4_MTP_RED) a head-history catch-up inside a pipelined step keeps the step's per-row
 #            sequences (out of range for its rows): FAIL, or a crash / hang (DIE: the bug as served)
+#   hasync   (PN_Q4_MTP_RED) a step's residual copy is queued before the head mixer writes them: the head
+#            takes stale rows
 # Each arm runs under timeout ARM_TIMEOUT (900 s).
 #
 # usage: [ONLY="arm ..."] tests/host/qwen4exp_mtp_cuda_red.sh <foundry dir>
@@ -55,5 +57,6 @@ arm hist PN_Q4_MTP_RED=hist FAIL
 arm win PN_Q4_MTP_TEST_RED=win FAIL
 arm noend PN_Q4_MTP_TEST_RED=noend FAIL
 arm pipe PN_Q4_MTP_RED=pipe FAIL_OR_DIE
+arm hasync PN_Q4_MTP_RED=hasync FAIL
 if [ "$fails" -eq 0 ]; then echo "RED PASS"; else echo "RED FAIL ($fails)"; fi
 exit $((fails > 0))

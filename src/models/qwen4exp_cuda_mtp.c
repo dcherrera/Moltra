@@ -133,6 +133,7 @@ int pn_q4c_mtp_upload(pn_q4c *g) {
         return -1;
     g->mtp_host = calloc(rows * hcd, F);
     g->mtp_hbuf = calloc(rows * hcd, F);
+    g->mtp_hpin = fc_host_alloc(g->die[g->n_stage - 1][0].ctx, (size_t)PN_Q4C_MAX_SEQ * hcd * F);
     int rc = g->mtp_host && g->mtp_hbuf ? 0 : -1;
     for (int p = 0; rc == 0 && p < g->n_rank; p++) {
         pn_q4c_die *dv = &g->die[g->n_stage][p];
@@ -157,7 +158,9 @@ void pn_q4c_mtp_free(pn_q4c *g) {
     pn_q4c_mtp_weights_free(g);
     free(g->mtp_host);
     free(g->mtp_hbuf);
-    g->mtp_host = g->mtp_hbuf = NULL;
+    if (g->mtp_hpin)
+        fc_host_free(g->die[g->n_stage - 1][0].ctx, g->mtp_hpin);
+    g->mtp_host = g->mtp_hbuf = g->mtp_hpin = NULL;
 }
 
 int pn_qwen4exp_cuda_has_mtp(const pn_qwen4exp_cuda *g) { return g && g->mtp; }

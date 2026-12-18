@@ -270,6 +270,9 @@ struct pn_qwen4exp_cuda {
     fc_buffer *mtp_enorm[2], *mtp_hnorm[2];   /* hnorm: tiled over g->rows rows */
     float *mtp_host;                          /* a pass's h input rows [rows][hc * n_embd] */
     float *mtp_hbuf;                          /* a trunk pass's residuals read back for the head */
+    float *mtp_hpin;                          /* page-locked [PN_Q4C_MAX_SEQ][hc * n_embd]: a step's
+                                                 residuals, copied before its drain (NULL: blocking) */
+    int mtp_h_want, mtp_h_queued;             /* a step asks for its rows; rows copied into mtp_hpin */
     int mtp_win;                              /* prefill history window (PN_Q4_MTP_HIST_W; 0 = all) */
     int mtp_slot_hist;                        /* PN_Q4_MTP_HIST_ROWS=1: history chunks in slot mode */
     long mtp_hist_rows, mtp_hist_passes, mtp_hist_skipped;   /* history totals (the serve's report) */
