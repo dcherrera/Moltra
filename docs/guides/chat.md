@@ -128,7 +128,7 @@ pn_token_seq pn_chat_format_turn(pn_chat_style style, ft_tokenizer *tok,
 ### Embedding Chat in Your App
 
 ```c
-#include "pantheon.h"
+#include "moltra.h"
 #include "src/core/engine.h"
 #include "src/core/chat.h"
 

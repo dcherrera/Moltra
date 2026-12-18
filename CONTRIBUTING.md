@@ -95,7 +95,7 @@ make clean
   (BLAS and accelerator frameworks are opt-in build flags)
 - **`pn_` prefix** on all Pantheon symbols
 - Errors: return `NULL` or an error code — no `exit()` in library code
-- Opaque types in the public API (`include/pantheon.h`); concrete structs stay
+- Opaque types in the public API (`include/moltra.h`); concrete structs stay
   internal
 - Callers free returned objects via `pn_free()`
 - `snprintf`, never `sprintf`

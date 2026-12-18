@@ -66,6 +66,9 @@ endif
 PN_BUILD_COMMIT := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 PN_BUILD_DIRTY  := $(shell git diff --quiet HEAD 2>/dev/null || echo -dirty)
 CFLAGS += -DPN_BUILD_COMMIT='"$(PN_BUILD_COMMIT)$(PN_BUILD_DIRTY)"'
+# The tree still includes include/pantheon.h (the old name of moltra.h); this keeps its
+# "now moltra.h" note for programs built outside the tree.
+CFLAGS += -DMOLTRA_IN_TREE
 
 # pthread thread pool (opt-in: make USE_THREADS=1)
 ifdef USE_THREADS
@@ -472,7 +475,7 @@ PN_SRC = \
 # Oracle numerics (src/oracle/, the qwen4exp oracle blocks): llama.cpp's CPU rounding, bit for
 # bit. An archive with its own flags — never -ffast-math, no FP contraction (a fused multiply-add
 # or a reassociated sum changes the bits) — listed last in PN_SRC so every link resolves it.
-# Switching build configs needs `rm -rf build`, as for libpantheon.a.
+# Switching build configs needs `rm -rf build`, as for libmoltra.a.
 ORACLE_OBJDIR = build/oracle
 ORACLE_LIB    = $(ORACLE_OBJDIR)/libpn_oracle.a
 ORACLE_SRC    = $(wildcard src/oracle/*.c) $(wildcard src/models/qwen4exp_oracle*.c)
@@ -556,7 +559,7 @@ SERVE_SRC = \
 # The codec calls foundry's safetensors.c, which is NOT in the archive: GNU ld pulls archive members
 # in command-line order, so a copy here clashed with FOUNDRY_SRC's (multiple definition of
 # fs_writer_save). Links that use the archive without FOUNDRY_SRC add safetensors.c themselves.
-# Switching build configs needs `rm -rf build`, as for libpantheon.a.
+# Switching build configs needs `rm -rf build`, as for libmoltra.a.
 INGOT_OBJDIR = build/ingot
 INGOT_LIB    = $(INGOT_OBJDIR)/libpn_ingot.a
 # Every codec source foundry's ingot/ has (a new foundry file links without a Makefile change).
@@ -604,7 +607,7 @@ endif
 # with stale hand-maintained link lines).  It is deliberately over-approximate:
 # these targets recompile every .c on every build anyway, so per-target
 # precision would buy nothing.  The one place objects ARE compiled separately
-# (libpantheon.a) uses real -MMD -MP depfiles instead.
+# (libmoltra.a) uses real -MMD -MP depfiles instead.
 #
 # `pantheon` and `pantheon-convert` are .PHONY and so always rebuild — that is
 # deliberate and is what keeps a flag change (USE_CUDA=1 etc., which make
@@ -735,8 +738,9 @@ $(PN_WRONG_FLAG_BINS):
 # ============================================================
 # Static library for embedding in another program — same objects as the CLI
 # minus cli/main.c. Build with the SAME flags you intend to link against, e.g.:
-#   make USE_BLAS=1 USE_THREADS=1 libpantheon.a
-# then link: -lpantheon <Accelerate/Metal/openblas as used> -lm
+#   make USE_BLAS=1 USE_THREADS=1 libmoltra.a
+# then link: -lmoltra <Accelerate/Metal/openblas as used> -lm
+# libpantheon.a (-lpantheon) is a symlink to it, and include/pantheon.h includes moltra.h.
 # ============================================================
 LIB_OBJDIR = build/lib
 LIB_C_ONLY = $(filter %.c,$(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC))
@@ -764,10 +768,16 @@ $(LIB_OBJDIR)/%.m.o: %.m
 
 -include $(LIB_DEPS)
 
-libpantheon.a: $(LIB_OBJS)
+libmoltra.a: $(LIB_OBJS)
 	ar rcs $@ $(LIB_OBJS)
-	@echo "built $@ (public header: include/pantheon.h)"
-	@echo "link with: -lpantheon $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA) -lm"
+	@rm -f libpantheon.a
+	@ln -s libmoltra.a libpantheon.a
+	@echo "built $@ (public header: include/moltra.h)"
+	@echo "link with: -lmoltra $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA) -lm"
+
+libpantheon.a: libmoltra.a
+	@rm -f $@
+	@ln -s libmoltra.a $@
 
 # The Ingot archive (INGOT_SRC above), with the codec's own flags.
 define INGOT_OBJ_RULE
@@ -2841,7 +2851,7 @@ pantheon-convert: moltra-convert
 # Clean. Test/bench/debug binaries go by pattern (sources are .c/.h), the same rule as
 # .gitignore, so a new test cannot be missed.
 clean:
-	rm -f moltra pantheon moltra-convert pantheon-convert libpantheon.a $(PN_ALL_BINS)
+	rm -f moltra pantheon moltra-convert pantheon-convert libmoltra.a libpantheon.a $(PN_ALL_BINS)
 	find tests -maxdepth 1 -type f \( -name 'test_*' -o -name 'bench_*' -o -name 'gen_golden_*' \) ! -name '*.c' ! -name '*.h' ! -name '*.py' -delete
 	rm -rf *.dSYM tests/*.dSYM
 	rm -f *.o src/core/*.o src/formats/*.o src/models/*.o src/memory/*.o src/accel/*.o

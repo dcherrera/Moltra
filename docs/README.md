@@ -96,7 +96,7 @@ The serving architecture itself is documented in [architecture/serve.md](archite
 
 ## API Reference
 
-- [`include/pantheon.h`](../include/pantheon.h) — Public C API (opaque types, generation, sampling, vision-language describe, and the continuous-batch VLM decoder)
+- [`include/moltra.h`](../include/moltra.h) — Public C API (opaque types, generation, sampling, vision-language describe, and the continuous-batch VLM decoder)
 
 - [`src/core/engine.h`](../src/core/engine.h) — Internal types: config, architecture registry, state, `pn_load_opts`
 

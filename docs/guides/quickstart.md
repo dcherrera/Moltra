@@ -102,7 +102,7 @@ See [reference/supported-models.md](../reference/supported-models.md) for the fu
 Pantheon exposes a minimal C API for embedding into applications:
 
 ```c
-#include "pantheon.h"
+#include "moltra.h"
 
 int main(void) {
     /* GGUF model */
