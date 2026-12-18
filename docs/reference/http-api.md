@@ -245,7 +245,7 @@ Includes reasoning (`<think>…</think>` split) and tool-call support.
 |--------|----------|--------|
 | `Content-Type: application/json` | no | Not checked; the body is parsed as JSON regardless. |
 | `X-Session-Id: <sid>` | no | Prefix-cache session key. A body key (`session_id`, `prompt_cache_key`, `promptCacheKey`) takes precedence. opencode sends this header on every request. |
-| `X-Pantheon-Replica: <N>` | no | Replica (copy) of the model to bind a new session to. The body's `replica` takes precedence. See [Replicas](#replicas). |
+| `X-Moltra-Replica: <N>` | no | Replica (copy) of the model to bind a new session to. The body's `replica` takes precedence. The old name `X-Pantheon-Replica` still works; with both, `X-Moltra-Replica` wins. See [Replicas](#replicas). |
 
 ### Request body
 
@@ -297,7 +297,7 @@ Includes reasoning (`<think>…</think>` split) and tool-call support.
 | `tool_choice` | string or object | `"auto"` | `"none"` disables tools. `"required"` forces a call: the grammar is armed by default (`PANTHEON_TOOL_GRAMMAR=0` opts out). With thinking on the think block is unconstrained and the call is compelled from `</think>` (models advertising `tool_choice_required_with_thinking`). `{"type":"function","function":{"name":"X"}}` is enforced only when `PANTHEON_TOOL_GRAMMAR=1`; otherwise it behaves like `"auto"`. |
 | `session_id` | string | unset | Prefix-cache session key (overrides `X-Session-Id`). Enables delta prefill on later turns of the same session. |
 | `prompt_cache_key` / `promptCacheKey` | string | unset | Aliases for `session_id` (OpenAI's name; opencode's camelCase body field). Order: `session_id`, `prompt_cache_key`, `promptCacheKey`, then the `X-Session-Id` header. |
-| `replica` | int >= 1 | unset | Replica to bind a new session to (overrides `X-Pantheon-Replica`). Absent → the least busy replica. See [Replicas](#replicas). |
+| `replica` | int >= 1 | unset | Replica to bind a new session to (overrides `X-Moltra-Replica`). Absent → the least busy replica. See [Replicas](#replicas). |
 
 ### Replicas
 
@@ -317,7 +317,7 @@ with different load options). Each copy has a number, `replica` in
 - `sessions_used` in `GET /admin/models` (and Pantheon Local's
   `GET /local/models/loaded`) counts the sessions bound to each copy.
 - Every response after routing (JSON, SSE and errors) carries
-  `X-Pantheon-Replica: <serving copy>`.
+  `X-Moltra-Replica: <serving copy>` and the same value as `X-Pantheon-Replica`.
 - `/session/restore` and `/session/watch` bind sessions too and take the same
   pin (`replica` body field / `?replica=N` query, or the header).
 
@@ -476,7 +476,7 @@ and the stream ends; other generation failures close the choice with
 
 | Status | `type` | Condition |
 |--------|--------|-----------|
-| 400 | `invalid_request_error` | Empty body, malformed JSON, body not an object, `messages` missing or empty, `replica` / `X-Pantheon-Replica` not an integer >= 1 |
+| 400 | `invalid_request_error` | Empty body, malformed JSON, body not an object, `messages` missing or empty, `replica` / `X-Moltra-Replica` not an integer >= 1 |
 | 404 | `model_not_found` | Several models loaded and `model` matches none |
 | 404 | `replica_not_found` | The requested replica of the model is not loaded (the message lists the loaded ones) |
 | 422 | `context_over_budget` | Prompt exceeds the effective per-session window. Not transient: shorten the conversation and retry. Non-streaming: `kv_used`/`kv_cap` are in the message text; streaming: they are fields of the error object. |
@@ -914,7 +914,7 @@ Source: `openai_chat.c:oai_handle_session_estimate`.
 ### GET /session/watch
 
 `GET /session/watch?session_id=S[&name=M][&replica=N]` (or `X-Session-Id`,
-`X-Pantheon-Replica`).
+`X-Moltra-Replica`).
 
 Liveness hold. On success the server answers `200` with
 `Content-Type: text/event-stream`, a `: watch established` comment, and keeps the

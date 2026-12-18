@@ -73,7 +73,7 @@ static void why_in_use(pn_local_ctx *ctx, const char *id, char *why, size_t cap)
     for (int i = 0; i < n; i++) {
         if (strcmp(list[i].catalog_id, id) != 0)
             continue;
-        snprintf(why, cap, "%s is set to load when Pantheon Local starts. Unload it, then "
+        snprintf(why, cap, "%s is set to load when Moltra Local starts. Unload it, then "
                  "remove it.", id);
         return;
     }

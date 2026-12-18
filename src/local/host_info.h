@@ -54,7 +54,8 @@ typedef struct {
 int pn_host_info_collect(const char *store_dir, time_t started, pn_host_info *out);
 
 /**
- * Append `"host":{...}` (no surrounding braces) to jw.
+ * Append `"host":{...}` (no surrounding braces) to jw. The build and backend are
+ * written under "moltra" and, the same, under the old key "pantheon".
  *
  * Thread-safe: yes
  * Reentrant:   yes

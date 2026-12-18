@@ -28,8 +28,8 @@ int pn_gateway_gate_request(int client_fd, const hs_request *req)
     }
     if (req->tenant && !pn_gateway_tenant_valid(req->tenant)) {
         hs_send_openai_error(client_fd, 400, "invalid_request_error", "invalid_tenant",
-                             NULL, "X-Pantheon-Tenant must be 1-48 characters of "
-                                   "A-Z a-z 0-9 . _ -");
+                             NULL, "X-Moltra-Tenant / X-Pantheon-Tenant must be 1-48 "
+                                   "characters of A-Z a-z 0-9 . _ -");
         return 1;
     }
     pn_gateway_set_thread_tenant(req->tenant);

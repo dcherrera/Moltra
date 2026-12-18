@@ -23,6 +23,7 @@
 #include "../models/bonsai.h"
 #include "../models/qwen4exp.h"
 #include "../models/qwen4exp_serve.h"
+#include "../models/inkling2_engine.h"
 #include "../models/pixtral_vision.h"
 #include "../memory/arena.h"
 #include "mem/pn_admission.h"
@@ -247,6 +248,7 @@ pn_forward_fn pn_get_forward_fn(pn_arch arch) {
         case PN_ARCH_QWEN35MOE: return pn_qwen35moe_forward;
         case PN_ARCH_BONSAI:  return pn_bonsai_forward;
         case PN_ARCH_QWEN4EXP: return pn_qwen4exp_forward;
+        case PN_ARCH_INKLING2: return pn_inkling2_forward;
         default:              return NULL;
     }
 }
@@ -297,6 +299,7 @@ static pn_arch detect_arch_from_gguf(pn_gguf_file *gguf) {
         return pn_bonsai_is_bonsai_gguf(gguf) ? PN_ARCH_BONSAI
                                               : PN_ARCH_QWEN35MOE;
     if (strcmp(arch, "qwen4exp") == 0) return PN_ARCH_QWEN4EXP;
+    if (strcmp(arch, "inkling2_loop") == 0) return PN_ARCH_INKLING2;
 
     fprintf(stderr, "engine: unknown architecture '%s'\n", arch);
     return PN_ARCH_UNKNOWN;
@@ -1303,6 +1306,18 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         model->config.arch = arch;
         model->weights = q4;
         model->forward = pn_qwen4exp_forward;
+    } else if (arch == PN_ARCH_INKLING2) {
+        /* Inkling 2 Mini: the CPU reference forward, one pn_ik_state a pn_state (inkling2_engine.h). The engine
+         * keeps the GGUF for the tokenizer and closes it with the model. */
+        const int ctx = model->config.ctx_cap > 0 ? model->config.ctx_cap : 4096;
+        pn_ik_engine *ik = pn_inkling2_engine_open(gguf, path, ctx, &model->config);
+        if (!ik) {
+            pn_model_free(model);
+            return NULL;
+        }
+        model->config.arch = arch;
+        model->weights = ik;
+        model->forward = pn_inkling2_forward;
     } else if (arch == PN_ARCH_PHI) {
         /* Phi-3: fused QKV + fused gate+up layout */
         pn_phi3_qweights *qw = pn_phi3_load_gguf_quantized(gguf, &model->config);
@@ -1610,6 +1625,8 @@ void pn_model_free(pn_model *model) {
             if (gguf) pn_gguf_close(gguf);
         } else if (model->config.arch == PN_ARCH_QWEN4EXP) {
             pn_qwen4exp_engine_close((pn_qwen4exp_engine *)model->weights);
+        } else if (model->config.arch == PN_ARCH_INKLING2) {
+            pn_inkling2_engine_close((pn_ik_engine *)model->weights);
         } else if (model->config.arch == PN_ARCH_BONSAI) {
             void *bw = model->weights;
             pn_gguf_file *gguf = pn_bonsai_gguf(bw);
@@ -1688,6 +1705,16 @@ pn_state* pn_state_new(pn_model *model) {
     if (model->config.arch == PN_ARCH_QWEN4EXP) {
         state->arena = NULL;
         if (pn_qwen4exp_state_attach((pn_qwen4exp_engine *)model->weights, state) != 0) {
+            free(state);
+            return NULL;
+        }
+        return state;
+    }
+
+    /* Inkling 2 Mini: every visit's KV and convolution state, ctx positions (inkling2_engine.h). */
+    if (model->config.arch == PN_ARCH_INKLING2) {
+        state->arena = NULL;
+        if (pn_inkling2_state_attach((const pn_ik_engine *)model->weights, state) != 0) {
             free(state);
             return NULL;
         }
@@ -1784,6 +1811,11 @@ void pn_state_free(pn_state *state) {
         free(state);
         return;
     }
+    if (state->config && state->config->arch == PN_ARCH_INKLING2) {
+        pn_inkling2_state_release(state);
+        free(state);
+        return;
+    }
     if (state->kv_cache) {
         pn_llama_kv_cache_free((pn_llama_kv_cache *)state->kv_cache);
     }
@@ -1813,6 +1845,10 @@ void pn_state_reset(pn_state *state) {
     }
     if (state->config && state->config->arch == PN_ARCH_QWEN4EXP) {
         pn_qwen4exp_state_reset(state);
+        return;
+    }
+    if (state->config && state->config->arch == PN_ARCH_INKLING2) {
+        pn_inkling2_state_reset(state);
         return;
     }
     state->pos = 0;

@@ -6,16 +6,16 @@
  *        process uses this to announce its model instances to the dispatch
  *        registry, heartbeat its live load, and deregister on shutdown.
  *
- *        GATED behind the PANTHEON_REGISTRY_URL environment variable: if it is
+ *        GATED behind the MOLTRA_REGISTRY_URL environment variable: if it is
  *        unset, EVERY call here is a no-op and serve behaves exactly as today.
  *        This is why wiring it into serve_command.c is safe — with no env set,
  *        nothing changes. (This build ships the client + documents the hook
  *        points; it does NOT live-integrate it into the running serve loop.)
  *
  * Wire protocol: see registry_wire.h. The endpoints hit are
- *   POST   $PANTHEON_REGISTRY_URL/registry/register
- *   POST   $PANTHEON_REGISTRY_URL/registry/heartbeat
- *   DELETE $PANTHEON_REGISTRY_URL/registry/deregister
+ *   POST   $MOLTRA_REGISTRY_URL/registry/register
+ *   POST   $MOLTRA_REGISTRY_URL/registry/heartbeat
+ *   DELETE $MOLTRA_REGISTRY_URL/registry/deregister
  *
  * @status G0 client complete + unit-tested against a stub registry; the
  *         serve_command.c startup/heartbeat/SIGTERM wiring is documented but
@@ -58,7 +58,7 @@ typedef struct {
 } rc_load;
 
 /**
- * @return true if PANTHEON_REGISTRY_URL is set (⇒ registration is active). When
+ * @return true if MOLTRA_REGISTRY_URL is set (⇒ registration is active). When
  *         false, all rc_* calls below are no-ops that return true (success).
  */
 bool rc_enabled(void);

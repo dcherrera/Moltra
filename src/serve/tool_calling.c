@@ -803,7 +803,7 @@ static char *parse_call_arguments(const char *body, const char *limit,
          * grammar running, a turn that ended mid-call is SG_TOOL_GRAMMAR_INCOMPLETE
          * and every call parsed out of it is refused before the wire
          * (openai_chat.c, TC_PARSE_CALL_INCOMPLETE).  Parameter-level — and this is
-         * the one that holds when no grammar ran at all (PANTHEON_TOOL_GRAMMAR is
+         * the one that holds when no grammar ran at all (MOLTRA_TOOL_GRAMMAR is
          * off by default, and a request with no tools never builds one) — `closed`
          * is a fact about THESE BYTES: a cut inside a value leaves no terminator,
          * so the value stays dropped exactly as before.  The residue the two do not

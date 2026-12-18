@@ -157,12 +157,15 @@ int hs_read_request(int client_fd, hs_request *req)
         size_t slen = e ? (size_t)(e - sid) : strlen(sid);
         req->session_id = strndup(sid, slen);
     }
-    const char *pin = find_header(buf, "X-Pantheon-Replica");
+    /* Replica and tenant: the new header names first, the old ones still read. */
+    const char *pin = find_header(buf, "X-Moltra-Replica");
+    if (!pin) pin = find_header(buf, "X-Pantheon-Replica");
     if (pin) {
         const char *e = strstr(pin, "\r\n");
         req->replica = strndup(pin, e ? (size_t)(e - pin) : strlen(pin));
     }
-    const char *tenant = find_header(buf, "X-Pantheon-Tenant");
+    const char *tenant = find_header(buf, "X-Moltra-Tenant");
+    if (!tenant) tenant = find_header(buf, "X-Pantheon-Tenant");
     if (tenant) {
         const char *e = strstr(tenant, "\r\n");
         req->tenant = strndup(tenant, e ? (size_t)(e - tenant) : strlen(tenant));

@@ -33,6 +33,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include "../core/pn_env.h"
 
 /* Odd multiplier for the rolling window hash (the FNV-1a 64-bit prime).  Any
  * odd base gives a full-period polynomial hash mod 2^64; this one is already
@@ -54,7 +55,7 @@
  * silently become 0 and disable a guard the operator thought they were tuning. */
 static int rld_env_int(const char *name, int fallback)
 {
-    const char *raw = getenv(name);
+    const char *raw = pn_env(name);
     if (!raw || !raw[0])
         return fallback;
     char *end = NULL;
@@ -68,7 +69,7 @@ bool rld_enabled(void)
 {
     static int cached = -1;
     if (cached < 0) {
-        const char *env = getenv("PANTHEON_REPETITION_STOP");
+        const char *env = pn_env("REPETITION_STOP");
         cached = (env && env[0] == '0' && !env[1]) ? 0 : 1;
     }
     return cached != 0;
@@ -83,11 +84,11 @@ void rld_default_config(rld_config *cfg)
         return;
     if (!resolved) {
         rld_config c;
-        c.min_period  = rld_env_int("PANTHEON_REPETITION_MIN_PERIOD",
+        c.min_period  = rld_env_int("REPETITION_MIN_PERIOD",
                                     RLD_DEFAULT_MIN_PERIOD);
-        c.max_period  = rld_env_int("PANTHEON_REPETITION_MAX_PERIOD",
+        c.max_period  = rld_env_int("REPETITION_MAX_PERIOD",
                                     RLD_DEFAULT_MAX_PERIOD);
-        c.min_repeats = rld_env_int("PANTHEON_REPETITION_MIN_REPEATS",
+        c.min_repeats = rld_env_int("REPETITION_MIN_REPEATS",
                                     RLD_DEFAULT_MIN_REPEATS);
         if (c.min_repeats < 2) c.min_repeats = 2;
         if (c.max_period > RLD_MAX_PERIOD_CEILING) c.max_period = RLD_MAX_PERIOD_CEILING;

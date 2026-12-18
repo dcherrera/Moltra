@@ -51,7 +51,7 @@ static int rotate_locked(pn_pairing *p, const char *why)
         return -1;
     }
     fprintf(stderr, "local: pairing code %.4s %.4s (%s; valid %d min; "
-                    "`pantheon local pair-code` prints the current one)\n",
+                    "`moltra local pair-code` prints the current one)\n",
             p->code, p->code + 4, why, p->ttl_s / 60);
     return 0;
 }

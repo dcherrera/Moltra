@@ -16,12 +16,12 @@
 
 /**
  * Gate one API-listener request in gateway mode. On success sets this thread's
- * gateway tenant (from X-Pantheon-Tenant; NULL when absent) and returns 0. On
- * refusal answers the client in OpenAI shape and returns non-zero:
+ * gateway tenant (from X-Moltra-Tenant, else X-Pantheon-Tenant; NULL when absent)
+ * and returns 0. On refusal answers the client in OpenAI shape and returns non-zero:
  *   404 unknown_route    any route outside pn_gateway_route_allowed (checked
  *                        first, so admin paths look absent, not protected)
  *   401 invalid_api_key  missing or wrong `Authorization: Bearer`
- *   400 invalid_tenant   an X-Pantheon-Tenant that pn_gateway_tenant_valid refuses
+ *   400 invalid_tenant   a tenant header that pn_gateway_tenant_valid refuses
  *
  * Thread-safe: yes. Reentrant: yes. Signal-safe: no
  */

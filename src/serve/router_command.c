@@ -65,7 +65,7 @@ static volatile int g_running = 1;
 
 static void print_router_usage(void)
 {
-    printf("Usage: pantheon router [--host <addr>] [--port <n>]\n\n");
+    printf("Usage: moltra router [--host <addr>] [--port <n>]\n\n");
     printf("Runs the dispatch layer: model-instance registry + least-busy router.\n");
     printf("Local position (no auth). Serve instances self-register against it.\n\n");
     printf("Options:\n");
