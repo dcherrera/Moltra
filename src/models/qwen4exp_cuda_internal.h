@@ -207,6 +207,11 @@ struct pn_qwen4exp_cuda {
     int serial_prefill;                     /* 1: drain after every prefill pass (opts) */
     int dpos;                               /* 1: decode QSA RoPE / KV append read the device
                                                position (PN_QWEN4_DPOS=0: the host value) */
+    int ple_piece;                          /* 1: a decode pass's PLE layer runs inside its
+                                               stage segment (PN_QWEN4_PLE_PIECE=1, with dpos and
+                                               the device hand-off) */
+    int ple_fetched;                        /* the PLE stage's inputs are on its dies for this
+                                               pass (pn_q4c_ple_fetch) */
     int kv_sink, kv_win;                    /* Q4 / Q8W KV: the shadow's live sink / window */
     pn_qwen4exp_snap_mem snap_mem;          /* checkpoints' page-locked storage (die 0's ctx) */
     int rows;                               /* prefill tokens per pass (scratch rows) */
@@ -321,7 +326,9 @@ int pn_q4c_qsa_core_rows(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, int p, int 
 int pn_q4c_qsa_rope_append(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, int p, int il,
                            const pn_q4c_layer_state *st, fc_buffer *q, fc_buffer *k, fc_buffer *v,
                            int pos, fc_buffer *dpos);
-int pn_q4c_ple_apply_rows(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, int p, fc_buffer *X, int n);
+/* dev: each row's ring slot from its device position (slot_pos), no host value. */
+int pn_q4c_ple_apply_rows(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, int p, fc_buffer *X, int n,
+                          int dev);
 /** Embedding of n tokens into the pass rows X[cur] (qwen4exp_forward_cuda.c; with side on
  * shard 0, issued before the engram gathers). 0 or -1. */
 int pn_q4c_embed_rows(struct pn_qwen4exp_cuda *g, const uint32_t *tokens, int n, int cur);
@@ -346,6 +353,12 @@ void pn_q4c_seq_free(struct pn_qwen4exp_cuda *g, pn_q4c_seq *q);
 int pn_q4c_engram_issue(struct pn_qwen4exp_cuda *g, const uint32_t *tokens, int n);
 /** Shard partials to dv, owner select, the PLE layer on X's n rows (rank p's PLE weights). */
 int pn_q4c_ple_layer(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, int p, fc_buffer *X, int n);
+/** The PLE layer's inputs (every shard's partial and mask, err = 0) on each PLE-stage die for a
+ * pass of n rows, ahead of the stage's segment; sets g->ple_fetched. 0 or -1. */
+int pn_q4c_ple_fetch(struct pn_qwen4exp_cuda *g, int n);
+/** pn_q4c_ple_layer after pn_q4c_ple_fetch: owner select and the layer, each row's ring slot
+ * from the device position (kernels only: a segment can hold it). 0 or -1. */
+int pn_q4c_ple_layer_dev(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, int p, fc_buffer *X, int n);
 /** X streams <- token_embd (raw Q8_0 rows `embd` on ctx)[tokens[t]] for n tokens; tok, mask1
  * and e are ctx's pass scratch. */
 int pn_q4c_embed(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *ctx, fc_buffer *embd, fc_buffer *tok,

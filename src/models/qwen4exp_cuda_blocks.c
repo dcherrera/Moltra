@@ -476,32 +476,68 @@ int pn_q4c_engram_issue(pn_q4c *g, const uint32_t *tokens, int n) {
     return 0;
 }
 
-/* The PLE layer on n rows of X on rank p of the PLE stage: every shard's partial lands on dv,
- * the owner select builds the engram vectors, then the layer. */
-int pn_q4c_ple_layer(pn_q4c *g, pn_q4c_die *dv, int p, fc_buffer *X, int n) {
-    const pn_qwen4exp_hparams *hp = &g->m->hp;
-    pn_q4c_scratch *s = &dv->sc;
-    fc_buffer *parts[FC_PLE_MAX_SHARDS], *masks[FC_PLE_MAX_SHARDS];
-    const size_t pb = (size_t)n * (size_t)hp->ple_n_heads * (size_t)hp->ple_head_dim * sizeof(float);
-    const int zero = 0;
+/* Where shard i's partial and mask are read on dv: the shard's own buffers on its die, else dv's
+ * copies. */
+static void ple_srcs(pn_q4c *g, pn_q4c_die *dv, fc_buffer **parts, fc_buffer **masks) {
     for (int i = 0; i < g->n_shard; i++) {
         pn_q4c_shard *sh = &g->shard[i];
         parts[i] = sh->ctx == dv->ctx ? sh->part : dv->part[i];
         masks[i] = sh->ctx == dv->ctx ? sh->mask : dv->mask[i];
+    }
+}
+
+/* Every shard's partial and mask of n rows onto dv, and dv's err = 0. */
+static int ple_inputs(pn_q4c *g, pn_q4c_die *dv, int n) {
+    const pn_qwen4exp_hparams *hp = &g->m->hp;
+    fc_buffer *parts[FC_PLE_MAX_SHARDS], *masks[FC_PLE_MAX_SHARDS];
+    const size_t pb = (size_t)n * (size_t)hp->ple_n_heads * (size_t)hp->ple_head_dim * sizeof(float);
+    const int zero = 0;
+    ple_srcs(g, dv, parts, masks);
+    for (int i = 0; i < g->n_shard; i++) {
+        pn_q4c_shard *sh = &g->shard[i];
         if (sh->ctx != dv->ctx &&
             (pn_q4c_xfer(g, sh->ctx, sh->part, dv->ctx, parts[i], pb) != 0 ||
              pn_q4c_xfer(g, sh->ctx, sh->mask, dv->ctx, masks[i], (size_t)n * sizeof(uint64_t)) != 0))
             return -1;
     }
-    if (pn_q4c_upload(g, dv->ctx, s->err, &zero, sizeof(int)) != 0)
-        return -1;
+    return pn_q4c_upload(g, dv->ctx, dv->sc.err, &zero, sizeof(int));
+}
+
+/* Owner select and the layer on n rows of X (inputs on dv). dev: ring slots from the device
+ * positions (sc.pos for the one-sequence step, slot_pos per row). */
+static int ple_mix(pn_q4c *g, pn_q4c_die *dv, int p, fc_buffer *X, int n, int dev) {
+    const pn_qwen4exp_hparams *hp = &g->m->hp;
+    pn_q4c_scratch *s = &dv->sc;
+    fc_buffer *parts[FC_PLE_MAX_SHARDS], *masks[FC_PLE_MAX_SHARDS];
+    ple_srcs(g, dv, parts, masks);
     if (fc_ple_combine_ctx(dv->ctx, parts, masks, g->n_shard, s->e, s->err, n, hp->ple_n_heads,
                            hp->ple_head_dim) != 0)
         return -1;
     if (g->row_seq)
-        return pn_q4c_ple_apply_rows(g, dv, p, X, n);
+        return pn_q4c_ple_apply_rows(g, dv, p, X, n, dev);
+    if (dev)
+        return fc_ple_apply_dpos_ctx(dv->ctx, &g->ple[p].w, s->e, X, g->sq->ring[p], s->pos, s->ple_scr);
     return fc_ple_apply_ctx(dv->ctx, &g->ple[p].w, s->e, X, g->sq->ring[p],
                             g->sq->n % FC_PLE_RING_TOKENS, s->ple_scr, n);
+}
+
+/* The PLE layer on n rows of X on rank p of the PLE stage: every shard's partial lands on dv,
+ * the owner select builds the engram vectors, then the layer. */
+int pn_q4c_ple_layer(pn_q4c *g, pn_q4c_die *dv, int p, fc_buffer *X, int n) {
+    return ple_inputs(g, dv, n) != 0 ? -1 : ple_mix(g, dv, p, X, n, 0);
+}
+
+int pn_q4c_ple_fetch(pn_q4c *g, int n) {
+    g->ple_fetched = 0;
+    for (int p = 0; p < g->n_rank; p++)
+        if (ple_inputs(g, &g->die[g->ple_stage][p], n) != 0)
+            return -1;
+    g->ple_fetched = 1;
+    return 0;
+}
+
+int pn_q4c_ple_layer_dev(pn_q4c *g, pn_q4c_die *dv, int p, fc_buffer *X, int n) {
+    return ple_mix(g, dv, p, X, n, 1);
 }
 
 /* streams <- token_embd[token] (a one-head Q8_0 row gather), copied to every stream. One

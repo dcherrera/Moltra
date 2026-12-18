@@ -14,7 +14,9 @@
  *
  * HOW. The trunk's issue code runs each position-invariant piece through pn_q4c_gr_piece()
  * and calls pn_q4c_gr_break() before each piece that takes host values (the PLE layer's host
- * copies and ring slot) and at each stage's end (the hand-off copies). The QSA q / k RoPE and KV
+ * copies and ring slot; PN_QWEN4_PLE_PIECE=1 with the device hand-off fetches its inputs at the
+ * stage's start and runs it as a piece, ring slot from the device position: one segment per
+ * stage) and at each stage's end (the hand-off copies). The QSA q / k RoPE and KV
  * append read the position from the device (g->dpos), so they stay inside. The pieces between
  * two breaks are one segment. A segment is captured on rank 0's stream with
  * rank 1's stream joined into the capture by an event and rejoined at its end (Qwen3.6's TP

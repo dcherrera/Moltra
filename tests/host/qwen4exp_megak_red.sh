@@ -15,6 +15,8 @@
 #   vb_skip        foundry: the interpreter's virtual-block loop skips each op's last block (PTX rebuilt: needs
 #                  nvcc)
 #   dx_nowait      dx mode: the device hand-off's destination does not wait for the source's copy
+#   ple_nofetch    dx mode: with the hand-off on, the PLE layer runs as a piece without its inputs fetched (stale
+#                  shard partials on the PLE dies)
 # The timeout red (a barrier that can never fill aborts, the pass fails, the handle falls back) is part of the
 # megak mode itself (green).
 #
@@ -49,7 +51,7 @@ build() {
     # shellcheck disable=SC2086
     make -C "$1" FOUNDRY="$2" USE_CUDA=1 ${MAKE_ARGS:-} tests/qwen4exp_slots_k80 -j"${JOBS:-2}" > "$1/build.log" 2>&1
 }
-want_arm() { case " green pgreen dxgreen ${ONLY:-key_no_seq group_dep vg_off vb_skip dx_nowait} " in *" $1 "*) return 0 ;; esac; return 1; }
+want_arm() { case " green pgreen dxgreen ${ONLY:-key_no_seq group_dep vg_off vb_skip dx_nowait ple_nofetch} " in *" $1 "*) return 0 ;; esac; return 1; }
 
 if [ "$STAGE" != run ]; then
     rm -rf "$work" && mkdir -p "$work/pristine" "$work/foundry"
@@ -123,6 +125,7 @@ arm group_dep megak FAIL pantheon $blk 's{(    if \(pn_q4c_matvec_n\(c, &d->rout
 arm vg_off megak FAIL foundry cuda/fc_megak.c 's{    op\.gx = gx;\n}{    op.gx = gx > 1 ? gx - 1 : gx;\n}' || fail=1
 arm dxgreen dx PASS || fail=1
 arm dx_nowait dx FAIL pantheon src/models/qwen4exp_cuda_devxfer.c 's{ \|\| fc_event_wait_ctx\(dst_ctx, x->ready\) != 0 \|\|\n}{ ||\n}' || fail=1
+arm ple_nofetch dx FAIL pantheon src/models/qwen4exp_forward_cuda.c 's{        g->ple_fetched = 0;\n        if \(g->ple_piece && pn_q4c_dx_on\(g\) && !g->row_pos && \(c->seqs \|\| c->n == 1\) &&\n            pn_q4c_ple_fetch\(g, c->n\) != 0\)\n            return -1;\n}{        g->ple_fetched = pn_q4c_dx_on(g) && !g->row_pos && (c->seqs || c->n == 1);\n}' || fail=1
 arm vb_skip megak FAIL foundry cuda_kernels/megak_interp.cu 's{fc_mk_v < fc_mk_nvb; fc_mk_v \+= gridDim\.x\)}{fc_mk_v + 1 < fc_mk_nvb; fc_mk_v += gridDim.x)}' ptx || fail=1
 echo "qwen4exp_megak_red: $([ "$STAGE" = build ] && echo BUILT || true) $([ $fail -eq 0 ] && echo PASS || echo FAIL)"
 exit $fail

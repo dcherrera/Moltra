@@ -182,17 +182,20 @@ int pn_q4c_qsa_core_rows(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     return 0;
 }
 
-int pn_q4c_ple_apply_rows(pn_q4c *g, pn_q4c_die *dv, int p, fc_buffer *X, int n) {
+int pn_q4c_ple_apply_rows(pn_q4c *g, pn_q4c_die *dv, int p, fc_buffer *X, int n, int dev) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     const size_t hcd = (size_t)hp->hc_count * (size_t)hp->n_embd;
     for (int t = 0; t < n; t++) {
         const pn_q4c_seq *q = &g->seq[g->row_seq[t]];
-        fc_buffer *v[2] = { row_view(dv->sc.e, t, (size_t)hp->n_embd), row_view(X, t, hcd) };
-        const int rc = !v[0] || !v[1] ||
-                       fc_ple_apply_ctx(dv->ctx, &g->ple[p].w, v[0], v[1], q->ring[p],
-                                        pn_q4c_row_pos(g, t) % FC_PLE_RING_TOKENS,
-                                        dv->sc.ple_scr, 1) != 0;
-        free_views(v, 2);
+        fc_buffer *v[3] = { row_view(dv->sc.e, t, (size_t)hp->n_embd), row_view(X, t, hcd),
+                            dev ? fc_buffer_offset_view(dv->slot_pos, (size_t)t * sizeof(int)) : NULL };
+        const int rc = !v[0] || !v[1] || (dev && !v[2]) ||
+                       (dev ? fc_ple_apply_dpos_ctx(dv->ctx, &g->ple[p].w, v[0], v[1], q->ring[p],
+                                                    v[2], dv->sc.ple_scr)
+                            : fc_ple_apply_ctx(dv->ctx, &g->ple[p].w, v[0], v[1], q->ring[p],
+                                               pn_q4c_row_pos(g, t) % FC_PLE_RING_TOKENS,
+                                               dv->sc.ple_scr, 1)) != 0;
+        free_views(v, 3);
         if (rc)
             return -1;
     }
