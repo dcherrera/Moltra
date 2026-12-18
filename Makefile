@@ -1824,6 +1824,11 @@ tests/test_template_parity_qwen: tests/test_template_parity_qwen.c \
 # Qwen4 prompt ids vs the official encoder's (fixtures + ids from
 # tests/host/render_qwen4_encoder_goldens.py); the id gate needs a Qwen4 vocab GGUF,
 # see tests/host/qwen4_template_gate.sh.
+tests/test_template_parity_inkling2: tests/test_template_parity_inkling2.c tests/openai_chat_link_stubs.h \
+		src/serve/openai_chat.c $(TEMPLATE_PARITY_SERVE_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_template_parity_inkling2.c $(TEMPLATE_PARITY_SERVE_SRC) \
+		$(PN_SRC) $(FOUNDRY_SRC) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 tests/test_template_parity_qwen4: tests/test_template_parity_qwen4.c tests/openai_chat_link_stubs.h \
 		src/serve/openai_chat.c $(TEMPLATE_PARITY_SERVE_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_template_parity_qwen4.c $(TEMPLATE_PARITY_SERVE_SRC) \
