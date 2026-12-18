@@ -36,7 +36,7 @@ typedef struct pn_mdns_responder pn_mdns_responder;
 
 /**
  * Start the responder thread.
- * @param hostname  the machine's hostname (label = "pantheon-<first label>")
+ * @param hostname  the machine's hostname (label = "moltra-<first label>")
  * @param port      the HTTP port announced in SRV
  * @return the responder, or NULL (socket/thread failure, logged)
  *
@@ -53,7 +53,7 @@ pn_mdns_responder *pn_mdns_start(const char *hostname, uint16_t port, pn_mdns_tx
 void pn_mdns_stop(pn_mdns_responder *r);
 
 /**
- * The label in use after probing (e.g. "pantheon-lab-node-2-2" after a rename).
+ * The label in use after probing (e.g. "moltra-lab-node-2-2" after a rename).
  *
  * Thread-safe: yes (read after start). Reentrant: yes. Signal-safe: no
  */

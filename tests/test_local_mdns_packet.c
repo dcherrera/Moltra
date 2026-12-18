@@ -278,7 +278,7 @@ static void test_probe_and_conflict(void)
     pn_mdns_conflict_label("pantheon-lab-node-1", 2, label, sizeof(label));
     CHECK(strcmp(label, "pantheon-lab-node-1-2") == 0, "attempt 2 = base-2 (not node-2)");
     pn_mdns_label_for_host("Lab_Node-1.local", label, sizeof(label));
-    CHECK(strcmp(label, "pantheon-lab-node-1") == 0, "label from hostname");
+    CHECK(strcmp(label, "moltra-lab-node-1") == 0, "label from hostname: moltra-<host>");
     n = pn_mdns_build_announce(&s, true, out, sizeof(out));
     CHECK(n > 0 && memmem(out, n, "\x00\x00\x00\x00", 4) != NULL, "goodbye has ttl 0");
 }

@@ -126,7 +126,7 @@ bool pn_mdns_conflicts(const pn_mdns_message *m, const pn_mdns_service *s);
 void pn_mdns_conflict_label(const char *base, int attempt, char *out, size_t cap);
 
 /**
- * "pantheon-" + the hostname's first label, lowercased, non [a-z0-9-] → '-'.
+ * "moltra-" + the hostname's first label, lowercased, non [a-z0-9-] → '-'.
  *
  * Thread-safe: yes. Reentrant: yes. Signal-safe: yes
  */

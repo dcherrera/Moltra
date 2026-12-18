@@ -2,7 +2,7 @@
 
 `pantheon local` turns a machine with accelerator cards (K80s, a Tenstorrent p150)
 into a home inference appliance. It starts with no model, shows up on the LAN as
-`pantheon-<hostname>.local` (`_moltra._tcp`, and `_pantheon._tcp` for clients from
+`moltra-<hostname>.local` (`_moltra._tcp`, and `_pantheon._tcp` for clients from
 before the rename), pairs with your apps, and installs models from a signed catalog
 with settings tuned for your cards.
 
@@ -33,7 +33,7 @@ On the box, `pantheon local pair-code` prints the current one. It changes after 
 after 10 minutes, and after 5 wrong tries. Nothing on the network shows it.
 
 ```sh
-BOX=http://pantheon-mybox.local:8400
+BOX=http://moltra-<hostname>.local:8400
 curl -s -X POST $BOX/local/pair -d '{"code":"12345678","label":"laptop"}'
 # → {"key":"pnk_…","id":"k…","role":"admin",…}   keep the key; it is shown once
 KEY=pnk_…

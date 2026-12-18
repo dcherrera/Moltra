@@ -385,7 +385,7 @@ void pn_mdns_conflict_label(const char *base, int attempt, char *out, size_t cap
 
 void pn_mdns_label_for_host(const char *hostname, char *out, size_t cap)
 {
-    size_t n = (size_t)snprintf(out, cap, "pantheon-");
+    size_t n = (size_t)snprintf(out, cap, "moltra-");
 
     for (const char *p = hostname; *p && *p != '.' && n + 1 < cap && n < PN_MDNS_LABEL_MAX; p++) {
         char c = (char)tolower((unsigned char)*p);
