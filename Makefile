@@ -1918,8 +1918,22 @@ tests/inkling2_release_gate: tests/inkling2_release_gate.c $(INKLING2_RELEASE_SR
 	$(CC) $(CFLAGS) -I$(FOUNDRY)/tt -o $@ tests/inkling2_release_gate.c $(INKLING2_RELEASE_SRC) $(INKLING2_SRC) $(PN_SRC) \
 		$(FOUNDRY_SRC) $(LDFLAGS) -lm
 # The routing census dump (CPU forward over a token file; every visit's top-k).
-tests/inkling2_route_dump: tests/inkling2_route_dump.c $(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+tests/inkling2_route_dump: tests/inkling2_route_dump.c tests/inkling2_tokens.h $(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/inkling2_route_dump.c $(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(LDFLAGS) -lm
+# Inkling 2 Mini forward dumps: teacher-forced (tools/oracle/qwen36_oracle_compare format) from the CPU oracle, its
+# bf16-operand floor (--bf16-moe) or, built USE_TT=1, the card MoE (--card, src/models/inkling2_tt.c).
+tests/inkling2_fwd_dump: tests/inkling2_fwd_dump.c tests/inkling2_tokens.h src/models/inkling2_tt.c src/models/inkling2_tt.h \
+		$(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -Wno-attributes -o $@ tests/inkling2_fwd_dump.c \
+		src/models/inkling2_tt.c $(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# Inkling 2 Mini on p150: rtriad_bf16 over the release FTTW's BF16 dense weights vs the CPU, member-count identity
+# (the runner), a red. Needs USE_TT=1, a card and the artifact.
+tests/test_tt_inkling_dense: tests/test_tt_inkling_dense.c $(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -Wno-attributes -o $@ tests/test_tt_inkling_dense.c \
+		$(INKLING2_SRC) $(PN_SRC) $(FOUNDRY_SRC) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# Inkling 2 Mini forward gate: a candidate (card / floor) vs the oracle over several docs under registered bars.
+tests/inkling2_fwd_gate: tests/inkling2_fwd_gate.c
+	$(CC) $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -o $@ tests/inkling2_fwd_gate.c -lm
 test-inkling2-release: tests/inkling2_release_gate
 	./tests/inkling2_release_gate
 	! PN_TILED_RED=1 ./tests/inkling2_release_gate

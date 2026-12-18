@@ -28,10 +28,12 @@ uint32_t pn_tt_tile_mask_bit(uint32_t tile_bytes)
         return PN_TT_TILE_MASK_BFP8;
     if (tile_bytes == FT_TT_OP_TILE_BYTES_BFP4_B)
         return PN_TT_TILE_MASK_BFP4;
+    if (tile_bytes == PN_TT_TILE_BYTES_BF16)
+        return PN_TT_TILE_MASK_BF16;
     return PN_TT_TILE_MASK_OTHER;
 }
 
-uint32_t pn_tt_artifact_dense_tile_mask(const ft_tt_fttw *artifact)
+uint32_t pn_tt_artifact_dense_tile_mask(const pn_tt_device *device, const ft_tt_fttw *artifact)
 {
     uint32_t mask = 0u;
 
@@ -41,7 +43,8 @@ uint32_t pn_tt_artifact_dense_tile_mask(const ft_tt_fttw *artifact)
         /* Routed-expert stacks and the fp32 router are the MoE block's own program's
          * (`rtriad_bfp6`, its router program): their 832 B / 4,096 B tiles never reach the
          * dense residency. Same rule as pn_tt_scan_extents(). */
-        if (entry->layout != FT_TT_LAYOUT_MATMUL_NMAJOR || pn_tt_entry_is_moe_block(entry))
+        if (entry->layout != FT_TT_LAYOUT_MATMUL_NMAJOR || pn_tt_entry_is_moe_block(entry) ||
+            pn_tt_entry_held_on_host(device, entry))
             continue;
         mask |= pn_tt_tile_mask_bit(ft_tt_fttw_tile_bytes(entry->format));
     }
@@ -52,7 +55,9 @@ pn_tt_resident_program pn_tt_resident_program_for_mask(uint32_t mask, bool force
 {
     if (mask == PN_TT_TILE_MASK_BFP8)
         return force_mixw ? PN_TT_RESIDENT_MIXW : PN_TT_RESIDENT_BFP8;
-    if ((mask & PN_TT_TILE_MASK_BFP4) != 0u && (mask & PN_TT_TILE_MASK_OTHER) == 0u)
+    if (mask == PN_TT_TILE_MASK_BF16)
+        return PN_TT_RESIDENT_BF16;
+    if ((mask & PN_TT_TILE_MASK_BFP4) != 0u && (mask & (PN_TT_TILE_MASK_OTHER | PN_TT_TILE_MASK_BF16)) == 0u)
         return PN_TT_RESIDENT_MIXW;
     return PN_TT_RESIDENT_NONE;
 }
@@ -64,6 +69,8 @@ const char *pn_tt_resident_program_kind_name(pn_tt_resident_program program)
         return PN_TT_RESIDENT_PROGRAM;
     case PN_TT_RESIDENT_MIXW:
         return PN_TT_RESIDENT_MIXW_PROGRAM;
+    case PN_TT_RESIDENT_BF16:
+        return PN_TT_RESIDENT_BF16_PROGRAM;
     default:
         return "none";
     }
@@ -76,11 +83,20 @@ bool pn_tt_resident_serves_fusion(const pn_tt_device *device)
 
 void pn_tt_tile_mask_describe(uint32_t mask, char *out, size_t out_bytes)
 {
-    snprintf(out, out_bytes, "{%s%s%s%s%s}", (mask & PN_TT_TILE_MASK_BFP8) ? "1088" : "",
-             (mask & PN_TT_TILE_MASK_BFP8) && (mask & ~PN_TT_TILE_MASK_BFP8) ? ", " : "",
-             (mask & PN_TT_TILE_MASK_BFP4) ? "576" : "",
-             (mask & PN_TT_TILE_MASK_BFP4) && (mask & PN_TT_TILE_MASK_OTHER) ? ", " : "",
-             (mask & PN_TT_TILE_MASK_OTHER) ? "other" : "");
+    static const struct {
+        uint32_t bit;
+        const char *text;
+    } sizes[] = {{PN_TT_TILE_MASK_BFP8, "1088"}, {PN_TT_TILE_MASK_BFP4, "576"},
+                 {PN_TT_TILE_MASK_BF16, "2048"}, {PN_TT_TILE_MASK_OTHER, "other"}};
+    size_t used = 0;
+
+    used += (size_t)snprintf(out, out_bytes, "{");
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]) && used < out_bytes; i++)
+        if (mask & sizes[i].bit)
+            used += (size_t)snprintf(out + used, out_bytes - used, "%s%s", used > 1 ? ", " : "",
+                                     sizes[i].text);
+    if (used < out_bytes)
+        snprintf(out + used, out_bytes - used, "}");
 }
 
 int pn_tt_refuse_source_bfp4(const ft_tt_fttw *artifact, const char *which)
@@ -102,19 +118,26 @@ int pn_tt_refuse_source_bfp4(const ft_tt_fttw *artifact, const char *which)
 
 pn_tt_resident_program pn_tt_mixw_choose(const pn_tt_device *device, uint32_t *out_mask)
 {
-    const char *force = getenv(PN_TT_MIXW_FORCE_ENV);
-    uint32_t mask = pn_tt_artifact_dense_tile_mask(&device->artifact);
+    const char *force = getenv(PN_TT_MIXW_FORCE_ENV), *bf16 = getenv(PN_TT_BF16_RESIDENT_ENV);
+    uint32_t mask = pn_tt_artifact_dense_tile_mask(device, &device->artifact);
+    pn_tt_resident_program program;
 
     if (device->extra_open)
-        mask |= pn_tt_artifact_dense_tile_mask(&device->extra_artifact);
+        mask |= pn_tt_artifact_dense_tile_mask(device, &device->extra_artifact);
     if (out_mask)
         *out_mask = mask;
-    return pn_tt_resident_program_for_mask(mask, force && atoi(force) == 1);
+    program = pn_tt_resident_program_for_mask(mask, force && atoi(force) == 1);
+    if (program == PN_TT_RESIDENT_BF16 && !(bf16 && atoi(bf16) == 1)) {
+        fprintf(stderr, "pn_tt: BF16 dense weights: %s is opt-in (%s=1); one-shot dispatch\n",
+                PN_TT_RESIDENT_BF16_PROGRAM, PN_TT_BF16_RESIDENT_ENV);
+        return PN_TT_RESIDENT_NONE;
+    }
+    return program;
 }
 
 int pn_tt_mixw_admit_extra(const pn_tt_device *device)
 {
-    const uint32_t extra = pn_tt_artifact_dense_tile_mask(&device->extra_artifact);
+    const uint32_t extra = pn_tt_artifact_dense_tile_mask(device, &device->extra_artifact);
     char described[48];
 
     /* Only a decided `rtriad_bfp8` residency is at risk: `rtriad_mixw` serves both sizes, and
@@ -155,6 +178,7 @@ int pn_tt_mixw_check_parameters(const pn_tt_device *device, uint32_t tile_bytes,
                                 const uint32_t *parameters)
 {
     const bool mixw = device->resident_program == PN_TT_RESIDENT_MIXW;
+    const bool bf16 = device->resident_program == PN_TT_RESIDENT_BF16;
     const uint32_t word = parameters[FT_TT_QUEUE_MATMUL_B_N_MAJOR];
     const uint32_t fused = parameters[FT_TT_QUEUE_MATMUL_COLUMN_BLOCK] &
                            (FT_TT_MATMUL_SWIGLU_BITS | FT_TT_MATMUL_RESADD_BITS);
@@ -169,6 +193,22 @@ int pn_tt_mixw_check_parameters(const pn_tt_device *device, uint32_t tile_bytes,
                 parameters[FT_TT_QUEUE_MATMUL_COLUMN_BLOCK],
                 pn_tt_resident_program_kind_name(device->resident_program),
                 PN_TT_RESIDENT_PROGRAM_SWIGLU);
+        return FT_TT_EINVAL;
+    }
+    /* `rtriad_bf16` reads every weight at 2,048 B and has no format bits: a weight of any other size,
+     * or bit 30 / 31, is refused (the foundry check knows only the Bfp8_b / Bfp4_b sizes). */
+    if (bf16) {
+        if (tile_bytes == PN_TT_TILE_BYTES_BF16 && (word & 0xC0000000u) == 0u)
+            return FT_TT_OK;
+        fprintf(stderr, "pn_tt: REFUSED before send — a %u B weight with word 13 = 0x%08x on a %s "
+                        "residency (it reads 2048 B BF16 tiles only, no format bits)\n",
+                tile_bytes, word, PN_TT_RESIDENT_BF16_PROGRAM);
+        return FT_TT_EINVAL;
+    }
+    if (tile_bytes == PN_TT_TILE_BYTES_BF16) {
+        fprintf(stderr, "pn_tt: REFUSED before send — a 2048 B BF16 weight on a %s residency (only %s "
+                        "reads BF16 tiles)\n",
+                pn_tt_resident_program_kind_name(device->resident_program), PN_TT_RESIDENT_BF16_PROGRAM);
         return FT_TT_EINVAL;
     }
     if (ft_tt_queue_matmul_check_weight(tile_bytes, word, mixw) == FT_TT_OK)

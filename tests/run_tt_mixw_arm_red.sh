@@ -55,7 +55,7 @@ run_arm force       "$ARM_C" \
     's/force_mixw ? PN_TT_RESIDENT_MIXW : PN_TT_RESIDENT_BFP8/PN_TT_RESIDENT_BFP8/'
 run_arm moe_skip    "$ARM_C" 's/ || pn_tt_entry_is_moe_block(entry))/)/'
 run_arm extra_fold  "$ARM_C" \
-    's/mask |= pn_tt_artifact_dense_tile_mask(&device->extra_artifact);/(void)0;/'
+    's/mask |= pn_tt_artifact_dense_tile_mask(device, &device->extra_artifact);/(void)0;/'
 run_arm extra_admit "$ARM_C" 's/(extra \& PN_TT_TILE_MASK_BFP4) == 0u)/true)/'
 run_arm embd_bfp4   "$ARM_C" 's/entry->format != FT_TT_FORMAT_BFP4_B)/true)/'
 run_arm flag_set    "$ARM_C" \

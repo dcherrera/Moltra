@@ -10,6 +10,7 @@
  * @issues None
  * @todo   None
  */
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -77,6 +78,43 @@ static float sigmoidf(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
+/* bf16 of v, round to nearest even (the floor model's operand rounding; values here are finite). */
+static float bf16f(float v) {
+    uint32_t b;
+    memcpy(&b, &v, sizeof(b));
+    b = (b + 0x7FFFu + ((b >> 16) & 1u)) & 0xFFFF0000u;
+    memcpy(&v, &b, sizeof(v));
+    return v;
+}
+
+static void bf16_all(float *v, int n) {
+    for (int i = 0; i < n; i++)
+        v[i] = bf16f(v[i]);
+}
+
+/* A dense matmul y = W x: on the backend when the model has one (the card, inkling2_tt.c; a failure
+ * fails the token), else the CPU, with bf16 operands and output under the floor model. */
+static int g_mv_failed;
+
+static void mv(const pn_ik_model *m, const pn_qweight *w, const float *x, float *y) {
+    const int rc = m->mv_fn ? m->mv_fn(m->mv_user, w, x, y) : 1;
+
+    if (rc < 0)
+        g_mv_failed = 1;
+    if (rc != 1)
+        return;
+    if (m->dense_bf16) {
+        float *xb = zalloc((size_t)w->cols);
+        for (int i = 0; i < w->cols; i++)
+            xb[i] = bf16f(x[i]);
+        pn_qmv(w, xb, y);
+        bf16_all(y, w->rows);
+        free(xb);
+        return;
+    }
+    pn_qmv(w, x, y);
+}
+
 /* (1 - tanh(F d)) * cur + tanh(G d) * msg, d = Down [rms(cur); rms(msg)] */
 static void control(const pn_ik_model *m, const pn_ik_layer *L, int c, const float *cur, const float *msg,
                     float *out) {
@@ -84,9 +122,9 @@ static void control(const pn_ik_model *m, const pn_ik_layer *L, int c, const flo
     float *g = zalloc((size_t)(2 * E)), *d = zalloc((size_t)R), *gain = zalloc((size_t)E), *forget = zalloc((size_t)E);
     pn_ik_rmsnorm(cur, NULL, E, 1e-6f, g);
     pn_ik_rmsnorm(msg, NULL, E, 1e-6f, g + E);
-    pn_qmv(&L->ctrl_down[c], g, d);
-    pn_qmv(&L->ctrl_gain[c], d, gain);
-    pn_qmv(&L->ctrl_forget[c], d, forget);
+    mv(m, &L->ctrl_down[c], g, d);
+    mv(m, &L->ctrl_gain[c], d, gain);
+    mv(m, &L->ctrl_forget[c], d, forget);
     for (int i = 0; i < E; i++)
         out[i] = (cur[i] - tanhf(forget[i]) * cur[i]) + tanhf(gain[i]) * msg[i];
     free(g);
@@ -139,14 +177,35 @@ static void attend(const pn_ik_model *m, const pn_ik_layer *L, int il, const pn_
     free(keep);
 }
 
+/* The visit's MoE on the backend (the card); the routing trace from its choice. */
+static int moe_backend(const pn_ik_model *m, int il, int slot, const float *x, float *y) {
+    const int k = m->hp.n_expert_used;
+    int sel[64];
+    float ids[64];
+
+    if (m->moe_fn(m->moe_user, il, slot, x, y, sel) != 0)
+        return -1;
+    for (int t = 0; t < k; t++)
+        ids[t] = (float)sel[t];
+    TRACE("ffn_route", slot, ids, k);
+    return 0;
+}
+
 /* Sigmoid router with a selection bias, top-k, renormalised x scale, softcapped SwiGLU experts. */
-static void moe(const pn_ik_model *m, const pn_ik_layer *L, int slot, const float *x, float *y) {
+static int moe(const pn_ik_model *m, const pn_ik_layer *L, int il, int slot, const float *x_in, float *y) {
     const pn_ik_hparams *hp = &m->hp;
     const int E = hp->n_embd, F = hp->expert_ff, n = hp->n_expert, k = hp->n_expert_used;
-    float *s = zalloc((size_t)n), *sel_score = zalloc((size_t)n), *gu = zalloc((size_t)(2 * F)), *act = zalloc((size_t)F),
-          *o = zalloc((size_t)E);
+    float *s, *sel_score, *gu, *act, *o, *x;
     int sel[64];
     float w[64], wsum = 0.0f;
+
+    if (m->moe_fn)
+        return moe_backend(m, il, slot, x_in, y);
+    s = zalloc((size_t)n), sel_score = zalloc((size_t)n), gu = zalloc((size_t)(2 * F)), act = zalloc((size_t)F);
+    o = zalloc((size_t)E), x = zalloc((size_t)E);
+    memcpy(x, x_in, (size_t)E * sizeof(float));
+    if (m->moe_bf16)
+        bf16_all(x, E);
     pn_qmv(&L->router, x, s);
     for (int e = 0; e < n; e++) {
         s[e] = sigmoidf(s[e]);
@@ -165,11 +224,22 @@ static void moe(const pn_ik_model *m, const pn_ik_layer *L, int slot, const floa
         w[t] = s[best];
         wsum += w[t];
     }
-    if (g_trace) { /* the routing decision, rank order (expert ids as floats: exact) */
-        float ids[64];
-        for (int t = 0; t < k; t++)
+    if (g_trace) { /* the routing decision, rank order (expert ids as floats: exact), then the selection keys */
+        float ids[64], keys[65], next = -FLT_MAX;
+        for (int t = 0; t < k; t++) {
             ids[t] = (float)sel[t];
+            keys[t] = sel_score[sel[t]];
+        }
+        for (int e = 0; e < n; e++) {
+            int taken = 0;
+            for (int u = 0; u < k; u++)
+                taken |= sel[u] == e;
+            if (!taken)
+                next = fmaxf(next, sel_score[e]);
+        }
+        keys[k] = next;
         TRACE("ffn_route", slot, ids, k);
+        TRACE("ffn_route_key", slot, keys, k + 1);
     }
     memset(y, 0, (size_t)E * sizeof(float));
     for (int t = 0; t < k; t++) {
@@ -182,6 +252,15 @@ static void moe(const pn_ik_model *m, const pn_ik_layer *L, int slot, const floa
             const float g = gu[i], u = gu[F + i];
             act[i] = (hp->situ_beta * tanhf(g / hp->situ_beta)) * sigmoidf(g) * (hp->situ_linear * tanhf(u / hp->situ_linear));
         }
+        if (m->moe_bf16) { /* the card's down: A = bf16(act x bf16(w T2)), the ranks summed, then rounded */
+            const float ws = bf16f(wt * (L->down_t ? L->down_t[sel[t]] : 1.0f));
+            for (int i = 0; i < F; i++)
+                act[i] = bf16f(bf16f(act[i]) * ws);
+            pn_qmv(&L->down[sel[t]], act, o);
+            for (int i = 0; i < E; i++)
+                y[i] += o[i];
+            continue;
+        }
         pn_qmv(&L->down[sel[t]], act, o);
         if (L->down_t)
             for (int i = 0; i < E; i++)
@@ -189,11 +268,15 @@ static void moe(const pn_ik_model *m, const pn_ik_layer *L, int slot, const floa
         for (int i = 0; i < E; i++)
             y[i] += o[i] * wt;
     }
+    if (m->moe_bf16)
+        bf16_all(y, E);
     free(s);
     free(sel_score);
     free(gu);
     free(act);
     free(o);
+    free(x);
+    return 0;
 }
 
 typedef struct {
@@ -263,13 +346,13 @@ static void attention(const pn_ik_model *m, const pn_ik_layer *L, int il, int sl
     float *tk = global ? zalloc((size_t)(hp->conv * hp->n_head_kv)) : NULL, *tv = global ? zalloc((size_t)(hp->conv * hp->n_head_kv)) : NULL;
     float *k = sl->k + (size_t)pos * (size_t)KD, *v = sl->v + (size_t)pos * (size_t)KD;
 
-    pn_qmv(&L->wq, in[0], q);
-    pn_qmv(&L->wk, in[1], kp);
-    pn_qmv(&L->wv, in[2], vp);
-    pn_qmv(&L->wrel, in[0], r);
+    mv(m, &L->wq, in[0], q);
+    mv(m, &L->wk, in[1], kp);
+    mv(m, &L->wv, in[2], vp);
+    mv(m, &L->wrel, in[0], r);
     if (global) {
-        pn_qmv(&L->wk_dyn, in[1], tk);
-        pn_qmv(&L->wv_dyn, in[2], tv);
+        mv(m, &L->wk_dyn, in[1], tk);
+        mv(m, &L->wv_dyn, in[2], tv);
     }
     pn_ik_conv(kp, L->k_conv, sl->hk, hp->conv, KD, tk, hp->n_head_kv, k);
     pn_ik_conv(vp, L->v_conv, sl->hv, hp->conv, KD, tv, hp->n_head_kv, v);
@@ -291,26 +374,28 @@ static void attention(const pn_ik_model *m, const pn_ik_layer *L, int il, int sl
     TRACE("Kcur", slot, k, KD);
     TRACE("Vcur", slot, v, KD);
     TRACE("Rcur", slot, r, NR);
-    pn_qmv(&L->wsink, in[0], sink);
+    mv(m, &L->wsink, in[0], sink);
     attend(m, L, il, sl, pos, q, r, sink, o);
     TRACE("kqv_out", slot, o, QD);
-    pn_qmv(&L->wgate, in[0], gate);
+    mv(m, &L->wgate, in[0], gate);
     for (int i = 0; i < QD; i++)
         o[i] *= sigmoidf(gate[i]);
-    pn_qmv(&L->wo, o, wo);
+    mv(m, &L->wo, o, wo);
     pn_ik_conv(wo, L->post_conv, sl->ha, hp->conv, E, NULL, 0, a);
     TRACE("attn_out", slot, a, E);
     free(q), free(kp), free(vp), free(r), free(sink), free(o), free(gate), free(wo), free(tk), free(tv);
 }
 
-/* One layer visit: physical layer il, cache slot `slot`, position in the stack ip; msgs [4][E] or NULL. */
-static void layer_visit(const pn_ik_model *m, int il, int slot, int ip, pn_ik_state *s, float tau, float *cur,
-                        block_list *blocks, const float *msgs) {
+/* One layer visit: physical layer il, cache slot `slot`, position in the stack ip; msgs [4][E] or NULL.
+ * 0, or -1 when the MoE backend failed. */
+static int layer_visit(const pn_ik_model *m, int il, int slot, int ip, pn_ik_state *s, float tau, float *cur,
+                       block_list *blocks, const float *msgs) {
     const pn_ik_layer *L = &m->layers[il];
     const int E = m->hp.n_embd;
     float *in[3] = {zalloc((size_t)E), zalloc((size_t)E), zalloc((size_t)E)};
     float *a = zalloc((size_t)E), *x = zalloc((size_t)E), *y = zalloc((size_t)E), *yc = zalloc((size_t)E);
     pn_ik_slot *sl = &s->slots[slot];
+    int rc;
 
     attn_inputs(m, L, il, cur, blocks, msgs, in);
     attention(m, L, il, slot, sl, s->n_pos, tau, in, a);
@@ -327,13 +412,16 @@ static void layer_visit(const pn_ik_model *m, int il, int slot, int ip, pn_ik_st
         memcpy(x, y, (size_t)E * sizeof(float));
     }
     pn_ik_rmsnorm(x, L->ffn_norm, E, m->hp.eps, x);
-    moe(m, L, slot, x, y);
-    pn_ik_conv(y, L->ffn_conv, sl->hf, m->hp.conv, E, NULL, 0, yc);
-    TRACE("ffn_out", slot, yc, E);
-    for (int i = 0; i < E; i++)
-        cur[i] = a[i] + yc[i];
-    TRACE("l_out", slot, cur, E);
+    rc = moe(m, L, il, slot, x, y);
+    if (rc == 0) {
+        pn_ik_conv(y, L->ffn_conv, sl->hf, m->hp.conv, E, NULL, 0, yc);
+        TRACE("ffn_out", slot, yc, E);
+        for (int i = 0; i < E; i++)
+            cur[i] = a[i] + yc[i];
+        TRACE("l_out", slot, cur, E);
+    }
     free(in[0]), free(in[1]), free(in[2]), free(a), free(x), free(y), free(yc);
+    return rc;
 }
 
 static void embed_row(const pn_qweight *w, int token, float *out) {
@@ -344,44 +432,53 @@ int pn_ik_step(const pn_ik_model *m, pn_ik_state *s, int token, float *logits) {
     const pn_ik_hparams *hp = &m->hp;
     const int E = hp->n_embd, start = hp->core_start, end = hp->core_end;
     block_list blocks = {0}, prelude_blocks = {0}, bank = {0};
-    float *cur = zalloc((size_t)E), *prelude = zalloc((size_t)E), *bank_out = zalloc((size_t)E);
-    float *msgs = zalloc((size_t)(PN_IK_CTRL * E)), *out = zalloc((size_t)E), *full = zalloc((size_t)hp->vocab_padded);
+    float *cur, *prelude, *bank_out, *msgs, *out, *full;
     float tau;
+    int rc = 0;
 
     if (s->n_pos >= s->ctx || token < 0 || token >= hp->vocab_padded)
         return -1;
+    g_mv_failed = 0;
+    cur = zalloc((size_t)E), prelude = zalloc((size_t)E), bank_out = zalloc((size_t)E);
+    msgs = zalloc((size_t)(PN_IK_CTRL * E)), out = zalloc((size_t)E), full = zalloc((size_t)hp->vocab_padded);
     embed_row(&m->embed, token, cur);
     pn_ik_rmsnorm(cur, m->embed_norm, E, hp->eps, cur);
     tau = (float)(s->n_pos + 1) * (1.0f / (float)hp->log_floor);
     tau = hp->log_alpha * logf(fmaxf(tau, 1.0f)) + 1.0f;
-    for (int il = 0; il < start; il++)
-        layer_visit(m, il, il, il, s, tau, cur, &blocks, NULL);
+    for (int il = 0; il < start && rc == 0; il++)
+        rc = layer_visit(m, il, il, il, s, tau, cur, &blocks, NULL);
     memcpy(prelude, cur, (size_t)E * sizeof(float));
     blocks_copy(&prelude_blocks, &blocks, 0, E);
-    for (int pass = 0; pass < hp->passes; pass++) {
+    for (int pass = 0; pass < hp->passes && rc == 0; pass++) {
         if (pass > 0) {
             blocks_copy(&bank, &blocks, prelude_blocks.n + 1, E);
             memcpy(bank_out, cur, (size_t)E * sizeof(float));
             memcpy(cur, prelude, (size_t)E * sizeof(float));
             blocks_copy(&blocks, &prelude_blocks, 0, E);
         }
-        for (int ip = start; ip < end; ip++) {
+        for (int ip = start; ip < end && rc == 0; ip++) {
             const int slot = pass == 0 ? ip : hp->n_layer + (pass - 1) * (end - start) + (ip - start);
             if (pass > 0)
                 pn_ik_mix((const float *const *)bank.v, bank.n, bank_out, m->layers[ip].msg_query, PN_IK_CTRL, E, msgs);
-            layer_visit(m, ip, slot, ip, s, tau, cur, &blocks, pass > 0 ? msgs : NULL);
+            rc = layer_visit(m, ip, slot, ip, s, tau, cur, &blocks, pass > 0 ? msgs : NULL);
         }
     }
-    for (int il = end; il < hp->n_layer; il++)
-        layer_visit(m, il, il, il, s, tau, cur, &blocks, NULL);
-    pn_ik_mix((const float *const *)blocks.v, blocks.n, cur, m->out_query, 1, E, out);
-    pn_ik_rmsnorm(out, m->out_norm, E, hp->eps, out);
-    TRACE("result_norm", -1, out, E);
-    pn_qmv(&m->output, out, full);
-    for (int i = 0; i < hp->vocab; i++)
-        logits[i] = hp->softcap != 0.0f ? tanhf(full[i] * (1.0f / hp->softcap)) * hp->softcap : full[i];
-    s->n_pos++;
+    for (int il = end; il < hp->n_layer && rc == 0; il++)
+        rc = layer_visit(m, il, il, il, s, tau, cur, &blocks, NULL);
+    rc |= -g_mv_failed;
+    if (rc == 0) {
+        pn_ik_mix((const float *const *)blocks.v, blocks.n, cur, m->out_query, 1, E, out);
+        pn_ik_rmsnorm(out, m->out_norm, E, hp->eps, out);
+        TRACE("result_norm", -1, out, E);
+        mv(m, &m->output, out, full);
+        for (int i = 0; i < hp->vocab; i++)
+            logits[i] = hp->softcap != 0.0f ? tanhf(full[i] * (1.0f / hp->softcap)) * hp->softcap : full[i];
+        if (g_mv_failed)
+            rc = -1;
+        else
+            s->n_pos++;
+    }
     blocks_free(&blocks), blocks_free(&prelude_blocks), blocks_free(&bank);
     free(cur), free(prelude), free(bank_out), free(msgs), free(out), free(full);
-    return 0;
+    return rc;
 }

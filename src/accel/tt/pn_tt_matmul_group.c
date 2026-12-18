@@ -1674,11 +1674,14 @@ static int pn_tt_slot_start(pn_tt_device *device, pn_tt_matmul_member *slot, uin
         device->group.issue_shape = PN_TT_ISSUE_WORD;
 
     /* The decided program (pn_tt_mixw_arm.h): `rtriad_mixw` only for an artifact with Bfp4_b
-     * dense weights or under PN_TT_MIXW_FORCE; both place the same CB table shape below. */
+     * dense weights or under PN_TT_MIXW_FORCE, `rtriad_bf16` for a BF16 one; all place the same
+     * CB table shape below (bf16: 2,048 B weight pages). */
     rc = ft_tt_op_program_load(&device->runtime.noc, slot->core_x, slot->core_y,
                                amc_slot ? &device->program_grid_amc.program
                                : device->resident_program == PN_TT_RESIDENT_MIXW
                                    ? &device->program_mixw.program
+                               : device->resident_program == PN_TT_RESIDENT_BF16
+                                   ? &device->program_bf16.program
                                    : &device->program_resident.program,
                                NULL, &slot->config);
     if (rc != FT_TT_OK)
@@ -2196,7 +2199,9 @@ int pn_tt_matmul_group_place_weight_columns(pn_tt_device *device,
          * to the rendezvous for exactly the same reason. */
         group->uneven_weights++;
         if (pn_tt_group_place_whole(device, entry, runs, run_count,
-                                    *bank_cursor % device->dram_bank_count, weight) != 0)
+                                    pn_tt_device_usable_bank(device, *bank_cursor % device->dram_bank_count,
+                                                             device->dram_bank_count),
+                                    weight) != 0)
             return -1;
         *bank_cursor = (*bank_cursor + 1u) % device->dram_bank_count;
         return 0;
@@ -2222,7 +2227,8 @@ int pn_tt_matmul_group_place_weight_columns(pn_tt_device *device,
             return -1;
         if (chosen == 0) {
             for (member = 0; member < members; member++)
-                banks[member] = (*bank_cursor + member) % device->dram_bank_count;
+                banks[member] = pn_tt_device_usable_bank(device, (*bank_cursor + member) % device->dram_bank_count,
+                                                         device->dram_bank_count);
             if (ft_tt_dram_stripe_choose_ports(&device->runtime.grid, banks, members,
                                                FT_TT_COORD_TRANSLATED, doors) != FT_TT_OK) {
                 fprintf(stderr, "pn_tt: could not choose weight doors for %s\n",

@@ -14,6 +14,7 @@
  *
  *   {1,088}                 -> `rtriad_bfp8`, today's code path and log line, untouched
  *   {1,088, 576} or {576}   -> `rtriad_mixw`
+ *   {2,048}                 -> `rtriad_bf16` (BF16 weight pages)
  *   anything else, or empty -> no resident program serves it (today's refusal)
  *
  * `rtriad_mixw` keeps cb1 at 1,088 B pages for the whole residency, so the residency's
@@ -77,32 +78,42 @@ typedef struct pn_tt_device pn_tt_device;
 
 /** Dev knob: arm `rtriad_mixw` on a Bfp8-only artifact (the card proof). */
 #define PN_TT_MIXW_FORCE_ENV "PN_TT_MIXW_FORCE"
+/** Opt-in for `rtriad_bf16` (=1): its first descriptor does not complete on the card yet, so a {2,048} dense mask
+ *  arms no residency (one-shot `matmul`) unless this is set. */
+#define PN_TT_BF16_RESIDENT_ENV "PN_TT_BF16_RESIDENT"
 
 /** Dense tile-size mask bits. */
 #define PN_TT_TILE_MASK_BFP8 (1u << 0)  /**< 1,088 B, Bfp8_b */
 #define PN_TT_TILE_MASK_BFP4 (1u << 1)  /**< 576 B, Bfp4_b */
 #define PN_TT_TILE_MASK_OTHER (1u << 2) /**< any other size: no resident program serves it */
+#define PN_TT_TILE_MASK_BF16 (1u << 3)  /**< 2,048 B, BF16 (Inkling's dense tensors, `rtriad_bf16`) */
+
+/** A BF16 weight tile (2,048 B: 1,024 bf16 values, face-ordered). */
+#define PN_TT_TILE_BYTES_BF16 2048u
 
 /** The resident matmul program an artifact arms. */
 typedef enum pn_tt_resident_program {
     PN_TT_RESIDENT_NONE = 0, /**< no resident program serves the mask */
     PN_TT_RESIDENT_BFP8,     /**< `rtriad_bfp8` */
-    PN_TT_RESIDENT_MIXW      /**< `rtriad_mixw` */
+    PN_TT_RESIDENT_MIXW,     /**< `rtriad_mixw` */
+    PN_TT_RESIDENT_BF16      /**< `rtriad_bf16`: BF16 weight pages, no fused code */
 } pn_tt_resident_program;
 
 /** The mask bit of one weight tile size. */
 uint32_t pn_tt_tile_mask_bit(uint32_t tile_bytes);
 
-/** The dense matmul tile mask of one artifact directory (MoE-block entries skipped). */
-uint32_t pn_tt_artifact_dense_tile_mask(const ft_tt_fttw *artifact);
+/** The dense matmul tile mask of one artifact directory (MoE-block entries and the device's
+ *  host-held entries skipped). */
+uint32_t pn_tt_artifact_dense_tile_mask(const pn_tt_device *device, const ft_tt_fttw *artifact);
 
 /**
  * The program a mask arms.
  *
  * @param mask        PN_TT_TILE_MASK_* bits
  * @param force_mixw  `PN_TT_MIXW_FORCE=1`: a {1,088} mask arms `rtriad_mixw`
- * @return PN_TT_RESIDENT_BFP8 for {1,088}; PN_TT_RESIDENT_MIXW when 576 is present and no
- *         other size is; PN_TT_RESIDENT_NONE otherwise (empty mask included)
+ * @return PN_TT_RESIDENT_BFP8 for {1,088}; PN_TT_RESIDENT_BF16 for {2,048}; PN_TT_RESIDENT_MIXW
+ *         when 576 is present with at most 1,088; PN_TT_RESIDENT_NONE otherwise (empty mask
+ *         included)
  */
 pn_tt_resident_program pn_tt_resident_program_for_mask(uint32_t mask, bool force_mixw);
 
