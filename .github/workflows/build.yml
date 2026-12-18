@@ -44,5 +44,8 @@ jobs:
       - name: Service and box names (moltra-local.service + the old names)
         run: sh tests/unit_names.sh
 
+      - name: Catalog key names (MOLTRA_CATALOG_KEY + the old name)
+        run: sh tests/catalog_key_names.sh
+
       - name: Host tests
         run: make -j4 PORTABLE=1 USE_BLAS=1 test
