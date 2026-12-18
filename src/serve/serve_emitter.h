@@ -28,6 +28,13 @@
  * optional tap (em_set_tool_tap) — the streaming serve uses it to put tool-call
  * deltas on the wire while the call is still being written.
  *
+ * Inkling 2 (TC_DIALECT_INKLING2_JSON) runs in token mode: each block boundary
+ * is one control token (<|message_model|>, <|content_thinking|>, <|content_text|>,
+ * <|content_invoke_tool_json|>, <|end_message|>), so blocks are decided piece by
+ * piece; the header text before <|content_invoke_tool_json|> is the tool name and
+ * the call goes to the raw tool channel. A user / system / tool role token ends
+ * the turn. No control token reaches the reasoning or content channel.
+ *
  * The emitter functions depend only on libc (no engine/CUDA deps), so the
  * splitter is unit-testable in isolation (tests/test_serve_emitter.c).
  *
@@ -65,6 +72,7 @@ typedef struct {
     int          in_think;
     bool         think_close_token;  /* only the "</think>" TOKEN ends <think> */
     int          in_tool;      /* capturing a tool-call block into `tool` */
+    int          ik_block;     /* INKLING2_JSON: the open block (EM_IK_* in serve_emitter.c) */
     bool         has_tools;    /* request carried tools → arm bare <function= */
     tc_dialect   dialect;      /* resident model's dialect: ORNITH_JSON diverts a
                                 * ```json fence / bare "{" tool block instead of
