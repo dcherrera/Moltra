@@ -26,7 +26,7 @@
 #define IKATTN_PROGRAM "ikattn"
 #define IKATTN_PRE_PROGRAM "ikattn_pre"
 #define IKATTN_CORES_ENV "PN_IK_TT_ATTN_CORES"
-#define IKATTN_CORES_DEFAULT "48-55" /* past the MoE members (0-47); the dense members are 71, 96-110 */
+#define IKATTN_CORES_DEFAULT "50-57" /* free beside the MoE (0-47), the eltwise split (48, 49, 58-62, 112), the dense members (71, 96-110) */
 #define IKATTN_BLOCK_ENV "PN_IK_TT_ATTN_BLOCK"
 #define IKATTN_MAX_GROUPS 32u
 #define IKATTN_MAX_LAYERS 64u
