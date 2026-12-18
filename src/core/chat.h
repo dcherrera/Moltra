@@ -27,6 +27,10 @@ typedef enum {
                               * block rides in it); roles system/user/assistant/tool; tight
                               * <think>..</think> with no newlines; the generation prompt is
                               * "<think>" (+ "</think>" when the effort is off). */
+    PN_CHAT_INKLING2,      /* Inkling 2: role tokens (<|message_user|> ...), content kinds (<|content_text|>,
+                              * <|content_thinking|>, <|content_invoke_tool_json|>), <|end_message|>; a
+                              * "Thinking effort level: N" system message before the first non-system one;
+                              * no generation prompt (the model opens its own blocks). */
 } pn_chat_style;
 
 /* Token sequence (caller frees tokens) */

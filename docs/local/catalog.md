@@ -1,8 +1,8 @@
-# Making and signing a Pantheon Local catalog
+# Making and signing a Moltra Local catalog
 
-A Pantheon Local box only auto-installs models listed in a catalog that is
+A Moltra Local box only auto-installs models listed in a catalog that is
 **signed** with a key compiled into its binary. Anything else can still be run by
-hand with `pantheon serve --model …`.
+hand with `moltra serve --model …`.
 
 ## Add a model
 
@@ -14,7 +14,7 @@ hand with `pantheon serve --model …`.
 3. Check the model's licence allows us to redistribute it (David decides, per model).
 4. Add the model and its profiles to `catalog.json` ([schema](catalog_schema.md))
    and **bump `version`**.
-5. `make pantheon && ./pantheon local check-catalog catalog.json`.
+5. `make moltra && ./moltra local check-catalog catalog.json`.
 
 ## The real catalog
 

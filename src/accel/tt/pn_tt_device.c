@@ -54,6 +54,7 @@
  *  directory they were built in is a property of one machine and is gone from this file. */
 #define PN_TT_MATMUL_BFP8_PROGRAM "matmul_bfp8"
 #define PN_TT_MATMUL_BFP4_PROGRAM "matmul_bfp4"
+#define PN_TT_MATMUL_BF16_PROGRAM "matmul" /* the first one-shot triad: Float16_b weights, 2,048 B */
 
 /* PN_TT_RESIDENT_PROGRAM moved to pn_tt_device_internal.h: the matmul group's DST interlock
  * reads the ARMED program's recorded build defines, so the program's NAME is no longer
@@ -162,6 +163,8 @@ static const ft_tt_kernel_program *pn_tt_program_for(const pn_tt_device *device,
         return &device->program_bfp8.program;
     if (tile_bytes == FT_TT_OP_TILE_BYTES_BFP4_B && device->have_bfp4)
         return &device->program_bfp4.program;
+    if (tile_bytes == PN_TT_TILE_BYTES_BF16 && device->have_bf16_oneshot)
+        return &device->program_bf16_oneshot.program;
     return NULL;
 }
 
@@ -241,6 +244,30 @@ int pn_tt_device_open_mixw_program(pn_tt_device *device)
         return -1;
     }
     device->have_mixw = true;
+    return 0;
+}
+
+int pn_tt_device_open_bf16_program(pn_tt_device *device)
+{
+    const char *root = pn_tt_program_override_root();
+
+    if (device->have_bf16)
+        return 0;
+    if (!pn_tt_firmware_matches(PN_TT_MATMUL_BFP8_PROGRAM, PN_TT_RESIDENT_BF16_PROGRAM, root) ||
+        ft_tt_program_open_kernels(PN_TT_RESIDENT_BF16_PROGRAM, root, PN_TT_TRIAD_MASK,
+                                   &device->program_bf16) != FT_TT_OK) {
+        fprintf(stderr, "pn_tt: REFUSED — the artifact holds BF16 dense matmul weights and there is "
+                        "no usable %s program in %s (missing, or built against different firmware "
+                        "than %s). Regenerate the blob, or ask for the slow path with %s=oneshot.\n",
+                PN_TT_RESIDENT_BF16_PROGRAM, pn_tt_program_where(root), PN_TT_MATMUL_BFP8_PROGRAM,
+                PN_TT_DISPATCH_ENV);
+        return -1;
+    }
+    if (!pn_tt_matmul_group_program_serves_dst_section(device, PN_TT_RESIDENT_BF16_PROGRAM)) {
+        ft_tt_runtime_images_release(&device->program_bf16);
+        return -1;
+    }
+    device->have_bf16 = true;
     return 0;
 }
 
@@ -324,6 +351,12 @@ static int pn_tt_bring_up_core(pn_tt_device *device, const char *root)
         fprintf(stderr, "pn_tt: no usable Bfp4_b matmul program in %s "
                         "(missing, or built against different firmware)\n",
                 pn_tt_program_where(root));
+    /* BF16 one-shot, optional on the same terms: only a BF16 artifact (Inkling) asks for it. */
+    device->have_bf16_oneshot = pn_tt_firmware_matches(PN_TT_MATMUL_BFP8_PROGRAM,
+                                                       PN_TT_MATMUL_BF16_PROGRAM, root) &&
+                                ft_tt_program_open_kernels(PN_TT_MATMUL_BF16_PROGRAM, root,
+                                                           PN_TT_TRIAD_MASK,
+                                                           &device->program_bf16_oneshot) == FT_TT_OK;
 
     /* The resident triad is NOT optional, and the previous "serve one-shot rather than
      * refuse" is retracted (2026-08-15). The program went missing from the host's program
@@ -442,6 +475,61 @@ int pn_tt_device_dram_usage_on(int device_index, uint64_t *used_out, uint64_t *t
     return 0;
 }
 
+/**
+ * `PN_TT_AVOID_DRAM_BANKS=b[,b...]`: keep card data out of those DRAM banks, for a card whose bank
+ * returns wrong data to core (NoC) reads and writes while host access to it is clean. Off unless
+ * set. Each listed bank's whole free space is taken here, before any other allocation, so nothing
+ * placed later lands in it: the choosers with a fallback (pn_tt_dram_alloc_any, the emptiest bank)
+ * go elsewhere, and the fixed staging banks move (pn_tt_device_usable_bank). Never every bank.
+ */
+static void pn_tt_avoid_dram_banks(pn_tt_device *device)
+{
+    const char *list = getenv("PN_TT_AVOID_DRAM_BANKS");
+    uint32_t mask = 0u;
+
+    for (const char *p = list; p && *p; p++) {
+        char *end;
+        const unsigned long bank = strtoul(p, &end, 10);
+
+        if (end != p && bank < device->dram_bank_count)
+            mask |= 1u << bank;
+        p = *end ? end : end - 1;
+    }
+    if (mask == 0u || mask == (1u << device->dram_bank_count) - 1u) {
+        if (mask != 0u)
+            fprintf(stderr, "pn_tt: PN_TT_AVOID_DRAM_BANKS names every bank — ignored\n");
+        return;
+    }
+    for (uint32_t bank = 0; bank < device->dram_bank_count; bank++) {
+        const size_t free_bytes =
+            ft_tt_allocator_free_bytes(&device->allocator, FT_TT_MEM_SPACE_DRAM, bank) & ~(size_t)63u;
+
+        if ((mask & (1u << bank)) == 0u)
+            continue;
+        if (free_bytes == 0u ||
+            ft_tt_buffer_alloc(&device->allocator, FT_TT_MEM_SPACE_DRAM, bank, free_bytes,
+                               &device->avoid_fill[bank]) != FT_TT_OK) {
+            fprintf(stderr, "pn_tt: PN_TT_AVOID_DRAM_BANKS: bank %u could not be held — not avoided\n", bank);
+            continue;
+        }
+        device->avoided_banks |= 1u << bank;
+        fprintf(stderr, "pn_tt: DRAM bank %u avoided (PN_TT_AVOID_DRAM_BANKS): %.1f MiB held, no card data "
+                        "placed there\n", bank, (double)free_bytes / (1024.0 * 1024.0));
+    }
+}
+
+/** `want` if it is not avoided, else the next bank that is neither avoided nor `not`. */
+uint32_t pn_tt_device_usable_bank(const pn_tt_device *device, uint32_t want, uint32_t not)
+{
+    for (uint32_t i = 0; i < device->dram_bank_count; i++) {
+        const uint32_t bank = (want + i) % device->dram_bank_count;
+
+        if ((device->avoided_banks & (1u << bank)) == 0u && (i == 0u || bank != not))
+            return bank;
+    }
+    return want;
+}
+
 int pn_tt_device_open(int device_index, pn_tt_device **out_device)
 {
     /* NULL means the embedded blob, and NULL is the normal case. Passed through rather than
@@ -499,6 +587,7 @@ int pn_tt_device_open(int device_index, pn_tt_device **out_device)
     if (ft_tt_allocator_init(&device->allocator, device->runtime.ctx, &device->runtime.grid, 0) !=
         FT_TT_OK)
         goto fail;
+    pn_tt_avoid_dram_banks(device);
     /* CLAMPED HERE and not where the env is read, because the bank count is a property of
      * the part. More mirrors than banks would have to put two of them in one bank, which is
      * the exact condition mirroring exists to remove. */
@@ -714,8 +803,10 @@ void pn_tt_device_close(pn_tt_device *device)
     device->attn_constants_host = NULL;
     ft_tt_runtime_images_release(&device->program_bfp8);
     ft_tt_runtime_images_release(&device->program_bfp4);
+    ft_tt_runtime_images_release(&device->program_bf16_oneshot);
     ft_tt_runtime_images_release(&device->program_resident);
     ft_tt_runtime_images_release(&device->program_mixw);
+    ft_tt_runtime_images_release(&device->program_bf16);
     ft_tt_runtime_images_release(&device->program_grid_amc);
     ft_tt_runtime_images_release(&device->firmware);
     ft_tt_runtime_close(&device->runtime);
@@ -760,6 +851,18 @@ static uint32_t pn_tt_gcd(uint32_t a, uint32_t b)
  * per-expert placement) and an fp32 router (`ffn_gate_inp`: 4096 B tiles, its
  * own program). Neither decides the dense triad's tile size.
  */
+void pn_tt_device_set_dense_min_kt(pn_tt_device *device, uint32_t tile_rows)
+{
+    if (device)
+        device->dense_min_kt = tile_rows;
+}
+
+bool pn_tt_entry_held_on_host(const pn_tt_device *device, const ft_tt_artifact_entry *entry)
+{
+    return entry->layout == FT_TT_LAYOUT_MATMUL_NMAJOR && !pn_tt_entry_is_moe_block(entry) &&
+           entry->tile_rows < device->dense_min_kt;
+}
+
 bool pn_tt_entry_is_moe_block(const ft_tt_artifact_entry *entry)
 {
     if (ft_tt_fttw_expert_count(entry) > 1u)
@@ -778,7 +881,8 @@ static void pn_tt_scan_extents(pn_tt_device *device)
 
         /* Routed-expert stacks and the fp32 router are the MoE block's, never the dense
          * triad's: their tile sizes (832 B, 4096 B) do not decide the dense program. */
-        if (entry->layout != FT_TT_LAYOUT_MATMUL_NMAJOR || pn_tt_entry_is_moe_block(entry))
+        if (entry->layout != FT_TT_LAYOUT_MATMUL_NMAJOR || pn_tt_entry_is_moe_block(entry) ||
+            pn_tt_entry_held_on_host(device, entry))
             continue;
         if (entry->tile_rows > device->max_tile_rows)
             device->max_tile_rows = entry->tile_rows;
@@ -827,6 +931,11 @@ static void pn_tt_arm_residency(pn_tt_device *device)
                         "dispatch\n", PN_TT_RESIDENT_MIXW_PROGRAM);
         return;
     }
+    if (device->resident_program == PN_TT_RESIDENT_BF16 && !device->have_bf16) {
+        fprintf(stderr, "pn_tt: the artifact needs %s and it is not usable — one-shot "
+                        "dispatch\n", PN_TT_RESIDENT_BF16_PROGRAM);
+        return;
+    }
     depth = ft_tt_op_block_depth(device->artifact_kt_gcd,
                                  pn_tt_env_u32(PN_TT_PREFETCH_TILES_ENV,
                                                device->prefetch_tiles_preferred
@@ -834,18 +943,24 @@ static void pn_tt_arm_residency(pn_tt_device *device)
                                                    : PN_TT_PREFETCH_TILES_DEFAULT));
     /* Both programs place cb1 at 1,088 B pages; `rtriad_mixw` lands a 576 B weight's chunk in
      * the front of the same pages, so the CB table and the residency's tile size agree. */
-    if (pn_tt_matmul_group_arm(device, FT_TT_OP_TILE_BYTES_BFP8_B, depth) != FT_TT_OK) {
+    /* `rtriad_bf16` places cb1 at 2,048 B BF16 pages. */
+    if (pn_tt_matmul_group_arm(device, device->resident_program == PN_TT_RESIDENT_BF16
+                                           ? PN_TT_TILE_BYTES_BF16
+                                           : FT_TT_OP_TILE_BYTES_BFP8_B,
+                               depth) != FT_TT_OK) {
         fprintf(stderr, "pn_tt: residency failed to launch — one-shot dispatch\n");
         device->resident_running = false;
         return;
     }
-    if (device->resident_program == PN_TT_RESIDENT_MIXW) {
+    if (device->resident_program == PN_TT_RESIDENT_MIXW ||
+        device->resident_program == PN_TT_RESIDENT_BF16) {
         char described[48];
 
         pn_tt_tile_mask_describe(device->artifact_tile_mask, described, sizeof(described));
         fprintf(stderr, "pn_tt: resident triad up on %u core(s), %s, weight tiles %s B in "
                         "%u B pages, depth %u (Kt gcd %u)\n",
-                device->group.member_count, PN_TT_RESIDENT_MIXW_PROGRAM, described,
+                device->group.member_count,
+                pn_tt_resident_program_kind_name(device->resident_program), described,
                 device->resident_tile_bytes, device->resident_depth, device->artifact_kt_gcd);
     } else {
         fprintf(stderr, "pn_tt: resident triad up on %u core(s), weight tile %u B, depth %u "
@@ -876,10 +991,12 @@ static void pn_tt_resident_decide(pn_tt_device *device)
         fprintf(stderr, "pn_tt: fused SwiGLU / residual add OFF on this residency — %s has no "
                         "fused code (only %s does); gate/up/silu_mul and the residual adds "
                         "run unfused\n",
-                device->resident_program == PN_TT_RESIDENT_MIXW
-                    ? PN_TT_RESIDENT_MIXW_PROGRAM
-                    : PN_TT_RESIDENT_PROGRAM_PLAIN,
+                device->resident_program == PN_TT_RESIDENT_BFP8
+                    ? PN_TT_RESIDENT_PROGRAM_PLAIN
+                    : pn_tt_resident_program_kind_name(device->resident_program),
                 PN_TT_RESIDENT_PROGRAM_SWIGLU);
+    if (device->resident_program == PN_TT_RESIDENT_BF16 && device->resident_requested)
+        (void)pn_tt_device_open_bf16_program(device);
     if (device->resident_program != PN_TT_RESIDENT_MIXW)
         return;
     if (forced && device->artifact_tile_mask == PN_TT_TILE_MASK_BFP8)
@@ -966,13 +1083,20 @@ static int pn_tt_alloc_scratch(pn_tt_device *device)
     /* Two different banks: the reader pulls the activation while the writer pushes the
      * result, and two endpoints on one NoC row were measured sharing a ceiling. With
      * one core in flight it is not a throughput question, but it costs nothing to keep. */
-    if (ft_tt_buffer_alloc(&device->allocator, FT_TT_MEM_SPACE_DRAM, 0, act_bytes,
-                           &device->activation) != FT_TT_OK)
-        return -1;
-    if (ft_tt_buffer_alloc(&device->allocator, FT_TT_MEM_SPACE_DRAM,
-                           device->dram_bank_count > 1 ? 1u : 0u, out_bytes,
-                           &device->result) != FT_TT_OK)
-        return -1;
+    {
+        /* Banks 0 and 1, or the next usable ones when PN_TT_AVOID_DRAM_BANKS names either. */
+        const uint32_t act_bank = pn_tt_device_usable_bank(device, 0u, 0u);
+        const uint32_t out_bank =
+            device->dram_bank_count > 1 ? pn_tt_device_usable_bank(device, (act_bank + 1u) % device->dram_bank_count, act_bank)
+                                        : act_bank;
+
+        if (ft_tt_buffer_alloc(&device->allocator, FT_TT_MEM_SPACE_DRAM, act_bank, act_bytes,
+                               &device->activation) != FT_TT_OK)
+            return -1;
+        if (ft_tt_buffer_alloc(&device->allocator, FT_TT_MEM_SPACE_DRAM, out_bank, out_bytes, &device->result) !=
+            FT_TT_OK)
+            return -1;
+    }
 
     /* BOTH rows are sized to the widest of the two directions. They stage activation
      * STRIPS as well as matvec operands now, and a strip may be an input in one op and an
@@ -1161,6 +1285,7 @@ int pn_tt_device_place_artifact(pn_tt_device *device)
     uint32_t expert_stacks = 0;
     uint32_t fp32_routers = 0;
     uint32_t deferred_moe = 0;
+    uint32_t held_on_host = 0;
     uint32_t index;
     double started;
 
@@ -1180,6 +1305,10 @@ int pn_tt_device_place_artifact(pn_tt_device *device)
          * this format (pn_tt_device.h). Uploading either would be dead weight in DRAM. */
         if (entry->layout != FT_TT_LAYOUT_MATMUL_NMAJOR)
             continue;
+        if (pn_tt_entry_held_on_host(device, entry)) {
+            held_on_host++;
+            continue;
+        }
         /* A routed-expert stack or an fp32 router is not a matmul weight of the dense
          * families: it needs the MoE block's placement and programs. Reserved on the census
          * arm; refused otherwise. */
@@ -1218,6 +1347,9 @@ int pn_tt_device_place_artifact(pn_tt_device *device)
     if (deferred_moe)
         fprintf(stderr, "pn_tt: %u MoE-block weights (expert stacks, fp32 routers) left to the "
                         "MoE block's own placement\n", deferred_moe);
+    if (held_on_host)
+        fprintf(stderr, "pn_tt: %u dense weights with Kt < %u kept on the host\n", held_on_host,
+                device->dense_min_kt);
     if (expert_stacks || fp32_routers)
         fprintf(stderr, "pn_tt: CENSUS — %u routed-expert stacks and %u fp32 routers RESERVED in "
                         "DRAM, not uploaded (counted as weights above)\n", expert_stacks, fp32_routers);
@@ -1330,6 +1462,56 @@ int pn_tt_device_stage_weight_columns(pn_tt_device *device, const char *source_n
      * `attn_q` was 0.996 GiB of such copies on Qwen3.8-27B. */
     return pn_tt_matmul_group_place_weight_columns(device, entry, runs, run_count,
                                                    &device->weight_bank_cursor, out_weight);
+}
+
+int pn_tt_device_stage_weight_kpad(pn_tt_device *device, const char *source_name, uint32_t tile_rows,
+                                   pn_tt_weight *out_weight)
+{
+    const ft_tt_artifact_entry *entry;
+    uint64_t src_column, dst_column;
+    ft_tt_buffer buffer;
+
+    if (!device || !source_name || !out_weight || !device->artifact_open)
+        return -1;
+    entry = ft_tt_fttw_find(&device->artifact, source_name);
+    if (!entry || entry->layout != FT_TT_LAYOUT_MATMUL_NMAJOR || entry->tile_rows == 0u ||
+        entry->tile_rows > tile_rows) {
+        fprintf(stderr, "pn_tt: %s is not an N-major matmul weight of at most %u K tiles\n", source_name,
+                tile_rows);
+        return -1;
+    }
+    memset(out_weight, 0, sizeof(*out_weight));
+    out_weight->tile_rows = tile_rows;
+    out_weight->tile_cols = entry->tile_cols;
+    out_weight->tile_bytes = ft_tt_fttw_tile_bytes(entry->format);
+    out_weight->in_features = tile_rows * PN_TT_TILE_DIM;
+    out_weight->out_features = entry->tile_cols * PN_TT_TILE_DIM;
+    if (out_weight->tile_bytes == 0u || pn_tt_program_for(device, out_weight->tile_bytes) == NULL)
+        return -1;
+    /* N-major: a column is its K tiles back to back, so each source column lands at the head of a longer
+     * destination column whose tail stays zero (input tiles past the source's K multiply zeros: the same sum). */
+    src_column = (uint64_t)entry->tile_rows * out_weight->tile_bytes;
+    dst_column = (uint64_t)tile_rows * out_weight->tile_bytes;
+    if (pn_tt_dram_alloc_any(device, (size_t)(dst_column * entry->tile_cols), &buffer) != 0 ||
+        pn_tt_zero_dram(device, buffer.logical_bank, (uint32_t)buffer.address,
+                        (size_t)(dst_column * entry->tile_cols)) != 0)
+        return -1;
+    for (uint32_t n = 0; n < entry->tile_cols; n++)
+        if (ft_tt_fttw_upload_range(&device->artifact, entry, (uint64_t)n * src_column, src_column,
+                                    &device->runtime.bulk_dram, (uint16_t)device->dram[buffer.logical_bank].x,
+                                    (uint16_t)device->dram[buffer.logical_bank].y,
+                                    (uint32_t)(buffer.address + (uint64_t)n * dst_column), 0u) != FT_TT_OK)
+            return -1;
+    out_weight->bank = buffer.logical_bank;
+    out_weight->address = (uint32_t)buffer.address;
+    out_weight->shard_count = 1u;
+    out_weight->shard_tile_cols[0] = out_weight->tile_cols;
+    out_weight->shard_address[0] = out_weight->address;
+    out_weight->shard_x[0] = (uint16_t)device->dram[buffer.logical_bank].x;
+    out_weight->shard_y[0] = (uint16_t)device->dram[buffer.logical_bank].y;
+    out_weight->shard_bank[0] = buffer.logical_bank;
+    device->bytes_written += dst_column * entry->tile_cols;
+    return 0;
 }
 
 int pn_tt_device_view_weight_columns(const pn_tt_device *device, const pn_tt_weight *source,
@@ -2128,12 +2310,22 @@ int pn_tt_matvec(pn_tt_device *device, const pn_tt_weight *weight, const float *
      * carries the activation and the result. Routing data through the register accessor
      * was 71.1% of a 28 s token. */
     bulk = &device->runtime.bulk_dram;
+    /* The one-row strip with one mirror, itself (pn_tt_activation's default). Every field is set: the descriptor
+     * takes Mt from `active_rows` and its A / C bank and address from mirror 0, so a stack value in either is a
+     * refused (or a wrong) descriptor. */
+    memset(&input, 0, sizeof(input));
+    memset(&output, 0, sizeof(output));
+    input.tile_rows = input.active_rows = 1u;
+    output.tile_rows = output.active_rows = 1u;
     input.bank = device->activation.logical_bank;
     input.address = (uint32_t)device->activation.address;
     input.tile_count = device->max_tile_rows;
     output.bank = device->result.logical_bank;
     output.address = (uint32_t)device->result.address;
     output.tile_count = device->max_tile_cols;
+    input.replica_count = output.replica_count = 1u;
+    input.replica_bank[0] = input.bank, input.replica_address[0] = input.address;
+    output.replica_bank[0] = output.bank, output.replica_address[0] = output.address;
     in_bytes = (size_t)weight->tile_rows * FT_TT_TILE_ROW0_CHUNKS * FT_TT_TILE_ROW0_HALF_BYTES;
     out_bytes = (size_t)weight->tile_cols * FT_TT_TILE_ROW0_CHUNKS * FT_TT_TILE_ROW0_READ_BYTES;
     started = pn_tt_now_seconds();

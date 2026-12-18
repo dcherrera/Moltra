@@ -85,10 +85,13 @@ int pn_q4c_gdn_core_rows(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     pn_q4c_scratch *s = &dv->sc;
     fc_cuda_ctx *c = dv->ctx;
     const int S = hp->ssm_state, nk = g->loc.nk, nv = g->loc.nv;
-    if (pn_q4c_matvec_n(c, &d->qkv, s->m, s->qkv, n) || pn_q4c_matvec_n(c, &d->z, s->m, s->z, n) ||
-        pn_q4c_matvec_n(c, &d->beta, s->m, s->beta, n) ||
-        pn_q4c_matvec_n(c, &d->alpha, s->m, s->alpha, n))
+    if (pn_q4c_gdn_proj(g, c, d, s, n) != 0)
         return -1;
+    /* beta, alpha and each row's qkv feed one of these; rows are different sequences (a verify
+     * snapshot reads a row's conv state back, so not then) */
+    const int wide = !g->v_snap;
+    if (wide)
+        pn_q4c_mk_group_begin(g, c, 2);
     fc_sigmoid_ctx(c, s->beta, n * nv);
     if (n == 1)
         fc_ssm_decay_gate_ctx(c, s->alpha, d->dt, d->a, s->gdec, nv);
@@ -99,17 +102,23 @@ int pn_q4c_gdn_core_rows(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
             return -1;
         pn_q4c_verify_keep(g, dv, p, il, t, 0);
     }
+    if (wide)
+        pn_q4c_mk_group_end(g, c);
     if (n == 1)
         fc_ssm_qknorm_gqa_ctx(c, s->conv_out, s->qg, s->kg, s->vg, nk, nv / nk, S, S * nk, S * nv,
                               hp->rms_eps);
     else
         fc_ssm_qknorm_gqa_nx_ctx(c, s->conv_out, s->qg, s->kg, s->vg, nk, nv / nk, S, S * nk,
                                  S * nv, hp->rms_eps, n);
+    if (wide)   /* each row's recurrence on its own sequence's state and output row */
+        pn_q4c_mk_group_begin(g, c, 2);
     for (int t = 0; t < n; t++) {
         if (gdn_recurrence_row(g, dv, &g->seq[g->row_seq[t]].st[p][il], t) != 0)
             return -1;
         pn_q4c_verify_keep(g, dv, p, il, t, 1);
     }
+    if (wide)
+        pn_q4c_mk_group_end(g, c);
     return fc_ssm_gated_norm_gate_ctx(c, s->ys, d->norm, s->z, s->core_l, n * nv, S, hp->rms_eps,
                                       1);
 }
@@ -173,17 +182,20 @@ int pn_q4c_qsa_core_rows(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     return 0;
 }
 
-int pn_q4c_ple_apply_rows(pn_q4c *g, pn_q4c_die *dv, int p, fc_buffer *X, int n) {
+int pn_q4c_ple_apply_rows(pn_q4c *g, pn_q4c_die *dv, int p, fc_buffer *X, int n, int dev) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     const size_t hcd = (size_t)hp->hc_count * (size_t)hp->n_embd;
     for (int t = 0; t < n; t++) {
         const pn_q4c_seq *q = &g->seq[g->row_seq[t]];
-        fc_buffer *v[2] = { row_view(dv->sc.e, t, (size_t)hp->n_embd), row_view(X, t, hcd) };
-        const int rc = !v[0] || !v[1] ||
-                       fc_ple_apply_ctx(dv->ctx, &g->ple[p].w, v[0], v[1], q->ring[p],
-                                        pn_q4c_row_pos(g, t) % FC_PLE_RING_TOKENS,
-                                        dv->sc.ple_scr, 1) != 0;
-        free_views(v, 2);
+        fc_buffer *v[3] = { row_view(dv->sc.e, t, (size_t)hp->n_embd), row_view(X, t, hcd),
+                            dev ? fc_buffer_offset_view(dv->slot_pos, (size_t)t * sizeof(int)) : NULL };
+        const int rc = !v[0] || !v[1] || (dev && !v[2]) ||
+                       (dev ? fc_ple_apply_dpos_ctx(dv->ctx, &g->ple[p].w, v[0], v[1], q->ring[p],
+                                                    v[2], dv->sc.ple_scr)
+                            : fc_ple_apply_ctx(dv->ctx, &g->ple[p].w, v[0], v[1], q->ring[p],
+                                               pn_q4c_row_pos(g, t) % FC_PLE_RING_TOKENS,
+                                               dv->sc.ple_scr, 1)) != 0;
+        free_views(v, 3);
         if (rc)
             return -1;
     }
@@ -348,11 +360,19 @@ static int slots_side_logits(pn_q4c *g, int n, float *logits) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     pn_q4c_die *dv = &g->die[g->n_stage - 1][0];
     const size_t mb = (size_t)n * (size_t)hp->n_embd * sizeof(float);
-    fc_sync_ctx(dv->ctx);
-    fc_buffer_to_cpu_n(dv->sc.m, g->xfer_host, mb);
+    const int dx = pn_q4c_dx_on(g);
+    if (!dx) {
+        fc_sync_ctx(dv->ctx);
+        fc_buffer_to_cpu_n(dv->sc.m, g->xfer_host, mb);
+    }
     for (int i = 0; i < g->n_shard; i++) {
         pn_q4c_shard *sh = &g->shard[i];
-        fc_buffer_from_cpu_n(sh->slot_m, g->xfer_host, mb);
+        if (dx) {
+            if (pn_q4c_xfer(g, dv->ctx, dv->sc.m, sh->ctx, sh->slot_m, mb) != 0)
+                return -1;
+        } else {
+            fc_buffer_from_cpu_n(sh->slot_m, g->xfer_host, mb);
+        }
         if (pn_q4c_matvec_n(sh->ctx, &sh->lm_head, sh->slot_m, sh->slot_logits, n) != 0)
             return -1;
     }
@@ -452,7 +472,8 @@ int pn_qwen4exp_cuda_step_slots(pn_qwen4exp_cuda *g, const int *seqs, const uint
     g->row_seq = seqs;
     for (int s = 0; s < g->n_stage; s++)
         for (int p = 0; p < g->n_rank; p++)
-            fc_buffer_from_cpu_n(g->die[s][p].slot_pos, pos, (size_t)n * sizeof(int));
+            if (pn_q4c_upload(g, g->die[s][p].ctx, g->die[s][p].slot_pos, pos, (size_t)n * sizeof(int)) != 0)
+                goto fail;
     pn_q4c_slog_lap(g, PN_Q4L_SETUP);
     /* side: embed first, as pass() does (shard 0's stream also carries the engram gathers) */
     if (g->side && pn_q4c_embed_rows(g, tokens, n, cur) != 0)
@@ -461,7 +482,8 @@ int pn_qwen4exp_cuda_step_slots(pn_qwen4exp_cuda *g, const int *seqs, const uint
     if (hp->ple_layer >= 0 && pn_q4c_engram_issue(g, tokens, n) != 0)
         goto fail;
     pn_q4c_slog_lap(g, PN_Q4L_ENGRAM);
-    if (pn_q4c_trunk(g, tokens, n, 0, &cur, 0) != 0 || pn_q4c_slots_finish(g, cur, n, logits, 1) != 0)
+    if (pn_q4c_trunk(g, tokens, n, 0, &cur, 0) != 0 || pn_q4c_slots_finish(g, cur, n, logits, 1) != 0 ||
+        pn_q4c_mk_check(g) != 0)
         goto fail;
     pn_q4c_slog_end(g);
     pn_q4c_gr_pass_end(g);
@@ -488,7 +510,7 @@ static void pipe_pos(pn_q4c *g, const int *seqs, int n, int s0, int s1) {
         pos[t] = g->seq[seqs[t]].n;
     for (int s = s0; s < s1; s++)
         for (int p = 0; p < g->n_rank; p++)
-            fc_buffer_from_cpu_n(g->die[s][p].slot_pos, pos, (size_t)n * sizeof(int));
+            pn_q4c_upload(g, g->die[s][p].ctx, g->die[s][p].slot_pos, pos, (size_t)n * sizeof(int));
 }
 
 /* The group in flight (X) finishes its last stage and head while the call's group (Y) runs every
@@ -569,6 +591,9 @@ int pn_qwen4exp_cuda_step_pipe(pn_qwen4exp_cuda *g, const int *seqs, const uint3
         memcpy(done, g->pipe_seqs, (size_t)nx * sizeof(int));
         *n_done = nx;
     }
+    /* X's dies are drained (its hand-off and head); Y's replays are seen by the next call */
+    if (pn_q4c_mk_check(g) != 0)
+        goto fail;
     pn_q4c_slog_end(g);
     pn_q4c_gr_pass_end(g);
     g->pipe_n = n;

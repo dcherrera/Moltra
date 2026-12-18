@@ -1,6 +1,6 @@
-# qwen35moe — Forward-Pass Design (Pantheon port)
+# qwen35moe — Forward-Pass Design (Moltra port)
 
-Implementation blueprint for `src/models/qwen35moe.{h,c}`. Hybrid **Gated-Delta-Net SSM + sparse full-attention + shared-expert MoE** (Qwen3-Next lineage). The model's math was cross-checked against llama.cpp's implementation of this architecture; no llama.cpp code is included. Pantheon `rwkvx.c` is the structural template.
+Implementation blueprint for `src/models/qwen35moe.{h,c}`. Hybrid **Gated-Delta-Net SSM + sparse full-attention + shared-expert MoE** (Qwen3-Next lineage). The model's math was cross-checked against llama.cpp's implementation of this architecture; no llama.cpp code is included. Moltra `rwkvx.c` is the structural template.
 
 **Structure clones `rwkvx.c`; loading follows the GGUF/llama path (`pn_qweight`, `gguf.c`), NOT rwkvx's safetensors path.** Hybrid of both.
 
@@ -85,14 +85,14 @@ shexp   = SwiGLU(x, ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp)
 sgate   = sigmoid(ffn_gate_inp_shexp · x)            # 1 scalar/token
 out     = moe_out + sgate · shexp
 ```
-Extends Pantheon's existing Mixtral MoE (routed top-k SwiGLU) with: **softmax+norm_topk_prob gating** and the **sigmoid-gated shared-expert** add.
+Extends Moltra's existing Mixtral MoE (routed top-k SwiGLU) with: **softmax+norm_topk_prob gating** and the **sigmoid-gated shared-expert** add.
 
 ## Dual state (per sequence, per layer)
 - **SSM layers (×30):** conv_state `(4-1)·8192 = 24,576` f32 + ssm_state `128·4096 = 524,288` f32 = **548,864 f32/layer**.
 - **Attention layers (×10):** KV cache, sized by `n_head_kv=2 × head_dim=256` per token (the *only* growing state).
 - Mirror `rwkvx.c`'s dual top-level struct: parallel per-type arrays indexed by per-type index, + `block_order[]`/`block_index[]`.
 
-## Pantheon mapping (from `rwkvx.c`)
+## Moltra mapping (from `rwkvx.c`)
 
 **Clone wholesale:** dual-state top struct; `block_order`/`block_index` interleave + forward dispatch; model = per-type block-struct arrays + emb/output_norm/head; forward skeleton (embed → ping-pong per-layer loop → final norm → head); engine hooks (add `PN_ARCH_QWEN35MOE` enum + branches in the ~6 `engine.c` sites: `pn_load_ex`, `pn_get_forward_fn`/direct-set, `pn_state_new/free/reset`, `pn_model_free`, generate/stream tokenizer routing); adapter shim mirroring `rwkvx.h`; threadpool TLS; own preallocated workspace (not the arena); q8 matvec infra (reuse for expert matrices).
 
@@ -119,7 +119,7 @@ Extends Pantheon's existing Mixtral MoE (routed top-k SwiGLU) with: **softmax+no
 - Apply the q/√S scale **once**.
 - `norm_topk_prob=true` (renormalize the top-8 weights).
 - **GQA head broadcast in the SSM (THE A8 gibberish bug — RESOLVED):** the 16 K/Q heads repeat over 32 V-heads via `ggml_repeat`, which **interleaves**: V-head `vh` pairs with K-head `vh % n_k_heads`, i.e. `vh = r*n_k_heads + kh` — **NOT** the blocked `vh = kh*kv_groups + r`. Same trap will appear in the GPU MoE/SSM port. Verified by per-layer activation bisection vs `llama-eval-callback`.
-- **ChatML reasoning prefill:** assistant turn opens with `<think>` (`add_generation_prompt`); without it the first generated token diverges from the oracle. Pantheon: `PN_CHAT_CHATML_THINK`.
+- **ChatML reasoning prefill:** assistant turn opens with `<think>` (`add_generation_prompt`); without it the first generated token diverges from the oracle. Moltra: `PN_CHAT_CHATML_THINK`.
 - ~~QK-norm / ssm_norm `(1+w)`~~ **RESOLVED (not the bug):** GGUF norm weights are ~1-centered (means 0.88–2.59, not ~0), so the converter baked `+1` into them → plain RMS is correct, matches llama.cpp. A8 should look at the **assembly wiring** (residual placement, norm points, kernel-handoff tensor layouts, state init), not the norm convention.
 
 ## A2 findings — apply in A3+ (verified against the real GGUF)

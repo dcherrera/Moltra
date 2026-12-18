@@ -204,6 +204,25 @@ int pn_catalog_refresh(pn_catalog *c, const char *url, const char *protocols, ch
     return rc;
 }
 
+int pn_catalog_refresh_fallback(pn_catalog *c, const char *url, const char *fallback,
+                                const char *protocols, char *err, size_t errlen)
+{
+    char first[256], second[256];
+
+    if (pn_catalog_refresh(c, url, protocols, first, sizeof(first)) == 0)
+        return 0;
+    if (!fallback || !fallback[0]) {
+        snprintf(err, errlen, "%s", first);
+        return -1;
+    }
+    if (pn_catalog_refresh(c, fallback, protocols, second, sizeof(second)) == 0) {
+        fprintf(stderr, "local: catalog from %s (%s failed: %s)\n", fallback, url, first);
+        return 0;
+    }
+    snprintf(err, errlen, "%s; fallback: %s", first, second);
+    return -1;
+}
+
 long long pn_catalog_version(pn_catalog *c)
 {
     long long v = -1;

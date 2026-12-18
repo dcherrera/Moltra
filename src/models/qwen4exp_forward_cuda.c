@@ -396,6 +396,11 @@ int pn_q4c_xfer(pn_q4c *g, fc_cuda_ctx *src_ctx, fc_buffer *src, fc_cuda_ctx *ds
         fc_buffer_copy_d2d_ctx(src_ctx, dst, 0, src, 0, bytes);
         return 0;
     }
+    if (pn_q4c_dx_on(g)) {   /* ordered on the two streams: no host wait */
+        const int rc = pn_q4c_dx_copy(g, src_ctx, src, dst_ctx, dst, bytes);
+        if (rc <= 0)
+            return rc;
+    }
     fc_sync_ctx(src_ctx);
     fc_buffer_to_cpu_n(src, g->xfer_host, bytes);
     fc_buffer_from_cpu_n(dst, g->xfer_host, bytes);
@@ -411,6 +416,12 @@ static void dpos_init(pn_q4c *g) {
     for (int s = 0; g->dpos && s < g->n_stage; s++)
         for (int p = 0; p < g->n_rank; p++)
             g->dpos &= fc_qsa_dpos_available_ctx(g->die[s][p].ctx, g->kv_type);
+    /* the PLE layer inside the segment: PN_QWEN4_PLE_PIECE=1, every PLE-stage die has
+     * fc_ple_mix_dpos (taken per pass only with the device hand-off on) */
+    e = getenv("PN_QWEN4_PLE_PIECE");
+    g->ple_piece = g->dpos && g->m->hp.ple_layer >= 0 && e && e[0] == '1';
+    for (int p = 0; g->ple_piece && p < g->n_rank; p++)
+        g->ple_piece &= fc_ple_dpos_available_ctx(g->die[g->ple_stage][p].ctx);
 }
 
 static int dies_init(pn_q4c *g, const pn_qwen4exp_cuda_opts *o) {
@@ -654,7 +665,8 @@ pn_qwen4exp_cuda *pn_qwen4exp_cuda_new(const pn_qwen4exp_model *m, const pn_qwen
     }
     pn_q4c_ledger_print(g);
     dpos_init(g);
-    if (pn_q4c_tp_init(g) != 0 || pn_q4c_slog_open(g) != 0 || pn_q4c_gr_init(g) != 0)
+    if (pn_q4c_tp_init(g) != 0 || pn_q4c_slog_open(g) != 0 || pn_q4c_gr_init(g) != 0 ||
+        pn_q4c_dx_init(g) != 0)
         goto fail;
     if (g->moe_k_norm > 0 && !fc_moe_topk_rescale_available_ctx(g->die[0][0].ctx)) {
         fprintf(stderr, "qwen4exp cuda: QWEN4EXP_MOE_ALPHA needs fc_moe_topk_rescale in the foundry PTX\n");
@@ -681,6 +693,7 @@ void pn_qwen4exp_cuda_free(pn_qwen4exp_cuda *g) {
             if (g->die[s][p].ctx)
                 fc_sync_ctx(g->die[s][p].ctx);
     pn_q4c_gr_free(g);            /* graphs and events live on the dies: before the contexts go */
+    pn_q4c_dx_free(g);
     pn_q4c_slog_close(g->slog);
     g->slog = NULL;
     pn_q4c_weights_free(g);
@@ -896,14 +909,42 @@ static int pc_moe(pn_q4c *g, const pn_q4c_piece_arg *a) {
     return 0;
 }
 
+/* The PLE layer with its inputs already on the dies (pn_q4c_ple_fetch): [the pending MoE
+ * combine], owner select and the layer, ring slots from the device positions. */
+static int pc_ple(pn_q4c *g, const pn_q4c_piece_arg *a) {
+    const pn_qwen4exp_hparams *hp = &g->m->hp;
+    const fc_hc_dims dims = { hp->n_embd, hp->hc_count, hp->hc_low_rank, hp->rms_eps };
+    const int s = a->s;
+    for (int p = 0; p < g->n_rank; p++) {
+        pn_q4c_scratch *sc = &g->die[s][p].sc;
+        if (a->pending && fc_hc_combine_ctx(g->die[s][p].ctx, &dims, sc->X[a->cur], sc->y,
+                                            sc->inject[1], a->n) != 0)
+            return -1;
+    }
+    if (a->pending)
+        tap(g, &g->die[s][0], a->il - 1, g->die[s][0].sc.X[a->cur], a->n - 1);
+    for (int p = 0; p < g->n_rank; p++)
+        if (pn_q4c_ple_layer_dev(g, &g->die[s][p], p, g->die[s][p].sc.X[a->cur], a->n) != 0)
+            return -1;
+    pn_q4c_slog_lap(g, PN_Q4L_PLE);
+    return 0;
+}
+
 /* Layer il, attention half on n rows from position pos: [PLE] HC_attn -> core -> E1 ->
  * output rows -> E2 (y). The PLE layer's host values (copies, ring slot) break the decode graph's
- * segment. */
+ * segment, unless its inputs were fetched at the stage's start (g->ple_fetched): then it is a
+ * piece. */
 static int layer_attn(pn_q4c *g, int il, int *cur, int pending, int pos, int n) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     const int s = pn_q4c_stage_of(g, il), R = g->n_rank, last = n - 1;
     const fc_hc_dims dims = { hp->n_embd, hp->hc_count, hp->hc_low_rank, hp->rms_eps };
-    if (il == hp->ple_layer) {
+    if (il == hp->ple_layer && g->ple_fetched) {
+        g->ple_fetched = 0;
+        pn_q4c_piece_arg a = { il, s, *cur, pending, pos, n };
+        if (pn_q4c_gr_piece(g, s, pc_ple, &a) != 0)
+            return -1;
+        pending = 0;
+    } else if (il == hp->ple_layer) {
         if (pn_q4c_gr_break(g, s) != 0)
             return -1;
         for (int p = 0; p < R; p++) {
@@ -980,11 +1021,20 @@ int pn_q4c_trunk_layer(pn_q4c *g, pn_q4c_tcur *c) {
     if (s > 0 && il == g->layer_lo[s]) {
         pn_q4c_slog_gpu(g, s - 1, 1);
         for (int p = 0; c->stage_pos && p < g->n_rank; p++)
-            fc_buffer_from_cpu_n(g->die[s][p].sc.pos, &c->pos, sizeof(c->pos));
+            if (pn_q4c_upload(g, g->die[s][p].ctx, g->die[s][p].sc.pos, &c->pos, sizeof(c->pos)) != 0)
+                return -1;
         if (stage_handoff(g, s, c->cur, c->pending, c->n) != 0)
             return -1;
         pn_q4c_slog_lap(g, PN_Q4L_HANDOFF);
         pn_q4c_slog_gpu(g, s, 0);
+    }
+    if (g->m->hp.ple_layer >= 0 && s == g->ple_stage && il == g->layer_lo[s]) {
+        /* a decode pass (one row, or batched rows at slot_pos; not a verify) with the PLE layer
+         * inside its segment: its inputs ahead of the stage's first segment */
+        g->ple_fetched = 0;
+        if (g->ple_piece && pn_q4c_dx_on(g) && !g->row_pos && (c->seqs || c->n == 1) &&
+            pn_q4c_ple_fetch(g, c->n) != 0)
+            return -1;
     }
     if (layer_attn(g, il, &c->cur, c->pending, c->pos, c->n) != 0 ||
         layer_ffn(g, il, &c->cur, c->n) != 0) {
@@ -1024,6 +1074,16 @@ static int zero_buffer(fc_buffer *b) {
 }
 
 int pn_qwen4exp_cuda_pos(const pn_qwen4exp_cuda *g) { return g->sq->n; }
+
+int pn_q4c_xchg_zero(pn_q4c *g) {
+    int rc = 0;
+    pn_q4c_sync_all(g);
+    for (int s = 0; s < pn_q4c_stages(g); s++)
+        for (int p = 0; p < g->n_rank; p++)
+            rc |= zero_buffer(g->die[s][p].sc.sync);
+    pn_q4c_sync_all(g);
+    return rc ? -1 : 0;
+}
 
 int pn_qwen4exp_cuda_reset(pn_qwen4exp_cuda *g) {
     if (pn_q4c_pipe_refuse(g, "reset"))
@@ -1086,7 +1146,8 @@ static int pass(pn_q4c *g, const uint32_t *tokens, int n, float *logits, float *
         goto fail;
     pn_q4c_slog_lap(g, PN_Q4L_ENGRAM);
     for (int p = 0; p < g->n_rank; p++)   /* the later stages' at their hand-offs */
-        fc_buffer_from_cpu_n(g->die[0][p].sc.pos, &pos, sizeof(pos));
+        if (pn_q4c_upload(g, g->die[0][p].ctx, g->die[0][p].sc.pos, &pos, sizeof(pos)) != 0)
+            goto fail;
     pn_q4c_slog_lap(g, PN_Q4L_SETUP);
     if (pn_q4c_trunk(g, tokens, n, pos, &cur, 1) != 0)
         goto fail;
@@ -1127,6 +1188,8 @@ static int pass(pn_q4c *g, const uint32_t *tokens, int n, float *logits, float *
         fc_buffer_to_cpu_n(g->die[last][p].sc.logits, logits + (size_t)p * (size_t)g->loc.vocab,
                            (size_t)g->loc.vocab * sizeof(float));
     pn_q4c_slog_lap(g, PN_Q4L_READ);
+    if (pn_q4c_mk_check(g) != 0)   /* every die drained: a megakernel abort fails the pass */
+        goto fail;
     pn_q4c_slog_end(g);
     pn_q4c_gr_pass_end(g);
     g->sq->n += n;

@@ -21,6 +21,7 @@
 #include "../core/engine.h"
 #include "json_reader.h"
 #include "tokenizer/tokenizer.h"
+#include "../core/pn_env.h"
 
 /* ============================================================
  * Token builder — mirrors src/core/chat.c's ChatML(+think) layout, but over a
@@ -309,7 +310,7 @@ bool sg_no_think_enabled(void)
 {
     static int cached = -1;
     if (cached < 0) {
-        const char *e = getenv("PANTHEON_NO_THINK");
+        const char *e = pn_env("NO_THINK");
         cached = (e && e[0] == '1') ? 1 : 0;
     }
     return cached != 0;
@@ -348,7 +349,7 @@ static int tb_push_generation_prefill(token_builder *tb, ft_tokenizer *tok,
          * enable_thinking=false serialization ("<think>\n\n</think>\n\n"), which
          * is the only reasoning control that family's template exposes — hence a
          * BINARY switch and not a graded effort level.  Requested per-request via
-         * `enable_thinking`, or process-wide via PANTHEON_NO_THINK. */
+         * `enable_thinking`, or process-wide via MOLTRA_NO_THINK. */
         tb_push_special(tb, tok, "<think>");
         tb_push_text(tb, tok, "\n\n");
         tb_push_special(tb, tok, "</think>");
@@ -626,6 +627,171 @@ static uint32_t *build_prompt_qwen4(struct pn_model *model, const sg_message *me
     return tb.tokens;
 }
 
+/* ============================================================
+ * Inkling 2 (the model's chat_template.jinja, in order): the tool_declare system message when there are
+ * tools; each message as role token [+ name] + content blocks; the effort system message before the first
+ * non-system message (or last); an assistant message's blocks are thinking, text, then its calls, and it ends
+ * with <|content_model_end_sampling|>. No generation prompt.
+ * ============================================================ */
+
+/* Text that may hold control strings: each "<|...|>" the vocab spells exactly is its id, the rest is text
+ * (the reference tokenizer splits a rendered prompt on its special tokens the same way). */
+static void ik_push_mixed(token_builder *tb, ft_tokenizer *tok, const char *text)
+{
+    const char *at = text ? text : "", *open;
+
+    while ((open = strstr(at, "<|")) != NULL) {
+        const char *close = strstr(open + 2, "|>");
+        int id = -1;
+        char piece[64];
+
+        if (close && (size_t)(close + 2 - open) < sizeof(piece)) {
+            memcpy(piece, open, (size_t)(close + 2 - open));
+            piece[close + 2 - open] = 0;
+            id = ft_token_to_id(tok, piece);
+            if (id >= 0 && (!ft_id_to_token(tok, id) || strcmp(ft_id_to_token(tok, id), piece) != 0))
+                id = -1;
+        }
+        if (id < 0) {
+            open += 2; /* not a control token: keep scanning past "<|" */
+            continue;
+        }
+        if (open > at) {
+            char *before = strndup(at, (size_t)(open - at));
+            if (!before) return;
+            tb_push_text(tb, tok, before);
+            free(before);
+        }
+        tb_push(tb, (uint32_t)id);
+        at = close + 2;
+    }
+    tb_push_text(tb, tok, at);
+}
+
+static const char *ik_role_token(const char *role)
+{
+    if (strcmp(role, "assistant") == 0) return "<|message_model|>";
+    if (strcmp(role, "system") == 0) return "<|message_system|>";
+    if (strcmp(role, "tool") == 0) return "<|message_tool|>";
+    return "<|message_user|>";
+}
+
+/* "Thinking effort level: N" (the template's effort_map: off 0, low 0.2, high 0.9 = the default, xhigh 0.99). */
+static void ik_push_effort(token_builder *tb, ft_tokenizer *tok, sg_thinking_mode mode)
+{
+    const char *level = "0.9";
+
+    if (mode == SG_THINKING_OFF || (mode == SG_THINKING_DEFAULT && sg_no_think_enabled())) level = "0";
+    else if (mode == SG_THINKING_EFFORT_LOW) level = "0.2";
+    else if (mode == SG_THINKING_EFFORT_XHIGH) level = "0.99";
+    tb_push_special(tb, tok, "<|message_system|>");
+    tb_push_special(tb, tok, "<|content_text|>");
+    tb_push_text(tb, tok, "Thinking effort level: ");
+    tb_push_text(tb, tok, level);
+    tb_push_special(tb, tok, "<|end_message|>");
+}
+
+/* The tool_declare block: [{"description","name","parameters","type"}] with every key sorted, compact. */
+static void ik_push_tools(token_builder *tb, ft_tokenizer *tok, const jr_value *tools)
+{
+    json_writer jw;
+
+    if (!jw_init(&jw)) return;
+    jw_raw(&jw, "[");
+    for (int i = 0; i < jr_array_len(tools); i++) {
+        const jr_value *tool = jr_array_get(tools, i);
+        const jr_value *fn = jr_object_get(tool, "function") ? jr_object_get(tool, "function") : tool;
+        const char *description = jr_as_string(jr_object_get(fn, "description"));
+        const char *name = jr_as_string(jr_object_get(fn, "name"));
+        const char *type = jr_as_string(jr_object_get(tool, "type"));
+        const jr_value *parameters = jr_object_get(fn, "parameters");
+
+        jw_raw(&jw, i ? ",{\"description\":" : "{\"description\":");
+        jw_string(&jw, description ? description : "");
+        jw_raw(&jw, ",\"name\":");
+        jw_string(&jw, name ? name : "");
+        jw_raw(&jw, ",\"parameters\":");
+        if (jr_kind(parameters) == JR_OBJECT && jr_object_member_count(parameters) > 0)
+            jr_to_json_sorted(parameters, &jw);
+        else
+            jw_raw(&jw, "{}");
+        jw_raw(&jw, ",\"type\":");
+        jw_string(&jw, type && *type ? type : "function");
+        jw_raw(&jw, "}");
+    }
+    jw_raw(&jw, "]");
+    tb_push_special(tb, tok, "<|message_system|>");
+    tb_push_text(tb, tok, "tool_declare");
+    tb_push_special(tb, tok, "<|content_xml|>");
+    if (!jw.oom) ik_push_mixed(tb, tok, jw.data);
+    tb_push_special(tb, tok, "<|end_message|>");
+    jw_free(&jw);
+}
+
+static void ik_push_message(token_builder *tb, ft_tokenizer *tok, const sg_message *m)
+{
+    const char *role = m->role ? m->role : "user";
+    const bool assistant = strcmp(role, "assistant") == 0;
+    const char *content = m->content ? m->content : "";
+    /* An assistant message's calls (tc_join_assistant_history, Inkling dialect) start at its first call block. */
+    const char *calls = assistant ? strstr(content, "<|message_model|>") : NULL;
+    const size_t text_len = calls ? (size_t)(calls - content) : strlen(content);
+    const bool reasoning = assistant && m->reasoning && m->reasoning[0];
+
+    if (reasoning) {
+        tb_push_special(tb, tok, "<|message_model|>");
+        tb_push_special(tb, tok, "<|content_thinking|>");
+        ik_push_mixed(tb, tok, m->reasoning);
+        tb_push_special(tb, tok, "<|end_message|>");
+    }
+    if (text_len > 0 || !(assistant && (calls || reasoning))) {
+        char *text = strndup(content, text_len);
+        if (!text) return;
+        tb_push_special(tb, tok, ik_role_token(role));
+        if (strcmp(role, "tool") == 0 && m->name && m->name[0])
+            tb_push_text(tb, tok, m->name);
+        tb_push_special(tb, tok, "<|content_text|>");
+        ik_push_mixed(tb, tok, text);
+        tb_push_special(tb, tok, "<|end_message|>");
+        free(text);
+    }
+    if (calls)
+        ik_push_mixed(tb, tok, calls);
+    if (assistant)
+        tb_push_special(tb, tok, "<|content_model_end_sampling|>");
+}
+
+static uint32_t *build_prompt_inkling2(struct pn_model *model, const sg_message *messages,
+                                       int n_messages, const sg_prompt_opts *opts,
+                                       int *n_out, sg_prompt_bounds *bounds)
+{
+    ft_tokenizer *tok = model->tokenizer;
+    const jr_value *tools = (const jr_value *)opts->tools;
+    token_builder tb;
+    bool effort = false;
+
+    if (!tb_init(&tb)) return NULL;
+    if (jr_array_len(tools) > 0)
+        ik_push_tools(&tb, tok, tools);
+    for (int i = 0; i < n_messages; i++) {
+        const char *role = messages[i].role ? messages[i].role : "user";
+        if (!effort && strcmp(role, "system") != 0) {
+            bounds->sys_len = tb.len;
+            ik_push_effort(&tb, tok, opts->thinking);
+            effort = true;
+        }
+        ik_push_message(&tb, tok, &messages[i]);
+    }
+    if (!effort) {
+        bounds->sys_len = tb.len;
+        ik_push_effort(&tb, tok, opts->thinking);
+    }
+    bounds->turn_start = tb.len;
+    bounds->think_prefill = 0;
+    *n_out = tb.len;
+    return tb.tokens;
+}
+
 int sg_resolve_qwen4_effort(sg_thinking_mode enable_thinking, const char *effort,
                             sg_thinking_mode *resolved, const char **error)
 {
@@ -706,6 +872,8 @@ uint32_t *sg_build_prompt_tokens_ex(struct pn_model *model,
     memset(bounds, 0, sizeof(*bounds));
     if (model->chat_style == PN_CHAT_QWEN4)
         return build_prompt_qwen4(model, messages, n_messages, opts, n_out, bounds);
+    if (model->chat_style == PN_CHAT_INKLING2)
+        return build_prompt_inkling2(model, messages, n_messages, opts, n_out, bounds);
     if (!tb_init(&tb)) return NULL;
 
     /* Templates that lead with {{ bos_token }} (e.g. MiniCPM5) need BOS at

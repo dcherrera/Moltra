@@ -1,3 +1,5 @@
+# Legacy: the unit for boxes installed before the rename to Moltra. It keeps working;
+# new installs use moltra-local.service (same user, same state, same flags).
 # Pantheon Local — the home inference appliance (`pantheon local`).
 # Install: see deploy/local/README.md. Starts on boot, restarts on failure,
 # reloads the remembered models itself. The pairing code is in the journal:

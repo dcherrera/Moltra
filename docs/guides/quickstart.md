@@ -1,13 +1,13 @@
 # Quickstart
 
-Build Pantheon and generate text in under a minute.
+Build Moltra and generate text in under a minute.
 
 ## Build
 
 ```bash
-git clone --recursive https://git.teamide.dev/David/Pantheon.git
-cd Pantheon
-make USE_BLAS=1 pantheon
+git clone --recursive https://github.com/dcherrera/Moltra.git
+cd Moltra
+make USE_BLAS=1 moltra
 ```
 
 In the public repository Foundry comes in as a git submodule at `foundry/`; in a
@@ -50,16 +50,16 @@ See [reference/supported-models.md](../reference/supported-models.md) for the fu
 
 ```bash
 # GGUF model
-./pantheon --model ../models/base/SmolLM2-135M-Instruct-Q8_0.gguf \
+./moltra --model ../models/base/SmolLM2-135M-Instruct-Q8_0.gguf \
   --prompt "The meaning of life is" --max-tokens 64
 
 # RWKV-X safetensors model (requires --vocab)
-./pantheon --model ../models/base/RWKV-X-0.2B-64k-Base.safetensors \
+./moltra --model ../models/base/RWKV-X-0.2B-64k-Base.safetensors \
   --vocab foundry/rwkvx/data/rwkv_vocab_v20230424.txt \
   --prompt "Hello world" --max-tokens 32
 
 # RWKV-X with INT8 quantization (~3x faster on ARM)
-./pantheon --model ../models/base/RWKV-X-0.2B-64k-Base.safetensors \
+./moltra --model ../models/base/RWKV-X-0.2B-64k-Base.safetensors \
   --vocab foundry/rwkvx/data/rwkv_vocab_v20230424.txt \
   --prompt "Hello world" --max-tokens 32 --quantize
 ```
@@ -85,7 +85,7 @@ See [reference/supported-models.md](../reference/supported-models.md) for the fu
 ## Benchmark
 
 ```bash
-./pantheon --model ../models/base/SmolLM2-135M-Instruct-Q8_0.gguf \
+./moltra --model ../models/base/SmolLM2-135M-Instruct-Q8_0.gguf \
   --prompt "The meaning of life is" --max-tokens 64 --bench --temperature 0
 ```
 
@@ -99,10 +99,10 @@ See [reference/supported-models.md](../reference/supported-models.md) for the fu
 
 ## C API
 
-Pantheon exposes a minimal C API for embedding into applications:
+Moltra exposes a minimal C API for embedding into applications:
 
 ```c
-#include "pantheon.h"
+#include "moltra.h"
 
 int main(void) {
     /* GGUF model */

@@ -278,6 +278,14 @@ int pn_tt_device_load_artifact(pn_tt_device *device, const char *path);
  * @return 0, or -1 with the reason on stderr
  */
 int pn_tt_device_open_artifact(pn_tt_device *device, const char *path);
+
+/**
+ * Keep every dense matmul weight with fewer than `tile_rows` K tiles OFF the card (call before
+ * the artifact is opened): it is neither placed nor counted in the Kt gcd, so it cannot drag
+ * the residency's one prefetch depth down (Inkling's loop controllers, Kt 2, would make it 2).
+ * The caller runs those weights on the host; pn_tt_device_find_weight does not find them.
+ */
+void pn_tt_device_set_dense_min_kt(pn_tt_device *device, uint32_t tile_rows);
 int pn_tt_device_place_artifact(pn_tt_device *device);
 
 /**
@@ -372,6 +380,15 @@ uint64_t pn_tt_device_extra_tensor_bytes(const pn_tt_device *device, const char 
 int pn_tt_device_artifact_tensor_tiles(const pn_tt_device *device, const char *name,
                                        uint32_t *tile_rows, uint32_t *tile_cols,
                                        uint32_t *tile_bytes);
+
+/**
+ * Stage the artifact's N-major `source_name` WHOLE (one bank) with its K padded to `tile_rows` tiles: each column's
+ * source tiles then zero tiles. For a weight too short in K for the resident depth (Kt 2 against depth 8): fed an
+ * input strip whose tiles past the source's K are zero, it computes the same sum.
+ * @return 0, or -1 with the reason on stderr
+ */
+int pn_tt_device_stage_weight_kpad(pn_tt_device *device, const char *source_name, uint32_t tile_rows,
+                                   pn_tt_weight *out_weight);
 
 int pn_tt_device_stage_weight_columns(pn_tt_device *device, const char *source_name,
                                       const pn_tt_column_run *runs, uint32_t run_count,
@@ -1029,6 +1046,18 @@ int pn_tt_silu_mul(pn_tt_device *device, const pn_tt_activation *a, const pn_tt_
 /** out = a * b, on the card (the MoE block's routing-weight scale). */
 int pn_tt_mul(pn_tt_device *device, const pn_tt_activation *a, const pn_tt_activation *b,
               const pn_tt_activation *output);
+
+/** out = bf16(a * b) rounded nearest-even by the SFPU before the pack: the host's bf16 multiply exactly (the
+ *  packer's own rounding differs from it on ties). Needs a program blob with FT_TT_OP_VECTOR_FN_MUL_RNE. */
+int pn_tt_mul_rne(pn_tt_device *device, const pn_tt_activation *a, const pn_tt_activation *b,
+                  const pn_tt_activation *output);
+
+/** out = tanh(a) * b and out = b - tanh(a) * b, in fp32 on the SFPU, packed bf16 (Inkling's loop-controller gates).
+ *  Need a program blob with FT_TT_OP_VECTOR_FN_TANH_MUL / _ONE_MINUS_TANH_MUL. */
+int pn_tt_tanh_mul(pn_tt_device *device, const pn_tt_activation *a, const pn_tt_activation *b,
+                   const pn_tt_activation *output);
+int pn_tt_one_minus_tanh_mul(pn_tt_device *device, const pn_tt_activation *a, const pn_tt_activation *b,
+                             const pn_tt_activation *output);
 
 /**
  * out = sigmoid(gate) * b, on the card — Ornith's ATTENTION output gate.

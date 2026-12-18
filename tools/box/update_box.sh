@@ -3,7 +3,7 @@
 # Copyright (C) 2026 David (Corey) Herrera
 #
 # @file update_box.sh
-# @brief Run on the Mac: move a Pantheon Local box to origin/main (or BOX_PANTHEON_REF), rebuild it, restart it.
+# @brief Run on the Mac: move a Moltra Local box to origin/main (or BOX_ENGINE_REF), rebuild it, restart it.
 #
 # @status Used for a Tenstorrent p150 box (--backend tt). The cuda profile is ready, not run yet.
 # @issues none
@@ -22,7 +22,7 @@
 # (override with BOX_ROOT). Steps:
 #   1. git fetch origin in the Mac Pantheon and foundry repos;
 #   2. refuse if either box checkout has uncommitted tracked changes;
-#   3. push origin/main (Pantheon: BOX_PANTHEON_REF) to refs/box/incoming, then `git checkout -B main` on the box;
+#   3. push origin/main (engine: BOX_ENGINE_REF) to refs/box/incoming, then `git checkout -B main` on the box;
 #   4. upload box_rebuild_restart.sh and run it detached (setsid nohup), which does
 #      `make clean && make <flags> FOUNDRY=<box foundry> pantheon` and restarts the box
 #      the way tests/local/lib.sh lt_stop/lt_start does (port 8411, build/local_hw);
@@ -31,8 +31,9 @@
 # Env: FOUNDRY_REPO (Mac foundry repo; default foundry/ or ../foundry of this checkout or
 #      of the main checkout when run from a worktree),
 #      BOX_ROOT (absolute path on the box; default $HOME/box there), BOX_TIMEOUT_SECONDS (default 3600),
-#      BOX_PANTHEON_REF (Pantheon ref to put on the box; default origin/main, e.g.
-#      origin/<branch> to try an unmerged fix; foundry always gets origin/main),
+#      BOX_ENGINE_REF (engine ref to put on the box; default origin/main, e.g.
+#      origin/<branch> to try an unmerged fix; foundry always gets origin/main; the old name
+#      BOX_PANTHEON_REF is read when it is not set),
 #      BOX_RUN_ENV (env for `pantheon local`; tt default FT_TT_DRIVER=udrv, which
 #      refuses to start while another process holds the card: BOX_RUN_ENV= runs the box
 #      CPU-resident, e.g. next to another serve; on a multi-GPU CUDA box,
@@ -46,6 +47,11 @@ PANTHEON_REPO=$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel) || exit 1
 BOX_TIMEOUT_SECONDS=${BOX_TIMEOUT_SECONDS:-3600}
 
 die() { echo "update_box: $*" >&2; exit 1; }
+
+# The engine ref to put on the box: BOX_ENGINE_REF, else the old BOX_PANTHEON_REF, else origin/main.
+box_engine_ref() {
+    echo "${BOX_ENGINE_REF:-${BOX_PANTHEON_REF:-origin/main}}"
+}
 
 print_usage() {
     sed -n '/^# Usage:/,/^#$/p' "$0" | sed 's/^# \{0,1\}//'
@@ -151,7 +157,7 @@ BOX_STATUS_FILE=$BOX_PANTHEON_DIR/build/box_update.status
 
 prepare_box_checkout "$BOX_PANTHEON_DIR"
 prepare_box_checkout "$BOX_FOUNDRY_DIR"
-push_ref_to_box "$PANTHEON_REPO" "$BOX_PANTHEON_DIR" "${BOX_PANTHEON_REF:-origin/main}"
+push_ref_to_box "$PANTHEON_REPO" "$BOX_PANTHEON_DIR" "$(box_engine_ref)"
 push_ref_to_box "$MAC_FOUNDRY_REPO" "$BOX_FOUNDRY_DIR" origin/main
 start_detached_rebuild
 echo "update_box: building on $BOX_HOST ($BOX_HOST_MAKE_FLAGS); polling $BOX_STATUS_FILE"

@@ -19,6 +19,7 @@
 #define PN_INKLING2_H
 
 #include <stdint.h>
+#include <stdio.h>
 
 #include "../core/qweight.h"
 #include "../formats/gguf.h"
@@ -54,6 +55,56 @@ typedef struct {
     pn_qweight ctrl_down[PN_IK_CTRL], ctrl_gain[PN_IK_CTRL], ctrl_forget[PN_IK_CTRL];
 } pn_ik_layer;
 
+/**
+ * A MoE backend for one visit (the card, inkling2_tt.h): route `x` (the normed FFN input, [n_embd]) over layer
+ * `layer`'s router and experts and write the weighted expert sum to `y` [n_embd] and the chosen experts, rank
+ * order, to `sel` [n_expert_used]. 0, or -1 (the token fails).
+ */
+typedef int (*pn_ik_moe_fn)(void *user, int layer, int slot, const float *x, float *y, int *sel);
+
+/** A dense matmul backend: y = W x for the 2-D weight `w` of this model. 0 done, 1 not served here (the CPU
+ *  runs it), -1 failed (the token fails). */
+typedef int (*pn_ik_mv_fn)(void *user, const pn_qweight *w, const float *x, float *y);
+
+/** A head backend: the unembedding of `x` (the normed head input, [n_embd]) and its top `n` raw logits (before
+ *  the softcap) as (id, value) pairs, best first, the lowest id on a tie. 0, or -1 (the token fails). */
+typedef int (*pn_ik_head_fn)(void *user, const float *x, int n, int *ids, float *vals);
+
+#define PN_IK_HEAD_MAX_N 64
+
+/**
+ * An attention backend for one visit (the card): the visit's attention and its output gate + projection.
+ * In: q [n_head * head_dim] and r [n_head * n_rel] (clipped, tau applied), sink [n_head], the position's k, v
+ * [n_head_kv * head_dim] (after the convs, the clip and the norm), in0 [n_embd] (the gate's input); `seq` the
+ * sequence (its state), `pos` the position. Out: wo [n_embd] = W_o (sigmoid(W_gate in0) * attention). 0, or -1.
+ */
+/**
+ * A projections backend for one visit (the card): from the visit's three mixed attention inputs in3 [3][n_embd]
+ * (the q, k, v roles before the loop controllers) and, on a loop visit, its messages msgs [4][n_embd] (NULL
+ * otherwise): the controllers, the attention norms and every projection of the normed inputs. Out: q [n_head *
+ * head_dim], kp, vp [n_head_kv * head_dim], r [n_head * n_rel], sink [n_head], and on a global layer tk, tv
+ * [conv * n_head_kv]. The gate's normed input stays there for the attention backend. 0, or -1.
+ */
+typedef int (*pn_ik_qkv_fn)(void *user, int layer, const float *in3, const float *msgs, float *q, float *kp,
+                            float *vp, float *r, float *sink, float *tk, float *tv);
+
+/** An FFN-input backend for a loop visit: the FFN controller of x (the mixed FFN input [n_embd]) and msg
+ *  [n_embd], then the FFN norm, left on the backend as the MoE's input (the MoE backend then ignores its x). 0/-1. */
+typedef int (*pn_ik_ffn_fn)(void *user, int layer, const float *x, const float *msg);
+
+/**
+ * A whole-visit attention backend (the card): from the visit's three mixed inputs in3 [3][n_embd] (before the loop
+ * controllers) and its messages (NULL off the loop), everything up to the output projection: controllers, norms,
+ * projections, the convs, clips and norms of q / k / v / r, the K / V cache and history, the attention, the gate.
+ * Out: wo [n_embd]. `tau` the global layers' scale (applied there). 0, or -1.
+ */
+typedef int (*pn_ik_visit_fn)(void *user, const void *seq, int layer, int slot, int pos, const float *in3,
+                              const float *msgs, float tau, float *wo);
+
+typedef int (*pn_ik_attn_fn)(void *user, const void *seq, int layer, int slot, int pos, const float *in0,
+                             const float *q, const float *r, const float *sink, const float *k, const float *v,
+                             float *wo);
+
 typedef struct {
     pn_ik_hparams hp;
     pn_gguf_file *gguf;
@@ -62,6 +113,29 @@ typedef struct {
     pn_ik_layer layers[PN_IK_MAX_LAYERS];
     void **owned; /* fp32 copies of the small tensors */
     int n_owned, cap_owned;
+    pn_ik_moe_fn moe_fn; /* non-NULL: every visit's router + experts run there, not on the CPU */
+    void *moe_user;
+    /* CPU only, the bf16-operand floor (the card's bars): round the MoE's operands where the card does: the
+     * router and gate/up input, the SwiGLU output, the down input bf16(act x bf16(w T2)) (T2 folded into the
+     * weight) and the down output. */
+    int moe_bf16;
+    pn_ik_mv_fn mv_fn; /* non-NULL: dense 2-D matmuls (attention, controllers, head) are offered there first */
+    void *mv_user;
+    /* CPU only, the stage-B floor: dense matmul inputs and outputs rounded to bf16 (the card's operands). */
+    int dense_bf16;
+    /* head_fn with head_topn in 1..PN_IK_HEAD_MAX_N: the head's matmul and a top-N run there, and pn_ik_step's
+     * logits row is -inf outside those N ids (their softcapped values on them); 0: the whole row (mv_fn / CPU). */
+    pn_ik_head_fn head_fn;
+    void *head_user;
+    int head_topn;
+    pn_ik_attn_fn attn_fn; /* non-NULL: every visit's attention, gate and output projection run there */
+    void *attn_user;
+    pn_ik_qkv_fn qkv_fn;   /* non-NULL (with attn_fn): the controllers, attention norms and projections there */
+    void *qkv_user;
+    pn_ik_ffn_fn ffn_fn;   /* non-NULL (with qkv_fn or visit_fn): a loop visit's FFN controller + norm there */
+    void *ffn_user;
+    pn_ik_visit_fn visit_fn; /* non-NULL: the whole attention side of every visit there (the CPU's caches unused) */
+    void *visit_user;
 } pn_ik_model;
 
 /** Per cache slot: K, V for every position, the conv inputs of the last conv-1 tokens. */
@@ -86,16 +160,24 @@ void pn_ik_model_free(pn_ik_model *m);
 pn_ik_state *pn_ik_state_new(const pn_ik_model *m, int ctx);
 void pn_ik_state_free(pn_ik_state *s);
 
-/** Run one token at position s->n_pos; logits [vocab] (unpadded). 0, or -1 past the context. */
+/** Run one token at position s->n_pos; logits [vocab] (unpadded; a top-N row under head_topn). 0, or -1 past the
+ *  context or when a backend fails. */
 int pn_ik_step(const pn_ik_model *m, pn_ik_state *s, int token, float *logits);
 
 /**
  * Trace hook (tests): called with llama.cpp's callback names ("Qcur", "Kcur", "Vcur", "Rcur",
  * "kqv_out", "attn_out", "ffn_inp", "ffn_out", "l_out" with the cache slot; "result_norm" with -1)
- * and the token's values. NULL disables it. Not thread-safe.
+ * and the token's values; "ffn_route" with the chosen expert ids (rank order, as floats) and, on the CPU path,
+ * "ffn_route_key" with their selection keys s + bias (rank order) then the best unchosen key (k + 1 values).
+ * NULL disables it. Not thread-safe.
  */
 typedef void (*pn_ik_trace_fn)(const char *name, int slot, const float *v, int n, void *user);
 void pn_ik_set_trace(pn_ik_trace_fn fn, void *user);
+
+/** Profile (tests, PN_IK_PROFILE): 1 resets and starts the host-wall accounting per op family of pn_ik_step, 0
+ *  stops it. pn_ik_profile_report writes one line a family (ms a token, the dense-matmul share). Not thread-safe. */
+void pn_ik_set_profile(int on);
+void pn_ik_profile_report(FILE *f, double tokens);
 
 /* ---- ops (inkling2_ops.c), exposed for the per-op tests ---- */
 

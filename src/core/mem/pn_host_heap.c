@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../pn_env.h"
+
 #if defined(__GLIBC__)
 #include <malloc.h>
 #include <stdatomic.h>
@@ -19,7 +21,7 @@
 
 static bool heap_tune_enabled(void)
 {
-    const char *e = getenv("PANTHEON_HEAP_TUNE");
+    const char *e = pn_env("HEAP_TUNE");
     return !(e && strcmp(e, "0") == 0);
 }
 

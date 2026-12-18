@@ -450,6 +450,41 @@ static void render_one_call_ornith(json_writer *jw, const jr_value *fn)
     jw_raw(jw, "}\n```");
 }
 
+/* Inkling 2: <|message_model|>NAME<|content_invoke_tool_json|>{"name":NAME,"args":{...}}<|end_message|>, the args'
+ * keys sorted at the top level (each value compact, its own order), as the template writes it. Arguments sent as
+ * a JSON string are parsed first (the template takes an object). */
+static void render_one_call_inkling2(json_writer *jw, const jr_value *fn)
+{
+    const char *name = jr_as_string(jr_object_get(fn, "name"));
+    const jr_value *av = jr_object_get(fn, "arguments");
+    jr_value *parsed = jr_kind(av) == JR_STRING ? jr_parse(jr_as_string(av)) : NULL;
+    const jr_value *args = parsed ? parsed : av;
+    const int n = jr_object_member_count(args);
+    int order[64];
+
+    jw_raw(jw, "<|message_model|>");
+    jw_raw(jw, name ? name : "");
+    jw_raw(jw, "<|content_invoke_tool_json|>{\"name\":");
+    jw_string(jw, name ? name : "");
+    jw_raw(jw, ",\"args\":{");
+    for (int i = 0; i < n && i < 64; i++) {
+        int j = i;
+        while (j > 0 && strcmp(jr_object_key_at(args, order[j - 1]), jr_object_key_at(args, i)) > 0) {
+            order[j] = order[j - 1];
+            j--;
+        }
+        order[j] = i;
+    }
+    for (int i = 0; i < n && i < 64; i++) {
+        if (i) jw_raw(jw, ",");
+        jw_string(jw, jr_object_key_at(args, order[i]));
+        jw_raw(jw, ":");
+        jr_to_json(jr_object_value_at(args, order[i]), jw);
+    }
+    jw_raw(jw, "}}<|end_message|>");
+    jr_free(parsed);
+}
+
 char *tc_render_assistant_tool_calls(const jr_value *tool_calls,
                                      bool content_empty, tc_dialect dialect)
 {
@@ -462,11 +497,13 @@ char *tc_render_assistant_tool_calls(const jr_value *tool_calls,
         const jr_value *call = jr_array_get(tool_calls, i);
         const jr_value *fn = jr_object_get(call, "function");
         if (jr_kind(fn) != JR_OBJECT) fn = call;   /* tolerate flattened shape */
-        if (dialect != TC_DIALECT_QWEN4_XML) {
+        if (dialect != TC_DIALECT_QWEN4_XML && dialect != TC_DIALECT_INKLING2_JSON) {
             if (i == 0) jw_raw(&jw, content_empty ? "" : "\n\n");
             else        jw_raw(&jw, "\n");
         }
-        if (dialect == TC_DIALECT_ORNITH_JSON) {
+        if (dialect == TC_DIALECT_INKLING2_JSON) {
+            render_one_call_inkling2(&jw, fn);
+        } else if (dialect == TC_DIALECT_ORNITH_JSON) {
             render_one_call_ornith(&jw, fn);
         } else {
             jw_raw(&jw, "<tool_call>\n");
@@ -482,8 +519,9 @@ char *tc_render_assistant_tool_calls(const jr_value *tool_calls,
 char *tc_join_assistant_history(const char *content, const jr_value *tool_calls,
                                 tc_dialect dialect)
 {
-    char *trimmed = dup_trim(content ? content : "",
-                             content ? content + strlen(content) : "");
+    /* Inkling 2's template writes the content as sent; the others |trim it. */
+    char *trimmed = dialect == TC_DIALECT_INKLING2_JSON ? strdup(content ? content : "")
+                    : dup_trim(content ? content : "", content ? content + strlen(content) : "");
     if (!trimmed) return NULL;
     char *calls = tc_render_assistant_tool_calls(tool_calls, trimmed[0] == '\0',
                                                  dialect);
@@ -765,7 +803,7 @@ static char *parse_call_arguments(const char *body, const char *limit,
          * grammar running, a turn that ended mid-call is SG_TOOL_GRAMMAR_INCOMPLETE
          * and every call parsed out of it is refused before the wire
          * (openai_chat.c, TC_PARSE_CALL_INCOMPLETE).  Parameter-level — and this is
-         * the one that holds when no grammar ran at all (PANTHEON_TOOL_GRAMMAR is
+         * the one that holds when no grammar ran at all (MOLTRA_TOOL_GRAMMAR is
          * off by default, and a request with no tools never builds one) — `closed`
          * is a fact about THESE BYTES: a cut inside a value leaves no terminator,
          * so the value stays dropped exactly as before.  The residue the two do not
@@ -1630,6 +1668,53 @@ static int recover_captured_call(const char *value, const jr_value *tools,
     return 0;
 }
 
+/* Parse Inkling 2's calls: "<|message_model|>NAME<|content_invoke_tool_json|>{..}<|end_message|>"
+ * a call (several are parallel calls), the object {"name":..,"args":{..}} read by the shared JSON
+ * call reader.  A call the model started and did not finish (no opener after the name, or an
+ * object that does not close) is not repaired: it is reported as TC_PARSE_CALL_INCOMPLETE, and an
+ * object naming no known tool as TC_PARSE_CALL_NAME_UNKNOWN.  Returns 0, or -1 on OOM. */
+static int parse_inkling2(const char *text, const jr_value *tools, tc_tool_call **calls,
+                          int *n, int *cap, tc_parse_error *err)
+{
+    static const char open[] = "<|message_model|>", invoke[] = "<|content_invoke_tool_json|>";
+    const char *end = text + strlen(text), *p = text;
+
+    while ((p = strstr(p, open)) != NULL) {
+        const char *name = p + strlen(open), *next = strstr(name, open);
+        const char *limit = next ? next : end, *call = strstr(name, invoke);
+        char fname[128];
+        size_t flen;
+
+        if (call && call >= limit) call = NULL;
+        flen = (size_t)((call ? call : limit) - name);
+        if (flen >= sizeof(fname)) flen = sizeof(fname) - 1;
+        memcpy(fname, name, flen);
+        fname[flen] = '\0';
+        if (!call) {
+            note_failure(err, TC_PARSE_CALL_INCOMPLETE, fname, NULL,
+                         "call incomplete: the turn ended before the call's JSON");
+        } else {
+            const char *body = call + strlen(invoke);
+            const char *obj = memchr(body, '{', (size_t)(limit - body));
+            const char *obj_end = obj ? json_object_end(obj, limit) : NULL;
+            int before = *n;
+
+            if (!obj_end) {
+                note_failure(err, TC_PARSE_CALL_INCOMPLETE, fname, NULL,
+                             "call incomplete: its JSON object does not close");
+            } else {
+                if (push_calls_from_object_slice(obj, obj_end, tools, calls, n, cap) != 0)
+                    return -1;
+                if (*n == before)
+                    note_failure(err, TC_PARSE_CALL_NAME_UNKNOWN, fname, NULL,
+                                 "the call's object names no known tool");
+            }
+        }
+        p = limit;
+    }
+    return 0;
+}
+
 int tc_parse_tool_calls(const char *text, const jr_value *tools,
                         tc_dialect dialect, tc_tool_call **out, int *n_out)
 {
@@ -1658,6 +1743,12 @@ int tc_parse_tool_calls_diagnosed(const char *text, const jr_value *tools,
         if (parse_ornith_json(text, tools, &calls, &n, &cap, NULL, repair) != 0) {
             tc_tool_calls_free(calls, n);
             tc_parse_repair_free(repair);
+            return -1;
+        }
+    } else if (dialect == TC_DIALECT_INKLING2_JSON) {
+        if (parse_inkling2(text, tools, &calls, &n, &cap, err) != 0) {
+            tc_tool_calls_free(calls, n);
+            tc_parse_error_free(err);
             return -1;
         }
     } else if (has_attr_function(text)) {

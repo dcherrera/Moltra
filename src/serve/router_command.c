@@ -65,7 +65,7 @@ static volatile int g_running = 1;
 
 static void print_router_usage(void)
 {
-    printf("Usage: pantheon router [--host <addr>] [--port <n>]\n\n");
+    printf("Usage: moltra router [--host <addr>] [--port <n>]\n\n");
     printf("Runs the dispatch layer: model-instance registry + least-busy router.\n");
     printf("Local position (no auth). Serve instances self-register against it.\n\n");
     printf("Options:\n");
@@ -153,7 +153,7 @@ static void dispatch(int cfd, router_ctx *ctx, const hs_request *req)
     }
     if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/") == 0) {
         hs_send_json(cfd, 200,
-                     "{\"service\":\"pantheon-router\",\"status\":\"ok\"}");
+                     "{\"service\":\"moltra-router\",\"status\":\"ok\"}");
         return;
     }
     hs_send_error(cfd, 404, "not_found", "unknown route");

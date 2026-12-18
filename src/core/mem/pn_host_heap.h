@@ -17,7 +17,7 @@
  *                          returns the free pages inside every arena.
  *
  * Capping the arena count (M_ARENA_MAX) was measured too and does not help.
- * No-ops off glibc. PANTHEON_HEAP_TUNE=0 turns both off (A/B escape hatch).
+ * No-ops off glibc. MOLTRA_HEAP_TUNE=0 turns both off (A/B escape hatch).
  * Thread-safe: yes. */
 #ifndef PN_HOST_HEAP_H
 #define PN_HOST_HEAP_H

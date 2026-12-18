@@ -39,8 +39,9 @@ static void test_plain_serve_still_needs_model(void)
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 1, "serve without --model exits 1");
 }
 
-/* H2o: a plain `pantheon local` uses the built-in catalog URL; --catalog-url
- * overrides it, and '' turns the fetch off. */
+/* H2o: a plain `moltra local` uses the built-in catalog URL, with the old
+ * Pantheon URL as its fallback; --catalog-url overrides it (no fallback), and ''
+ * turns the fetch off. */
 static void test_default_catalog_url(void)
 {
     static pn_local_ctx c;
@@ -50,12 +51,17 @@ static void test_default_catalog_url(void)
 
     printf("default_catalog_url:\n");
     CHECK(pn_local_parse_args(&c, 1, plain, 1) == 0 &&
-          strcmp(c.catalog_url, "https://huggingface.co/TeamIDE/pantheon-catalog/resolve/main/"
+          strcmp(c.catalog_url, "https://huggingface.co/TeamIDE/moltra-catalog/resolve/main/"
                                 "catalog.json") == 0, "no flag -> the TeamIDE HF catalog");
+    CHECK(strcmp(c.catalog_fallback_url, "https://huggingface.co/TeamIDE/pantheon-catalog/"
+                                         "resolve/main/catalog.json") == 0,
+          "no flag -> the old Pantheon catalog as fallback");
     CHECK(c.port == 8400 && strcmp(c.host, "0.0.0.0") == 0, "other defaults kept");
     CHECK(pn_local_parse_args(&c, 3, mirror, 1) == 0 &&
-          strcmp(c.catalog_url, "https://mirror.example/c.json") == 0, "--catalog-url overrides");
-    CHECK(pn_local_parse_args(&c, 3, none, 1) == 0 && c.catalog_url[0] == '\0',
+          strcmp(c.catalog_url, "https://mirror.example/c.json") == 0 &&
+          c.catalog_fallback_url[0] == '\0', "--catalog-url overrides, no fallback");
+    CHECK(pn_local_parse_args(&c, 3, none, 1) == 0 && c.catalog_url[0] == '\0' &&
+          c.catalog_fallback_url[0] == '\0',
           "--catalog-url '' = no catalog");
 }
 

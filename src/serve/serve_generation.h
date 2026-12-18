@@ -101,6 +101,9 @@ typedef struct {
      * append-resume path can match the previous turn exactly instead of
      * diverging at the forced <think> opener.  See build_prompt(). */
     const char *reasoning;
+    /* Tool results only: the function name the result answers (Inkling 2's <|message_tool|>NAME header), or
+     * NULL. Borrowed. */
+    const char *name;
 } sg_message;
 
 /* Resolved OpenAI `tool_choice` (forced-call mode).
@@ -138,10 +141,10 @@ typedef enum {
  * "<think>\n" (reason) or "<think>\n\n</think>\n\n" (do not).  There is no
  * graded "reasoning effort" in the template, so there is no graded mode here.
  *
- *   DEFAULT : the request said nothing → the process-wide PANTHEON_NO_THINK
+ *   DEFAULT : the request said nothing → the process-wide MOLTRA_NO_THINK
  *             env decides, exactly as before.  Zero value, so a memset-0
  *             sg_gen_params (every non-HTTP caller) is byte-identical to today.
- *   ON      : `"enable_thinking": true`  → reason, even under PANTHEON_NO_THINK.
+ *   ON      : `"enable_thinking": true`  → reason, even under MOLTRA_NO_THINK.
  *   OFF     : `"enable_thinking": false` → prefill the CLOSED empty think block.
  *
  * Resolve with sg_thinking_suppressed(); never test the enum directly, or the
@@ -177,7 +180,7 @@ typedef struct {
                            * TC_DIALECT_QWEN_XML → byte-identical XML behavior. */
     const void *tools;    /* borrowed request `tools` JSON (jr_value*), or NULL.
                            * Only consulted for Phase-5 grammar-constrained
-                           * decoding, and only when PANTHEON_TOOL_GRAMMAR=1;
+                           * decoding, and only when MOLTRA_TOOL_GRAMMAR=1;
                            * unset/NULL → the sampler is byte-identical. */
     const void *required_if_reasoned; /* borrowed request `required_if_reasoned`
                            * (jr_value* array of property names), or NULL.  Each
@@ -192,7 +195,7 @@ typedef struct {
     sg_tool_choice_kind tool_choice;  /* resolved `tool_choice` (default AUTO).
                            * Phase-5 forced-call mode: REQUIRED/FUNCTION compel a
                            * call (grammar's FREE state forced to the opener);
-                           * only acts when PANTHEON_TOOL_GRAMMAR=1 and tools are
+                           * only acts when MOLTRA_TOOL_GRAMMAR=1 and tools are
                            * present.  AUTO leaves the pre-forced behavior. */
     const char *forced_name;  /* target function name for SG_TOOL_CHOICE_FUNCTION;
                            * NULL otherwise.  Owned by the caller's request (must
@@ -323,7 +326,7 @@ typedef void (*sg_delta_fn)(const char *text, int is_reasoning,
  * turn ended, and it computes that bit already; this carries it to the HTTP layer,
  * which refuses to hand such a call to the client (TC_PARSE_CALL_INCOMPLETE).
  *
- * ABSENT is not a soft "no": it means no tool grammar ran (PANTHEON_TOOL_GRAMMAR
+ * ABSENT is not a soft "no": it means no tool grammar ran (MOLTRA_TOOL_GRAMMAR
  * off, no tools on the request, a response_format turn, or a build that fell back
  * to inert), so there is no verdict and the caller must not gate on one.  A
  * grammar that never entered a call is also ABSENT — the model answered in prose,
@@ -439,7 +442,7 @@ typedef struct {
 } sg_prefix_ctx;
 
 /**
- * Does this request arm the tool-call grammar?  The PANTHEON_TOOL_GRAMMAR
+ * Does this request arm the tool-call grammar?  The MOLTRA_TOOL_GRAMMAR
  * policy: "0" never; "1" every request carrying tools; unset (or any other
  * value) only tool_choice "required" — the client asked for a call every turn.
  *
