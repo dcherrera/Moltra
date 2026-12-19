@@ -31,7 +31,7 @@
 #        Phases: solo  seats s1..s4 each alone, a ~1.7k-token prompt, N_GEN tokens;
 #                tool  two tool turns on s3 alone with TOOLS (a JSON tool-schema array; the tool grammar
 #                      is live);
-#                k=2   s1, s2 together (two seats: plain decode, pipelined).
+#                k=2   s1, s2 together (two seats: plain decode, pipelined), K2_REPS times.
 #        Every request's greedy token hash (PN_SERVE_TOKEN_HASH) goes to <out>/<arm>/hashes.txt. GATE PASS
 #        needs: every arm but red identical to off; red different; the pinned arms and reds ran MTP cycles
 #        that kept drafts
@@ -43,7 +43,7 @@
 #   ARGUS_BENCH=<bench_stream> CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=4,5,6,7,8,9 \
 #     tests/local/serve_mtp_gate_k80.sh <model> <mtp file> <dies> <out dir>
 # Optional: ARMS ("off on nogram red"), PORT (8417), CTX (32768), KV (f16), N_GEN (128), TOOLS (file).
-#           SAMPLING ("0.6,0.95,20": temperature, top_p, top_k), HIST_W (0), PIN_D (3)
+#           SAMPLING ("0.6,0.95,20": temperature, top_p, top_k), HIST_W (0), PIN_D (3), K2_REPS (1)
 set -u
 cd "$(dirname "$0")/../.." || exit 1
 model=${1:?model}; mtp=${2:?mtp file}; dies=${3:?dies}; out=${4:?out dir}
@@ -53,6 +53,7 @@ TOOLS=${TOOLS:-}
 SAMPLING=${SAMPLING:-0.6,0.95,20}
 HIST_W=${HIST_W:-0}
 PIN_D=${PIN_D:-3}
+K2_REPS=${K2_REPS:-1}
 head=(--mtp-file "$mtp")
 [ "$mtp" = - ] && head=(--mtp)
 mkdir -p "$out" || exit 2
@@ -154,12 +155,15 @@ run_arm() {  # run_arm <arm>: one serve, every phase; hashes into $out/<arm>/has
         speed tool tool_s2
         n_tool=2
     fi
-    from=$(($(wc -l < "$d/serve.log") + 1))
-    local pids=()
-    for i in 1 2; do (client "k2_s$i" "$out/p$i.txt" "s$i" "$N_GEN") & pids+=($!); done
-    wait "${pids[@]}"
-    phase_hashes k2 "$from" 2
-    for i in 1 2; do speed k2 "k2_s$i"; done
+    local rep pids
+    for rep in $(seq 1 "$K2_REPS"); do
+        from=$(($(wc -l < "$d/serve.log") + 1))
+        pids=()
+        for i in 1 2; do (client "k2_s$i" "$out/p$i.txt" "s$i" "$N_GEN") & pids+=($!); done
+        wait "${pids[@]}"
+        phase_hashes k2 "$from" 2
+        for i in 1 2; do speed k2 "k2_s$i"; done
+    done
     if [ "${arm#s}" != "$arm" ]; then   # seeded sampled requests: reproducible, so MTP must match soff
         : > "$d/seeded.txt"
         for sd in 7 11 13; do
@@ -187,7 +191,7 @@ run_arm() {  # run_arm <arm>: one serve, every phase; hashes into $out/<arm>/has
     kill -TERM "$pid" 2>/dev/null
     for _ in $(seq 1 60); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
     kill -KILL "$pid" 2>/dev/null
-    local cycles kept errs want=$((6 + n_tool))
+    local cycles kept errs want=$((4 + 2 * K2_REPS + n_tool))
     cycles=$(sed -n 's/.*\[spec\] mtp-cuda request: \([0-9]*\) cycles.*/\1/p' "$d/serve.log" | awk '{ s += $1 } END { print s + 0 }')
     kept=$(sed -n 's/.*cycles, [0-9]* drafts, \([0-9]*\) accepted.*/\1/p' "$d/serve.log" | awk '{ s += $1 } END { print s + 0 }')
     errs=$(grep -Ec 'MTP cycle failed|speculative step failed|refused: a verify waits|decode_slots failed|MTP draft: sequence' "$d/serve.log")
