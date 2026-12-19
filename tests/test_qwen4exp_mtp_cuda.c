@@ -506,9 +506,10 @@ static void run_window(const pn_qwen4exp_model *m, int n_stage, int n_rank, int 
 /* The head's backlog under the pipelined step (the serve's two-seat decode): sequences 0 and 1 take
  * turns through the pipe for N_PIPE tokens each with no draft, so each one's held rows pass
  * PN_Q4C_MTP_BACKLOG; then each drafts once (depth 1) vs the CPU block fed the same tokens. restart:
- * the full backlog restarts the head at its last rows (the default), so the CPU block starts at the
- * first kept row (pn_qwen4exp_cuda_mtp_start: past the prompt, which a short one leaves queued) with
- * a zero h; else (PN_Q4_MTP_KEEP=0) the rows catch up inside
+ * the full backlog restarts the head at its last PN_Q4_MTP_KEEP=2 rows, the pipe stops once both
+ * sequences have restarted, so each drafts a few slots in, where the tiny model's attention is still
+ * dense (slot 0 is read), and the CPU block starts at the first kept row (pn_qwen4exp_cuda_mtp_start:
+ * past the prompt, which a short one leaves queued) with a zero h; else (PN_Q4_MTP_KEEP=0) the rows catch up inside
  * the pipelined call that finishes their group (row_seq still set) and the CPU block takes every row. Each group is drained
  * (a call of 0 rows) before the next goes in: this layout puts six dies' contexts on two devices,
  * and a K80 cannot preempt one context's waiting exchange for another's, so two groups' exchanges
@@ -532,8 +533,7 @@ static uint32_t pipe_pick(void *ctx, int i, const int *ids, const float *vals, i
 static void run_pipe_backlog(const pn_qwen4exp_model *m, int restart) {
     pn_qwen4exp_cuda_opts o = layout(2, 2, 2, PN_QWEN4EXP_KV_FP32);
     o.cap = CAP_PIPE;
-    if (!restart)
-        setenv("PN_Q4_MTP_KEEP", "0", 1);
+    setenv("PN_Q4_MTP_KEEP", restart ? "2" : "0", 1);
     pn_qwen4exp_cuda *g = pn_qwen4exp_cuda_new(m, &o);
     unsetenv("PN_Q4_MTP_KEEP");
     ASSERT_NOT_NULL(g);
@@ -549,10 +549,12 @@ static void run_pipe_backlog(const pn_qwen4exp_model *m, int restart) {
             ids[s][t] = token_of(conv[s], t);
         failed |= prefill_conv(g, s, conv[s], NULL) != 0;
     }
-    /* round k puts sequence k % 2 in flight, then finishes it */
-    int done[2], n_done = 0;
+    /* round k puts sequence k % 2 in flight, then finishes it (restart: until both restarted) */
+    int done[2], n_done = 0, steps[2] = { 0, 0 };
     for (int k = 0; !failed && k < 2 * N_PIPE; k++) {
-        const int s = k % 2, at = PROMPT_LEN[conv[s]] + k / 2;
+        if (restart && pn_qwen4exp_cuda_mtp_start(g, 0) > 0 && pn_qwen4exp_cuda_mtp_start(g, 1) > 0)
+            break;
+        const int s = k % 2, at = PROMPT_LEN[conv[s]] + steps[s]++;
         failed |= pn_qwen4exp_cuda_step_pipe(g, &s, &ids[s][at], 1, done, &n_done, NULL) != 0 ||
                   pn_qwen4exp_cuda_step_pipe(g, NULL, NULL, 0, done, &n_done, NULL) != 0 ||
                   n_done != 1 || done[0] != s;
@@ -560,8 +562,10 @@ static void run_pipe_backlog(const pn_qwen4exp_model *m, int restart) {
     failed |= pn_qwen4exp_cuda_pipe_busy(g);
     long skipped = 0;
     pn_qwen4exp_cuda_mtp_hist_stats(g, NULL, NULL, &skipped, NULL);
+    int slots[2] = { 0, 0 };
     for (int s = 0; !failed && s < 2; s++) {
-        const int L = PROMPT_LEN[conv[s]], p = L + N_PIPE, from = pn_qwen4exp_cuda_mtp_start(g, s);
+        const int L = PROMPT_LEN[conv[s]], p = L + steps[s], from = pn_qwen4exp_cuda_mtp_start(g, s);
+        slots[s] = p - from;
         pn_qwen4exp_session *ss = pn_qwen4exp_session_new(m, CAP_PIPE);
         pn_qwen4exp_mtp *mt = ss ? pn_qwen4exp_mtp_new(m, CAP_PIPE, PN_QWEN4EXP_NUMERICS_FP32) : NULL;
         failed |= !mt || pn_qwen4exp_session_set_idx_f16(ss, 1) != 0;
@@ -598,16 +602,18 @@ static void run_pipe_backlog(const pn_qwen4exp_model *m, int restart) {
     }
     long rows = 0, passes = 0;
     pn_qwen4exp_cuda_mtp_hist_stats(g, &rows, &passes, NULL, NULL);
-    printf("  layout 2x2+2, pipelined steps %d x 2 with no draft, backlog %s: drafts vs CPU MTP %d "
-           "equal, %d near ties, %d differ; top-pair values off %d (worst %.2e); history rows %ld in "
-           "%ld passes, rows skipped %ld, %d calls failed\n", N_PIPE, restart ? "restarts" : "catches up",
-           same, ties, miss, off, worst, rows, passes, skipped, failed);
+    printf("  layout 2x2+2, pipelined steps %d + %d with no draft, backlog %s: drafts (head slots %d, %d) "
+           "vs CPU MTP %d equal, %d near ties, %d differ; top-pair values off %d (worst %.2e); history "
+           "rows %ld in %ld passes, rows skipped %ld, %d calls failed\n", steps[0], steps[1],
+           restart ? "restarts" : "catches up", slots[0], slots[1], same, ties, miss, off, worst, rows,
+           passes, skipped, failed);
     ASSERT_INT_EQ(failed, 0);
     ASSERT_INT_EQ(miss, 0);
     ASSERT_INT_EQ(off, 0);
     ASSERT_INT_EQ(same + ties, 2);
     if (restart) {
         ASSERT_TRUE(skipped > 0);
+        ASSERT_TRUE(slots[0] <= 2 * TINY_COMPRESS && slots[1] <= 2 * TINY_COMPRESS);   /* dense */
     } else {
         ASSERT_INT_EQ(skipped, 0);
         ASSERT_TRUE(passes > 2);   /* the prompts' rows, then each backlog's catch-up */

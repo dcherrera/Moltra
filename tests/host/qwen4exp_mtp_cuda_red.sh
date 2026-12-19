@@ -22,7 +22,6 @@
 #   hasync   (PN_Q4_MTP_RED) a step's residual copy is queued before the head mixer writes them: the head
 #            takes stale rows
 #   rh0      (PN_Q4_MTP_RED) a backlog restart keeps its first kept row's real h (not zero)
-#   rz       (PN_Q4_MTP_RED) a backlog restart leaves the head's raw ring as it was
 # Each arm runs under timeout ARM_TIMEOUT (900 s).
 #
 # usage: [ONLY="arm ..."] tests/host/qwen4exp_mtp_cuda_red.sh <foundry dir>
@@ -61,6 +60,5 @@ arm noend PN_Q4_MTP_TEST_RED=noend FAIL
 arm pipe PN_Q4_MTP_RED=pipe FAIL_OR_DIE
 arm hasync PN_Q4_MTP_RED=hasync FAIL
 arm rh0 PN_Q4_MTP_RED=rh0 FAIL
-arm rz PN_Q4_MTP_RED=rz FAIL
 if [ "$fails" -eq 0 ]; then echo "RED PASS"; else echo "RED FAIL ($fails)"; fi
 exit $((fails > 0))

@@ -1008,7 +1008,6 @@ int pn_qwen4exp_cuda_reset(pn_qwen4exp_cuda *g) {
     q->mtp_off = 0;
     q->mtp_end = 0;
     q->mtp_q = 0;
-    q->mtp_rz = 0;
     if (q->mtp_h)
         memset(q->mtp_h, 0, (size_t)hp->hc_count * (size_t)hp->n_embd * sizeof(float));
     for (int s = 0; s < pn_q4c_stages(g); s++)

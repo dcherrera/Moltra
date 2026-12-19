@@ -139,7 +139,6 @@ typedef struct {
     float *mtp_h;
     /* rows pushed but not yet run (qwen4exp_cuda_mtp.c): tokens and their h inputs [hc * n_embd] */
     int mtp_q;
-    int mtp_rz;   /* a backlog restart's raw-ring clear, due before the head's next pass */
     uint32_t mtp_qtok[PN_Q4C_MTP_BACKLOG];
     float *mtp_qh;
     /* a verify waiting for its commit (qwen4exp_cuda_verify.c): its rows in the pass, the
