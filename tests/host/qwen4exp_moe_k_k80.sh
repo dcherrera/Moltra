@@ -59,7 +59,10 @@ if [ "$MODE" = smoke ]; then
     # (1) foundry: regenerate the PTX in this copy, keep every module but MOE_ROUTING identical
     F=$ROOT/foundry
     if build; then
-        cp "$F/cuda/fc_cuda_ptx.h" "$OUT/fc_cuda_ptx.checked_in.h"
+        # the make below rewrites the header in place: keep the checked-in one once (a rerun compares
+        # against it, not against the last regeneration)
+        [ -f "$F/cuda/fc_cuda_ptx.h.checked_in" ] || cp "$F/cuda/fc_cuda_ptx.h" "$F/cuda/fc_cuda_ptx.h.checked_in"
+        cp "$F/cuda/fc_cuda_ptx.h.checked_in" "$OUT/fc_cuda_ptx.checked_in.h"
         make -C "$F/cuda_kernels" > "$OUT/build_foundry_ptx.log" 2>&1 || fail foundry_ptx "see build_foundry_ptx.log"
         cp "$F/cuda/fc_cuda_ptx.h" "$OUT/fc_cuda_ptx.regen.h"
         strip_moe() { awk '/^static const char FC_PTX_MOE_ROUTING\[\]/ { skip = 1 } skip && /^    ;$/ { skip = 0; next } !skip' "$1"; }
