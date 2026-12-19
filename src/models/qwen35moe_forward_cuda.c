@@ -126,6 +126,8 @@
 #include "pn_qwen35_decode_split.h"
 #include "qwen35moe_die_projection.h"
 #include "qwen35moe_internal.h"
+#include "qwen35moe_cuda_devxfer.h"
+#include "qwen35moe_cuda_megak.h"
 #include "qwen35moe_kv_q4.h"
 #include "qwen35moe_mtp_ring.h"
 #include "qwen35moe_pcie_stage.h"
@@ -829,6 +831,8 @@ typedef struct pn_qwen35moe_gpu {
     int layer_hi[PN_DIE_LAYER_SPLIT_MAX_DIES];
     /* peer_ok[i] = the die i -> die i+1 hand-off can go device-to-device. */
     int peer_ok[PN_DIE_LAYER_SPLIT_MAX_DIES];
+    /* QWEN35_DEV_HANDOFF: the stream-ordered hand-off and position uploads (lazy). */
+    qw_dx *dx;
     /* The die the final norm + LM head live on: the LAST one. NULL/-1 mirrors
      * are kept for the head die rather than recomputed at every use, because
      * "the head's context" is read far more often than the split changes. */
@@ -1433,6 +1437,34 @@ static void gpu_handoff_import(pn_qwen35moe_gpu *g, int from, fc_buffer *src,
         fc_buffer_to_cpu_n(src, host_stage, bytes);
     }
     fc_buffer_from_cpu_n(dst, host_stage, bytes);
+}
+
+/* QWEN35_DEV_HANDOFF: the boundary hand-off die `from` -> `from + 1` as a
+ * stream-ordered copy (qwen35moe_cuda_devxfer.c): the host does not wait for
+ * either die, so the receiving die's segment is issued while the sending one
+ * still runs. 0 = queued, 1 = not here (barswap, off, or no slot: the caller
+ * takes gpu_handoff_export / gpu_handoff_import), -1 = a CUDA error. */
+static int gpu_handoff_dev(pn_qwen35moe_gpu *g, int from, fc_buffer *src,
+                           fc_buffer *dst, size_t bytes)
+{
+    if (!qw_dx_env_on() || g->bs)
+        return 1;
+    if (!g->dx && !(g->dx = qw_dx_new()))
+        return 1;
+    return qw_dx_copy(g->dx, g->ctx[from], src, g->ctx[from + 1], dst, bytes,
+                      g->peer_ok[from]);
+}
+
+/* A per-step position upload: stream-ordered under QWEN35_DEV_HANDOFF (a
+ * blocking copy waits for the die's whole stream, which then holds the hand-off
+ * from the die before), else the blocking copy. */
+static void gpu_pos_upload(pn_qwen35moe_gpu *g, fc_cuda_ctx *ctx,
+                           fc_buffer *dst, const void *src, size_t bytes)
+{
+    if (qw_dx_env_on() && !g->bs && (g->dx || (g->dx = qw_dx_new())) &&
+        qw_dx_upload(g->dx, ctx, dst, src, bytes) == 0)
+        return;
+    fc_buffer_from_cpu_n(dst, src, bytes);
 }
 
 /* The index of the die whose context is `ctx`, or -1 if it is not one of ours.
@@ -3751,8 +3783,8 @@ void pn_qwen35moe_gpu_free(pn_qwen35moe_model *model)
         gpu_fused_free(&d->moe.fx_post);
         gpu_fused_free(&d->moe.fx_pre_s);
         gpu_fused_free(&d->moe.fx_post_s);
-        fc_graph_free(d->graph);
-        fc_graph_free(d->slots_graph);
+        qw_graph_free(d->graph);
+        qw_graph_free(d->slots_graph);
     }
     for (int i = 0; i < g->n_attn; i++) {
         gpu_progress_note_dies(g);
@@ -3797,10 +3829,10 @@ void pn_qwen35moe_gpu_free(pn_qwen35moe_model *model)
         gpu_fused_free(&d->moe.fx_post);
         gpu_fused_free(&d->moe.fx_pre_s);
         gpu_fused_free(&d->moe.fx_post_s);
-        fc_graph_free(d->slots_graph);
+        qw_graph_free(d->slots_graph);
     }
     for (int i = 0; i < PN_DIE_LAYER_SPLIT_MAX_DIES; i++) {
-        fc_graph_free(g->seg[i].graph);
+        qw_graph_free(g->seg[i].graph);
         fc_event_free(g->as_ev[i]);
     }
     qw_pcie_stage_free(g->pcie);
@@ -3823,7 +3855,7 @@ void pn_qwen35moe_gpu_free(pn_qwen35moe_model *model)
         fc_event_free(g->tp_gev[i]);
     }
     for (int s = 0; s < 2; s++)
-        fc_graph_free(g->tp_sgraph[s]);
+        qw_graph_free(g->tp_sgraph[s]);
     for (int p = 0; p < 2; p++) {
         free(g->tp_chan[p]);
         free(g->tp_vhead[p]);
@@ -3857,7 +3889,7 @@ void pn_qwen35moe_gpu_free(pn_qwen35moe_model *model)
         fc_buffer_free_view(g->vrows_g[i]);
         fc_buffer_free(g->vpos_g[i]);
         for (int r = 0; r < 5; r++)
-            fc_graph_free(g->vgraph[i][r].graph);
+            qw_graph_free(g->vgraph[i][r].graph);
     }
     fc_buffer_free(g->spec_logits);
     for (int r = 0; r < PN_QWEN35MOE_GPU_MAX_SLOTS; r++)
@@ -3868,6 +3900,8 @@ void pn_qwen35moe_gpu_free(pn_qwen35moe_model *model)
     }
     qw_tt_free(g);
     qw_defer_free(g);
+    qw_dx_free(g->dx);
+    g->dx = NULL;
     if (g->host_ok)
         gpu_host_scratch_free(&g->host);
 
@@ -5103,11 +5137,11 @@ static int gpu_layer_forward(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g,
 
     /* Fast path: replay the layer's captured graph (~13 launches -> 1). */
     if (d->graph) {
-        if (fc_graph_launch(d->graph) == 0)
+        if (qw_graph_launch(d->graph) == 0)
             return 0;
         /* Replay failed — the graph is no use to anyone. Drop it and re-arm a
          * fresh capture rather than re-launching a dead graph every token. */
-        fc_graph_free(d->graph);
+        qw_graph_free(d->graph);
         d->graph = NULL;
         pn_graph_capture_dropped(&d->graph_capture);
     }
@@ -5134,20 +5168,20 @@ static int gpu_layer_forward(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g,
     if (graph_gate_ok && pos >= 1 && d->body_ran &&
         pn_graph_capture_should_attempt(&d->graph_capture)) {
         int captured = 0;
-        if (fc_graph_begin_ctx(ctx) == 0) {
+        if (qw_cap_begin(ctx) == 0) {
             rc = gpu_ssm_layer_body(d, cfg, layer, hidden, x_norm, block_out,
                                     sc, h);
-            d->graph = fc_graph_end_ctx(ctx);
+            d->graph = qw_cap_end(ctx);
             if (pn_graph_capture_inject_now(&d->graph_capture) && d->graph) {
-                fc_graph_free(d->graph);   /* QWEN35_GRAPH_CAPTURE_FAIL_INJECT */
+                qw_graph_free(d->graph);   /* QWEN35_GRAPH_CAPTURE_FAIL_INJECT */
                 d->graph = NULL;
             }
             /* The recorded launches did NOT execute — replay the graph now,
              * or fall through and run the body directly. */
-            if (rc == 0 && d->graph && fc_graph_launch(d->graph) == 0)
+            if (rc == 0 && d->graph && qw_graph_launch(d->graph) == 0)
                 captured = 1;
             else if (d->graph) {
-                fc_graph_free(d->graph);
+                qw_graph_free(d->graph);
                 d->graph = NULL;
             }
         }
@@ -5609,8 +5643,8 @@ static float *tp_forward_token(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g, uint3
     return s->logits;
 }
 
-float *pn_qwen35moe_forward_token_cuda(pn_qwen35moe_model *m, uint32_t token,
-                                       pn_qwen35moe_state *s, int pos)
+static float *forward_token_impl(pn_qwen35moe_model *m, uint32_t token,
+                                 pn_qwen35moe_state *s, int pos)
 {
     if (!m || !s)
         return NULL;
@@ -5709,6 +5743,16 @@ float *pn_qwen35moe_forward_token_cuda(pn_qwen35moe_model *m, uint32_t token,
              * while THIS die is still selected; import after the switch, once
              * the receiving die's scratch exists. */
             size_t hidden_bytes = (size_t)c * sizeof(float);
+            if (qw_dx_env_on() && !g->bs) {
+                gpu_die_scratch *next = gpu_get_scratch(g, g->ctx[d + 1], cfg);
+                int drc = next ? gpu_handoff_dev(g, d, sc->r_hidden,
+                                                 next->r_hidden, hidden_bytes)
+                               : -1;
+                if (drc < 0)
+                    goto fail;
+                if (drc == 0)
+                    continue;
+            }
             gpu_handoff_export(g, d, sc->r_hidden, h.a, hidden_bytes);
             if (gpu_select_die(g, g->die[d + 1]) < 0)
                 goto fail;
@@ -5743,6 +5787,20 @@ float *pn_qwen35moe_forward_token_cuda(pn_qwen35moe_model *m, uint32_t token,
 
 fail:
     return NULL;
+}
+
+/* A pass whose megakernel replay aborted fails (qwen35moe_cuda_megak.c). */
+static int qw_pass_aborted(const pn_qwen35moe_gpu *g)
+{
+    return qw_megak_pass_check(g->ctx, g->n_die) != 0;
+}
+
+float *pn_qwen35moe_forward_token_cuda(pn_qwen35moe_model *m, uint32_t token,
+                                       pn_qwen35moe_state *s, int pos)
+{
+    float *r = forward_token_impl(m, token, s, pos);
+    const pn_qwen35moe_gpu *g = m ? (const pn_qwen35moe_gpu *)pn_qwen35moe_model_gpu(m) : NULL;
+    return r && g && qw_pass_aborted(g) ? NULL : r;
 }
 
 /* ============================================================
@@ -7398,7 +7456,7 @@ static int gpu_segment_forward(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g,
                  * ring — any captured graph holds the old addresses. Drop
                  * it and recapture once the new ring exists. */
                 if (seg->graph) {
-                    fc_graph_free(seg->graph);
+                    qw_graph_free(seg->graph);
                     seg->graph = NULL;
                 }
                 pn_graph_capture_dropped(&seg->capture);
@@ -7447,11 +7505,11 @@ static int gpu_segment_forward(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g,
     /* The per-token device position — the ONLY per-token input the captured
      * kernels read. */
     int32_t p32 = (int32_t)pos;
-    fc_buffer_from_cpu(sc->dec_pos, &p32);
+    gpu_pos_upload(g, ctx, sc->dec_pos, &p32, sizeof(p32));
 
     if (seg->graph) {
         if (getenv("BONSAI_GRAPH_DBG")) { static int rc_[2]={0,0}; if(seg_idx<2 && (++rc_[seg_idx])%64==1) fprintf(stderr, "[graphdbg] REPLAY seg %d (count %d)\n", seg_idx, rc_[seg_idx]); }
-        if (fc_graph_launch(seg->graph) != 0)
+        if (qw_graph_launch(seg->graph) != 0)
             return 1;   /* direct path takes this token; retry next */
         goto post;
     }
@@ -7459,7 +7517,7 @@ static int gpu_segment_forward(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g,
     /* ---- Capture lazily (mirrors the per-layer SSM capture): the recorded
      * launches do NOT execute; on any failure the direct path takes this token
      * and nothing was half-applied. ---- */
-    if (fc_graph_begin_ctx(ctx) != 0) {
+    if (qw_cap_begin(ctx) != 0) {
         pn_graph_capture_failed(&seg->capture);
         return 1;
     }
@@ -7473,14 +7531,14 @@ static int gpu_segment_forward(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g,
             rc = gpu_ssm_layer_body(&g->ssm[idx], cfg, layer, hidden, x_norm,
                                     block_out, sc, h);
     }
-    seg->graph = fc_graph_end_ctx(ctx);
+    seg->graph = qw_cap_end(ctx);
     if (pn_graph_capture_inject_now(&seg->capture) && seg->graph) {
-        fc_graph_free(seg->graph);   /* fault injection, test only */
+        qw_graph_free(seg->graph);   /* fault injection, test only */
         seg->graph = NULL;
     }
     if (rc != 0 || !seg->graph) {
         if (seg->graph) {
-            fc_graph_free(seg->graph);
+            qw_graph_free(seg->graph);
             seg->graph = NULL;
         }
         pn_graph_capture_failed(&seg->capture);
@@ -7490,8 +7548,8 @@ static int gpu_segment_forward(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g,
     seg->cap_max_seq = max_seq;
     if (getenv("BONSAI_GRAPH_DBG"))
         fprintf(stderr, "[graphdbg] CAPTURED seg %d layers [%d,%d) dense=%d\n", seg_idx, lo, hi, cfg->dense_ffn);
-    if (fc_graph_launch(seg->graph) != 0) {
-        fc_graph_free(seg->graph);
+    if (qw_graph_launch(seg->graph) != 0) {
+        qw_graph_free(seg->graph);
         seg->graph = NULL;
         pn_graph_capture_failed(&seg->capture);
         return 1;
@@ -9033,7 +9091,7 @@ static int verify_segment(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g, int di,
                 launch_splits = (seq + sl - 1) / sl;
         }
     }
-    fc_buffer_from_cpu_n(g->vpos_g[di], posv, sizeof(posv));
+    gpu_pos_upload(g, ctx, g->vpos_g[di], posv, sizeof(posv));
     for (int layer = g->layer_lo[di]; layer < g->layer_hi[di]; layer++)
         if (verify_layer_prep(m, g, ctx, layer, s, pos0, n) < 0)
             return -1;
@@ -9041,34 +9099,34 @@ static int verify_segment(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g, int di,
     gpu_verify_graph *vg = &g->vgraph[di][n - 1];
     uint64_t key = verify_graph_key(m, g, di, b);
     if (vg->graph && (vg->key != key || vg->splits != launch_splits)) {
-        fc_graph_free(vg->graph);
+        qw_graph_free(vg->graph);
         vg->graph = NULL;
     }
-    if (vg->graph && fc_graph_launch(vg->graph) == 0) {
+    if (vg->graph && qw_graph_launch(vg->graph) == 0) {
         vg->replays++;
         return 0;
     }
     if (vg->graph) {
-        fc_graph_free(vg->graph);
+        qw_graph_free(vg->graph);
         vg->graph = NULL;
     }
     /* Capture (the replay of this very call runs it); a shape whose capture keeps
      * failing stops trying after 3 and runs direct. */
     if (gpu_graph_enabled() && verify_graph_on() && vg->failures < 3 &&
-        fc_graph_begin_ctx(ctx) == 0) {
+        qw_cap_begin(ctx) == 0) {
         int rc = 0;
         for (int layer = g->layer_lo[di]; layer < g->layer_hi[di] && rc == 0; layer++)
             rc = verify_layer_body(m, g, ctx, layer, b, n, g->vpos_g[di], g->vrows_g[di],
                                    launch_splits, di, max_seq);
-        vg->graph = fc_graph_end_ctx(ctx);
-        if (rc == 0 && vg->graph && fc_graph_launch(vg->graph) == 0) {
+        vg->graph = qw_cap_end(ctx);
+        if (rc == 0 && vg->graph && qw_graph_launch(vg->graph) == 0) {
             vg->key = key;
             vg->splits = launch_splits;
             vg->captures++;
             return 0;
         }
         if (vg->graph) {
-            fc_graph_free(vg->graph);
+            qw_graph_free(vg->graph);
             vg->graph = NULL;
         }
         vg->failures++;
@@ -9235,7 +9293,7 @@ static int tp_verify_stage(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g, int s,
 
     gpu_verify_graph *vg = &g->vgraph[2 * s][n - 1];
     if (vg->graph && (vg->key != key || vg->splits != launch_splits)) {
-        fc_graph_free(vg->graph);
+        qw_graph_free(vg->graph);
         vg->graph = NULL;
     }
     if (!vg->graph && gpu_graph_enabled() && verify_graph_on() && tp_graph_on() &&
@@ -9254,13 +9312,13 @@ static int tp_verify_stage(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g, int s,
             vg->splits = launch_splits;
             vg->captures++;
         } else {
-            fc_graph_free(gr);
+            qw_graph_free(gr);
             vg->failures++;
         }
     }
     if (vg->graph) {
         if (fc_event_record_ctx(c1, e1) != 0 || fc_event_wait_ctx(c0, e1) != 0 ||
-            fc_graph_launch(vg->graph) != 0 ||
+            qw_graph_launch(vg->graph) != 0 ||
             fc_event_record_ctx(c0, e0) != 0 || fc_event_wait_ctx(c1, e0) != 0)
             return -1;
         vg->replays++;
@@ -9400,11 +9458,11 @@ static float *gpu_batch_head_last_row(pn_qwen35moe_gpu *g,
  * device top-k(1) per row) into argmax_out — s->logits is not updated.
  * no_tail = 1 (9b, prefill-only, spec=0 and all_logits=NULL): skip the whole
  * head phase and return WITHOUT syncing die B, leaving its segment in flight. */
-static float *gpu_batch_tokens_core(pn_qwen35moe_model *m,
-                                    const uint32_t *tokens, int n,
-                                    pn_qwen35moe_state *s, int pos0,
-                                    float *all_logits, int spec,
-                                    int32_t *argmax_out, int no_tail)
+static float *batch_tokens_core_impl(pn_qwen35moe_model *m,
+                                     const uint32_t *tokens, int n,
+                                     pn_qwen35moe_state *s, int pos0,
+                                     float *all_logits, int spec,
+                                     int32_t *argmax_out, int no_tail)
 {
     if (!m || !s || !tokens || n <= 0)
         return NULL;
@@ -9437,8 +9495,11 @@ static float *gpu_batch_tokens_core(pn_qwen35moe_model *m,
 
     if (g->tp && tp_batch_walk(m, g, tokens, n, s, pos0, spec, &ctx, &b, &sc) < 0)
         return NULL;
+    /* The stream-ordered hand-off on the verify (decode) step only; prefill
+     * keeps the blocking one. */
+    const int dev_handoff = spec && qw_dx_env_on() && !g->bs;
     for (int d = 0; !g->tp && d < g->n_die; d++) {
-        if (d > 0)
+        if (d > 0 && !dev_handoff)
             gpu_handoff_export(g, d - 1, b->hidden, g->bhost[0], hidden_bytes);
         if (gpu_select_die(g, g->die[d]) < 0)
             return NULL;
@@ -9452,8 +9513,18 @@ static float *gpu_batch_tokens_core(pn_qwen35moe_model *m,
                                              g->bhost[0] + (size_t)t * c);
             fc_buffer_from_cpu_n(bd->hidden, g->bhost[0], hidden_bytes);
         } else {
-            gpu_handoff_import(g, d - 1, b->hidden, bd->hidden, g->bhost[0],
-                               hidden_bytes);
+            int drc = dev_handoff ? gpu_handoff_dev(g, d - 1, b->hidden,
+                                                    bd->hidden, hidden_bytes)
+                                  : 1;
+            if (drc < 0)
+                return NULL;
+            if (drc > 0) {
+                if (dev_handoff)
+                    gpu_handoff_export(g, d - 1, b->hidden, g->bhost[0],
+                                       hidden_bytes);
+                gpu_handoff_import(g, d - 1, b->hidden, bd->hidden,
+                                   g->bhost[0], hidden_bytes);
+            }
         }
 
         int vrc = spec ? verify_segment(m, g, d, bd, s, pos0, n) : 1;
@@ -9568,6 +9639,18 @@ static float *gpu_batch_tokens_core(pn_qwen35moe_model *m,
 
     /* Serving path: only the LAST position's logits leave the die. */
     return gpu_batch_head_last_row(g, cfg, ctx, b, sc, h, s, n);
+}
+
+static float *gpu_batch_tokens_core(pn_qwen35moe_model *m,
+                                    const uint32_t *tokens, int n,
+                                    pn_qwen35moe_state *s, int pos0,
+                                    float *all_logits, int spec,
+                                    int32_t *argmax_out, int no_tail)
+{
+    float *r = batch_tokens_core_impl(m, tokens, n, s, pos0, all_logits, spec,
+                                      argmax_out, no_tail);
+    const pn_qwen35moe_gpu *g = m ? (const pn_qwen35moe_gpu *)pn_qwen35moe_model_gpu(m) : NULL;
+    return r && g && qw_pass_aborted(g) ? NULL : r;
 }
 
 /* Largest row count one batched call may span before the q4 fp16 recent-window
@@ -10479,7 +10562,7 @@ static fc_buffer *gpu_pos_buf_upload(pn_qwen35moe_gpu *g,
     if (rc < 0)
         return NULL;
     if (rc > 0)
-        fc_buffer_from_cpu_n(g->pos_buf[die_idx], staged, sizeof(staged));
+        gpu_pos_upload(g, ctx, g->pos_buf[die_idx], staged, sizeof(staged));
     b->rows_g = g->rows_view[die_idx];
     return g->pos_buf[die_idx];
 }
@@ -10632,7 +10715,7 @@ int pn_qwen35moe_decode_slot_bind_cuda(pn_qwen35moe_model *m,
              * graph holds their old addresses. Drop it so the next decode
              * step recaptures against the new allocation. */
             if (d->slots_graph) {
-                fc_graph_free(d->slots_graph);
+                qw_graph_free(d->slots_graph);
                 d->slots_graph = NULL;
             }
             pn_graph_capture_dropped(&d->slots_graph_capture);
@@ -12243,18 +12326,18 @@ static int gpu_attn_slots_layer_graph(pn_qwen35moe_gpu *g, gpu_attn_layer *d,
                     d->slots_graph_gen, d->slots_ring_gen,
                     d->slots_graph_scratch == (const void *)b->hidden
                         ? "same" : "MOVED");
-        fc_graph_free(d->slots_graph);
+        qw_graph_free(d->slots_graph);
         d->slots_graph = NULL;
         pn_graph_capture_dropped(&d->slots_graph_capture);
     }
 
     int done = 0;
     if (d->slots_graph) {
-        if (fc_graph_launch(d->slots_graph) == 0) {
+        if (qw_graph_launch(d->slots_graph) == 0) {
             done = 1;
         } else {
             /* Replay failed unexpectedly — drop it and run direct this step. */
-            fc_graph_free(d->slots_graph);
+            qw_graph_free(d->slots_graph);
             d->slots_graph = NULL;
             pn_graph_capture_dropped(&d->slots_graph_capture);
         }
@@ -12267,18 +12350,18 @@ static int gpu_attn_slots_layer_graph(pn_qwen35moe_gpu *g, gpu_attn_layer *d,
      * half-applied. */
     if (!done && pn_graph_capture_should_attempt(&d->slots_graph_capture)) {
         int brc = 0;
-        int begin_ok = fc_graph_begin_ctx(ctx) == 0;
+        int begin_ok = qw_cap_begin(ctx) == 0;
         if (begin_ok) {
             brc = gpu_attn_slots_layer_body(d, ctx, cfg, b, pos_g, nslots,
                                             &pl, sc, h);
-            d->slots_graph = fc_graph_end_ctx(ctx);
+            d->slots_graph = qw_cap_end(ctx);
             if (pn_graph_capture_inject_now(&d->slots_graph_capture) &&
                 d->slots_graph) {
-                fc_graph_free(d->slots_graph);   /* fault injection, test only */
+                qw_graph_free(d->slots_graph);   /* fault injection, test only */
                 d->slots_graph = NULL;
             }
             if (brc == 0 && d->slots_graph &&
-                fc_graph_launch(d->slots_graph) == 0) {
+                qw_graph_launch(d->slots_graph) == 0) {
                 d->slots_graph_n = nslots;
                 d->slots_graph_base = slot_base;
                 d->slots_graph_splits = pl.launch_splits;
@@ -12288,7 +12371,7 @@ static int gpu_attn_slots_layer_graph(pn_qwen35moe_gpu *g, gpu_attn_layer *d,
                 d->slots_graph_scratch = (const void *)b->hidden;
                 done = 1;
             } else if (d->slots_graph) {
-                fc_graph_free(d->slots_graph);
+                qw_graph_free(d->slots_graph);
                 d->slots_graph = NULL;
             }
         }
@@ -12465,16 +12548,16 @@ static int gpu_layer_forward_slots(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g,
                     d->slots_graph_base, slot_base,
                     d->slots_graph_scratch == (const void *)b->hidden
                         ? "same" : "MOVED");
-        fc_graph_free(d->slots_graph);
+        qw_graph_free(d->slots_graph);
         d->slots_graph = NULL;
         pn_graph_capture_dropped(&d->slots_graph_capture);
     }
 
     if (graph_ok && d->slots_graph) {
-        if (fc_graph_launch(d->slots_graph) == 0)
+        if (qw_graph_launch(d->slots_graph) == 0)
             return 0;
         /* Replay failed unexpectedly — drop it and run direct this step. */
-        fc_graph_free(d->slots_graph);
+        qw_graph_free(d->slots_graph);
         d->slots_graph = NULL;
         pn_graph_capture_dropped(&d->slots_graph_capture);
     }
@@ -12489,25 +12572,25 @@ static int gpu_layer_forward_slots(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g,
     if (graph_ok && !d->slots_graph &&
         pn_graph_capture_should_attempt(&d->slots_graph_capture)) {
         int captured = 0;
-        int begin_ok = fc_graph_begin_ctx(ctx) == 0;
+        int begin_ok = qw_cap_begin(ctx) == 0;
         rc = 0;
         if (begin_ok) {
             rc = gpu_ssm_slots_layer_body(d, ctx, cfg, b, slot_base, nslots,
                                           die_scr, host_scr);
-            d->slots_graph = fc_graph_end_ctx(ctx);
+            d->slots_graph = qw_cap_end(ctx);
             if (pn_graph_capture_inject_now(&d->slots_graph_capture) &&
                 d->slots_graph) {
-                fc_graph_free(d->slots_graph);   /* fault injection, test only */
+                qw_graph_free(d->slots_graph);   /* fault injection, test only */
                 d->slots_graph = NULL;
             }
             if (rc == 0 && d->slots_graph &&
-                fc_graph_launch(d->slots_graph) == 0) {
+                qw_graph_launch(d->slots_graph) == 0) {
                 d->slots_graph_n = nslots;
                 d->slots_graph_base = slot_base;
                 d->slots_graph_scratch = (const void *)b->hidden;
                 captured = 1;
             } else if (d->slots_graph) {
-                fc_graph_free(d->slots_graph);
+                qw_graph_free(d->slots_graph);
                 d->slots_graph = NULL;
             }
         }
@@ -13336,7 +13419,7 @@ static int tp_slots_stage_run(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g, int s,
     const int graph = tp_graph_on() && !tp_sync_on() && g->tp_sgraph_fail[s] < 4;
 
     if (graph && g->tp_sgraph[s] && g->tp_sgraph_key[s] != key) {
-        fc_graph_free(g->tp_sgraph[s]);
+        qw_graph_free(g->tp_sgraph[s]);
         g->tp_sgraph[s] = NULL;
     }
     if (graph && !g->tp_sgraph[s] && g->tp_sgraph_warm[s] == key) {
@@ -13359,7 +13442,7 @@ static int tp_slots_stage_run(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g, int s,
                     qw_ledger_graph_census(s, nslots, gr);
                 }
             } else {
-                fc_graph_free(gr);
+                qw_graph_free(gr);
                 if (++g->tp_sgraph_fail[s] == 4)
                     fprintf(stderr, "[qwen35moe] QWEN35_TP: stage %d slots graph capture "
                             "failed 4 times; direct issue from now on\n", s);
@@ -13370,7 +13453,7 @@ static int tp_slots_stage_run(pn_qwen35moe_model *m, pn_qwen35moe_gpu *g, int s,
         if (qw_ledger_on())
             qw_ledger_stage_mode(s, 'R');
         if (fc_event_record_ctx(c1, e1) != 0 || fc_event_wait_ctx(c0, e1) != 0 ||
-            fc_graph_launch(g->tp_sgraph[s]) != 0 ||
+            qw_graph_launch(g->tp_sgraph[s]) != 0 ||
             fc_event_record_ctx(c0, e0) != 0 || fc_event_wait_ctx(c1, e0) != 0)
             return -1;
         return 0;
@@ -13733,11 +13816,11 @@ static int qw_slots_step_prepare(pn_qwen35moe_gpu *g, const pn_qwen35moe_config 
     return 0;
 }
 
-int pn_qwen35moe_decode_slots_tokens_cuda(pn_qwen35moe_model *m,
-                                          const uint32_t *tokens,
-                                          pn_qwen35moe_state *const *sts,
-                                          const int *pos, const int *rows,
-                                          int nslots)
+static int decode_slots_tokens_impl(pn_qwen35moe_model *m,
+                                    const uint32_t *tokens,
+                                    pn_qwen35moe_state *const *sts,
+                                    const int *pos, const int *rows,
+                                    int nslots)
 {
     if (!m || !tokens || !sts || !pos || nslots <= 0 ||
         nslots > PN_QWEN35MOE_GPU_MAX_SLOTS)
@@ -13977,8 +14060,13 @@ int pn_qwen35moe_decode_slots_tokens_cuda(pn_qwen35moe_model *m,
     gpu_die_scratch *sc = NULL;
     size_t hidden_bytes = (size_t)nslots * c * sizeof(float);
 
+    /* QWEN35_DEV_HANDOFF: no host wait at the boundary (the sprof brackets and
+     * the deferred mirror need a drained die, so either keeps the blocking
+     * hand-off). */
+    const int dev_handoff = qw_dx_env_on() && !g->bs && !sprof_active &&
+                            !async_kvmirror_on();
     for (int d = 0; d < g->n_die; d++) {
-        if (d > 0) {
+        if (d > 0 && !dev_handoff) {
             sprof_begin(g->ctx[d - 1], &sp_t0);
             gpu_handoff_export(g, d - 1, b->hidden, g->bhost[0], hidden_bytes);
             /* The die we are leaving is drained by the export's sync, and is
@@ -14010,8 +14098,18 @@ int pn_qwen35moe_decode_slots_tokens_cuda(pn_qwen35moe_model *m,
                                              g->bhost[0] + (size_t)u * c);
             fc_buffer_from_cpu_n(bd->hidden, g->bhost[0], hidden_bytes);
         } else {
-            gpu_handoff_import(g, d - 1, b->hidden, bd->hidden, g->bhost[0],
-                               hidden_bytes);
+            int drc = dev_handoff ? gpu_handoff_dev(g, d - 1, b->hidden,
+                                                    bd->hidden, hidden_bytes)
+                                  : 1;
+            if (drc < 0)
+                return -1;
+            if (drc > 0) {
+                if (dev_handoff)
+                    gpu_handoff_export(g, d - 1, b->hidden, g->bhost[0],
+                                       hidden_bytes);
+                gpu_handoff_import(g, d - 1, b->hidden, bd->hidden,
+                                   g->bhost[0], hidden_bytes);
+            }
         }
         sprof_lap(SPROF_XFER, g->ctx[d], &sp_t0);
 
@@ -14042,6 +14140,17 @@ int pn_qwen35moe_decode_slots_tokens_cuda(pn_qwen35moe_model *m,
      * row reduced on-die to top-k pairs. Shared with the TWO_THREAD path. ---- */
     return gpu_head_from_slots(g, cfg, ctx, b, sc, sts, nslots, two_die,
                                sp_step0);
+}
+
+int pn_qwen35moe_decode_slots_tokens_cuda(pn_qwen35moe_model *m,
+                                          const uint32_t *tokens,
+                                          pn_qwen35moe_state *const *sts,
+                                          const int *pos, const int *rows,
+                                          int nslots)
+{
+    int rc = decode_slots_tokens_impl(m, tokens, sts, pos, rows, nslots);
+    const pn_qwen35moe_gpu *g = m ? (const pn_qwen35moe_gpu *)pn_qwen35moe_model_gpu(m) : NULL;
+    return rc == 0 && g && qw_pass_aborted(g) ? -1 : rc;
 }
 
 /* ============================================================
@@ -14259,7 +14368,7 @@ int pn_qwen35moe_decode_slots_carve(pn_model *model, pn_state *geom, int n_rows)
             return -1;
         }
         if (d->slots_graph) {
-            fc_graph_free(d->slots_graph);
+            qw_graph_free(d->slots_graph);
             d->slots_graph = NULL;
         }
         pn_graph_capture_dropped(&d->slots_graph_capture);

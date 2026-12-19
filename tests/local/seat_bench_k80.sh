@@ -21,7 +21,8 @@
 #   (a split Qwen4 GGUF: the engine opens the -00002-of-00002 engram shard beside it)
 # The ENV=VALUE pairs go to the serve only (an arm: PN_QWEN4_PREFILL_SUB=0, ...).
 # Optional: PORT (8415), CTX (131072), SESSIONS (4), KV (f16), SMI_IDS (nvidia-smi ids to sample),
-# BENCH_TOOLS (0; 1 sends read_file / write_file / bash).
+# BENCH_TOOLS (0; 1 sends read_file / write_file / bash), MTP (0; 1 serves with --mtp, as a profile
+# with "mtp": true).
 set -u
 cd "$(dirname "$0")/../.." || exit 1
 model=${1:?model}; dies=${2:?dies}; out=${3:?out dir}; shift 3
@@ -49,7 +50,8 @@ cat > "$out/tools.json" <<'EOF'
 EOF
 tools=(); [ "${BENCH_TOOLS:-0}" = 1 ] && tools=(ARGUS_BENCH_TOOLS="$out/tools.json")
 
-env "$@" setsid ./pantheon serve --model "$model" --name q4 --dies "$dies" --ctx-cap "$CTX" \
+mtp=(); [ "${MTP:-0}" = 1 ] && mtp=(--mtp)
+env "$@" setsid ./pantheon serve --model "$model" "${mtp[@]}" --name q4 --dies "$dies" --ctx-cap "$CTX" \
     --kv-type "$KV" --max-sessions "$SESSIONS" --reasoning-budget 0 --host 127.0.0.1 \
     --port "$PORT" > "$out/serve.log" 2>&1 < /dev/null &
 pid=$!
