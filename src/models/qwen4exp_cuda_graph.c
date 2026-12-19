@@ -30,7 +30,12 @@
  * sequence and whether it is past the indexer's dense edge. Each stage has its own current key:
  * the pipelined step runs one group on the last stage and another on the stages before it, so
  * an entry holds a group's graphs of every stage and each call replays the stage it runs.
- * Sequences being allocated or freed flush every graph. An instantiated graph takes device
+ * Sequences being allocated or freed flush every graph. An MTP verify (qwen4exp_cuda_verify.c)
+ * is a batched pass of several rows of one sequence at given positions with each row's state
+ * snapshot copied out: a key kind of its own, each row's dense-edge bit from the row's position;
+ * the snapshot copies' addresses are recorded, so growing the snapshot buffer flushes every graph
+ * too. Its captures free only other verify keys' graphs and entries before a decode step's, so
+ * MTP never costs the decode steps their graphs. An instantiated graph takes device
  * memory (measured per capture), and a full serve keeps only GR_RESERVE free on its trunk dies:
  * a capture starts only when both of the stage's dies keep GR_RESERVE plus the largest capture
  * so far, the least recently used keys' graphs freed for it as needed; without that room the
@@ -65,8 +70,10 @@ typedef struct pn_qwen4exp_cuda pn_q4c;
 #define GR_RESERVE ((size_t)64 << 20)     /* as the sequences' reserve: the driver's launch-time use */
 #define MK_BYTES ((size_t)32 << 20)       /* every held megakernel table, all dies */
 
+enum { KIND_STEP, KIND_SLOTS, KIND_VERIFY };
+
 typedef struct {
-    int kind, n;                          /* 0 = step, 1 = batched step; rows */
+    int kind, n;                          /* KIND_*; rows */
     int seq[PN_Q4C_MAX_SEQ];
     unsigned sparse;                      /* bit t: row t past the dense edge */
 } gr_key;
@@ -186,8 +193,16 @@ static int entry_current(const struct pn_q4c_graphs *G, const gr_entry *e) {
     return 0;
 }
 
+/* How readily entry e is taken over for key k: a free one first, then (for a verify key) a
+ * verify key's, then any. */
+static int take_rank(const gr_entry *e, const gr_key *k) {
+    if (!e->used)
+        return 0;
+    return k->kind == KIND_VERIFY && e->key.kind == KIND_VERIFY ? 1 : 2;
+}
+
 /* The entry of key k: found, or a free / least recently used one taken over (never another
- * stage's current one). */
+ * stage's current one; a verify key takes a verify key's before a decode step's). */
 static gr_entry *entry_of(struct pn_q4c_graphs *G, const gr_key *k) {
     gr_entry *lru = NULL;
     for (int i = 0; i < GR_ENTRIES; i++) {
@@ -196,7 +211,8 @@ static gr_entry *entry_of(struct pn_q4c_graphs *G, const gr_key *k) {
             return e;
         if (entry_current(G, e))
             continue;
-        if (!lru || !e->used || (lru->used && e->last < lru->last))
+        const int r = take_rank(e, k), lr = lru ? take_rank(lru, k) : 3;
+        if (r < lr || (r == lr && r > 0 && e->last < lru->last))
             lru = e;
     }
     entry_free(G, lru);
@@ -217,7 +233,9 @@ static int stage_direct(const pn_q4c *g, const gr_entry *e, int s) {
     return 1;
 }
 
-void pn_q4c_gr_pass_begin(pn_q4c *g, const int *seqs, int n, int s0, int s1) {
+/* Key kind of n rows on stages [s0, s1): row t of sequence seqs[t] (seqs NULL: g->sq) at position
+ * pos[t] (pos NULL: its sequence's length). */
+static void begin(pn_q4c *g, int kind, const int *seqs, const int *pos, int n, int s0, int s1) {
     struct pn_q4c_graphs *G = g->graphs;
     if (!G)
         return;
@@ -232,12 +250,12 @@ void pn_q4c_gr_pass_begin(pn_q4c *g, const int *seqs, int n, int s0, int s1) {
     const int cr = hp->compress_ratio, budget = hp->idx_top_k / cr;
     gr_key k;
     memset(&k, 0, sizeof(k));
-    k.kind = seqs ? 1 : 0;
+    k.kind = kind;
     k.n = n;
     for (int t = 0; t < n; t++) {
         const pn_q4c_seq *q = seqs ? &g->seq[seqs[t]] : g->sq;
         k.seq[t] = (int)(q - g->seq);
-        if ((q->n + 1) / cr > budget)
+        if (((pos ? pos[t] : q->n) + 1) / cr > budget)
             k.sparse |= 1u << t;
     }
     gr_entry *e = entry_of(G, &k);
@@ -245,6 +263,14 @@ void pn_q4c_gr_pass_begin(pn_q4c *g, const int *seqs, int n, int s0, int s1) {
     for (int s = s0; s < s1; s++)
         if (!stage_direct(g, e, s))
             G->cur[s] = e;
+}
+
+void pn_q4c_gr_pass_begin(pn_q4c *g, const int *seqs, int n, int s0, int s1) {
+    begin(g, seqs ? KIND_SLOTS : KIND_STEP, seqs, NULL, n, s0, s1);
+}
+
+void pn_q4c_gr_verify_begin(pn_q4c *g, const int *seqs, int n) {
+    begin(g, KIND_VERIFY, seqs, g->v_pos, n, 0, g->n_stage);
 }
 
 void pn_q4c_gr_pass_end(pn_q4c *g) {
@@ -289,10 +315,12 @@ static int entry_has_graphs(const gr_entry *e) {
 }
 
 /* Room for a capture on stage s: both dies keep GR_RESERVE past the largest capture so far,
- * the least recently used keys' graphs (no stage's current key) freed for it. Leaves the free
- * bytes in G->pre. 1 or 0. */
+ * the least recently used keys' graphs (no stage's current key) freed for it; a verify's capture
+ * frees only verify keys' graphs (the decode steps keep theirs whatever MTP does). Leaves the
+ * free bytes in G->pre. 1 or 0. */
 static int capture_room(pn_q4c *g, int s) {
     struct pn_q4c_graphs *G = g->graphs;
+    const int verify = G->cur[s] && G->cur[s]->key.kind == KIND_VERIFY;
     for (;;) {
         if (stage_free(g, s, G->pre) != 0)
             return 0;
@@ -302,7 +330,8 @@ static int capture_room(pn_q4c *g, int s) {
         gr_entry *lru = NULL;
         for (int i = 0; i < GR_ENTRIES; i++) {
             gr_entry *x = &G->e[i];
-            if (x->used && !entry_current(G, x) && entry_has_graphs(x) && (!lru || x->last < lru->last))
+            if (x->used && !entry_current(G, x) && entry_has_graphs(x) &&
+                (!verify || x->key.kind == KIND_VERIFY) && (!lru || x->last < lru->last))
                 lru = x;
         }
         if (!lru)
@@ -490,7 +519,7 @@ static int seg_open(pn_q4c *g, int s) {
     }
     if (k == GR_SEGS - 1)
         return 0;
-    if (pn_q4c_mk_on(g) && e->mkbad[s][k] < GR_MAX_FAIL) {
+    if (pn_q4c_mk_on(g) && e->mkbad[s][k] < GR_MAX_FAIL && e->key.kind != KIND_VERIFY) {
         mk_room(G);
         if (pn_q4c_mk_begin(g, s) == 0) {
             G->open = 4;

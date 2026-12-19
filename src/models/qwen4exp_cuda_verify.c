@@ -114,18 +114,23 @@ void pn_q4c_verify_keep(pn_q4c *g, pn_q4c_die *dv, int p, int il, int t, int whi
                            which ? sb : cb);
 }
 
-/* Rollback buffers for `slots` row snapshots (grown, never shrunk). 0 or -1. */
+/* Rollback buffers for `slots` row snapshots (grown, never shrunk; a verify graph records the
+ * snapshot buffer's address, so growing it flushes the graphs). 0 or -1. */
 static int rollback_alloc(pn_q4c *g, int slots) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
+    if (slots > g->v_cap)
+        pn_q4c_gr_flush(g);
     for (int s = 0; s < g->n_stage; s++)
         for (int p = 0; p < g->n_rank; p++) {
             pn_q4c_die *dv = &g->die[s][p];
             const size_t snap = (size_t)slots * (size_t)stage_layers(g, s, 1) *
                                 (conv_bytes(g) + ssm_bytes(g));
-            if (slots > g->v_cap && snap > 0) {
-                fc_buffer_free(dv->vsnap);
-                if (!(dv->vsnap = fc_buffer_alloc_ctx(dv->ctx, snap)))
+            if (slots > g->v_cap && snap > 0) {   /* the new one first: never the old address */
+                fc_buffer *grown = fc_buffer_alloc_ctx(dv->ctx, snap);
+                if (!grown)
                     return -1;
+                fc_buffer_free(dv->vsnap);
+                dv->vsnap = grown;
             }
             const size_t raw = (size_t)PN_Q4C_MAX_SEQ * (size_t)stage_layers(g, s, 0) * raw_bytes(g);
             if (!dv->vraw && raw > 0 && !(dv->vraw = fc_buffer_alloc_ctx(dv->ctx, raw)))
@@ -269,6 +274,7 @@ int pn_qwen4exp_cuda_verify(pn_qwen4exp_cuda *g, const int *seqs, const uint32_t
         return -1;
     }
     pn_q4c_slog_begin(g, "verify", n, g->v_pos[0]);
+    pn_q4c_gr_verify_begin(g, seqs, n);
     pn_q4c_slog_gpu(g, 0, 0);
     rollback_save(g, seqs, n);
     g->row_seq = seqs;
@@ -306,6 +312,7 @@ int pn_qwen4exp_cuda_verify(pn_qwen4exp_cuda *g, const int *seqs, const uint32_t
         pn_q4c_slog_lap(g, PN_Q4L_HEAD);
         pn_q4c_sync_all(g);
     }
+    pn_q4c_gr_pass_end(g);
     if (h || g->mtp) {   /* the head mixer's fused combine left each row's residual in X[1 - cur] */
         fc_buffer_to_cpu_n(g->die[g->n_stage - 1][0].sc.X[1 - cur], g->v_h, (size_t)n * hcd_bytes(g));
         if (h)
@@ -317,6 +324,7 @@ int pn_qwen4exp_cuda_verify(pn_qwen4exp_cuda *g, const int *seqs, const uint32_t
     return 0;
 
 fail:
+    pn_q4c_gr_abort(g);
     pn_q4c_sync_all(g);
     for (int t = 0; t < n; t++) {
         g->seq[seqs[t]].broken = 1;
