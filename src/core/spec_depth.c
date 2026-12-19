@@ -55,17 +55,18 @@ static const double k_dense_plain_c = 154.0, k_dense_plain_s = 0.000710;
 static const double k_dense_draft = 8.2;
 
 /* Qwen4-35B-A3B on six K80 dies (2 TP2 stages + 2 engram dies with the MTP head; pinned 2505/875,
- * f16 KV), ~1.8k positions: the engine bench's verify of 2 / 3 / 4 rows 62.7 / 81.1 / 93.1 ms
- * plus the serve's full-row draws, ~2 ms a row (served d1 verify + draw + commit
- * 66.3-67.5 ms); the served solo plain step 43.0-46.4 ms; a draft pass 7.5 ms, each
- * next 4.8 ms. Slopes: the plain step's (catalog decode 22.4 / 20.4 tok/s at 1.8k / 8k), per row.
- * One row is the plain step's cost (D = 0 is the plain step in the serve); five never run (a Qwen4
- * verify carries at most 4 rows). */
-static const double k_q4_verify_c[PN_SPEC_DEPTH_MAX + 2] = { 0.0, 46.0, 65.4, 85.8, 98.4, 1e6 };
+ * f16 KV), ~1.8k positions, decode and verify passes in CUDA graphs with the device hand-off: the
+ * engine bench's verify of 2 / 3 / 4 rows 49.4 / 65.9 / 76.8 ms (56.3 / 72.9 / 85.0 direct) plus
+ * the serve's full-row draws and commit, 2.7 / 4.7 / 5.3 ms (served minus engine before graphs);
+ * the plain step 36.3 ms engine, ~35 ms served; a draft pass 6.9 ms, each next 5.4 ms. Slopes: the
+ * plain step's (catalog decode 22.4 / 20.4 tok/s at 1.8k / 8k), per row. One row is the plain
+ * step's cost (D = 0 is the plain step in the serve); five never run (a Qwen4 verify carries at
+ * most 4 rows). Each constant is its cost at 1.8k less the slope times 1.8k. */
+static const double k_q4_verify_c[PN_SPEC_DEPTH_MAX + 2] = { 0.0, 35.7, 49.6, 66.8, 77.1, 1e6 };
 static const double k_q4_verify_s[PN_SPEC_DEPTH_MAX + 2] = { 0.0, 0.0007, 0.0014, 0.0021, 0.0028,
                                                              0.0 };
-static const double k_q4_plain_c = 43.3, k_q4_plain_s = 0.0007;
-static const double k_q4_draft_first = 7.5, k_q4_draft_next = 4.8;
+static const double k_q4_plain_c = 33.7, k_q4_plain_s = 0.0007;
+static const double k_q4_draft_first = 6.9, k_q4_draft_next = 5.4;
 /* Plain steps a Qwen4 request takes first to price its plain step (pn_spec_depth_choose). */
 #define Q4_PLAIN_FIRST 3
 
@@ -219,7 +220,8 @@ int pn_spec_depth_choose(pn_spec_depth *c, int pos)
         }
     }
     /* Qwen4: a request's first steps are plain, so the plain step is priced as it runs (CUDA
-     * graphs make it 35-36 ms served against the 43.3 ms prior) before any cycle is weighed. */
+     * graphs moved it 43.3 -> 35-36 ms served before the prior followed)
+     * before any cycle is weighed. */
     if (c->qwen4 && c->d0_plain && c->plain_seen < Q4_PLAIN_FIRST)
         best = 0;
     /* The plain step is priced from its prior (scaled by the verify's heat) until one is seen,
@@ -340,9 +342,14 @@ void pn_spec_depth_observe_accept(pn_spec_depth *c, int drafted, int accepted,
         conf += confs ? confs[i - 1] : 1.0;
     }
     /* Depths past the drafts went untested: like a D = 0 run, a dip at depth i would latch
-     * D < i for good, so they relax toward the prior and get re-tried. */
+     * D < i for good, so they relax toward the prior and get re-tried. Qwen4's conditional
+     * acceptance is near flat in depth (engine 0.76 / 0.74-0.78 / 0.67-0.73), so its untested
+     * depths relax toward the deepest tested one instead: a turn that accepts every draft (a
+     * tool call) reaches the deeper drafts, one that accepts few does not try them. */
+    const int deepest = drafted < PN_SPEC_DEPTH_MAX ? drafted : PN_SPEC_DEPTH_MAX;
     for (int i = drafted + 1; i <= PN_SPEC_DEPTH_MAX; i++)
-        c->accept[i] += 0.05 * (k_accept[i] - c->accept[i]);
+        c->accept[i] += 0.05 * ((c->qwen4 && deepest > 0 ? c->accept[deepest] : k_accept[i]) -
+                                c->accept[i]);
     if (conf > 0.0)
         c->conf_cal += c->alpha * (acc / conf - c->conf_cal);
 }

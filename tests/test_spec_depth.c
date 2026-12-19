@@ -155,16 +155,29 @@ static const q38_world q4g_sampled = {
 static const q38_world q4g_greedy = {
     { 0.0, 46.0, 65.4, 85.8, 98.4, 1e6 }, { 0.0, 50.3, 74.1, 98.8, 115.8, 1e6 },
     1800, 8000, 34.6, 0.0007, 6.0, { 1.0, 0.80, 0.72, 0.70, 0.7 }, 3 };
+/* Verify passes graphed too: the engine's verify 49.4 / 65.9 / 76.8 ms + the served draws and
+ * commit, the same slopes. Sampled d1 about equals plain; greedy and tool turns pay. */
+static const q38_world q4v_sampled = {
+    { 0.0, 37.0, 52.1, 70.6, 82.1, 1e6 }, { 0.0, 41.3, 60.8, 83.6, 99.5, 1e6 },
+    1800, 8000, 34.6, 0.0007, 6.1, { 1.0, 0.65, 0.60, 0.55, 0.5 }, 3 };
+static const q38_world q4v_greedy = {
+    { 0.0, 37.0, 52.1, 70.6, 82.1, 1e6 }, { 0.0, 41.3, 60.8, 83.6, 99.5, 1e6 },
+    1800, 8000, 34.6, 0.0007, 6.1, { 1.0, 0.80, 0.72, 0.70, 0.7 }, 3 };
+static const q38_world q4v_tool = {
+    { 0.0, 37.0, 52.1, 70.6, 82.1, 1e6 }, { 0.0, 41.3, 60.8, 83.6, 99.5, 1e6 },
+    1800, 8000, 34.6, 0.0007, 6.1, { 1.0, 0.98, 0.98, 0.98, 0.98 }, 3 };
 
 /* The serve's loop (D = 0 the plain step) on Qwen4 with its own priors: never below plain at
  * sampled acceptance or with a plain step faster than the prior, near the best fixed depth at
  * greedy and tool acceptance. */
 static void test_q4_k80(void)
 {
-    const q38_world *worlds[5] = { &q4_sampled, &q4_greedy, &q4_tool, &q4g_sampled, &q4g_greedy };
-    const char *names[5] = { "sampled", "greedy", "tool", "graphed sampled", "graphed greedy" };
+    const q38_world *worlds[8] = { &q4_sampled, &q4_greedy, &q4_tool, &q4g_sampled, &q4g_greedy,
+                                   &q4v_sampled, &q4v_greedy, &q4v_tool };
+    const char *names[8] = { "sampled", "greedy", "tool", "graphed sampled", "graphed greedy",
+                             "verify graphed sampled", "verify graphed greedy", "verify graphed tool" };
     int sw;
-    for (int w = 0; w < 5; w++) {
+    for (int w = 0; w < 8; w++) {
         g_w = worlds[w];
         for (int pos = 1800; pos <= 8000; pos += 8000 - 1800) {
             double best = 1e3 * 512 / (512 * q38_plain_ms(pos)), fixed[4] = { best, 0, 0, 0 };
