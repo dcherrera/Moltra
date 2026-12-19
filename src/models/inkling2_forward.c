@@ -268,6 +268,76 @@ static void attend(const pn_ik_model *m, const pn_ik_layer *L, int il, const pn_
     free(keep);
 }
 
+/* v rounded to bf16 when `bit` is in the attention floor's mask. */
+static float attn_round(unsigned mask, unsigned bit, float v) {
+    return (mask & bit) ? bf16f(v) : v;
+}
+
+/* attend() as the card's ikattn computes it, for the attention floor (m->attn_bf16 != 0): a flash decode over
+ * 256-position blocks from position 0, the running (max, sum, output) seeded (sink, 1, 0), every intermediate in
+ * fp32 and rounded to bf16 where the mask names a point the card packs. The sink logit is the seed max, as there;
+ * the same softmax as attend(), in another order. */
+static void attend_floor(const pn_ik_model *m, const pn_ik_layer *L, int il, const pn_ik_slot *sl, int pos,
+                         const float *q, const float *r, const float *sink, float *out) {
+    const pn_ik_hparams *hp = &m->hp;
+    const unsigned f = m->attn_bf16;
+    const int hd = hp->head_dim, KD = hd * hp->n_head_kv, group = hp->n_head / hp->n_head_kv, B = 256;
+    const float scale = attn_round(f, PN_IK_ATTN_BF16_IN, 1.0f / sqrtf((float)hd));
+    float *s = zalloc((size_t)B), *qs = zalloc((size_t)hd), *o = zalloc((size_t)hd), *rr = zalloc((size_t)hp->n_rel);
+    unsigned char *keep = calloc((size_t)B, 1);
+    if (!keep)
+        abort();
+    for (int h = 0; h < hp->n_head; h++) {
+        const int g = h / group;
+        float mx = attn_round(f, PN_IK_ATTN_BF16_IN, sink[h]), l = 1.0f;
+        for (int i = 0; i < hd; i++) {
+            qs[i] = attn_round(f, PN_IK_ATTN_BF16_IN, attn_round(f, PN_IK_ATTN_BF16_IN, q[h * hd + i]) * scale);
+            o[i] = 0.0f;
+        }
+        for (int k = 0; k < hp->n_rel; k++)
+            rr[k] = attn_round(f, PN_IK_ATTN_BF16_IN, r[h * hp->n_rel + k]);
+        for (int b0 = 0; b0 <= pos; b0 += B) {
+            const int nb = pos - b0 + 1 < B ? pos - b0 + 1 : B;
+            float mn = mx, lsum = 0.0f, c;
+            for (int t = 0; t < nb; t++) {
+                const int j = b0 + t, dist = pos - j;
+                float acc = 0.0f;
+                keep[t] = !(hp->is_swa[il] && dist >= hp->swa);
+                if (!keep[t])
+                    continue;
+                for (int i = 0; i < hd; i++)
+                    acc += qs[i] * attn_round(f, PN_IK_ATTN_BF16_KV, sl->k[(size_t)j * (size_t)KD + (size_t)(g * hd + i)]);
+                if (dist < L->rel_rows)
+                    for (int k = 0; k < hp->n_rel; k++)
+                        acc += rr[k] * attn_round(f, PN_IK_ATTN_BF16_IN, L->rel_bias[dist * hp->n_rel + k]);
+                s[t] = attn_round(f, PN_IK_ATTN_BF16_S, acc);
+                mn = fmaxf(mn, s[t]);
+            }
+            mn = attn_round(f, PN_IK_ATTN_BF16_S, mn);
+            for (int t = 0; t < nb; t++) {
+                s[t] = keep[t] ? attn_round(f, PN_IK_ATTN_BF16_P, expf(s[t] - mn)) : 0.0f;
+                lsum += s[t];
+            }
+            lsum = attn_round(f, PN_IK_ATTN_BF16_P, lsum);
+            c = attn_round(f, PN_IK_ATTN_BF16_SUM, expf(mx - mn));
+            l = attn_round(f, PN_IK_ATTN_BF16_SUM, attn_round(f, PN_IK_ATTN_BF16_SUM, l * c) + lsum);
+            for (int i = 0; i < hd; i++) {
+                float pv = 0.0f;
+                for (int t = 0; t < nb; t++)
+                    pv += s[t] * attn_round(f, PN_IK_ATTN_BF16_KV,
+                                            sl->v[(size_t)(b0 + t) * (size_t)KD + (size_t)(g * hd + i)]);
+                pv = attn_round(f, PN_IK_ATTN_BF16_O, pv);
+                o[i] = attn_round(f, PN_IK_ATTN_BF16_O, attn_round(f, PN_IK_ATTN_BF16_O, o[i] * c) + pv);
+            }
+            mx = mn;
+        }
+        l = attn_round(f, PN_IK_ATTN_BF16_SUM, 1.0f / l);
+        for (int i = 0; i < hd; i++)
+            out[h * hd + i] = attn_round(f, PN_IK_ATTN_BF16_O, o[i] * l);
+    }
+    free(s), free(qs), free(o), free(rr), free(keep);
+}
+
 /* The visit's MoE on the backend (the card); the routing trace from its choice. */
 static int moe_backend(const pn_ik_model *m, int il, int slot, const float *x, float *y) {
     const int k = m->hp.n_expert_used;
@@ -520,13 +590,20 @@ static void attention(const pn_ik_model *m, const pn_ik_state *s, const pn_ik_la
         return;
     }
     prof_enter(P_ATTEND);
-    attend(m, L, il, sl, pos, q, r, sink, o);
+    if (m->attn_bf16)
+        attend_floor(m, L, il, sl, pos, q, r, sink, o);
+    else
+        attend(m, L, il, sl, pos, q, r, sink, o);
     prof_leave();
     TRACE("kqv_out", slot, o, QD);
     prof_enter(P_GATE_O);
     mv(m, &L->wgate, in[0], gate);
-    for (int i = 0; i < QD; i++)
-        o[i] *= sigmoidf(gate[i]);
+    if (m->attn_bf16 & PN_IK_ATTN_BF16_GATE)
+        for (int i = 0; i < QD; i++)
+            o[i] = bf16f(bf16f(sigmoidf(gate[i])) * o[i]);
+    else
+        for (int i = 0; i < QD; i++)
+            o[i] *= sigmoidf(gate[i]);
     mv(m, &L->wo, o, wo);
     pn_ik_conv(wo, L->post_conv, sl->ha, hp->conv, E, NULL, 0, a);
     prof_leave();

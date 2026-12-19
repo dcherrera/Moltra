@@ -72,6 +72,17 @@ typedef int (*pn_ik_head_fn)(void *user, const float *x, int n, int *ids, float 
 
 #define PN_IK_HEAD_MAX_N 64
 
+/* pn_ik_model.attn_bf16: where the CPU attention rounds to bf16 as the card's does (the attention floor). */
+#define PN_IK_ATTN_BF16_KV   1u  /* the K / V cache rows */
+#define PN_IK_ATTN_BF16_IN   2u  /* q, r, the sinks, 1/sqrt(d) and the scaled query */
+#define PN_IK_ATTN_BF16_S    4u  /* the scores (and the running max) */
+#define PN_IK_ATTN_BF16_P    8u  /* the exponentials and their row sum */
+#define PN_IK_ATTN_BF16_SUM  16u /* exp(m_old - m_new), the running sum and its reciprocal */
+#define PN_IK_ATTN_BF16_O    32u /* P.V, the running output and the normalised output */
+#define PN_IK_ATTN_BF16_GATE 64u /* sigmoid(gate) and the gated product */
+#define PN_IK_ATTN_BF16_ALL  127u
+#define PN_IK_ATTN_FLASH     128u /* the flash form alone, no rounding (the reorder's control) */
+
 /**
  * An attention backend for one visit (the card): the visit's attention and its output gate + projection.
  * In: q [n_head * head_dim] and r [n_head * n_rel] (clipped, tau applied), sink [n_head], the position's k, v
@@ -123,6 +134,9 @@ typedef struct {
     void *mv_user;
     /* CPU only, the stage-B floor: dense matmul inputs and outputs rounded to bf16 (the card's operands). */
     int dense_bf16;
+    /* CPU only, the card attention's floor: a PN_IK_ATTN_BF16_* mask (the card's flash decode, 256-position
+     * blocks, and its gate); 0: fp32 throughout. */
+    unsigned attn_bf16;
     /* head_fn with head_topn in 1..PN_IK_HEAD_MAX_N: the head's matmul and a top-N run there, and pn_ik_step's
      * logits row is -inf outside those N ids (their softcapped values on them); 0: the whole row (mv_fn / CPU). */
     pn_ik_head_fn head_fn;
