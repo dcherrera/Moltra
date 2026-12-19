@@ -227,12 +227,28 @@ int pn_tt_ikattn_append(pn_tt_ikattn *a, uint32_t slot, uint32_t pos, const floa
     return 0;
 }
 
+/* The fused gate: the flag in the words, its strip's tile 0 in the extension (the next parameter slot). */
+static int ikattn_gate(pn_tt_ikattn *a, pn_tt_residency *member, const pn_tt_activation *gate,
+                       ft_tt_op_ikattn_request *r, uint32_t ext[FT_TT_OP_IKATTN_WORDS], int write) {
+    ft_tt_op_operand g;
+
+    if (!gate)
+        return 0;
+    if (gate->tile_count < a->q_heads * a->dim_tiles)
+        return -1;
+    g = pn_tt_operand(a->device, gate);
+    r->gated = 1u;
+    if (ft_tt_op_ikattn_gate_extension(&g, ext) != FT_TT_OK)
+        return -1;
+    return write ? pn_tt_residency_write_param_extension(member, 1u, ext) : 0;
+}
+
 int pn_tt_ikattn_run(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t pos, const pn_tt_activation *query,
-                     const pn_tt_activation *aux, const pn_tt_activation *output) {
+                     const pn_tt_activation *aux, const pn_tt_activation *gate, const pn_tt_activation *output) {
     const uint32_t group_tiles = a ? a->q_rows * a->dim_tiles : 0u;
     const double t0 = ik_now();
     const ikattn_layer *L;
-    uint32_t first_tile = 0u, words[FT_TT_OP_IKATTN_WORDS];
+    uint32_t first_tile = 0u, words[FT_TT_OP_IKATTN_WORDS], ext[FT_TT_OP_IKATTN_WORDS];
 
     if (!a || slot >= a->slots || layer >= a->layers || pos >= a->layout.capacity_positions || !query || !aux ||
         !output || aux->bank != query->bank || query->tile_count < a->kv_heads * group_tiles ||
@@ -277,7 +293,8 @@ int pn_tt_ikattn_run(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t po
         r.constants.tile_bytes = PN_TT_TILE_BF16;
         r.output = pn_tt_operand(a->device, output);
         r.output.address += g * group_tiles * PN_TT_TILE_BF16;
-        if (ft_tt_op_ikattn_parameters(&r, words) != FT_TT_OK ||
+        memset(ext, 0, sizeof(ext));
+        if (ikattn_gate(a, &a->member[g], gate, &r, ext, 1) != 0 || ft_tt_op_ikattn_parameters(&r, words) != FT_TT_OK ||
             pn_tt_residency_enqueue(&a->member[g], FT_TT_QUEUE_OP_ATTENTION, words, 1u) != 0) {
             fprintf(stderr, "pn_tt: ikattn: group %u at position %u did not issue\n", g, pos);
             return -1;
@@ -294,7 +311,8 @@ int pn_tt_ikattn_run(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t po
 }
 
 int pn_tt_ikattn_run_pre(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t pos, const pn_tt_activation *raw,
-                         const pn_tt_ikattn_raw *layout, int global, float tau, const pn_tt_activation *output) {
+                         const pn_tt_ikattn_raw *layout, int global, float tau, const pn_tt_activation *gate,
+                         const pn_tt_activation *output) {
     const uint32_t group_tiles = a ? a->q_rows * a->dim_tiles : 0u;
     const double t0 = ik_now();
     const ikattn_layer *L;
@@ -354,7 +372,8 @@ int pn_tt_ikattn_run_pre(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_
         p.tau = tau;
         p.position = pos;
         p.global = (uint32_t)(global != 0);
-        if (ft_tt_op_ikattn_parameters(&r, words) != FT_TT_OK || ft_tt_op_ikattn_pre_extension(&p, ext) != FT_TT_OK ||
+        if (ft_tt_op_ikattn_pre_extension(&p, ext) != FT_TT_OK || ikattn_gate(a, &a->member[g], gate, &r, ext, 0) != 0 ||
+            ft_tt_op_ikattn_parameters(&r, words) != FT_TT_OK ||
             pn_tt_residency_write_param_extension(&a->member[g], 1u, ext) != 0 ||
             pn_tt_residency_enqueue(&a->member[g], FT_TT_QUEUE_OP_ATTENTION, words, 1u) != 0) {
             fprintf(stderr, "pn_tt: ikattn_pre: group %u at position %u did not issue\n", g, pos);

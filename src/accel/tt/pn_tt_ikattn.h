@@ -48,11 +48,13 @@ int pn_tt_ikattn_append(pn_tt_ikattn *a, uint32_t slot, uint32_t pos, const floa
 /**
  * Attention of the query at `pos` over slot `slot`'s positions 0..pos with stored layer `layer`'s bias:
  * `query` [q_heads * head_dim] (row 0), `aux` (tile 0 the sinks, then the relative queries; ft_tt_op_ikattn.h),
- * `output` [q_heads * head_dim]. Every group at once, then awaited.
+ * `output` [q_heads * head_dim]. `gate` [q_heads * head_dim] (row 0, written before this call) or NULL: output =
+ * sigmoid(gate) x attention, fused in the attention's last step (fp32, one rounding). Every group at once, then
+ * awaited.
  * @return 0, or -1 with the reason on stderr
  */
 int pn_tt_ikattn_run(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t pos, const pn_tt_activation *query,
-                     const pn_tt_activation *aux, const pn_tt_activation *output);
+                     const pn_tt_activation *aux, const pn_tt_activation *gate, const pn_tt_activation *output);
 
 /** The raw strip's layout for pn_tt_ikattn_run_pre: tile offsets of k, v, r, the sink and the two tap tiles after
  *  q at tile 0. */
@@ -63,11 +65,12 @@ typedef struct {
 /**
  * The `pre` arm's call (the `ikattn_pre` program): the pre-ops of every group in its reader from `raw` (the visit's
  * projections as the matmuls wrote them), then the attention, as pn_tt_ikattn_run. The K / V rows and the history
- * ring are the card's; nothing is appended by the host. `global`: dynamic taps and tau.
+ * ring are the card's; nothing is appended by the host. `global`: dynamic taps and tau. `gate` as pn_tt_ikattn_run.
  * @return 0, or -1 with the reason on stderr
  */
 int pn_tt_ikattn_run_pre(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t pos, const pn_tt_activation *raw,
-                         const pn_tt_ikattn_raw *layout, int global, float tau, const pn_tt_activation *output);
+                         const pn_tt_ikattn_raw *layout, int global, float tau, const pn_tt_activation *gate,
+                         const pn_tt_activation *output);
 
 /** One line: descriptors run, host wall a token. */
 void pn_tt_ikattn_report(const pn_tt_ikattn *a, double tokens);

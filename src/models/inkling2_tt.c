@@ -69,6 +69,7 @@ struct pn_ik_tt {
     int attn_pos;             /* its next position */
     pn_tt_weight w_gate[PN_IK_MAX_LAYERS], w_o[PN_IK_MAX_LAYERS];
     pn_tt_activation qa, q_view, aux_view, att_out, gin, gate, scratch, gated, wo_out;
+    int gate_fuse;            /* sigmoid(gate) x attention in ikattn's last step (PN_IK_TT_GATE_FUSE=0: two eltwise) */
     float *aux_host;
     uint64_t attn_calls;
     double attn_s;
@@ -462,14 +463,17 @@ static int ik_tt_visit(void *user, const void *seq, int il, int slot, int pos, c
         t->attn_seq = seq;
     }
     if ((step = ik_tt_project(t, il, in3, msgs, t->raw_view)) == NULL) {
-        if (pn_tt_ikattn_run_pre(t->attn, (uint32_t)slot, (uint32_t)il, (uint32_t)pos, &t->raw, &t->raw_layout,
-                                 !t->m->hp.is_swa[il], tau, &t->att_out) != 0)
-            step = "attention";
-        else if (pn_tt_matvec_resident(t->device, &t->w_gate[il], &t->nrm[0], &t->gate) != 0)
+        if (t->gate_fuse && pn_tt_matvec_resident(t->device, &t->w_gate[il], &t->nrm[0], &t->gate) != 0)
             step = "gate";
-        else if (pn_tt_sigmoid_mul(t->device, &t->gate, &t->att_out, &t->scratch, &t->gated) != 0)
+        else if (pn_tt_ikattn_run_pre(t->attn, (uint32_t)slot, (uint32_t)il, (uint32_t)pos, &t->raw, &t->raw_layout,
+                                      !t->m->hp.is_swa[il], tau, t->gate_fuse ? &t->gate : NULL, &t->att_out) != 0)
+            step = "attention";
+        else if (!t->gate_fuse && pn_tt_matvec_resident(t->device, &t->w_gate[il], &t->nrm[0], &t->gate) != 0)
+            step = "gate";
+        else if (!t->gate_fuse && pn_tt_sigmoid_mul(t->device, &t->gate, &t->att_out, &t->scratch, &t->gated) != 0)
             step = "sigmoid gate";
-        else if (pn_tt_matvec_resident(t->device, &t->w_o[il], &t->gated, &t->wo_out) != 0)
+        else if (pn_tt_matvec_resident(t->device, &t->w_o[il], t->gate_fuse ? &t->att_out : &t->gated,
+                                       &t->wo_out) != 0)
             step = "output projection";
         else if (pn_tt_activation_download(t->device, &t->wo_out, wo, (uint32_t)E) != 0)
             step = "out down";
@@ -611,8 +615,8 @@ static int ik_tt_attn_check(pn_ik_tt *t, int il, int slot, int pos) {
     return 0;
 }
 
-/* pn_ik_tt_attention: q and the aux operand (sinks, relative queries) up, K / V rows into the slot's cache, the
- * biased + sinked attention, W_gate in0, sigmoid(gate) * attention, W_o: only W_o's row comes back. */
+/* pn_ik_tt_attention: q and the aux operand (sinks, relative queries) up, K / V rows into the slot's cache, W_gate in0,
+ * the biased + sinked attention with sigmoid(gate) fused into its last step, W_o: only W_o's row comes back. */
 static int ik_tt_attn(void *user, const void *seq, int il, int slot, int pos, const float *in0, const float *q,
                       const float *r, const float *sink, const float *k, const float *v, float *wo) {
     pn_ik_tt *t = user;
@@ -636,14 +640,17 @@ static int ik_tt_attn(void *user, const void *seq, int il, int slot, int pos, co
         (step = "aux up", pn_tt_activation_upload(t->device, &t->aux_view, t->aux_host,
                                                   t->aux_view.tile_count * IK_TT_TILE)) != 0 ||
         (step = "kv append", pn_tt_ikattn_append(t->attn, (uint32_t)slot, (uint32_t)pos, k, v)) != 0 ||
-        (step = "attention", pn_tt_ikattn_run(t->attn, (uint32_t)slot, (uint32_t)il, (uint32_t)pos, &t->q_view,
-                                              &t->aux_view, &t->att_out)) != 0 ||
-        (step = "attention check", ik_tt_attn_check(t, il, slot, pos)) != 0 ||
         (step = "gate input up", t->proj ? 0 : pn_tt_activation_upload(t->device, &t->gin, in0, (uint32_t)E)) != 0 ||
         (step = "gate", pn_tt_matvec_resident(t->device, &t->w_gate[il], t->proj ? &t->nrm[0] : &t->gin,
                                               &t->gate)) != 0 ||
-        (step = "sigmoid gate", pn_tt_sigmoid_mul(t->device, &t->gate, &t->att_out, &t->scratch, &t->gated)) != 0 ||
-        (step = "output projection", pn_tt_matvec_resident(t->device, &t->w_o[il], &t->gated, &t->wo_out)) != 0 ||
+        (step = "attention", pn_tt_ikattn_run(t->attn, (uint32_t)slot, (uint32_t)il, (uint32_t)pos, &t->q_view,
+                                              &t->aux_view, t->gate_fuse ? &t->gate : NULL, &t->att_out)) != 0 ||
+        (step = "attention check", ik_tt_attn_check(t, il, slot, pos)) != 0 ||
+        (step = "sigmoid gate", t->gate_fuse ? 0 : pn_tt_sigmoid_mul(t->device, &t->gate, &t->att_out, &t->scratch,
+                                                                     &t->gated)) != 0 ||
+        (step = "output projection", pn_tt_matvec_resident(t->device, &t->w_o[il], t->gate_fuse ? &t->att_out
+                                                                                                 : &t->gated,
+                                                           &t->wo_out)) != 0 ||
         (step = "out down", pn_tt_activation_download(t->device, &t->wo_out, wo, (uint32_t)E)) != 0) {
         fprintf(stderr, "inkling2_tt: layer %d slot %d position %d: attention step '%s' failed\n", il, slot, pos,
                 step);
@@ -700,6 +707,11 @@ int pn_ik_tt_attention(pn_ik_tt *t, int ctx, int pre) {
     if (!t->attn)
         return -1;
     t->attn_pre = pre;
+    { /* the gate fused into the attention's last step (fp32), unless PN_IK_TT_GATE_FUSE=0 */
+        const char *fuse = getenv("PN_IK_TT_GATE_FUSE");
+
+        t->gate_fuse = !(fuse && strcmp(fuse, "0") == 0);
+    }
     if (!pre) { /* with pre the whole visit is installed by pn_ik_tt_projections */
         t->m->attn_fn = ik_tt_attn;
         t->m->attn_user = t;
