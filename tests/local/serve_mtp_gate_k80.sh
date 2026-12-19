@@ -22,6 +22,8 @@
 #                 drafts, every prompt row: PN_Q4_MTP_HIST_ROWS=1 PN_Q4_MTP_PRIORS=0 PN_Q4_MTP_CUT=0
 #                 QWEN35_MTP_COUPLE=0 PN_Q4_MTP_HIST_W=0)
 #          sw / onw  son / on with the prefill history window PN_Q4_MTP_HIST_W=$HIST_W (0: every row)
+#          scu    son with PN_Q4_MTP_KEEP=0: a full backlog catches up (the head pass every 128 plain
+#                 steps) instead of restarting the head at its last rows
 #          sled   son with the engine's step ledger (PN_QWEN4_STEP_LEDGER): wall, drain and launches per pass
 #                 kind and rows, in gate.txt; soled = soff with the ledger (the same passes without a head)
 #          sprobe / gprobe  son / on with PN_MTP_PROBE=1 (per-draft acceptance: live, argmax, coupled,
@@ -95,6 +97,7 @@ run_arm() {  # run_arm <arm>: one serve, every phase; hashes into $out/<arm>/has
         sold) extra=("${head[@]}"); temp=(--temperature -1)
               envs=(PN_Q4_MTP_HIST_ROWS=1 PN_Q4_MTP_PRIORS=0 PN_Q4_MTP_CUT=0 QWEN35_MTP_COUPLE=0 PN_Q4_MTP_HIST_W=0) ;;
         sw) extra=("${head[@]}"); envs=(PN_Q4_MTP_HIST_W="$HIST_W"); temp=(--temperature -1) ;;
+        scu) extra=("${head[@]}"); envs=(PN_Q4_MTP_KEEP=0); temp=(--temperature -1) ;;
         sprobe) extra=("${head[@]}"); envs=(PN_MTP_PROBE=1); temp=(--temperature -1) ;;
         sled) extra=("${head[@]}"); envs=(PN_QWEN4_STEP_LEDGER="$d/ledger.tsv"); temp=(--temperature -1) ;;
         soled) envs=(PN_QWEN4_STEP_LEDGER="$d/ledger.tsv"); temp=(--temperature -1) ;;

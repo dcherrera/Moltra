@@ -417,8 +417,8 @@ void sg_mtp_cuda_report(const sg_mtp_cuda *mtp, int generated)
         long rows, passes, skipped;
         double ms;
         pn_qwen4exp_mtp_hist_stats(mtp->model, &rows, &passes, &skipped, &ms);
-        fprintf(stderr, "[spec] mtp-cuda history: rows %ld in %ld passes, %.1f ms, prompt rows "
-                        "skipped by the window %ld (since the last report)\n", rows - rows0,
+        fprintf(stderr, "[spec] mtp-cuda history: rows %ld in %ld passes, %.1f ms, rows skipped by "
+                        "the window or a backlog restart %ld (since the last report)\n", rows - rows0,
                 passes - passes0, ms - ms0, skipped - skipped0);
         rows0 = rows, passes0 = passes, skipped0 = skipped, ms0 = ms;
     }

@@ -255,8 +255,8 @@ int pn_qwen4exp_mtp_draft_pick(pn_model *model, pn_state *state, uint32_t seed, 
 /** The prompt state is about to prefill ends at position end (the serve's sub-range calls): the
  *  head's prefill window (PN_Q4_MTP_HIST_W) counts back from end. No-op without a head. */
 void pn_qwen4exp_mtp_prefill_end(pn_model *model, pn_state *state, int end);
-/** The MTP head's history totals since load (rows, passes, prompt rows a window skipped, ms);
- *  zeros without a head. */
+/** The MTP head's history totals since load (rows, passes, rows a window or a backlog restart
+ *  skipped, ms); zeros without a head. */
 void pn_qwen4exp_mtp_hist_stats(const pn_model *model, long *rows, long *passes, long *skipped,
                                 double *ms);
 int pn_qwen4exp_spec_verify(pn_model *model, pn_state *state, const uint32_t *toks, int n,

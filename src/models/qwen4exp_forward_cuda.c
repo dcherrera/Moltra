@@ -584,12 +584,17 @@ pn_qwen4exp_cuda *pn_qwen4exp_cuda_new(const pn_qwen4exp_model *m, const pn_qwen
     }
     g->mtp = o->mtp ? 1 : 0;
     {   /* PN_Q4_MTP_HIST_W=<w>: a prefill of more than w tokens feeds the head only its last w
-         * (0 = every row); PN_Q4_MTP_HIST_ROWS=1: history chunks row by row (the old schedule) */
+         * (0 = every row); PN_Q4_MTP_HIST_ROWS=1: history chunks row by row (the old schedule);
+         * PN_Q4_MTP_KEEP=<k>: a full backlog restarts the head at its last k rows (0: catch up) */
         const char *w = getenv("PN_Q4_MTP_HIST_W"), *r = getenv("PN_Q4_MTP_HIST_ROWS");
+        const char *k = getenv("PN_Q4_MTP_KEEP");
         g->mtp_win = w ? atoi(w) : PN_QWEN4EXP_CUDA_MTP_HIST_W;
         if (g->mtp_win < 0)
             g->mtp_win = 0;
         g->mtp_slot_hist = r && r[0] == '1';
+        g->mtp_keep = k ? atoi(k) : PN_Q4C_MTP_KEEP;
+        if (g->mtp_keep < 0 || g->mtp_keep > PN_Q4C_MTP_BACKLOG - PN_Q4C_MTP_QUEUE)
+            g->mtp_keep = PN_Q4C_MTP_KEEP;
     }
     for (int p = 0; p < o->n_rank; p++) {
         g->layers[p] = calloc((size_t)(hp->n_layer + g->mtp), sizeof(*g->layers[p]));
@@ -1003,6 +1008,7 @@ int pn_qwen4exp_cuda_reset(pn_qwen4exp_cuda *g) {
     q->mtp_off = 0;
     q->mtp_end = 0;
     q->mtp_q = 0;
+    q->mtp_rz = 0;
     if (q->mtp_h)
         memset(q->mtp_h, 0, (size_t)hp->hc_count * (size_t)hp->n_embd * sizeof(float));
     for (int s = 0; s < pn_q4c_stages(g); s++)

@@ -31,8 +31,9 @@ extern "C" {
 #define PN_Q4C_VROWS      16   /* rows of one verify pass (all its sequences) */
 #define PN_Q4C_VSEQ_ROWS  4    /* rows of one sequence in a verify: the seed + 3 drafts */
 #define PN_Q4C_MTP_QUEUE  8    /* MTP rows that ride the next draft's first pass */
-#define PN_Q4C_MTP_BACKLOG 128 /* MTP rows a sequence holds back (plain steps between drafts) before a
-                                * catch-up pass; more than PN_Q4C_MTP_QUEUE catch up just before the draft */
+#define PN_Q4C_MTP_BACKLOG 128 /* MTP rows a sequence holds back (plain steps between drafts); more than
+                                * PN_Q4C_MTP_QUEUE catch up just before the draft */
+#define PN_Q4C_MTP_KEEP   64   /* rows a full backlog keeps when the head restarts at them (PN_Q4_MTP_KEEP) */
 
 /** A matvec-ready weight: Q8_0 repacked (fc_repack_weight), BF16 / F32 as stored. */
 typedef struct {
@@ -138,6 +139,7 @@ typedef struct {
     float *mtp_h;
     /* rows pushed but not yet run (qwen4exp_cuda_mtp.c): tokens and their h inputs [hc * n_embd] */
     int mtp_q;
+    int mtp_rz;   /* a backlog restart's raw-ring clear, due before the head's next pass */
     uint32_t mtp_qtok[PN_Q4C_MTP_BACKLOG];
     float *mtp_qh;
     /* a verify waiting for its commit (qwen4exp_cuda_verify.c): its rows in the pass, the
@@ -274,6 +276,8 @@ struct pn_qwen4exp_cuda {
                                                  residuals, copied before its drain (NULL: blocking) */
     int mtp_h_want, mtp_h_queued;             /* a step asks for its rows; rows copied into mtp_hpin */
     int mtp_win;                              /* prefill history window (PN_Q4_MTP_HIST_W; 0 = all) */
+    int mtp_keep;                             /* a full backlog restarts the head at its last mtp_keep
+                                                 rows (PN_Q4_MTP_KEEP; 0: it catches up instead) */
     int mtp_slot_hist;                        /* PN_Q4_MTP_HIST_ROWS=1: history chunks in slot mode */
     long mtp_hist_rows, mtp_hist_passes, mtp_hist_skipped;   /* history totals (the serve's report) */
     double mtp_hist_ms;

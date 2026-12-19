@@ -395,6 +395,40 @@ void pn_qwen4exp_cuda_mtp_prefill_end(pn_qwen4exp_cuda *g, int seq, int end) {
         g->seq[seq].mtp_end = end;
 }
 
+/* Clear sequence q's head raw ring on every rank (the indexer's open block): a head that starts over
+ * reads its KV and pooled keys only below its slot, all of which the new history writes. */
+static void head_ring_zero(pn_q4c *g, pn_q4c_seq *q) {
+    const size_t rb = raw_bytes(g);
+    char zero[4096];
+    memset(zero, 0, sizeof(zero));
+    for (int p = 0; p < g->n_rank; p++)
+        for (size_t at = 0; at < rb; at += sizeof(zero)) {
+            fc_buffer *v = fc_buffer_offset_view(q->st[p][g->m->hp.n_layer].raw_ring, at);
+            if (v)
+                fc_buffer_from_cpu_n(v, zero, rb - at < sizeof(zero) ? rb - at : sizeof(zero));
+            fc_buffer_free_view(v);
+        }
+}
+
+/* PN_Q4_MTP_RED=rh0 / rz (read once, gates only): a backlog restart keeps its first row's real h
+ * (rh0) or leaves the raw ring as it was (rz), so the drafts must leave the CPU block's. */
+static int restart_red(const char *arm) {
+    static const char *v = (const char *)1;
+    if (v == (const char *)1) {
+        v = getenv("PN_Q4_MTP_RED");
+        if (v && (strcmp(v, "rh0") == 0 || strcmp(v, "rz") == 0))
+            fprintf(stderr, "qwen4exp cuda: RED PN_Q4_MTP_RED=%s (gates only)\n", v);
+    }
+    return v && strcmp(v, arm) == 0;
+}
+
+/* Before the head's next pass on q: a backlog restart's raw-ring clear (backlog_restart). */
+static void mtp_rz_flush(pn_q4c *g, pn_q4c_seq *q) {
+    if (q->mtp_rz && !restart_red("rz"))
+        head_ring_zero(g, q);
+    q->mtp_rz = 0;
+}
+
 int pn_q4c_mtp_window(pn_q4c *g, int n) {
     pn_q4c_seq *q = g->sq;
     if (!g->mtp)
@@ -411,19 +445,10 @@ int pn_q4c_mtp_window(pn_q4c *g, int n) {
     if (from >= q->n + n)             /* the window starts in a later call */
         return q->n + n;
     /* the head starts over at the window, as if the sequence began there: its slots from 0, the h
-     * before its first row zero, the indexer's open block empty (its KV and pooled keys are read
-     * only below the slot, all of which the window writes) */
-    const size_t rb = raw_bytes(g);
-    char zero[4096];
-    memset(zero, 0, sizeof(zero));
-    for (int p = 0; p < g->n_rank; p++)
-        for (size_t at = 0; at < rb; at += sizeof(zero)) {
-            fc_buffer *v = fc_buffer_offset_view(q->st[p][g->m->hp.n_layer].raw_ring, at);
-            if (v)
-                fc_buffer_from_cpu_n(v, zero, rb - at < sizeof(zero) ? rb - at : sizeof(zero));
-            fc_buffer_free_view(v);
-        }
+     * before its first row zero, the indexer's open block empty */
+    head_ring_zero(g, q);
     g->mtp_hist_skipped += from - fed;
+    q->mtp_rz = 0;
     q->mtp_q = 0;
     q->mtp_n = 0;
     q->mtp_off = from;
@@ -435,6 +460,7 @@ int pn_q4c_mtp_window(pn_q4c *g, int n) {
  * -1 (the sequence's head is then out of step: its caller breaks it). */
 static int mtp_catch_up(pn_q4c *g, int seq) {
     pn_q4c_seq *q = &g->seq[seq];
+    mtp_rz_flush(g, q);
     const size_t hcd = hcd_floats(g);
     int seqs[PN_QWEN4EXP_CUDA_CHUNK], pos[PN_QWEN4EXP_CUDA_CHUNK];
     const int step = g->rows < PN_QWEN4EXP_CUDA_CHUNK ? g->rows : PN_QWEN4EXP_CUDA_CHUNK;
@@ -463,8 +489,27 @@ static int mtp_flush_all(pn_q4c *g) {
     return 0;
 }
 
+/* A full backlog (plain steps since the last draft, e.g. a seat in the pipe) restarts the head at
+ * its last mtp_keep rows, as a prefill window does: its slots from 0, the h before the first kept
+ * row zero, the raw ring cleared before its next pass (mtp_rz). Plain decode then runs no head pass;
+ * the output is unchanged (a draft only steers the verify), acceptance is a window's of that size. */
+static void backlog_restart(pn_q4c *g, pn_q4c_seq *q) {
+    const size_t hcd = hcd_floats(g);
+    const int keep = g->mtp_keep, drop = q->mtp_q - keep;
+    memmove(q->mtp_qtok, q->mtp_qtok + drop, (size_t)keep * sizeof(uint32_t));
+    memmove(q->mtp_qh, q->mtp_qh + (size_t)drop * hcd, (size_t)keep * hcd * sizeof(float));
+    if (!restart_red("rh0"))
+        memset(q->mtp_qh, 0, hcd * sizeof(float));
+    g->mtp_hist_skipped += drop;
+    q->mtp_off += q->mtp_n + drop;
+    q->mtp_n = 0;
+    q->mtp_q = keep;
+    q->mtp_rz = 1;
+}
+
 /* Sequence seq committed n tokens with their trunk residuals h [n][hcd] (host): a few are held back
- * for the next draft (a full backlog catches up first); more than a queue run now, after it. */
+ * for the next draft (a full backlog restarts the head, or with mtp_keep 0 catches up, first); more
+ * than a queue run now, after it. */
 static int take_one(pn_q4c *g, int seq, const uint32_t *tokens, const float *h, int n) {
     pn_q4c_seq *q = &g->seq[seq];
     const size_t hcd = hcd_floats(g), hb = hcd * sizeof(float);
@@ -472,8 +517,10 @@ static int take_one(pn_q4c *g, int seq, const uint32_t *tokens, const float *h, 
         fprintf(stderr, "qwen4exp cuda: MTP history past the cap\n");
         return -1;
     }
-    if (q->mtp_q > 0 && (q->mtp_q + n > PN_Q4C_MTP_BACKLOG || n > PN_Q4C_MTP_QUEUE) &&
-        mtp_catch_up(g, seq) != 0)
+    if (q->mtp_q > 0 && n <= PN_Q4C_MTP_QUEUE && q->mtp_q + n > PN_Q4C_MTP_BACKLOG && g->mtp_keep > 0)
+        backlog_restart(g, q);
+    else if (q->mtp_q > 0 && (q->mtp_q + n > PN_Q4C_MTP_BACKLOG || n > PN_Q4C_MTP_QUEUE) &&
+             mtp_catch_up(g, seq) != 0)
         return -1;
     if (n <= PN_Q4C_MTP_QUEUE) {   /* wait for the next draft */
         for (int j = 0; j < n; j++) {
@@ -563,8 +610,10 @@ static int draft_run(pn_q4c *g, const int *seqs, const uint32_t *seeds, int n, i
         if (g->seq[seqs[i]].mtp_q > PN_Q4C_MTP_QUEUE && mtp_catch_up(g, seqs[i]) != 0)
             return -1;
     int queued = 0;
-    for (int i = 0; i < n; i++)
+    for (int i = 0; i < n; i++) {
+        mtp_rz_flush(g, &g->seq[seqs[i]]);
         queued += g->seq[seqs[i]].mtp_q;
+    }
     if (queued + n > g->rows) {   /* too many for one pass: the queues run first */
         if (mtp_flush_all(g) != 0)
             return -1;

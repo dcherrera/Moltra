@@ -244,6 +244,7 @@ int pn_qwen4exp_cuda_restore(pn_qwen4exp_cuda *g, const pn_qwen4exp_snap *snap) 
         g->sq->mtp_off = 0;
         g->sq->mtp_end = 0;
         g->sq->mtp_q = 0;
+        g->sq->mtp_rz = 0;
         memset(g->sq->mtp_h, 0, (size_t)g->m->hp.hc_count * (size_t)g->m->hp.n_embd * sizeof(float));
     }
     return 0;
