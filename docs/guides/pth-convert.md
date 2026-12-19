@@ -6,16 +6,16 @@ Convert PyTorch checkpoint files (`.pth`) to safetensors format in pure C, using
 
 PyTorch's `.pth` format uses Python's `pickle` module, which is fundamentally insecure — `pickle.load()` can execute arbitrary code. Every existing conversion tool requires Python + PyTorch + transformers (2-10 GB of dependencies).
 
-Pantheon reads `.pth` files via a sandboxed C pickle interpreter that extracts tensor data without executing any embedded Python. It then writes safetensors, a secure mmap-friendly format.
+Moltra reads `.pth` files via a sandboxed C pickle interpreter that extracts tensor data without executing any embedded Python. It then writes safetensors, a secure mmap-friendly format.
 
 ## Build
 
 ```bash
-cd Pantheon
-make USE_BLAS=1 pantheon-convert
+cd Moltra
+make USE_BLAS=1 moltra-convert
 ```
 
-Or from Foundry (standalone, no Pantheon needed):
+Or from Foundry (standalone, no Moltra needed):
 
 ```bash
 cd foundry
@@ -28,14 +28,14 @@ make pth-convert
 
 ```bash
 # Convert .pth to safetensors
-./pantheon-convert model.pth -o model.safetensors
+./moltra-convert model.pth -o model.safetensors
 ```
 
 ### Inspect
 
 ```bash
 # Print tensor table (names, shapes, dtypes, sizes)
-./pantheon-convert model.pth --inspect
+./moltra-convert model.pth --inspect
 ```
 
 Output:
@@ -62,12 +62,12 @@ huggingface-cli download BlinkDL/rwkv-7-world \
   --local-dir models/base/
 
 # 2. Convert to safetensors
-./pantheon-convert \
+./moltra-convert \
   models/base/RWKV-x070-World-0.1B-v2.8-20241210-ctx4096.pth \
   -o models/base/RWKV-7-0.1B.safetensors
 
 # 3. Run inference
-./pantheon --model models/base/RWKV-7-0.1B.safetensors \
+./moltra --model models/base/RWKV-7-0.1B.safetensors \
   --vocab foundry/rwkvx/data/rwkv_vocab_v20230424.txt \
   --prompt "Hello" --max-tokens 32 --temperature 0
 ```

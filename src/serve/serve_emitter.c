@@ -42,11 +42,23 @@ static const char FN_OPEN_ATTR[] = "<function ";
  * channel so tc_parse_tool_calls sees the JSON object. */
 static const char JSON_FENCE[]  = "```json";
 
+/* Inkling 2's control tokens (TC_DIALECT_INKLING2_JSON), each one whole piece. */
+static const char IK_MESSAGE_MODEL[] = "<|message_model|>";
+static const char IK_THINKING[]      = "<|content_thinking|>";
+static const char IK_TEXT[]          = "<|content_text|>";
+static const char IK_INVOKE[]        = "<|content_invoke_tool_json|>";
+static const char IK_END_MESSAGE[]   = "<|end_message|>";
+
+/* The block an Inkling 2 turn is in: none yet (or closed), a model message's
+ * header (a tool's name, or nothing), thinking, text, or a tool call. */
+enum { EM_IK_BETWEEN = 0, EM_IK_HEADER, EM_IK_THINKING, EM_IK_TEXT, EM_IK_CALL };
+
 void em_init(emitter *em, sg_delta_fn cb, void *ud,
              char **stops, int n_stop, bool has_tools, tc_dialect dialect)
 {
     memset(em, 0, sizeof(*em));
-    em->in_think = 1;
+    /* Inkling 2 has no generation prompt: the model opens its own blocks. */
+    em->in_think = dialect == TC_DIALECT_INKLING2_JSON ? 0 : 1;
     em->has_tools = has_tools;
     em->dialect = dialect;
     em->cb = cb;
@@ -215,6 +227,8 @@ static bool em_find_opener(const emitter *em, const char *buf, size_t len,
         if (!em->has_tools) return false;
         return em_find_ornith_opener(buf, len, at, open_len);
     }
+    if (em->dialect == TC_DIALECT_INKLING2_JSON)
+        return false;   /* its calls open on a control token (em_feed_inkling2) */
 
     bool found = false;
     size_t best = len;
@@ -378,9 +392,109 @@ static bool find_stop(emitter *em, const char *buf, size_t len,
     return found;
 }
 
+/* Another role's message, or the end of sampling: the model's turn is over. */
+static bool ik_piece_ends_turn(const char *piece)
+{
+    return strcmp(piece, "<|message_user|>") == 0 || strcmp(piece, "<|message_system|>") == 0 ||
+           strcmp(piece, "<|message_tool|>") == 0 || strcmp(piece, "<|content_model_end_sampling|>") == 0;
+}
+
+/* Close the open Inkling block: thinking and text end their channel (text held
+ * back for a stop string is text, since the block ended first); a header's name
+ * with no call opener goes to the tool channel, so the parse reports the call
+ * the model started (TC_PARSE_CALL_INCOMPLETE). */
+static void em_ik_close(emitter *em)
+{
+    switch (em->ik_block) {
+    case EM_IK_THINKING:
+        em_end_text(em, 1);
+        break;
+    case EM_IK_HEADER:
+        if (em->carry_len > 0) {
+            em_tool_append(em, IK_MESSAGE_MODEL, strlen(IK_MESSAGE_MODEL));
+            em_tool_append(em, em->carry, em->carry_len);
+        }
+        break;
+    case EM_IK_CALL:
+        break;
+    default:
+        if (em->carry_len > 0)
+            em_emit(em, 0, em->carry, em->carry_len);
+        em_end_text(em, 0);
+        break;
+    }
+    em->carry_len = 0;
+    em->in_think = 0;
+    em->in_tool = 0;
+    em->ik_block = EM_IK_BETWEEN;
+}
+
+/* One Inkling 2 piece.  True when handled here; false for text in a text block
+ * (or between blocks), which takes the content path with its stop strings. */
+static bool em_feed_inkling2(emitter *em, const char *piece)
+{
+    if (strcmp(piece, IK_MESSAGE_MODEL) == 0) {
+        em_ik_close(em);
+        em->ik_block = EM_IK_HEADER;
+        return true;
+    }
+    if (ik_piece_ends_turn(piece)) {
+        em_ik_close(em);
+        em->stopped = true;
+        return true;
+    }
+    const bool end = strcmp(piece, IK_END_MESSAGE) == 0;
+    switch (em->ik_block) {
+    case EM_IK_HEADER:
+        if (strcmp(piece, IK_THINKING) == 0 || strcmp(piece, IK_TEXT) == 0) {
+            em->carry_len = 0;
+            em->ik_block = strcmp(piece, IK_THINKING) == 0 ? EM_IK_THINKING : EM_IK_TEXT;
+            em->in_think = em->ik_block == EM_IK_THINKING;
+        } else if (strcmp(piece, IK_INVOKE) == 0) {
+            em_tool_append(em, IK_MESSAGE_MODEL, strlen(IK_MESSAGE_MODEL));
+            em_tool_append(em, em->carry, em->carry_len);
+            em_tool_append(em, IK_INVOKE, strlen(IK_INVOKE));
+            em->carry_len = 0;
+            em->ik_block = EM_IK_CALL;
+            em->in_tool = 1;
+        } else if (end) {
+            em_ik_close(em);
+        } else {
+            size_t n = strlen(piece);
+            char *keep = malloc(em->carry_len + n);
+            if (keep) {   /* the tool's name so far, in carry until the call opens */
+                memcpy(keep, em->carry, em->carry_len);
+                memcpy(keep + em->carry_len, piece, n);
+                em_carry_set(em, keep, em->carry_len + n);
+                free(keep);
+            }
+        }
+        return true;
+    case EM_IK_THINKING:
+        if (end)
+            em_ik_close(em);
+        else
+            em_emit(em, 1, piece, strlen(piece));
+        return true;
+    case EM_IK_CALL:
+        em_tool_append(em, piece, strlen(piece));
+        if (end)
+            em_ik_close(em);
+        return true;
+    default:
+        if (end) {
+            em_ik_close(em);
+            return true;
+        }
+        return false;
+    }
+}
+
 void em_feed(emitter *em, const char *piece)
 {
     if (em->stopped) return;
+    if (em->dialect == TC_DIALECT_INKLING2_JSON && em_feed_inkling2(em, piece))
+        return;
 
     /* Token mode: the close is a whole piece, so nothing in <think> is held back
      * and a "</think>" spelled out of ordinary tokens is reasoning text. */
@@ -468,7 +582,7 @@ void em_feed(emitter *em, const char *piece)
                     size_t htj = trailing_undecided_json_brace(work + pos, wlen - pos);
                     if (htj > hold) hold = htj;
                 }
-            } else {
+            } else if (em->dialect != TC_DIALECT_INKLING2_JSON) {
                 hold = suffix_prefix_overlap(work + pos, wlen - pos, TOOL_OPEN);
                 if (em->has_tools) {
                     size_t hfn = suffix_prefix_overlap(work + pos, wlen - pos, FN_OPEN);
@@ -498,6 +612,8 @@ void em_feed(emitter *em, const char *piece)
 void em_flush(emitter *em)
 {
     if (em->stopped) return;
+    if (em->dialect == TC_DIALECT_INKLING2_JSON)
+        em_ik_close(em);   /* the open block ends with the turn; its held text with it */
     if (em->carry_len > 0) {
         em_emit(em, em->in_think ? 1 : 0, em->carry, em->carry_len);
         em->carry_len = 0;

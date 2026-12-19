@@ -173,7 +173,17 @@ int pn_tt_moe_place_nvfp4_experts(pn_tt_device *device, const char *gate_up_name
                                   const char *down_name, pn_tt_moe_stack *gate_up,
                                   pn_tt_moe_stack *down);
 
-/** The same from host bytes: `experts` x (gate_up_kt x gate_up_nt) tiles and `experts` x
+/** The same for an MXFP8 layer's two artifact entries (Inkling L20-23: MXFP8, MATMUL_IN, the per-column grouping
+ *  pn_tt_moe_place_mxfp8_experts_from reads). @return 0, or -1 with the reason on stderr */
+int pn_tt_moe_place_mxfp8_experts(pn_tt_device *device, const char *gate_up_name,
+                                  const char *down_name, pn_tt_moe_stack *gate_up,
+                                  pn_tt_moe_stack *down);
+
+/** The block format of the artifact's expert entry `name`: PN_TT_MOE_FORMAT_NVFP4 or _MXFP8, or -1 (no such
+ *  entry, or another format). */
+int pn_tt_moe_expert_format(const pn_tt_device *device, const char *name);
+
+/** pn_tt_moe_place_nvfp4_experts from host bytes: `experts` x (gate_up_kt x gate_up_nt) tiles and `experts` x
  *  (down_kt x down_nt) tiles of 576 B, expert-major. */
 int pn_tt_moe_place_nvfp4_experts_from(pn_tt_device *device, const unsigned char *gate_up_tiles,
                                        const unsigned char *down_tiles, uint32_t experts,

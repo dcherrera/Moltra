@@ -235,6 +235,10 @@ struct pn_tt_device {
     ft_tt_runtime_images program_bfp8;
     ft_tt_runtime_images program_bfp4;
     bool have_bfp4;
+    /** `matmul`, the one-shot triad over BF16 weight tiles (2,048 B): the place-time check and
+     *  the fallback for a BF16 artifact. Optional, like Bfp4_b. */
+    ft_tt_runtime_images program_bf16_oneshot;
+    bool have_bf16_oneshot;
 
     /* The resident triad: the same three kernels, built to not return between ops. */
     ft_tt_runtime_images program_resident;
@@ -246,6 +250,10 @@ struct pn_tt_device {
      *  Bfp8-only artifact never loads it. */
     ft_tt_runtime_images program_mixw;
     bool have_mixw;          /**< loaded, firmware = rtriad_bfp8's, DST section agrees */
+    /** `rtriad_bf16` (pn_tt_mixw_arm.h): opened at artifact open when the dense mask is {2,048}, so
+     *  a quantized artifact never loads it. */
+    ft_tt_runtime_images program_bf16;
+    bool have_bf16;          /**< loaded, firmware = rtriad_bfp8's, DST section agrees */
     /** `rtriad_grid_amc` (pn_tt_grid_amc.h): opened only when `PN_TT_GRID_AMC` asks for it,
      *  booted on prefill grid cores only. */
     ft_tt_runtime_images program_grid_amc;
@@ -266,6 +274,7 @@ struct pn_tt_device {
     uint32_t resident_tile_bytes; /**< the ONE weight tile size the residency serves */
     uint32_t resident_depth;      /**< the ONE prefetch depth every descriptor carries */
     uint32_t artifact_tile_mask;  /**< PN_TT_TILE_MASK_* of the dense matmul weights (+ extra) */
+    uint32_t dense_min_kt;        /**< dense weights with fewer K tiles stay on the host (0: none) */
     uint32_t artifact_kt_gcd;     /**< every matmul Kt divides by this */
     uint64_t red_bad_descriptor;  /**< RED PROOF: malform this matvec's parameters, 0 = never */
     /** RED PROOF `PN_TT_RED=fast_check`: ask the one-line completion check about one
@@ -289,6 +298,10 @@ struct pn_tt_device {
     ft_tt_allocator allocator;
     ft_tt_noc_coord dram[FT_TT_MAX_DRAM_BANKS];
     uint32_t dram_bank_count;
+    /** PN_TT_AVOID_DRAM_BANKS: banks kept free of card data (bit b = bank b), each one's free space held by
+     *  `avoid_fill[b]` from the first allocation on, so nothing later lands there. */
+    uint32_t avoided_banks;
+    ft_tt_buffer avoid_fill[FT_TT_MAX_DRAM_BANKS];
 
     ft_tt_fttw artifact;
     bool artifact_open;
@@ -931,6 +944,9 @@ uint32_t pn_tt_env_u32(const char *name, uint32_t fallback);
  *  reads and whose tile sizes never decide the dense program. */
 bool pn_tt_entry_is_moe_block(const ft_tt_artifact_entry *entry);
 
+/** A dense matmul weight the device keeps on the host: Kt below `pn_tt_device_set_dense_min_kt`. */
+bool pn_tt_entry_held_on_host(const pn_tt_device *device, const ft_tt_artifact_entry *entry);
+
 /**
  * Open `rtriad_mixw` into `program_mixw` (embedded blob, or `PN_TT_PROGRAM_DIR`): its firmware
  * must be `rtriad_bfp8`'s and its compute image must record the DST section the group was
@@ -938,6 +954,13 @@ bool pn_tt_entry_is_moe_block(const ft_tt_artifact_entry *entry);
  * @return 0, or -1 with the refusal on stderr
  */
 int pn_tt_device_open_mixw_program(pn_tt_device *device);
+
+/**
+ * Open `rtriad_bf16` into `program_bf16` on the same terms (firmware = `rtriad_bfp8`'s, the DST
+ * section recorded). Sets `have_bf16`. Idempotent. Needs no card.
+ * @return 0, or -1 with the refusal on stderr
+ */
+int pn_tt_device_open_bf16_program(pn_tt_device *device);
 
 /**
  * Open `rtriad_grid_amc` into `program_grid_amc`, on the same terms as the mixw program (the
@@ -994,6 +1017,9 @@ int pn_tt_matvec_dispatch(pn_tt_device *device, const pn_tt_weight *weight,
  *  -DFT_RTRIAD_MIXW=1, Bfp8_b or Bfp4_b weights per descriptor (word 13 bit 30) in the same
  *  1,088 B cb1 pages. Armed only when pn_tt_mixw_arm.h's decision says so. */
 #define PN_TT_RESIDENT_MIXW_PROGRAM "rtriad_mixw"
+/** The BF16 resident triad: `rtriad_bfp8`'s build with 2,048 B Float16_b
+ *  weight pages (matmul_float16b.cbtable, HiFi4), no fused code. Armed for a {2,048} dense mask. */
+#define PN_TT_RESIDENT_BF16_PROGRAM "rtriad_bf16"
 /** The prefill grid's pipelined A-multicast build of the fused program (pn_tt_grid_amc.h). */
 #define PN_TT_GRID_AMC_PROGRAM "rtriad_grid_amc"
 
@@ -1190,5 +1216,10 @@ uint32_t pn_tt_common_depth(const uint32_t *tile_counts, uint32_t count, uint32_
  *  block buys nothing once the reader is no longer transaction-bound. */
 #define PN_TT_ONCARD_MAX_DEPTH 32u
 
+/** `want` if PN_TT_AVOID_DRAM_BANKS does not name it, else the next bank that is neither avoided nor `not`
+ *  (pn_tt_device.c). */
+uint32_t pn_tt_device_usable_bank(const pn_tt_device *device, uint32_t want, uint32_t not);
+
 #endif /* USE_TT */
+
 #endif /* PN_TT_DEVICE_INTERNAL_H */

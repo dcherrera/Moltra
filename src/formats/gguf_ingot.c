@@ -242,9 +242,12 @@ int pn_gguf_acquire(pn_gguf_file *file, pn_gguf_tensor_pick pick, void *ctx, int
         threads = n > 0 ? (int)n : 1;
     }
     uint8_t *base = file->mmap_base;
-    uint64_t *todo = malloc(sizeof(uint64_t) * (file->n_tensors ? file->n_tensors : 1));
-    uint8_t *cpu = calloc(file->n_tensors ? file->n_tensors : 1, 1);
-    int rc = todo && cpu ? 0 : -INGOT_ENOMEM;
+    const uint64_t cap = file->n_tensors ? file->n_tensors : 1;
+    uint64_t *todo = malloc(sizeof(*todo) * cap); /* the tensors to decode, in file order */
+    uint8_t *cpu = calloc(cap, 1);
+    size_t *index = malloc(sizeof(*index) * cap);
+    uint8_t **out = malloc(sizeof(*out) * cap);
+    int rc = todo && cpu && index && out ? 0 : -INGOT_ENOMEM;
     uint64_t n = 0;
     for (uint64_t i = 0; !rc && i < file->n_tensors; i++) {
         if (c->held[i] || !picked(pick, ctx, file->tensors[i].name.data))
@@ -274,20 +277,29 @@ int pn_gguf_acquire(pn_gguf_file *file, pn_gguf_tensor_pick pick, void *ctx, int
                 file->tensors[j.failed_tensor].name.data, ingot_error_name(j.failed_rc));
         rc = j.failed_rc;
     }
-    for (uint64_t t = 0; !rc && t < n; t++) { /* the CPU's share, in order (checks the hash) */
+    /* The CPU's share in one call (checks each hash): threads work across tensors as well as
+     * inside them. todo is reused for the share's tensors. */
+    size_t m = 0, failed = 0;
+    for (uint64_t t = 0; !rc && t < n; t++) {
         if (!cpu[t])
             continue;
         const uint64_t i = todo[t];
-        const ingot_entry *e = ingot_reader_entry(c->r, c->entry[i]);
-        rc = ingot_reader_decode(c->r, c->entry[i], NULL, threads, base + e->source_offset);
+        todo[m] = i;
+        index[m] = c->entry[i];
+        out[m++] = base + ingot_reader_entry(c->r, c->entry[i])->source_offset;
+    }
+    if (!rc && m) {
+        rc = ingot_reader_decode_many(c->r, m, index, out, NULL, threads, &failed);
         if (rc)
             fprintf(stderr, "gguf_ingot: tensor '%s' did not decode (%s)\n",
-                    file->tensors[i].name.data, ingot_error_name(rc));
-        else
-            c->held[i] = 1;
+                    failed < m ? file->tensors[todo[failed]].name.data : "?", ingot_error_name(rc));
     }
+    for (size_t t = 0; !rc && t < m; t++)
+        c->held[todo[t]] = 1;
     free(todo);
     free(cpu);
+    free(index);
+    free(out);
     return rc ? -1 : 0;
 }
 

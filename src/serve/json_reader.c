@@ -398,7 +398,7 @@ static void jr_write_number(json_writer *jw, double n)
 }
 
 static void jr_write_value(const jr_value *value, json_writer *jw,
-                           const char *item_sep, const char *key_sep)
+                           const char *item_sep, const char *key_sep, bool sorted)
 {
     if (!value) { jw_raw(jw, "null"); return; }
     switch (value->type) {
@@ -410,29 +410,50 @@ static void jr_write_value(const jr_value *value, json_writer *jw,
             jw_raw(jw, "[");
             for (int i = 0; i < value->as.array.count; i++) {
                 if (i) jw_raw(jw, item_sep);
-                jr_write_value(value->as.array.items[i], jw, item_sep, key_sep);
+                jr_write_value(value->as.array.items[i], jw, item_sep, key_sep, sorted);
             }
             jw_raw(jw, "]");
             break;
-        case JR_OBJECT:
+        case JR_OBJECT: {
+            /* sorted: keys in strcmp order (Python sort_keys: code point order, = UTF-8 byte order). */
+            const int count = value->as.object.count;
+            int stack_order[32], *order = count <= 32 ? stack_order : malloc((size_t)count * sizeof(int));
+            if (!order) { jw->oom = true; return; }
+            for (int i = 0; i < count; i++) {
+                int j = i;
+                order[i] = i;
+                while (sorted && j > 0 && strcmp(value->as.object.members[order[j - 1]].key,
+                                                 value->as.object.members[i].key) > 0) {
+                    order[j] = order[j - 1];
+                    j--;
+                }
+                order[j] = i;
+            }
             jw_raw(jw, "{");
-            for (int i = 0; i < value->as.object.count; i++) {
+            for (int i = 0; i < count; i++) {
                 if (i) jw_raw(jw, item_sep);
-                jw_string(jw, value->as.object.members[i].key);
+                jw_string(jw, value->as.object.members[order[i]].key);
                 jw_raw(jw, key_sep);
-                jr_write_value(value->as.object.members[i].value, jw, item_sep, key_sep);
+                jr_write_value(value->as.object.members[order[i]].value, jw, item_sep, key_sep, sorted);
             }
             jw_raw(jw, "}");
+            if (order != stack_order) free(order);
             break;
+        }
     }
 }
 
 void jr_to_json(const jr_value *value, json_writer *jw)
 {
-    jr_write_value(value, jw, ",", ":");
+    jr_write_value(value, jw, ",", ":", false);
+}
+
+void jr_to_json_sorted(const jr_value *value, json_writer *jw)
+{
+    jr_write_value(value, jw, ",", ":", true);
 }
 
 void jr_to_json_tojson(const jr_value *value, json_writer *jw)
 {
-    jr_write_value(value, jw, ", ", ": ");
+    jr_write_value(value, jw, ", ", ": ", false);
 }

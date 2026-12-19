@@ -17,7 +17,7 @@ name to use.
 
 ## Scope
 
-Pantheon runs untrusted model files and serves untrusted network input, so the
+Moltra runs untrusted model files and serves untrusted network input, so the
 security-relevant surface is larger than the codebase's size suggests:
 
 - **`src/formats/`** — GGUF parsing, quantized-tensor dequantization, and
@@ -44,7 +44,7 @@ Older tags are not patched. Fixes land on `main`.
 
 ## Best Practices
 
-When contributing to Pantheon:
+When contributing to Moltra:
 
 - `snprintf`, never `sprintf`
 - validate every offset and length read out of a model file before using it —

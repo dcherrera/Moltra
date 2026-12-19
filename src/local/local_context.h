@@ -33,8 +33,12 @@ extern "C" {
 
 /* The signed catalog a box uses when started without --catalog-url (H2o); its
  * signature is `<url>.minisig`. `--catalog-url <u>` overrides it (mirrors,
- * tests); `--catalog-url ''` means no catalog fetch at all. */
+ * tests); `--catalog-url ''` means no catalog fetch at all. The same signed
+ * files are also published at the old Pantheon URL, which a default box tries
+ * when the new one fails (old installs read only that one). */
 #define PN_LOCAL_DEFAULT_CATALOG_URL \
+    "https://huggingface.co/TeamIDE/moltra-catalog/resolve/main/catalog.json"
+#define PN_LOCAL_LEGACY_CATALOG_URL \
     "https://huggingface.co/TeamIDE/pantheon-catalog/resolve/main/catalog.json"
 
 typedef struct pn_key_store         pn_key_store;
@@ -56,6 +60,8 @@ typedef struct {
     char               store_dir[PN_LOCAL_PATH_MAX];  /* downloaded model files */
     char               catalog_url[PN_LOCAL_URL_MAX]; /* manifest URL (default
                                                        * PN_LOCAL_DEFAULT_CATALOG_URL); "" = none */
+    char               catalog_fallback_url[PN_LOCAL_URL_MAX]; /* tried when catalog_url
+                                                       * fails; set only for the default URL */
     char               host[64];
     int                port;
     char               hf_base_url[256]; /* --hf-base-url; "" = https://huggingface.co */

@@ -1,10 +1,10 @@
-# Contributing to Pantheon
+# Contributing to Moltra
 
-Thanks for your interest in Pantheon. This document covers the basics.
+Thanks for your interest in Moltra. This document covers the basics.
 
 ## Licensing of contributions — read this first
 
-Pantheon ships under **AGPL-3.0** (see [`LICENSE`](./LICENSE)).
+Moltra ships under **AGPL-3.0** (see [`LICENSE`](./LICENSE)).
 
 > **Contributions are made under the Contributor License Agreement in
 > [`CLA.md`](./CLA.md)**, which grants me a broad copyright and patent license,
@@ -67,18 +67,18 @@ header, and a per-file list of names becomes unmaintainable fast. `git log` and
 
 ## Getting Started
 
-Pantheon builds on Foundry. In the public repository it is a git submodule at
+Moltra builds on Foundry. In the public repository it is a git submodule at
 `./foundry`; clone with
-`git clone --recursive https://git.teamide.dev/David/Pantheon.git`, or run
+`git clone --recursive https://github.com/dcherrera/Moltra.git`, or run
 `git submodule update --init` in an existing clone. The Makefile uses, in order,
 `FOUNDRY=<path>`, then `./foundry` (the submodule, or a symlink in a development
 checkout), then `../foundry`
 (a sibling checkout).
 
 ```bash
-make USE_BLAS=1 pantheon     # build the CLI
+make USE_BLAS=1 moltra     # build the CLI
 make USE_BLAS=1 test         # build + run the test suites
-make DEBUG=1 USE_BLAS=1 pantheon
+make DEBUG=1 USE_BLAS=1 moltra
 make clean
 ```
 
@@ -91,11 +91,11 @@ make clean
 
 ## Code Style
 
-- **C11** (`-std=c11`); no dependencies beyond Foundry, libc, libm, pthreads and libdl, plus vendored Monocypher (`lib/monocypher/`, BSD-2-Clause, Pantheon Local catalog signatures; see NOTICE). Pantheon Local also runs the system `curl` at runtime for model downloads (not linked or bundled)
+- **C11** (`-std=c11`); no dependencies beyond Foundry, libc, libm, pthreads and libdl, plus vendored Monocypher (`lib/monocypher/`, BSD-2-Clause, Moltra Local catalog signatures; see NOTICE). Moltra Local also runs the system `curl` at runtime for model downloads (not linked or bundled)
   (BLAS and accelerator frameworks are opt-in build flags)
-- **`pn_` prefix** on all Pantheon symbols
+- **`pn_` prefix** on all Moltra symbols
 - Errors: return `NULL` or an error code — no `exit()` in library code
-- Opaque types in the public API (`include/pantheon.h`); concrete structs stay
+- Opaque types in the public API (`include/moltra.h`); concrete structs stay
   internal
 - Callers free returned objects via `pn_free()`
 - `snprintf`, never `sprintf`

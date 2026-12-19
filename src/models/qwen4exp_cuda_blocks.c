@@ -29,6 +29,18 @@
 
 typedef struct pn_qwen4exp_cuda pn_q4c;
 
+/* The GDN input projections of n rows of m (qkv, z, beta, alpha): independent ops (one input,
+ * four outputs), a megakernel group. 0 or -1. */
+int pn_q4c_gdn_proj(pn_q4c *g, fc_cuda_ctx *c, const pn_q4c_gdn *d, pn_q4c_scratch *s, int n) {
+    pn_q4c_mk_group_begin(g, c, 1);
+    const int rc = pn_q4c_matvec_n(c, &d->qkv, s->m, s->qkv, n) ||
+                   pn_q4c_matvec_n(c, &d->z, s->m, s->z, n) ||
+                   pn_q4c_matvec_n(c, &d->beta, s->m, s->beta, n) ||
+                   pn_q4c_matvec_n(c, &d->alpha, s->m, s->alpha, n);
+    pn_q4c_mk_group_end(g, c);
+    return rc ? -1 : 0;
+}
+
 /* Gated DeltaNet on m -> core_l over the rank's k- and v-heads; n tokens scan the
  * conv and recurrent state in order. */
 int pn_q4c_gdn_core(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
@@ -40,20 +52,21 @@ int pn_q4c_gdn_core(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     const int S = hp->ssm_state, nk = g->loc.nk, nv = g->loc.nv;
     if (g->row_seq)
         return pn_q4c_gdn_core_rows(g, dv, p, il, n);
-    if (pn_q4c_matvec_n(c, &d->qkv, s->m, s->qkv, n) || pn_q4c_matvec_n(c, &d->z, s->m, s->z, n) ||
-        pn_q4c_matvec_n(c, &d->beta, s->m, s->beta, n) ||
-        pn_q4c_matvec_n(c, &d->alpha, s->m, s->alpha, n))
+    if (pn_q4c_gdn_proj(g, c, d, s, n) != 0)
         return -1;
-    fc_sigmoid_ctx(c, s->beta, n * nv);
     if (n == 1) {
+        pn_q4c_mk_group_begin(g, c, 2);   /* beta, alpha and qkv each feed one of these */
+        fc_sigmoid_ctx(c, s->beta, n * nv);
         fc_ssm_decay_gate_ctx(c, s->alpha, d->dt, d->a, s->gdec, nv);
         fc_ssm_conv1d_silu_ctx(c, s->qkv, d->conv1d, st->conv_state, s->conv_out, g->loc.conv,
                                hp->ssm_conv);
+        pn_q4c_mk_group_end(g, c);
         fc_ssm_qknorm_gqa_ctx(c, s->conv_out, s->qg, s->kg, s->vg, nk, nv / nk, S, S * nk, S * nv,
                               hp->rms_eps);
         fc_ssm_recurrence_ctx(c, st->ssm_state, s->qg, s->kg, s->vg, s->gdec, s->beta, s->ys, nv,
                               S, 1.0f / sqrtf((float)S));
     } else {
+        fc_sigmoid_ctx(c, s->beta, n * nv);
         fc_ssm_decay_gate_nx_ctx(c, s->alpha, d->dt, d->a, s->gdec, nv, n);
         fc_ssm_conv1d_silu_seq_ctx(c, s->qkv, d->conv1d, st->conv_state, s->conv_out, g->loc.conv,
                                    hp->ssm_conv, n, NULL);
@@ -362,8 +375,10 @@ int pn_q4c_moe_up(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     }
     fc_buffer *sh = n == 1 ? s->hidl_row[k] : at(s->hidl, (size_t)n * k * ffl);
     fc_buffer *sg = s->sh_gate, *su = s->sh_up;
+    pn_q4c_mk_group_begin(g, c, 1);   /* the shared expert's gate and up: one input, two outputs */
     const int rc = !sh || pn_q4c_matvec_n(c, &d->gate_shexp, s->m, sg, n) ||
                    pn_q4c_matvec_n(c, &d->up_shexp, s->m, su, n) ? -1 : 0;
+    pn_q4c_mk_group_end(g, c);
     if (rc == 0)
         fc_moe_silu_mul_ctx(c, sg, su, sh, n * g->loc.sff);
     if (n > 1)
@@ -446,7 +461,8 @@ int pn_q4c_engram_issue(pn_q4c *g, const uint32_t *tokens, int n) {
     }
     for (int i = 0; i < g->n_shard; i++) {
         pn_q4c_shard *sh = &g->shard[i];
-        fc_buffer_from_cpu_n(sh->rows, rows, (size_t)n * nh * sizeof(uint64_t));
+        if (pn_q4c_upload(g, sh->ctx, sh->rows, rows, (size_t)n * nh * sizeof(uint64_t)) != 0)
+            return -1;
         const int rc = g->m->engram.coded
                            ? fc_ple_gather_q80r_ctx(sh->ctx, &sh->q80r, sh->rows, sh->part,
                                                     sh->mask, NULL, n, hp->ple_n_heads,
@@ -460,31 +476,68 @@ int pn_q4c_engram_issue(pn_q4c *g, const uint32_t *tokens, int n) {
     return 0;
 }
 
-/* The PLE layer on n rows of X on rank p of the PLE stage: every shard's partial lands on dv,
- * the owner select builds the engram vectors, then the layer. */
-int pn_q4c_ple_layer(pn_q4c *g, pn_q4c_die *dv, int p, fc_buffer *X, int n) {
-    const pn_qwen4exp_hparams *hp = &g->m->hp;
-    pn_q4c_scratch *s = &dv->sc;
-    fc_buffer *parts[FC_PLE_MAX_SHARDS], *masks[FC_PLE_MAX_SHARDS];
-    const size_t pb = (size_t)n * (size_t)hp->ple_n_heads * (size_t)hp->ple_head_dim * sizeof(float);
-    const int zero = 0;
+/* Where shard i's partial and mask are read on dv: the shard's own buffers on its die, else dv's
+ * copies. */
+static void ple_srcs(pn_q4c *g, pn_q4c_die *dv, fc_buffer **parts, fc_buffer **masks) {
     for (int i = 0; i < g->n_shard; i++) {
         pn_q4c_shard *sh = &g->shard[i];
         parts[i] = sh->ctx == dv->ctx ? sh->part : dv->part[i];
         masks[i] = sh->ctx == dv->ctx ? sh->mask : dv->mask[i];
+    }
+}
+
+/* Every shard's partial and mask of n rows onto dv, and dv's err = 0. */
+static int ple_inputs(pn_q4c *g, pn_q4c_die *dv, int n) {
+    const pn_qwen4exp_hparams *hp = &g->m->hp;
+    fc_buffer *parts[FC_PLE_MAX_SHARDS], *masks[FC_PLE_MAX_SHARDS];
+    const size_t pb = (size_t)n * (size_t)hp->ple_n_heads * (size_t)hp->ple_head_dim * sizeof(float);
+    const int zero = 0;
+    ple_srcs(g, dv, parts, masks);
+    for (int i = 0; i < g->n_shard; i++) {
+        pn_q4c_shard *sh = &g->shard[i];
         if (sh->ctx != dv->ctx &&
             (pn_q4c_xfer(g, sh->ctx, sh->part, dv->ctx, parts[i], pb) != 0 ||
              pn_q4c_xfer(g, sh->ctx, sh->mask, dv->ctx, masks[i], (size_t)n * sizeof(uint64_t)) != 0))
             return -1;
     }
-    fc_buffer_from_cpu_n(s->err, &zero, sizeof(int));
+    return pn_q4c_upload(g, dv->ctx, dv->sc.err, &zero, sizeof(int));
+}
+
+/* Owner select and the layer on n rows of X (inputs on dv). dev: ring slots from the device
+ * positions (sc.pos for the one-sequence step, slot_pos per row). */
+static int ple_mix(pn_q4c *g, pn_q4c_die *dv, int p, fc_buffer *X, int n, int dev) {
+    const pn_qwen4exp_hparams *hp = &g->m->hp;
+    pn_q4c_scratch *s = &dv->sc;
+    fc_buffer *parts[FC_PLE_MAX_SHARDS], *masks[FC_PLE_MAX_SHARDS];
+    ple_srcs(g, dv, parts, masks);
     if (fc_ple_combine_ctx(dv->ctx, parts, masks, g->n_shard, s->e, s->err, n, hp->ple_n_heads,
                            hp->ple_head_dim) != 0)
         return -1;
     if (g->row_seq)
-        return pn_q4c_ple_apply_rows(g, dv, p, X, n);
+        return pn_q4c_ple_apply_rows(g, dv, p, X, n, dev);
+    if (dev)
+        return fc_ple_apply_dpos_ctx(dv->ctx, &g->ple[p].w, s->e, X, g->sq->ring[p], s->pos, s->ple_scr);
     return fc_ple_apply_ctx(dv->ctx, &g->ple[p].w, s->e, X, g->sq->ring[p],
                             g->sq->n % FC_PLE_RING_TOKENS, s->ple_scr, n);
+}
+
+/* The PLE layer on n rows of X on rank p of the PLE stage: every shard's partial lands on dv,
+ * the owner select builds the engram vectors, then the layer. */
+int pn_q4c_ple_layer(pn_q4c *g, pn_q4c_die *dv, int p, fc_buffer *X, int n) {
+    return ple_inputs(g, dv, n) != 0 ? -1 : ple_mix(g, dv, p, X, n, 0);
+}
+
+int pn_q4c_ple_fetch(pn_q4c *g, int n) {
+    g->ple_fetched = 0;
+    for (int p = 0; p < g->n_rank; p++)
+        if (ple_inputs(g, &g->die[g->ple_stage][p], n) != 0)
+            return -1;
+    g->ple_fetched = 1;
+    return 0;
+}
+
+int pn_q4c_ple_layer_dev(pn_q4c *g, pn_q4c_die *dv, int p, fc_buffer *X, int n) {
+    return ple_mix(g, dv, p, X, n, 1);
 }
 
 /* streams <- token_embd[token] (a one-head Q8_0 row gather), copied to every stream. One
@@ -496,7 +549,8 @@ int pn_q4c_embed(pn_q4c *g, fc_cuda_ctx *ctx, fc_buffer *embd, fc_buffer *tok, f
     uint64_t *id = (uint64_t *)g->xfer_host;
     for (int t = 0; t < n; t++)
         id[t] = tokens[t];
-    fc_buffer_from_cpu_n(tok, id, (size_t)n * sizeof(uint64_t));
+    if (pn_q4c_upload(g, ctx, tok, id, (size_t)n * sizeof(uint64_t)) != 0)
+        return -1;
     if (n == 1) {
         if (fc_ple_gather_q80_ctx(ctx, embd, tok, X, mask1, 1, 1, hp->n_embd, 0,
                                   (unsigned long long)hp->n_vocab) != 0)

@@ -22,25 +22,27 @@
 #include "../serve/serve_command.h"
 #include "catalog.h"
 #include "local_service.h"
+#include "state_root.h"
 
 static pn_local_ctx g_local;   /* lives for the process */
 
 static void print_local_usage(void)
 {
-    printf("Usage: pantheon local [options]\n");
-    printf("       pantheon local pair-code [--state-dir <dir>]\n");
-    printf("       pantheon local check-catalog <catalog.json> [<catalog.json.minisig>]\n\n");
+    printf("Usage: moltra local [options]\n");
+    printf("       moltra local pair-code [--state-dir <dir>]\n");
+    printf("       moltra local check-catalog <catalog.json> [<catalog.json.minisig>]\n\n");
     printf("Appliance mode: starts with no model, binds %s, is discoverable on the\n",
            PN_LOCAL_DEFAULT_HOST);
-    printf("LAN (_pantheon._tcp), pairs clients with a code printed here, and installs\n");
+    printf("LAN (_moltra._tcp), pairs clients with a code printed here, and installs\n");
     printf("signed catalog models.\n\n");
     printf("  --port <n>          Port (default %d)\n", PN_LOCAL_DEFAULT_PORT);
     printf("  --host <addr>       Bind address (default %s)\n", PN_LOCAL_DEFAULT_HOST);
     printf("  --state-dir <dir>   Keys, pairing code, catalog version, loaded set\n");
-    printf("                      (default ~/.pantheon/local)\n");
-    printf("  --store <dir>       Model store (default ~/.pantheon/models)\n");
+    printf("                      (default ~/.moltra/local)\n");
+    printf("  --store <dir>       Model store (default ~/.moltra/models)\n");
     printf("  --catalog-url <u>   Catalog manifest URL (signature at <u>.minisig);\n");
     printf("                      default %s,\n", PN_LOCAL_DEFAULT_CATALOG_URL);
+    printf("                      then %s;\n", PN_LOCAL_LEGACY_CATALOG_URL);
     printf("                      '' = no catalog fetch\n");
     printf("  --no-mdns           Do not announce on the LAN\n");
     printf("  --hf-base-url <u>   Download base (default https://huggingface.co)\n");
@@ -59,18 +61,28 @@ static void print_local_usage(void)
     printf("\n  pair-code           Print the current pairing code (same user as the box)\n");
 }
 
-/* Fill the default state/store dirs under $HOME/.pantheon. */
+/* Fill the default state/store dirs under $HOME/.moltra, or $HOME/.pantheon when
+ * only that one exists (state_root.h); said once on stderr. */
 static int set_default_dirs(pn_local_ctx *c)
 {
+    static int noted;
     const char *home = getenv("HOME");
+    char root[PN_LOCAL_PATH_MAX];
+    int old = 0;
 
     if (!home || !*home)
         home = ".";
-    if (snprintf(c->state_dir, sizeof(c->state_dir), "%s/.pantheon/local", home)
+    if (pn_local_state_root(home, root, sizeof(root), &old) != 0 ||
+        snprintf(c->state_dir, sizeof(c->state_dir), "%s/local", root)
             >= (int)sizeof(c->state_dir) ||
-        snprintf(c->store_dir, sizeof(c->store_dir), "%s/.pantheon/models", home)
+        snprintf(c->store_dir, sizeof(c->store_dir), "%s/models", root)
             >= (int)sizeof(c->store_dir))
         return -1;
+    if (old && !noted) {
+        noted = 1;
+        fprintf(stderr, "local: using %s (no %s/.moltra yet); state is read in place\n",
+                root, home);
+    }
     return 0;
 }
 
@@ -207,6 +219,7 @@ static int apply_local_flags(pn_local_ctx *c, int argc, char **argv, int first)
             rc = copy_arg(c->store_dir, sizeof(c->store_dir), v, a);
         } else if (strcmp(a, "--catalog-url") == 0) {
             rc = copy_arg(c->catalog_url, sizeof(c->catalog_url), v, a);
+            c->catalog_fallback_url[0] = '\0';
         } else if (strcmp(a, "--hf-base-url") == 0) {
             rc = copy_arg(c->hf_base_url, sizeof(c->hf_base_url), v, a);
         } else if (strncmp(a, "--p2p-", 6) == 0 || strcmp(a, "--tswarm") == 0) {
@@ -228,6 +241,8 @@ int pn_local_parse_args(pn_local_ctx *c, int argc, char **argv, int first)
     c->port = PN_LOCAL_DEFAULT_PORT;
     snprintf(c->host, sizeof(c->host), "%s", PN_LOCAL_DEFAULT_HOST);
     snprintf(c->catalog_url, sizeof(c->catalog_url), "%s", PN_LOCAL_DEFAULT_CATALOG_URL);
+    snprintf(c->catalog_fallback_url, sizeof(c->catalog_fallback_url), "%s",
+             PN_LOCAL_LEGACY_CATALOG_URL);
     c->p2p.seed = true;   /* seeding is on whenever P2P is */
     if (set_default_dirs(c) != 0)
         return -1;
@@ -244,7 +259,7 @@ static int run_check_catalog(int argc, char **argv)
     int rc = 1;
 
     if (argc < 3 || !m || pn_local_read_file(argv[2], 4u << 20, &text, &len) != 0) {
-        fprintf(stderr, "local: usage: pantheon local check-catalog <catalog.json> [<sig>]\n");
+        fprintf(stderr, "local: usage: moltra local check-catalog <catalog.json> [<sig>]\n");
         goto done;
     }
     if (pn_cat_manifest_parse(text, m, err, sizeof(err)) != 0) {
@@ -282,7 +297,7 @@ static void pin_kv_format(void)
     const char *was = getenv("QWEN35_KV_Q4");
 
     if (was && was[0] != '0')
-        fprintf(stderr, "local: ignoring QWEN35_KV_Q4=%s: Pantheon Local runs fp32 KV\n", was);
+        fprintf(stderr, "local: ignoring QWEN35_KV_Q4=%s: Moltra Local runs fp32 KV\n", was);
     setenv("QWEN35_KV_Q4", "0", 1);
     setenv("PN_LADDER_KV_Q4", "0", 1);
     fprintf(stderr, "local: KV cache fp32 (never Q4)\n");
@@ -296,7 +311,7 @@ static int run_pair_code(pn_local_ctx *c)
 
     if (pn_local_path_join(path, sizeof(path), c->state_dir, "pair_code") != 0 ||
         pn_local_read_file(path, 64, &code, NULL) != 0) {
-        fprintf(stderr, "local: no pairing code at %s (is `pantheon local` running, "
+        fprintf(stderr, "local: no pairing code at %s (is `moltra local` running, "
                         "as this user, with this --state-dir?)\n", path);
         return 1;
     }

@@ -20,6 +20,7 @@
 #include "cuda/fc_cuda.h"
 #include "qwen4exp.h"
 #include "qwen4exp_snapshot.h"
+#include "qwen4exp_forward_cuda.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -213,6 +214,11 @@ struct pn_qwen4exp_cuda {
     int serial_prefill;                     /* 1: drain after every prefill pass (opts) */
     int dpos;                               /* 1: decode QSA RoPE / KV append read the device
                                                position (PN_QWEN4_DPOS=0: the host value) */
+    int ple_piece;                          /* 1: a decode pass's PLE layer runs inside its
+                                               stage segment (PN_QWEN4_PLE_PIECE=1, with dpos and
+                                               the device hand-off) */
+    int ple_fetched;                        /* the PLE stage's inputs are on its dies for this
+                                               pass (pn_q4c_ple_fetch) */
     int kv_sink, kv_win;                    /* Q4 / Q8W KV: the shadow's live sink / window */
     pn_qwen4exp_snap_mem snap_mem;          /* checkpoints' page-locked storage (die 0's ctx) */
     int rows;                               /* prefill tokens per pass (scratch rows) */
@@ -282,6 +288,8 @@ struct pn_qwen4exp_cuda {
     double mtp_hist_ms;
     float *v_h;                               /* [VROWS][hc * n_embd]: the verify rows' residuals (MTP) */
     struct pn_q4c_graphs *graphs;           /* decode graphs (qwen4exp_cuda_graph.c) */
+    struct pn_q4c_megak *megak;             /* megakernel segments (qwen4exp_cuda_megak.c) */
+    struct pn_q4c_dx *dx;                   /* stream-ordered cross-die copies (devxfer.c) */
 };
 
 /** The stage that runs trunk layer il. */
@@ -334,7 +342,9 @@ int pn_q4c_qsa_core_rows(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, int p, int 
 int pn_q4c_qsa_rope_append(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, int p, int il,
                            const pn_q4c_layer_state *st, fc_buffer *q, fc_buffer *k, fc_buffer *v,
                            int pos, fc_buffer *dpos);
-int pn_q4c_ple_apply_rows(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, int p, fc_buffer *X, int n);
+/* dev: each row's ring slot from its device position (slot_pos), no host value. */
+int pn_q4c_ple_apply_rows(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, int p, fc_buffer *X, int n,
+                          int dev);
 /** Embedding of n tokens into the pass rows X[cur] (qwen4exp_forward_cuda.c; with side on
  * shard 0, issued before the engram gathers). 0 or -1. */
 int pn_q4c_embed_rows(struct pn_qwen4exp_cuda *g, const uint32_t *tokens, int n, int cur);
@@ -359,6 +369,12 @@ void pn_q4c_seq_free(struct pn_qwen4exp_cuda *g, pn_q4c_seq *q);
 int pn_q4c_engram_issue(struct pn_qwen4exp_cuda *g, const uint32_t *tokens, int n);
 /** Shard partials to dv, owner select, the PLE layer on X's n rows (rank p's PLE weights). */
 int pn_q4c_ple_layer(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, int p, fc_buffer *X, int n);
+/** The PLE layer's inputs (every shard's partial and mask, err = 0) on each PLE-stage die for a
+ * pass of n rows, ahead of the stage's segment; sets g->ple_fetched. 0 or -1. */
+int pn_q4c_ple_fetch(struct pn_qwen4exp_cuda *g, int n);
+/** pn_q4c_ple_layer after pn_q4c_ple_fetch: owner select and the layer, each row's ring slot
+ * from the device position (kernels only: a segment can hold it). 0 or -1. */
+int pn_q4c_ple_layer_dev(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, int p, fc_buffer *X, int n);
 /** X streams <- token_embd (raw Q8_0 rows `embd` on ctx)[tokens[t]] for n tokens; tok, mask1
  * and e are ctx's pass scratch. */
 int pn_q4c_embed(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *ctx, fc_buffer *embd, fc_buffer *tok,
@@ -486,6 +502,57 @@ int pn_q4c_gr_break(struct pn_qwen4exp_cuda *g, int s);
 void pn_q4c_gr_abort(struct pn_qwen4exp_cuda *g);
 void pn_q4c_gr_stats(const struct pn_qwen4exp_cuda *g, unsigned long long *captures,
                      unsigned long long *replays, unsigned long long *fails);
+
+/** Every held megakernel table's counts into out (tables, bytes, ops, barriers, launches, runs). */
+void pn_q4c_gr_mk_tables(const struct pn_qwen4exp_cuda *g, pn_qwen4exp_megak_stats *out);
+
+/* Megakernel segments (qwen4exp_cuda_megak.c, PN_QWEN4_MEGAK=1): the graph code's segments
+ * recorded and replayed as one persistent kernel per die. */
+struct pn_q4c_megak;
+struct fc_megak_tab;
+/** eligible: as graphs (device positions, no taps or dumps, grouped experts, device links). */
+int pn_q4c_mk_init(struct pn_qwen4exp_cuda *g, int eligible);
+void pn_q4c_mk_free(struct pn_qwen4exp_cuda *g);
+int pn_q4c_mk_on(const struct pn_qwen4exp_cuda *g);
+/** Record stage s's ranks (nothing runs until the table replays). 0 or -1. */
+int pn_q4c_mk_begin(struct pn_qwen4exp_cuda *g, int s);
+/** The recorded table, or NULL (not recordable: re-issue the segment direct). */
+struct fc_megak_tab *pn_q4c_mk_end(struct pn_qwen4exp_cuda *g);
+int pn_q4c_mk_launch(struct pn_qwen4exp_cuda *g, struct fc_megak_tab *t);
+/** 1 when megakernels run and each table's replay is to be captured into a graph. */
+int pn_q4c_mk_graph_items(const struct pn_qwen4exp_cuda *g);
+/** A table replayed through its captured graph (the stats count it as a replay). */
+void pn_q4c_mk_count_replay(struct pn_qwen4exp_cuda *g);
+/** Before a pass succeeds: -1 when a finished replay on any die aborted (logged; megakernels
+ * off for the handle from then on), else 0. No sync. */
+int pn_q4c_mk_check(struct pn_qwen4exp_cuda *g);
+/** Ops issued on c between these are independent (no op reads what another writes): no barrier
+ * between them in a recording. level 1: the default groups; 2: the wider ones (an arm). */
+void pn_q4c_mk_group_begin(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *c, int level);
+void pn_q4c_mk_group_end(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *c);
+
+/* Stream-ordered cross-die copies and uploads (qwen4exp_cuda_devxfer.c, PN_QWEN4_DEV_HANDOFF=0 turns it off). */
+struct pn_q4c_dx;
+int pn_q4c_dx_init(struct pn_qwen4exp_cuda *g);
+void pn_q4c_dx_free(struct pn_qwen4exp_cuda *g);
+int pn_q4c_dx_on(const struct pn_qwen4exp_cuda *g);
+/** src (src_ctx) -> dst (dst_ctx) through the site's pinned slot, ordered by events. 0, -1, or 1
+ * (no slot: take the blocking path). */
+int pn_q4c_dx_copy(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *src_ctx, fc_buffer *src,
+                   fc_cuda_ctx *dst_ctx, fc_buffer *dst, size_t bytes);
+/** Host bytes to dst on ctx's stream: stream-ordered when the device hand-off is on, else the
+ * blocking copy. 0 or -1. */
+int pn_q4c_upload(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *ctx, fc_buffer *dst, const void *src,
+                  size_t bytes);
+
+/** Drain every die, then zero every die's exchange counters (a pass stopped part way: the ranks
+ * of a pair may have stopped at different counts). Every sequence stays valid but the stopped
+ * pass's rows. 0 or -1. */
+int pn_q4c_xchg_zero(struct pn_qwen4exp_cuda *g);
+
+/** The GDN input projections of n rows (qkv, z, beta, alpha) as one independent group. */
+int pn_q4c_gdn_proj(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *c, const pn_q4c_gdn *d,
+                    pn_q4c_scratch *s, int n);
 
 /** Free every device weight. NULL-safe pieces. */
 void pn_q4c_weights_free(struct pn_qwen4exp_cuda *g);
