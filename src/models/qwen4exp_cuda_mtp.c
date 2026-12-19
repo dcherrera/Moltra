@@ -371,6 +371,10 @@ static void hist_book(pn_q4c *g, int rows, double t0) {
     g->mtp_hist_passes++;
 }
 
+int pn_qwen4exp_cuda_mtp_start(const pn_qwen4exp_cuda *g, int seq) {
+    return g && g->mtp && seq >= 0 && seq < g->n_seq ? g->seq[seq].mtp_off : -1;
+}
+
 void pn_qwen4exp_cuda_mtp_hist_stats(const pn_qwen4exp_cuda *g, long *rows, long *passes,
                                      long *skipped, double *ms) {
     if (rows)

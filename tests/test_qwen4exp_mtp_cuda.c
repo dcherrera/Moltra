@@ -507,8 +507,8 @@ static void run_window(const pn_qwen4exp_model *m, int n_stage, int n_rank, int 
  * turns through the pipe for N_PIPE tokens each with no draft, so each one's held rows pass
  * PN_Q4C_MTP_BACKLOG; then each drafts once (depth 1) vs the CPU block fed the same tokens. restart:
  * the full backlog restarts the head at its last rows (the default), so the CPU block starts at the
- * first kept row (the prompt's length + the rows the handle reports skipped, half each: the two
- * sequences take the same steps) with a zero h; else (PN_Q4_MTP_KEEP=0) the rows catch up inside
+ * first kept row (pn_qwen4exp_cuda_mtp_start: past the prompt, which a short one leaves queued) with
+ * a zero h; else (PN_Q4_MTP_KEEP=0) the rows catch up inside
  * the pipelined call that finishes their group (row_seq still set) and the CPU block takes every row. Each group is drained
  * (a call of 0 rows) before the next goes in: this layout puts six dies' contexts on two devices,
  * and a K80 cannot preempt one context's waiting exchange for another's, so two groups' exchanges
@@ -561,11 +561,12 @@ static void run_pipe_backlog(const pn_qwen4exp_model *m, int restart) {
     long skipped = 0;
     pn_qwen4exp_cuda_mtp_hist_stats(g, NULL, NULL, &skipped, NULL);
     for (int s = 0; !failed && s < 2; s++) {
-        const int L = PROMPT_LEN[conv[s]], p = L + N_PIPE, from = L + (int)(skipped / 2);
+        const int L = PROMPT_LEN[conv[s]], p = L + N_PIPE, from = pn_qwen4exp_cuda_mtp_start(g, s);
         pn_qwen4exp_session *ss = pn_qwen4exp_session_new(m, CAP_PIPE);
         pn_qwen4exp_mtp *mt = ss ? pn_qwen4exp_mtp_new(m, CAP_PIPE, PN_QWEN4EXP_NUMERICS_FP32) : NULL;
         failed |= !mt || pn_qwen4exp_session_set_idx_f16(ss, 1) != 0;
         float zero[HCD] = { 0 };
+        failed |= restart ? from <= 0 || from >= p : from != 0;
         const int f = restart ? from : 0;
         for (int t = 0; !failed && t < p; t++)
             failed |= pn_qwen4exp_session_step(ss, ids[s][t], NULL, h + (size_t)t * HCD) != 0 ||
@@ -606,7 +607,7 @@ static void run_pipe_backlog(const pn_qwen4exp_model *m, int restart) {
     ASSERT_INT_EQ(off, 0);
     ASSERT_INT_EQ(same + ties, 2);
     if (restart) {
-        ASSERT_TRUE(skipped > 0 && skipped % 2 == 0);
+        ASSERT_TRUE(skipped > 0);
     } else {
         ASSERT_INT_EQ(skipped, 0);
         ASSERT_TRUE(passes > 2);   /* the prompts' rows, then each backlog's catch-up */

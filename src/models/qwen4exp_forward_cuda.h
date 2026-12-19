@@ -378,6 +378,10 @@ void pn_qwen4exp_cuda_set_mtp_hist(pn_qwen4exp_cuda *g, int window, int slot_row
  *  (no read-back, no drain). Cleared once a prefill reaches end, and by a reset. */
 void pn_qwen4exp_cuda_mtp_prefill_end(pn_qwen4exp_cuda *g, int seq, int end);
 
+/** The position sequence seq's head history starts at (its slot 0; a prefill window or a backlog
+ *  restart moves it), or -1 (no head, bad seq). A test probe. */
+int pn_qwen4exp_cuda_mtp_start(const pn_qwen4exp_cuda *g, int seq);
+
 /** The head's history totals since the handle opened: rows run, passes, rows a prefill window or a
  *  backlog restart skipped, host ms (wall, sync included). Any pointer may be NULL. */
 void pn_qwen4exp_cuda_mtp_hist_stats(const pn_qwen4exp_cuda *g, long *rows, long *passes,
