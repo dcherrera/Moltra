@@ -629,8 +629,8 @@ static int run_graph(run_ctx *r, const int *lens, int most) {
 #define VG_PHASES 6
 #define VG_ARMS 5
 
-/* Phase p's verify: rows w of sequence 0 (phase 4: two rows each of sequences 0 and 1), the rows
- * sequence 0 keeps at cycle t, and whether a one-token step on sequence 0 follows the commit. */
+/* Schedule part p's verify: rows w of sequence 0 (v2x2: two rows each of sequences 0 and 1),
+ * the rows sequence 0 keeps at cycle t, and whether a one-token step on sequence 0 follows the commit. */
 static int vg_phase(int p, int t, int *seqs, int *keep0, int *step) {
     static const int w[VG_PHASES] = { 2, 4, 3, 2, 4, 2 };
     *step = p == 5;
@@ -687,10 +687,10 @@ static int vg_arm(run_ctx *r, pn_qwen4exp_snap **cp, uint64_t *h, uint64_t *dg, 
     return at;
 }
 
-/* lens[0], lens[1]: sequence 0's and 1's prompt lengths. Put lens[0] at 2045 - n_gen: phase 0
- * keeps one row a cycle, so phase 1's 4-row verifies start at 2045 and their rows cross the
+/* lens[0], lens[1]: sequence 0's and 1's prompt lengths. Put lens[0] at 2045 - n_gen: the v2 part
+ * keeps one row a cycle, so v4_edge's 4-row verifies start at 2045 and their rows cross the
  * 2,051-token dense edge one at a time. Arms: graphs on (keys' first pass direct, then capture;
- * phase 1 grows the snapshot buffer, which flushes the graphs), off, on (first passes), on
+ * v4_edge grows the snapshot buffer, which flushes the graphs), off, on (first passes), on
  * (captures of the keys seen once an arm), on (replay only). Every
  * row and digest of every arm must equal the off arm's; the last arm must replay and capture
  * nothing; no capture may fail. */
