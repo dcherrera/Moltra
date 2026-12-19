@@ -32,6 +32,8 @@ typedef struct pn_qwen4exp_cuda pn_qwen4exp_cuda;
 #define PN_QWEN4EXP_CUDA_MAX_STAGES 8
 #define PN_QWEN4EXP_CUDA_MAX_SHARDS 8
 #define PN_QWEN4EXP_CUDA_CHUNK      256   /* prefill rows per pass when opts.chunk is 0 */
+#define PN_QWEN4EXP_CUDA_MTP_HIST_W 256   /* a prompt's last rows the MTP head takes (0 = all;
+                                             PN_Q4_MTP_HIST_W) */
 
 /** Options of pn_qwen4exp_cuda_new. A device index may repeat (one context per entry). */
 typedef struct {
@@ -386,6 +388,49 @@ int pn_qwen4exp_cuda_has_mtp(const pn_qwen4exp_cuda *g);
  */
 int pn_qwen4exp_cuda_mtp_draft(pn_qwen4exp_cuda *g, const int *seqs, const uint32_t *seeds, int n,
                                int depth, uint32_t *drafts);
+
+/** Pairs a pick callback sees per draft (the head's top, full-vocabulary ids, values descending,
+ *  ties by ascending id). */
+#define PN_QWEN4EXP_CUDA_MTP_PAIRS 20
+
+/** One sequence's drafts, each chosen and continued by the caller (NULL fields: the greedy
+ *  pn_qwen4exp_cuda_mtp_draft). */
+typedef struct {
+    /* draft i (0-based) from the head's top `n` pairs: the token the head chains on */
+    uint32_t (*pick)(void *ctx, int i, const int *ids, const float *vals, int n);
+    void *pick_ctx;
+    /* after `drafted` drafts (the last one's confidence conf): non-zero to draft one more */
+    int (*more)(void *ctx, int drafted, float conf);
+    void *more_ctx;
+    float *confs;   /* [depth] or NULL: each draft's argmax softmax over the head's top 8 */
+} pn_qwen4exp_cuda_draft_opts;
+
+/**
+ * Up to depth drafts for sequence seq after seed (as pn_qwen4exp_cuda_mtp_draft, n = 1), each the
+ * pick of the head's top PN_QWEN4EXP_CUDA_MTP_PAIRS pairs, stopping when more says so.
+ * @return  The drafts made (1 .. depth), or -1
+ * Thread-safe: no. Reentrant: no. Signal-safe: no
+ */
+int pn_qwen4exp_cuda_mtp_draft_ex(pn_qwen4exp_cuda *g, int seq, uint32_t seed, int depth,
+                                  uint32_t *drafts, const pn_qwen4exp_cuda_draft_opts *o);
+
+/** Set the head's prefill history: window (0 = every row; else a prefill of more than window tokens
+ *  feeds the head only its last window) and slot_rows (1: history chunks row by row, the PR 313
+ *  schedule). The env PN_Q4_MTP_HIST_W / PN_Q4_MTP_HIST_ROWS set them at open. */
+void pn_qwen4exp_cuda_set_mtp_hist(pn_qwen4exp_cuda *g, int window, int slot_rows);
+/** The prompt sequence seq is about to prefill ends at position end (it may come in several
+ *  prefill calls): the head's window counts back from end, so the calls before it skip the head
+ *  (no read-back, no drain). Cleared once a prefill reaches end, and by a reset. */
+void pn_qwen4exp_cuda_mtp_prefill_end(pn_qwen4exp_cuda *g, int seq, int end);
+
+/** The position sequence seq's head history starts at (its slot 0; a prefill window or a backlog
+ *  restart moves it), or -1 (no head, bad seq). A test probe. */
+int pn_qwen4exp_cuda_mtp_start(const pn_qwen4exp_cuda *g, int seq);
+
+/** The head's history totals since the handle opened: rows run, passes, rows a prefill window or a
+ *  backlog restart skipped, host ms (wall, sync included). Any pointer may be NULL. */
+void pn_qwen4exp_cuda_mtp_hist_stats(const pn_qwen4exp_cuda *g, long *rows, long *passes,
+                                     long *skipped, double *ms);
 
 /**
  * Layer il's K (which 0) or V (1) cache on rank `rank` as stored: [n_head_kv of the rank][cap]

@@ -54,6 +54,21 @@ static const double k_dense_verify_s[PN_SPEC_DEPTH_MAX + 2] = { 0.0, 0.000710, 0
 static const double k_dense_plain_c = 154.0, k_dense_plain_s = 0.000710;
 static const double k_dense_draft = 8.2;
 
+/* Qwen4-35B-A3B on six K80 dies (2 TP2 stages + 2 engram dies with the MTP head; pinned 2505/875,
+ * f16 KV), ~1.8k positions: the engine bench's verify of 2 / 3 / 4 rows 62.7 / 81.1 / 93.1 ms
+ * plus the serve's full-row draws, ~2 ms a row (served d1 verify + draw + commit
+ * 66.3-67.5 ms); the served solo plain step 43.0-46.4 ms; a draft pass 7.5 ms, each
+ * next 4.8 ms. Slopes: the plain step's (catalog decode 22.4 / 20.4 tok/s at 1.8k / 8k), per row.
+ * One row is the plain step's cost (D = 0 is the plain step in the serve); five never run (a Qwen4
+ * verify carries at most 4 rows). */
+static const double k_q4_verify_c[PN_SPEC_DEPTH_MAX + 2] = { 0.0, 46.0, 65.4, 85.8, 98.4, 1e6 };
+static const double k_q4_verify_s[PN_SPEC_DEPTH_MAX + 2] = { 0.0, 0.0007, 0.0014, 0.0021, 0.0028,
+                                                             0.0 };
+static const double k_q4_plain_c = 43.3, k_q4_plain_s = 0.0007;
+static const double k_q4_draft_first = 7.5, k_q4_draft_next = 4.8;
+/* Plain steps a Qwen4 request takes first to price its plain step (pn_spec_depth_choose). */
+#define Q4_PLAIN_FIRST 3
+
 /* QWEN35_SPEC_COST="c1,s1;...;c5,s5;plain_c,plain_s;draft_first,draft_next" */
 static void spec_depth_env_costs(pn_spec_depth *c)
 {
@@ -153,10 +168,23 @@ void pn_spec_depth_dense_priors(pn_spec_depth *c)
     c->draft_next = k_dense_draft;
 }
 
+void pn_spec_depth_qwen4_priors(pn_spec_depth *c)
+{
+    c->qwen4 = 1;
+    if (c->env_costs)
+        return;
+    memcpy(c->verify_c, k_q4_verify_c, sizeof(k_q4_verify_c));
+    memcpy(c->verify_s, k_q4_verify_s, sizeof(k_q4_verify_s));
+    c->plain_c = k_q4_plain_c;
+    c->plain_s = k_q4_plain_s;
+    c->draft_first = k_q4_draft_first;
+    c->draft_next = k_q4_draft_next;
+}
+
 void pn_spec_depth_d0_is_plain(pn_spec_depth *c)
 {
     c->d0_plain = 1;
-    if (!c->env_costs && !c->dense) {
+    if (!c->env_costs && !c->dense && !c->qwen4) {
         c->plain_c = c->refit ? k_refit_slots_c : k_slots_c;
         c->plain_s = c->refit ? k_refit_slots_s : k_slots_s;
     }
@@ -190,6 +218,10 @@ int pn_spec_depth_choose(pn_spec_depth *c, int pos)
             best_rate = r;
         }
     }
+    /* Qwen4: a request's first steps are plain, so the plain step is priced as it runs (CUDA
+     * graphs make it 35-36 ms served against the 43.3 ms prior) before any cycle is weighed. */
+    if (c->qwen4 && c->d0_plain && c->plain_seen < Q4_PLAIN_FIRST)
+        best = 0;
     /* The plain step is priced from its prior (scaled by the verify's heat) until one is seen,
      * and re-observed only when chosen: a plain probe keeps that price measured, so a prior
      * that is too slow cannot hold the slot on cycles that lose to the plain step. */
@@ -265,6 +297,13 @@ void pn_spec_depth_observe_plain(pn_spec_depth *c, int pos, double ms)
     double model = c->plain_c + c->plain_s * pos;
     if (model <= 0.0)
         return;
+    if (c->qwen4 && c->plain_seen < Q4_PLAIN_FIRST) {
+        /* The first steps set the price: the fastest of them (a slow one, e.g. a graph capture,
+         * can only keep the loop at plain longer). */
+        if (c->plain_seen++ == 0 || ms / model < c->plain_ratio)
+            c->plain_ratio = ms / model;
+        return;
+    }
     if (c->plain_seen++ == 0)
         c->plain_ratio = c->ratio;   /* start from the verify's heat, not the cold prior */
     c->plain_ratio += c->alpha * (ms / model - c->plain_ratio);

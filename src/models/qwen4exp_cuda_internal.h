@@ -31,7 +31,10 @@ extern "C" {
 #define PN_Q4C_N_XCHG     4    /* exchange sites per layer: E1 core, E2 out, E3 hid, E4 down */
 #define PN_Q4C_VROWS      16   /* rows of one verify pass (all its sequences) */
 #define PN_Q4C_VSEQ_ROWS  4    /* rows of one sequence in a verify: the seed + 3 drafts */
-#define PN_Q4C_MTP_QUEUE  8    /* MTP rows a sequence holds back for the next draft's first pass */
+#define PN_Q4C_MTP_QUEUE  8    /* MTP rows that ride the next draft's first pass */
+#define PN_Q4C_MTP_BACKLOG 128 /* MTP rows a sequence holds back (plain steps between drafts); more than
+                                * PN_Q4C_MTP_QUEUE catch up just before the draft */
+#define PN_Q4C_MTP_KEEP   64   /* rows a full backlog keeps when the head restarts at them (PN_Q4_MTP_KEEP) */
 
 /** A matvec-ready weight: Q8_0 repacked (fc_repack_weight), BF16 / F32 as stored. */
 typedef struct {
@@ -128,12 +131,16 @@ typedef struct {
     pn_qwen4exp_ple_ctx ple_ctx;
     int n, broken;
     /* MTP (g->mtp): the head's filled KV slots and the trunk residual of position n - 1 (the
-     * next catch-up row's h; zeros at position 0), host [hc * n_embd] */
-    int mtp_n;
+     * next catch-up row's h; zeros at the head's first slot), host [hc * n_embd]. The head's slot
+     * of sequence position t is t - mtp_off: a long prefill starts the head's history at its last
+     * window (pn_q4c_mtp_window), as if the sequence began there. mtp_end: the position the
+     * prompt being prefilled ends at (pn_qwen4exp_cuda_mtp_prefill_end; 0 = this call's end), so the
+     * window counts back from the prompt's end across sub-range calls. */
+    int mtp_n, mtp_off, mtp_end;
     float *mtp_h;
     /* rows pushed but not yet run (qwen4exp_cuda_mtp.c): tokens and their h inputs [hc * n_embd] */
     int mtp_q;
-    uint32_t mtp_qtok[PN_Q4C_MTP_QUEUE];
+    uint32_t mtp_qtok[PN_Q4C_MTP_BACKLOG];
     float *mtp_qh;
     /* a verify waiting for its commit (qwen4exp_cuda_verify.c): its rows in the pass, the
      * engram history before it, its index among the pass's sequences */
@@ -270,6 +277,15 @@ struct pn_qwen4exp_cuda {
     fc_buffer *mtp_enorm[2], *mtp_hnorm[2];   /* hnorm: tiled over g->rows rows */
     float *mtp_host;                          /* a pass's h input rows [rows][hc * n_embd] */
     float *mtp_hbuf;                          /* a trunk pass's residuals read back for the head */
+    float *mtp_hpin;                          /* page-locked [PN_Q4C_MAX_SEQ][hc * n_embd]: a step's
+                                                 residuals, copied before its drain (NULL: blocking) */
+    int mtp_h_want, mtp_h_queued;             /* a step asks for its rows; rows copied into mtp_hpin */
+    int mtp_win;                              /* prefill history window (PN_Q4_MTP_HIST_W; 0 = all) */
+    int mtp_keep;                             /* a full backlog restarts the head at its last mtp_keep
+                                                 rows (PN_Q4_MTP_KEEP; 0: it catches up instead) */
+    int mtp_slot_hist;                        /* PN_Q4_MTP_HIST_ROWS=1: history chunks in slot mode */
+    long mtp_hist_rows, mtp_hist_passes, mtp_hist_skipped;   /* history totals (the serve's report) */
+    double mtp_hist_ms;
     float *v_h;                               /* [VROWS][hc * n_embd]: the verify rows' residuals (MTP) */
     struct pn_q4c_graphs *graphs;           /* decode graphs (qwen4exp_cuda_graph.c) */
     struct pn_q4c_megak *megak;             /* megakernel segments (qwen4exp_cuda_megak.c) */
@@ -593,6 +609,11 @@ int pn_q4c_mtp_take_seq(struct pn_qwen4exp_cuda *g, int seq, const uint32_t *tok
                         int n);
 /** Host rows for a pass's residuals ([g->rows][hc * n_embd]), or NULL without MTP. */
 float *pn_q4c_mtp_hbuf(struct pn_qwen4exp_cuda *g);
+/** A prefill of n tokens on g->sq: the sequence position from which its rows join the head's
+ * history. With a window w (g->mtp_win) and a gap of more than w tokens to the end of the
+ * prefill, the head restarts there (its queue dropped, its slots from 0 again); else the head's
+ * end. g->sq->n + n without MTP. */
+int pn_q4c_mtp_window(struct pn_qwen4exp_cuda *g, int n);
 /** The MTP block's layer (rank shares, as a trunk layer), its input projection, enorm and head
  * mixer (whole on each rank) onto the MTP stage (qwen4exp_cuda_weights.c). 0 or -1. */
 int pn_q4c_mtp_weights_upload(struct pn_qwen4exp_cuda *g);
