@@ -26,7 +26,8 @@
 #   pgraph: PG_L (default 2048: rows 5 ids apart cross the dense edge, each key for 3+ steps), SLOTS (2,3,4);
 #   vgraph: VG_LENS (default 2045 - N_GEN,1500: the 4-row verifies cross the dense edge);
 #   PRISTINE = an already built checkout of the same sources to copy instead of building (a job's tree);
-#   WORK = where the copies go (default build/graph_red).
+#   WORK = where the copies go (default build/graph_red); RED_PHASE=build builds every arm and runs none,
+#   RED_PHASE=run runs the arms an earlier build phase left in WORK (build on one host, run on another).
 set -u
 foundry="$(cd "${1:?foundry dir}" && pwd)"
 trunk=${2:?trunk}; engram=${3:?engram}; prompt=${4:?prompt ids}
@@ -48,18 +49,23 @@ snapshot() {
 }
 build() { make -C "$1" FOUNDRY="$foundry" USE_CUDA=1 tests/qwen4exp_slots_k80 -j"${JOBS:-2}" > "$1/build.log" 2>&1; }
 
-rm -rf "$work" && mkdir -p "$work/pristine"
-if [ -n "${PRISTINE:-}" ]; then
-    (cd "$PRISTINE" && tar -c --exclude=./build/graph_red .) | tar -x -C "$work/pristine"
-else
-    snapshot "$work/pristine"
+phase=${RED_PHASE:-all}
+if [ "$phase" != run ]; then
+    rm -rf "$work" && mkdir -p "$work/pristine"
+    if [ -n "${PRISTINE:-}" ]; then
+        (cd "$PRISTINE" && tar -c --exclude=./build/graph_red .) | tar -x -C "$work/pristine"
+    else
+        snapshot "$work/pristine"
+    fi
+    if ! build "$work/pristine"; then echo "pristine build failed (see $work/pristine/build.log): BROKEN"; exit 1; fi
 fi
-if ! build "$work/pristine"; then echo "pristine build failed (see $work/pristine/build.log): BROKEN"; exit 1; fi
 
 arm() {  # arm <name> <mode graph|pgraph> <file> <perl substitution> <expect PASS|FAIL>
     case " green pgreen ${ONLY:-$1} " in *" $1 "*) ;; *) return 0 ;; esac
     local name="$1" mode="$2" file="$3" sub="$4" want="$5" dir="$work/$1"
-    if [ -n "$sub" ]; then
+    if [ -n "$sub" ] && [ "$phase" = run ]; then
+        [ -x "$dir/tests/qwen4exp_slots_k80" ] || { echo "$name: not built (RED_PHASE=build first): BROKEN"; return 1; }
+    elif [ -n "$sub" ]; then
         rm -rf "$dir" && cp -a "$work/pristine" "$dir"
         perl -0pi -e "$sub" "$dir/$file"
         if cmp -s "$work/pristine/$file" "$dir/$file"; then
@@ -69,6 +75,7 @@ arm() {  # arm <name> <mode graph|pgraph> <file> <perl substitution> <expect PAS
     else
         dir="$work/pristine"
     fi
+    [ "$phase" = build ] && { echo "$name: built"; return 0; }
     local lens=$LENS slots=1 rule=GRAPH_RULE
     [ "$mode" = pgraph ] && lens=$PG_L slots=$SLOTS rule=PGRAPH_RULE
     [ "$mode" = vgraph ] && lens=$VG_LENS rule=VGRAPH_RULE
