@@ -114,6 +114,13 @@ void pn_q4c_verify_keep(pn_q4c *g, pn_q4c_die *dv, int p, int il, int t, int whi
                            which ? sb : cb);
 }
 
+size_t pn_q4c_verify_snap_grow(const pn_q4c *g, int s) {
+    const int most = PN_Q4C_VSEQ_ROWS - 1;   /* every row of one sequence's verify but its last */
+    if (g->v_cap >= most)
+        return 0;
+    return (size_t)most * (size_t)stage_layers(g, s, 1) * (conv_bytes(g) + ssm_bytes(g));
+}
+
 /* Rollback buffers for `slots` row snapshots (grown, never shrunk; a verify graph records the
  * snapshot buffer's address, so growing it flushes the graphs). 0 or -1. */
 static int rollback_alloc(pn_q4c *g, int slots) {

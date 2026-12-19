@@ -61,8 +61,11 @@ static const double k_dense_draft = 8.2;
  * the plain step 36.3 ms engine, ~35 ms served; a draft pass 6.9 ms, each next 5.4 ms. Slopes: the
  * plain step's (catalog decode 22.4 / 20.4 tok/s at 1.8k / 8k), per row. One row is the plain
  * step's cost (D = 0 is the plain step in the serve); five never run (a Qwen4 verify carries at
- * most 4 rows). Each constant is its cost at 1.8k less the slope times 1.8k. */
+ * most 4 rows). Each constant is its cost at 1.8k less the slope times 1.8k. k_q4_verify_c: the
+ * verify passes in graphs; k_q4_direct_c: run direct (no room for their graphs, e.g. 4 x 131072:
+ * served d1 verify + draws + commit 59.9-63.2 ms). */
 static const double k_q4_verify_c[PN_SPEC_DEPTH_MAX + 2] = { 0.0, 35.7, 49.6, 66.8, 77.1, 1e6 };
+static const double k_q4_direct_c[PN_SPEC_DEPTH_MAX + 2] = { 0.0, 35.7, 56.5, 73.8, 85.3, 1e6 };
 static const double k_q4_verify_s[PN_SPEC_DEPTH_MAX + 2] = { 0.0, 0.0007, 0.0014, 0.0021, 0.0028,
                                                              0.0 };
 static const double k_q4_plain_c = 33.7, k_q4_plain_s = 0.0007;
@@ -169,12 +172,12 @@ void pn_spec_depth_dense_priors(pn_spec_depth *c)
     c->draft_next = k_dense_draft;
 }
 
-void pn_spec_depth_qwen4_priors(pn_spec_depth *c)
+void pn_spec_depth_qwen4_priors(pn_spec_depth *c, int verify_graphs)
 {
     c->qwen4 = 1;
     if (c->env_costs)
         return;
-    memcpy(c->verify_c, k_q4_verify_c, sizeof(k_q4_verify_c));
+    memcpy(c->verify_c, verify_graphs ? k_q4_verify_c : k_q4_direct_c, sizeof(k_q4_verify_c));
     memcpy(c->verify_s, k_q4_verify_s, sizeof(k_q4_verify_s));
     c->plain_c = k_q4_plain_c;
     c->plain_s = k_q4_plain_s;

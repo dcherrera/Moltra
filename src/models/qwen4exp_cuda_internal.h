@@ -593,6 +593,9 @@ void pn_q4c_verify_keep(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, int p, int i
                         int which);
 /** -1 (stderr names what) while a verify waits for its commits, else 0. */
 int pn_q4c_verify_refuse(const struct pn_qwen4exp_cuda *g, const char *what);
+/** The bytes stage s's row snapshots would still grow by on each of its dies to hold one
+ * sequence's deepest verify. */
+size_t pn_q4c_verify_snap_grow(const struct pn_qwen4exp_cuda *g, int s);
 
 /* MTP block (qwen4exp_cuda_mtp.c). */
 /** Device bytes the MTP block puts on engram die i besides its KV (weights, front, scratch),

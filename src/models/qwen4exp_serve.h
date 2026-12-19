@@ -231,6 +231,9 @@ void pn_qwen4exp_arm_sampler(const pn_model *model, pn_state *state, pn_sampling
                              float *row);
 /** True when the model drafts with an MTP head (the K80 forward opened with an MTP file). */
 bool pn_qwen4exp_mtp_ready(const pn_model *model);
+/** True when the model's MTP verify passes run in CUDA graphs (pn_qwen4exp_cuda_verify_graphs_fit):
+ * the speculation controller then prices a verify row lower. */
+bool pn_qwen4exp_verify_graphs_fit(const pn_model *model);
 
 /**
  * Speculation for one state (exact: spec_mtp.h). draft: k (1 .. 3) greedy MTP drafts after seed (the

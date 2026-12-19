@@ -577,4 +577,28 @@ void pn_q4c_gr_stats(const pn_q4c *g, unsigned long long *captures, unsigned lon
     *fails = G ? G->fails : 0;
 }
 
+/* 1 when stage s holds some verify key's graphs. */
+static int stage_has_verify(const struct pn_q4c_graphs *G, int s) {
+    for (int i = 0; i < GR_ENTRIES; i++)
+        for (int k = 0; G->e[i].used && G->e[i].key.kind == KIND_VERIFY && k < GR_SEGS; k++)
+            if (G->e[i].gr[s][k])
+                return 1;
+    return 0;
+}
+
+int pn_qwen4exp_cuda_verify_graphs_fit(pn_q4c *g) {
+    struct pn_q4c_graphs *G = g ? g->graphs : NULL;
+    if (!G || !G->on)
+        return 0;
+    for (int s = 0; s < g->n_stage; s++) {   /* held, or room for one after the snapshots grow */
+        size_t fr[2];
+        if (stage_has_verify(G, s))
+            continue;
+        const size_t need = GR_RESERVE + G->cost + pn_q4c_verify_snap_grow(g, s);
+        if (stage_free(g, s, fr) != 0 || fr[0] < need || fr[1] < need)
+            return 0;
+    }
+    return 1;
+}
+
 #endif /* USE_CUDA */
