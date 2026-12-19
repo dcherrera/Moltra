@@ -12,7 +12,17 @@
  *   "SPEC N=.. d=.. agg_tok/s=.. speedup=.. tok/cycle=.. acc=a1/a2/a3 draft_ms=.. verify_ms=.. commit_ms=.."
  *   (acc: share of cycles whose draft j was kept, given draft j - 1 was), "LOSSLESS N=.. d=.. PASS|FAIL"
  *   and Assay lines. env QWEN4EXP_KV (default f16), PN_Q4_MTP_BENCH_RED=accept (keep every draft
- *   unchecked: LOSSLESS must FAIL).
+ *   unchecked: LOSSLESS must FAIL), PN_Q4_MTP_HIST_W (the head's prefill window, engine).
+ *   PN_Q4_MTP_BENCH_WIN=a,b,.. (default 0): the whole bench once per head history mode on one load:
+ *   w > 0 the prefill window w, 0 every row, -1 every row in row-by-row passes (the PR 313 schedule);
+ *   lines then lead with "W=w".
+ *   "PREFILL N=.. ms=.." is each arm's prefill wall (plain: the head's history at the window, spec: every
+ *   pass read back for the caller's h).
+ *   PN_Q4_MTP_DUMP=<file>: the 1-seat plain runs also write, per prompt, in order: int32 P, n_gen,
+ *   uint32 prompt[P], float h[P][hcd] (the trunk residual of each prompt position), the top 64 logit pairs
+ *   after the prompt (int32 ids[64], float vals[64], descending), then per generated token: uint32 token,
+ *   float h[hcd], its top 64 pairs. File header: int32 "Q4MD" magic, hcd, n_vocab. For
+ *   tests/qwen4exp_mtp_headcheck (BF16 vs Q8_0 head acceptance on the CPU).
  * Usage: qwen4exp_mtp_k80 <trunk> <engram> <mtp> <prompt files a,b,..> <cap> <n_gen> <depths a,b,..>
  *        <seats a,b,..> <chunk> <dies a,b,c,d,e,f>
  */
@@ -86,7 +96,36 @@ typedef struct {
     uint32_t *prompt[MAX_PROMPTS];
     int plen[MAX_PROMPTS];
     float *lg, *h;
+    FILE *dump;                            /* PN_Q4_MTP_DUMP: this prefill / step's rows go here */
+    double prefill_s;                      /* prefill wall, summed */
 } bench;
+
+#define DUMP_K 64
+
+/* The k largest of x[0..n), descending, ties by ascending index. */
+static void top_pairs(const float *x, int n, int k, int32_t *ids, float *vals) {
+    int m = 0;
+    for (int v = 0; v < n; v++) {
+        if (m == k && !(x[v] > vals[k - 1]))
+            continue;
+        int j = m < k ? m++ : k - 1;
+        while (j > 0 && x[v] > vals[j - 1]) {
+            ids[j] = ids[j - 1];
+            vals[j] = vals[j - 1];
+            j--;
+        }
+        ids[j] = v;
+        vals[j] = x[v];
+    }
+}
+
+static void dump_pairs(bench *b, const float *logits) {
+    int32_t ids[DUMP_K];
+    float vals[DUMP_K];
+    top_pairs(logits, b->V, DUMP_K, ids, vals);
+    fwrite(ids, sizeof(ids), 1, b->dump);
+    fwrite(vals, sizeof(vals), 1, b->dump);
+}
 
 /* Sequence s <- prompt i (chunked), its residuals into the MTP head when mtp; *seed = greedy. */
 static int prefill(bench *b, int s, int i, int mtp, uint32_t *seed) {
@@ -94,24 +133,38 @@ static int prefill(bench *b, int s, int i, int mtp, uint32_t *seed) {
     const int L = b->plen[i];
     if (pn_qwen4exp_cuda_select(b->g, s) || pn_qwen4exp_cuda_reset(b->g))
         return -1;
+    if (b->dump) {
+        const int32_t hdr[2] = { L, b->n_gen };
+        fwrite(hdr, sizeof(hdr), 1, b->dump);
+        fwrite(ids, sizeof(uint32_t), (size_t)L, b->dump);
+    }
+    const double t0 = now();
     for (int at = 0; at < L; at += b->chunk) {
         const int n = L - at < b->chunk ? L - at : b->chunk;
-        if (pn_qwen4exp_cuda_prefill(b->g, ids + at, n, at + n == L ? b->lg : NULL, mtp ? b->h : NULL))
+        if (pn_qwen4exp_cuda_prefill(b->g, ids + at, n, at + n == L ? b->lg : NULL,
+                                     mtp || b->dump ? b->h : NULL))
             return -1;
+        if (b->dump)
+            fwrite(b->h, (size_t)n * (size_t)b->hcd * sizeof(float), 1, b->dump);
     }
+    b->prefill_s += now() - t0;
     *seed = (uint32_t)argmax(b->lg, b->V);
+    if (b->dump)
+        dump_pairs(b, b->lg);
     return 0;
 }
 
 /* Plain greedy: n_gen tokens per seat, ids[s][k]; returns the seconds, or -1. */
-static double plain(bench *b, int N, uint32_t ids[MAX_SEAT][1024]) {
+static double plain(bench *b, int N, uint32_t ids[MAX_SEAT][1024], FILE *dump) {
     uint32_t tok[MAX_SEAT];
     int seqs[MAX_SEAT];
     float *rows = malloc((size_t)N * (size_t)b->V * sizeof(float));
+    b->dump = N == 1 ? dump : NULL;
     for (int s = 0; s < N; s++) {
         seqs[s] = s;
         if (!rows || prefill(b, s, (b->round * N + s) % b->np, 0, &tok[s]) != 0) {
             free(rows);
+            b->dump = NULL;
             return -1;
         }
     }
@@ -121,8 +174,13 @@ static double plain(bench *b, int N, uint32_t ids[MAX_SEAT][1024]) {
             ids[s][k] = tok[s];
         if (N == 1) {
             pn_qwen4exp_cuda_select(b->g, 0);
-            if (pn_qwen4exp_cuda_step(b->g, tok[0], rows, NULL) != 0)
+            if (pn_qwen4exp_cuda_step(b->g, tok[0], rows, b->dump ? b->h : NULL) != 0)
                 break;
+            if (b->dump) {
+                fwrite(&tok[0], sizeof(uint32_t), 1, b->dump);
+                fwrite(b->h, (size_t)b->hcd * sizeof(float), 1, b->dump);
+                dump_pairs(b, rows);
+            }
         } else if (pn_qwen4exp_cuda_step_slots(b->g, seqs, tok, N, rows) != 0)
             break;
         for (int s = 0; s < N; s++)
@@ -130,6 +188,7 @@ static double plain(bench *b, int N, uint32_t ids[MAX_SEAT][1024]) {
     }
     const double dt = now() - t0;
     free(rows);
+    b->dump = NULL;
     return dt;
 }
 
@@ -283,16 +342,38 @@ int main(int argc, char **argv) {
            pn_qwen4exp_kv_name(kv_type), most, now() - t0);
     printf("@assay config kv=%s n_gen=%d prompts=%d\n", pn_qwen4exp_kv_name(kv_type), b.n_gen, b.np);
     int fail = 0;
+    const char *dump_path = getenv("PN_Q4_MTP_DUMP");
+    FILE *dump = dump_path ? fopen(dump_path, "wb") : NULL;
+    if (dump) {
+        const int32_t hdr[3] = { 0x444d3451, b.hcd, b.V };   /* "Q4MD" */
+        fwrite(hdr, sizeof(hdr), 1, dump);
+    } else if (dump_path) {
+        fprintf(stderr, "cannot write %s\n", dump_path);
+        return 1;
+    }
+    int wins[8], nw = parse_list(getenv("PN_Q4_MTP_BENCH_WIN") ? getenv("PN_Q4_MTP_BENCH_WIN") : "0",
+                                 wins, 8);
+    for (int wi = 0; wi < nw; wi++)
     for (int si = 0; si < ns; si++) {
         const int N = seats[si], R = (b.np + N - 1) / N;   /* rounds: every prompt once */
+        pn_qwen4exp_cuda_set_mtp_hist(b.g, wins[wi], wins[wi] < 0);
+        char wt[24] = "", wk[24] = "";   /* line tag and Assay key prefix per history mode */
+        if (nw > 1) {
+            snprintf(wt, sizeof(wt), "W=%d ", wins[wi]);
+            snprintf(wk, sizeof(wk), "w%s%d_", wins[wi] < 0 ? "m" : "", wins[wi] < 0 ? -wins[wi] : wins[wi]);
+        }
         double tp = 0;
         spec_stats acc_st[DMAX];
         int diff[DMAX] = { 0 }, ok = 1;
         memset(acc_st, 0, sizeof(acc_st));
+        double pf_plain = 0, pf_spec = 0;
         for (b.round = 0; ok && b.round < R; b.round++) {
-            const double t = plain(&b, N, ids_plain);
+            b.prefill_s = 0;
+            const double t = plain(&b, N, ids_plain, wi == 0 ? dump : NULL);
+            pf_plain += b.prefill_s;
             ok = t >= 0;
             tp += t;
+            b.prefill_s = 0;
             for (int di = 0; ok && di < nd; di++) {
                 spec_stats st;
                 if (spec(&b, N, depths[di], ids_spec, &st) != 0) {
@@ -314,16 +395,20 @@ int main(int argc, char **argv) {
                     a->kept[j] += st.kept[j];
                 }
             }
+            pf_spec += b.prefill_s;
         }
+        printf("%sPREFILL N=%d plain_ms=%.1f spec_ms=%.1f (per round, %d spec arms)\n", wt, N,
+               1e3 * pf_plain / R, 1e3 * pf_spec / R, nd);
+        printf("@assay result %sn%d_prefill_plain_ms=%.1f\n", wk, N, 1e3 * pf_plain / R);
         if (!ok) {
             printf("N=%d failed (round %d)\n", N, b.round);
             fail = 1;
             continue;
         }
         const double toks = (double)N * (double)b.n_gen * (double)R, plain_tps = toks / tp;
-        printf("PLAIN N=%d rounds=%d ms/step=%.2f agg_tok/s=%.2f\n", N, R,
+        printf("%sPLAIN N=%d rounds=%d ms/step=%.2f agg_tok/s=%.2f\n", wt, N, R,
                1e3 * tp / ((double)b.n_gen * (double)R), plain_tps);
-        printf("@assay result n%d_plain_tps=%.3f\n", N, plain_tps);
+        printf("@assay result %sn%d_plain_tps=%.3f\n", wk, N, plain_tps);
         for (int di = 0; di < nd; di++) {
             const int d = depths[di];
             const spec_stats *st = &acc_st[di];
@@ -332,19 +417,21 @@ int main(int argc, char **argv) {
             for (int j = 0; j < d; j++)
                 snprintf(acc + strlen(acc), sizeof(acc) - strlen(acc), "%s%.3f", j ? "/" : "",
                          st->reached[j] ? (double)st->kept[j] / (double)st->reached[j] : 0.0);
-            printf("SPEC N=%d d=%d agg_tok/s=%.2f speedup=%.3f tok/seat_cycle=%.3f acc=%s draft_ms=%.2f "
-                   "verify_ms=%.2f commit_ms=%.2f cycles=%ld\n", N, d, tps, tps / plain_tps,
+            printf("%sSPEC N=%d d=%d agg_tok/s=%.2f speedup=%.3f tok/seat_cycle=%.3f acc=%s draft_ms=%.2f "
+                   "verify_ms=%.2f commit_ms=%.2f cycles=%ld\n", wt, N, d, tps, tps / plain_tps,
                    (double)st->rows / cyc / (double)N, acc, 1e3 * st->draft_s / cyc,
                    1e3 * st->verify_s / cyc, 1e3 * st->commit_s / cyc, st->cycles);
-            printf("LOSSLESS N=%d d=%d %s (%d of %.0f ids differ)\n", N, d, diff[di] ? "FAIL" : "PASS",
+            printf("%sLOSSLESS N=%d d=%d %s (%d of %.0f ids differ)\n", wt, N, d, diff[di] ? "FAIL" : "PASS",
                    diff[di], toks);
-            printf("@assay result n%d_d%d_spec_tps=%.3f n%d_d%d_speedup=%.4f n%d_d%d_tok_per_seat_cycle=%.4f "
-                   "n%d_d%d_acc1=%.4f n%d_d%d_diff=%d\n", N, d, tps, N, d, tps / plain_tps, N, d,
-                   (double)st->rows / cyc / (double)N, N, d,
-                   st->reached[0] ? (double)st->kept[0] / (double)st->reached[0] : 0.0, N, d, diff[di]);
+            printf("@assay result %sn%d_d%d_spec_tps=%.3f %sn%d_d%d_speedup=%.4f %sn%d_d%d_tok_per_seat_cycle=%.4f "
+                   "%sn%d_d%d_acc1=%.4f %sn%d_d%d_diff=%d\n", wk, N, d, tps, wk, N, d, tps / plain_tps, wk, N, d,
+                   (double)st->rows / cyc / (double)N, wk, N, d,
+                   st->reached[0] ? (double)st->kept[0] / (double)st->reached[0] : 0.0, wk, N, d, diff[di]);
             fail |= diff[di] != 0;
         }
     }
+    if (dump)
+        fclose(dump);
     printf("RESULT %s\n", fail ? "FAIL" : "PASS");
     printf("@assay done status=%s\n", fail ? "fail" : "ok");
     pn_qwen4exp_cuda_free(b.g);

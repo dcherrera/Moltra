@@ -243,6 +243,22 @@ bool pn_qwen4exp_mtp_ready(const pn_model *model);
  * Thread-safe: no. Reentrant: no. Signal-safe: no
  */
 int pn_qwen4exp_mtp_draft(pn_model *model, pn_state *state, uint32_t seed, int k, uint32_t *drafts);
+/** As pn_qwen4exp_mtp_draft, each draft `pick`ed (NULL = the argmax) from the head's top
+ *  PN_MTP_PICK_PAIRS pairs and continued while `more` says so; confs[i] = draft i's argmax softmax
+ *  over the head's top 8 (the qwen35 contract, qwen35moe.h). Returns the drafts made, or -1. */
+int pn_qwen4exp_mtp_draft_pick(pn_model *model, pn_state *state, uint32_t seed, int k,
+                               uint32_t *drafts, float *confs,
+                               int (*more)(void *ctx, int drafted, float conf), void *more_ctx,
+                               uint32_t (*pick)(void *ctx, int i, const int *ids, const float *vals,
+                                                int n),
+                               void *pick_ctx);
+/** The prompt state is about to prefill ends at position end (the serve's sub-range calls): the
+ *  head's prefill window (PN_Q4_MTP_HIST_W) counts back from end. No-op without a head. */
+void pn_qwen4exp_mtp_prefill_end(pn_model *model, pn_state *state, int end);
+/** The MTP head's history totals since load (rows, passes, rows a window or a backlog restart
+ *  skipped, ms); zeros without a head. */
+void pn_qwen4exp_mtp_hist_stats(const pn_model *model, long *rows, long *passes, long *skipped,
+                                double *ms);
 int pn_qwen4exp_spec_verify(pn_model *model, pn_state *state, const uint32_t *toks, int n,
                             float **rows);
 int pn_qwen4exp_spec_commit(pn_model *model, pn_state *state, int n_accept);
