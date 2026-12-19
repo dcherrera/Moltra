@@ -61,7 +61,7 @@ if [ "$phase" != run ]; then
 fi
 
 arm() {  # arm <name> <mode graph|pgraph> <file> <perl substitution> <expect PASS|FAIL>
-    case " green pgreen ${ONLY:-$1} " in *" $1 "*) ;; *) return 0 ;; esac
+    case " green pgreen vgreen ${ONLY:-$1} " in *" $1 "*) ;; *) return 0 ;; esac
     local name="$1" mode="$2" file="$3" sub="$4" want="$5" dir="$work/$1"
     if [ -n "$sub" ] && [ "$phase" = run ]; then
         [ -x "$dir/tests/qwen4exp_slots_k80" ] || { echo "$name: not built (RED_PHASE=build first): BROKEN"; return 1; }
