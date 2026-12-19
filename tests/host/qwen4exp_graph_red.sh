@@ -26,6 +26,7 @@
 #   pgraph: PG_L (default 2048: rows 5 ids apart cross the dense edge, each key for 3+ steps), SLOTS (2,3,4);
 #   vgraph: VG_LENS (default 2045,1500: the 4-row verifies cross the dense edge);
 #   PRISTINE = an already built checkout of the same sources to copy instead of building (a job's tree);
+#   ARM_TIMEOUT (default 1800 s): a run that has not finished by then counts as its rule's FAIL;
 #   WORK = where the copies go (default build/graph_red); RED_PHASE=build builds every arm and runs none,
 #   RED_PHASE=run runs the arms an earlier build phase left in WORK (build on one host, run on another).
 set -u
@@ -34,7 +35,7 @@ trunk=${2:?trunk}; engram=${3:?engram}; prompt=${4:?prompt ids}
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 work="${WORK:-$repo/build/graph_red}"
 LENS=${LENS:-4100,2040,3000,1500}; N_GEN=${N_GEN:-16}; CAP=${CAP:-16384}; DIES=${DIES:-0,1,2,3,4,5}
-PG_L=${PG_L:-2048}; SLOTS=${SLOTS:-2,3,4}; VG_LENS=${VG_LENS:-2045,1500}
+PG_L=${PG_L:-2048}; SLOTS=${SLOTS:-2,3,4}; VG_LENS=${VG_LENS:-2045,1500}; ARM_TIMEOUT=${ARM_TIMEOUT:-1800}
 gr=src/models/qwen4exp_cuda_graph.c
 blk=src/models/qwen4exp_cuda_blocks.c
 slt=src/models/qwen4exp_cuda_slots.c
@@ -79,10 +80,14 @@ arm() {  # arm <name> <mode graph|pgraph> <file> <perl substitution> <expect PAS
     local lens=$LENS slots=1 rule=GRAPH_RULE
     [ "$mode" = pgraph ] && lens=$PG_L slots=$SLOTS rule=PGRAPH_RULE
     [ "$mode" = vgraph ] && lens=$VG_LENS rule=VGRAPH_RULE
-    "$dir/tests/qwen4exp_slots_k80" "$trunk" "$engram" "$prompt" "$mode" "$CAP" "$lens" "$N_GEN" "$slots" 256 \
-        "$DIES" > "$work/$name.log" 2>&1
-    local verdict
+    timeout "$ARM_TIMEOUT" "$dir/tests/qwen4exp_slots_k80" "$trunk" "$engram" "$prompt" "$mode" "$CAP" "$lens" \
+        "$N_GEN" "$slots" 256 "$DIES" > "$work/$name.log" 2>&1
+    local rc=$? verdict
     verdict=$(grep -o "^$rule [A-Z]*" "$work/$name.log")
+    if [ $rc -eq 124 ]; then   # a run that never finishes did not pass its rule
+        echo "$name: timed out after $ARM_TIMEOUT (counts as $rule FAIL)"
+        verdict="$rule FAIL"
+    fi
     grep -E '^GRAPH rows|^PGRAPH N=[0-9]* diff|^VGRAPH rows' "$work/$name.log"
     case "$verdict" in
         "$rule $want") echo "$name: $verdict (expected $want) OK" ;;
