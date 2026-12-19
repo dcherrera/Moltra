@@ -25,8 +25,9 @@
  *         "GRAPH_RULE PASS|FAIL".
  *   vgraph decode graphs on the MTP verify (qwen4exp_cuda_verify.c): two sequences prefilled and
  *         checkpointed; per arm (on with the snapshot buffer growing mid-arm, off, on x 3) the
- *         same schedule of verifies of 2 / 4 / 3 / 2 rows of sequence 0 (the 4-row ones across the
- *         dense edge), 2 + 2 rows of both, and verifies with one-token steps between, each
+ *         same schedule of verifies of 2 / 4 / 3 / 2 rows (the 4-row ones of sequence 0 across the
+ *         dense edge; the 2-row ones of sequence 1 before and after the snapshot buffer grows),
+ *         2 + 2 rows of both, and verifies with one-token steps between, each
  *         committed: every logits row and each phase's state digests must equal the off arm's; the
  *         last arm must replay and capture nothing. "VGRAPH phase=.. rows=.. off_ms=.. replay_ms=..
  *         speedup=..", "VGRAPH_RULE PASS|FAIL".
@@ -71,7 +72,7 @@
  * Usage: qwen4exp_slots_k80 <model.gguf> <engram.gguf> <prompt_ids>
  *        <mode gate|tput|fit|pipe|graph|vgraph|pgraph|megak|pmegak|dx> <cap>
  *        <lens a,b,..> <n_gen> <slots a,b,..> <chunk> <dies a,b,c,d,e,f>
- *   vgraph: lens = sequence 0's and 1's prompt lengths (lens[0] = 2045 - n_gen);
+ *   vgraph: lens = sequence 0's and 1's prompt lengths (lens[0] = 2045, lens[1] < 2000);
  *   gate, graph, megak: lens = the conversations' prompt lengths; tput, pipe, pgraph, pmegak:
  *   lens[0] = L_TP;
  *   fit: lens unused.
@@ -629,8 +630,9 @@ static int run_graph(run_ctx *r, const int *lens, int most) {
 #define VG_PHASES 6
 #define VG_ARMS 5
 
-/* Schedule part p's verify: rows w of sequence 0 (v2x2: two rows each of sequences 0 and 1),
- * the rows sequence 0 keeps at cycle t, and whether a one-token step on sequence 0 follows the commit. */
+/* Schedule part p's verify: rows w of one sequence (v2 and v2_after: sequence 1, always dense;
+ * v2x2: two rows each of sequences 0 and 1; else sequence 0), the rows its first sequence keeps
+ * at cycle t, and whether a one-token step on sequence 0 follows the commit. */
 static int vg_phase(int p, int t, int *seqs, int *keep0, int *step) {
     static const int w[VG_PHASES] = { 2, 4, 3, 2, 4, 2 };
     *step = p == 5;
@@ -641,7 +643,7 @@ static int vg_phase(int p, int t, int *seqs, int *keep0, int *step) {
         return 4;
     }
     for (int u = 0; u < w[p]; u++)
-        seqs[u] = 0;
+        seqs[u] = p == 0 || p == 3;
     return w[p];
 }
 
@@ -668,7 +670,7 @@ static int vg_arm(run_ctx *r, pn_qwen4exp_snap **cp, uint64_t *h, uint64_t *dg, 
             dt += now() - t0;
             for (int u = 0; u < n; u++)
                 h[at++] = row_hash(rows + (size_t)u * (size_t)r->V, r->V);
-            if (pn_qwen4exp_cuda_commit(r->g, 0, keep0) != 0 ||
+            if (pn_qwen4exp_cuda_commit(r->g, seqs[0], keep0) != 0 ||
                 (p == 4 && pn_qwen4exp_cuda_commit(r->g, 1, 3 - keep0) != 0))
                 return -1;
             if (step) {
@@ -687,10 +689,11 @@ static int vg_arm(run_ctx *r, pn_qwen4exp_snap **cp, uint64_t *h, uint64_t *dg, 
     return at;
 }
 
-/* lens[0], lens[1]: sequence 0's and 1's prompt lengths. Put lens[0] at 2045 - n_gen: the v2 part
- * keeps one row a cycle, so v4_edge's 4-row verifies start at 2045 and their rows cross the
- * 2,051-token dense edge one at a time. Arms: graphs on (keys' first pass direct, then capture;
- * v4_edge grows the snapshot buffer, which flushes the graphs), off, on (first passes), on
+/* lens[0], lens[1]: sequence 0's and 1's prompt lengths. Put lens[0] at 2045: v4_edge keeps one
+ * row a cycle, so its 4-row verifies start at 2045 and their rows cross the 2,051-token dense
+ * edge one at a time; lens[1] under the edge (sequence 1 stays dense). Arms: graphs on (keys'
+ * first pass direct, then capture; v4_edge grows the snapshot buffer, which flushes the graphs,
+ * so v2_after's key, v2's, is captured again), off, on (first passes), on
  * (captures of the keys seen once an arm), on (replay only). Every
  * row and digest of every arm must equal the off arm's; the last arm must replay and capture
  * nothing; no capture may fail. */

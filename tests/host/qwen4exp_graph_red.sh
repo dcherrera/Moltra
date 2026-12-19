@@ -24,7 +24,7 @@
 # usage: [ONLY="arm ..."] tests/host/qwen4exp_graph_red.sh <foundry dir> <trunk> <engram> <prompt ids>
 #   env LENS (default 4100,2040,3000,1500), N_GEN (default 16), CAP (default 16384), DIES, QWEN4EXP_KV;
 #   pgraph: PG_L (default 2048: rows 5 ids apart cross the dense edge, each key for 3+ steps), SLOTS (2,3,4);
-#   vgraph: VG_LENS (default 2045 - N_GEN,1500: the 4-row verifies cross the dense edge);
+#   vgraph: VG_LENS (default 2045,1500: the 4-row verifies cross the dense edge);
 #   PRISTINE = an already built checkout of the same sources to copy instead of building (a job's tree);
 #   WORK = where the copies go (default build/graph_red); RED_PHASE=build builds every arm and runs none,
 #   RED_PHASE=run runs the arms an earlier build phase left in WORK (build on one host, run on another).
@@ -34,7 +34,7 @@ trunk=${2:?trunk}; engram=${3:?engram}; prompt=${4:?prompt ids}
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 work="${WORK:-$repo/build/graph_red}"
 LENS=${LENS:-4100,2040,3000,1500}; N_GEN=${N_GEN:-16}; CAP=${CAP:-16384}; DIES=${DIES:-0,1,2,3,4,5}
-PG_L=${PG_L:-2048}; SLOTS=${SLOTS:-2,3,4}; VG_LENS=${VG_LENS:-$((2045 - N_GEN)),1500}
+PG_L=${PG_L:-2048}; SLOTS=${SLOTS:-2,3,4}; VG_LENS=${VG_LENS:-2045,1500}
 gr=src/models/qwen4exp_cuda_graph.c
 blk=src/models/qwen4exp_cuda_blocks.c
 slt=src/models/qwen4exp_cuda_slots.c
