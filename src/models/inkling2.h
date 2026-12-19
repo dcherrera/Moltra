@@ -137,6 +137,9 @@ typedef struct {
     /* CPU only, the card attention's floor: a PN_IK_ATTN_BF16_* mask (the card's flash decode, 256-position
      * blocks, and its gate); 0: fp32 throughout. */
     unsigned attn_bf16;
+    /* With attn_bf16 == PN_IK_ATTN_FLASH and no rounding bit: which fp32 summation order (0..7,
+     * inkling2_sumorder.h). Ignored when a rounding bit is set. */
+    unsigned attn_order;
     /* head_fn with head_topn in 1..PN_IK_HEAD_MAX_N: the head's matmul and a top-N run there, and pn_ik_step's
      * logits row is -inf outside those N ids (their softcapped values on them); 0: the whole row (mv_fn / CPU). */
     pn_ik_head_fn head_fn;

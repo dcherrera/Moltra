@@ -19,6 +19,7 @@
 
 #include "../formats/gguf_dequant.h"
 #include "inkling2.h"
+#include "inkling2_sumorder.h"
 
 #define MAX_BLOCKS 16
 
@@ -287,6 +288,22 @@ static void attend_floor(const pn_ik_model *m, const pn_ik_layer *L, int il, con
     unsigned char *keep = calloc((size_t)B, 1);
     if (!keep)
         abort();
+    /* No rounding bits: the flash form in fp32 under m->attn_order (0 is this 256-block sequential form). */
+    if ((f & PN_IK_ATTN_BF16_ALL) == 0) {
+        for (int h = 0; h < hp->n_head; h++) {
+            const int g = h / group;
+
+            for (int i = 0; i < hd; i++)
+                qs[i] = q[h * hd + i] * scale;
+            for (int k = 0; k < hp->n_rel; k++)
+                rr[k] = r[h * hp->n_rel + k];
+            pn_ik_flash_order(qs, rr, sl->k + (size_t)g * (size_t)hd, sl->v + (size_t)g * (size_t)hd, L->rel_bias,
+                              pos + 1, hd, KD, hp->n_rel, L->rel_bias ? L->rel_rows : 0, hp->is_swa[il] ? hp->swa : 0,
+                              sink[h], m->attn_order, out + (size_t)h * (size_t)hd);
+        }
+        free(s), free(qs), free(o), free(rr), free(keep);
+        return;
+    }
     for (int h = 0; h < hp->n_head; h++) {
         const int g = h / group;
         float mx = attn_round(f, PN_IK_ATTN_BF16_IN, sink[h]), l = 1.0f;

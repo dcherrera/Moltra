@@ -412,6 +412,7 @@ PN_SRC = \
 	src/models/inkling2_load.c \
 	src/models/inkling2_ops.c \
 	src/models/inkling2_forward.c \
+	src/models/inkling2_sumorder.c \
 	src/models/inkling2_engine.c \
 	src/models/inkling2_tt.c \
 	src/models/qwen4exp_load.c \
@@ -1945,6 +1946,10 @@ tests/test_tt_inkling_dense: tests/test_tt_inkling_dense.c $(INKLING2_SRC) $(PN_
 # Inkling 2 Mini forward gate: a candidate (card / floor) vs the oracle over several docs under registered bars.
 tests/inkling2_fwd_gate: tests/inkling2_fwd_gate.c
 	$(CC) $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -o $@ tests/inkling2_fwd_gate.c -lm
+# The eight fp32 summation orders: each matches a double softmax, and seven differ from order 0.
+tests/test_ik_sum_order: tests/test_ik_sum_order.c src/models/inkling2_sumorder.c src/models/inkling2_sumorder.h
+	$(CC) $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -ffp-contract=off -o $@ tests/test_ik_sum_order.c \
+		src/models/inkling2_sumorder.c -lm
 test-inkling2-release: tests/inkling2_release_gate
 	./tests/inkling2_release_gate
 	! PN_TILED_RED=1 ./tests/inkling2_release_gate

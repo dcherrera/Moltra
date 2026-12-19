@@ -11,12 +11,14 @@
  *                   the best unchosen key (fp32; 0 on the card, which does not report them).
  *
  *   inkling2_fwd_dump MODEL.gguf TOKENS OUT POSITIONS [--threads N] [--bf16-moe] [--bf16-dense] [--bf16-attn MASK]
- *                     [--card] [--dense] [--topn N] [--attn] [--proj] [--pre]
+ *                     [--sum-order N] [--card] [--dense] [--topn N] [--attn] [--proj] [--pre]
  *
  * MODEL: the metadata GGUF with PN_FTTW_ORACLE=<release .fttw>. TOKENS: ids or a ".txt" prompt
  * (inkling2_tokens.h). --bf16-moe: the CPU forward rounds the MoE operands as the card does (the bf16-operand
  * floor). --bf16-dense: the dense matmuls' inputs and outputs too (the stage-B floor). --bf16-attn MASK: the attention
- * as the card's flash decode, rounded to bf16 at the PN_IK_ATTN_BF16_* points in MASK (127 all; 128 the flash form unrounded; inkling2.h). --card: the MoE of every
+ * as the card's flash decode, rounded to bf16 at the PN_IK_ATTN_BF16_* points in MASK (127 all; 128 the flash form unrounded; inkling2.h).
+ * --sum-order N (0..7, with MASK 128 and no rounding bit): which fp32 association of that flash form (inkling2_sumorder.h). A rounding bit ignores it.
+ * --card: the MoE of every
  * visit runs on the p150 (inkling2_tt.h; USE_TT builds), over the same FTTW; --dense with it: the dense matmuls
  * too (PN_IK_TT_DENSE); --topn N with both: the head on the card too (PN_IK_TT_HEAD), only its top N crossing (the
  * logits rows are -inf outside them, so their fnv64 is the top-N arm's own); --attn with both: every visit's
@@ -34,6 +36,7 @@
 #include <time.h>
 
 #include "inkling2_tokens.h"
+#include "../src/models/inkling2_sumorder.h"
 #ifdef USE_TT
 #include "../src/models/inkling2_tt.h"
 #endif
@@ -134,7 +137,7 @@ int main(int argc, char **argv) {
 
     if (argc < 5) {
         fprintf(stderr, "usage: %s MODEL.gguf TOKENS OUT POSITIONS [--threads N] [--bf16-moe] [--bf16-dense] [--bf16-attn MASK] "
-                        "[--card] [--dense] "
+                        "[--sum-order N] [--card] [--dense] "
                         "[--topn N] [--attn] [--proj] [--pre]\n", argv[0]);
         return 2;
     }
@@ -151,6 +154,13 @@ int main(int argc, char **argv) {
             m->dense_bf16 = 1;
         else if (strcmp(argv[a], "--bf16-attn") == 0 && a + 1 < argc)
             m->attn_bf16 = (unsigned)strtoul(argv[++a], NULL, 0) & (PN_IK_ATTN_BF16_ALL | PN_IK_ATTN_FLASH);
+        else if (strcmp(argv[a], "--sum-order") == 0 && a + 1 < argc) {
+            unsigned ord = (unsigned)strtoul(argv[++a], NULL, 0);
+
+            if (ord >= PN_IK_SUM_ORDERS)
+                return fprintf(stderr, "sum-order %u is not in 0..%u\n", ord, PN_IK_SUM_ORDERS - 1), 2;
+            m->attn_order = ord;
+        }
         else if (strcmp(argv[a], "--card") == 0)
             card = 1;
         else if (strcmp(argv[a], "--dense") == 0)
@@ -240,7 +250,7 @@ int main(int argc, char **argv) {
     pn_ik_set_trace(NULL, NULL);
     failed |= route.bad | (fclose(fpos) != 0) | (fclose(flog) != 0) | (fclose(route.f) != 0);
     if (m->attn_bf16)
-        printf("attention floor: bf16 mask %u\n", m->attn_bf16);
+        printf("attention floor: bf16 mask %u sum-order %u\n", m->attn_bf16, m->attn_order);
     printf("positions %d, %s%s%s%s, %.3f tok/s, logits fnv64 %016llx, argmax fnv64 %016llx: %s\n", positions,
            card ? (dense ? "card MoE + dense" : "card MoE") : "CPU",
            topn && attn ? (pre ? " + head top-N + the whole visit" : proj ? " + head top-N + attention + projections"
