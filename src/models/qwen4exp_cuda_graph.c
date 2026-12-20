@@ -33,9 +33,11 @@
  * Sequences being allocated or freed flush every graph. An MTP verify (qwen4exp_cuda_verify.c)
  * is a batched pass of several rows of one sequence at given positions with each row's state
  * snapshot copied out: a key kind of its own, each row's dense-edge bit from the row's position;
- * the snapshot copies' addresses are recorded, so growing the snapshot buffer flushes every graph
- * too. Its captures free only other verify keys' graphs and entries before a decode step's, so
- * MTP never costs the decode steps their graphs. An instantiated graph takes device
+ * the snapshot copies' addresses are recorded, so growing the snapshot buffer flushes the verify
+ * keys' graphs (a decode step never touches it). Its captures free only other verify keys'
+ * graphs, and entries before a decode step's, so MTP never costs the decode steps their graphs
+ * (pn_qwen4exp_cuda_verify_graphs_fit says whether verifies run in graphs). An instantiated
+ * graph takes device
  * memory (measured per capture), and a full serve keeps only GR_RESERVE free on its trunk dies:
  * a capture starts only when both of the stage's dies keep GR_RESERVE plus the largest capture
  * so far, the least recently used keys' graphs freed for it as needed; without that room the
@@ -164,6 +166,14 @@ void pn_q4c_gr_flush(pn_q4c *g) {
     for (int i = 0; i < GR_ENTRIES; i++)
         entry_free(g->graphs, &g->graphs->e[i]);
     memset(g->graphs->cur, 0, sizeof(g->graphs->cur));
+}
+
+void pn_q4c_gr_flush_verify(pn_q4c *g) {
+    if (!g || !g->graphs)
+        return;
+    for (int i = 0; i < GR_ENTRIES; i++)
+        if (g->graphs->e[i].used && g->graphs->e[i].key.kind == KIND_VERIFY)
+            entry_free(g->graphs, &g->graphs->e[i]);
 }
 
 void pn_q4c_gr_free(pn_q4c *g) {

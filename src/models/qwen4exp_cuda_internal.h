@@ -484,6 +484,8 @@ int pn_q4c_gr_init(struct pn_qwen4exp_cuda *g);
 void pn_q4c_gr_free(struct pn_qwen4exp_cuda *g);
 /** Drop every graph (sequences allocated or freed: recorded addresses changed). */
 void pn_q4c_gr_flush(struct pn_qwen4exp_cuda *g);
+/** Drop the verify keys' graphs (the row snapshots moved; decode steps never touch them). */
+void pn_q4c_gr_flush_verify(struct pn_qwen4exp_cuda *g);
 /** Before a decode group runs stages [s0, s1): its key (seqs NULL = the one-sequence step on
  * g->sq; n > 1 with seqs NULL is prefill: no graphs). The pipelined step begins its two groups on
  * their own stages. */

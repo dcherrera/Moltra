@@ -105,6 +105,6 @@ arm pos_in_graph graph $blk 's{    if \(!g->dpos\)\n        return fc_attn_qknor
 arm stage_key pgraph $gr 's{    for \(int s = s0; s < s1; s\+\+\)\n        if \(!stage_direct\(g, e, s\)\)\n            G->cur\[s\] = e;}{    for (int s = 0; s < PN_Q4C_MAX_STAGES; s++)\n        if (!stage_direct(g, e, s))\n            G->cur[s] = e;}' FAIL || fail=1
 arm pipe_interleave pgraph $slt 's{const int whole = pn_q4c_gr_active\(g, last\) \|\| \(n > 0 && pn_q4c_gr_active\(g, 0\)\);}{const int whole = 0;}' FAIL || fail=1
 arm verify_sparse_len vgraph $gr 's{begin\(g, KIND_VERIFY, seqs, g->v_pos, n}{begin(g, KIND_VERIFY, seqs, NULL, n}' FAIL || fail=1
-arm verify_no_flush vgraph $vfy 's{    if \(slots > g->v_cap\)\n        pn_q4c_gr_flush\(g\);\n}{}' FAIL || fail=1
+arm verify_no_flush vgraph $vfy 's{    if \(slots > g->v_cap\)\n        pn_q4c_gr_flush_verify\(g\);\n}{}' FAIL || fail=1
 echo "qwen4exp_graph_red:$([ $fail -eq 0 ] && echo PASS || echo FAIL)"
 exit $fail

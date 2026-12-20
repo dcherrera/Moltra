@@ -122,11 +122,11 @@ size_t pn_q4c_verify_snap_grow(const pn_q4c *g, int s) {
 }
 
 /* Rollback buffers for `slots` row snapshots (grown, never shrunk; a verify graph records the
- * snapshot buffer's address, so growing it flushes the graphs). 0 or -1. */
+ * snapshot buffer's address, so growing it flushes the verify keys' graphs). 0 or -1. */
 static int rollback_alloc(pn_q4c *g, int slots) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     if (slots > g->v_cap)
-        pn_q4c_gr_flush(g);
+        pn_q4c_gr_flush_verify(g);
     for (int s = 0; s < g->n_stage; s++)
         for (int p = 0; p < g->n_rank; p++) {
             pn_q4c_die *dv = &g->die[s][p];
