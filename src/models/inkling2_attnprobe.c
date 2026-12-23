@@ -39,9 +39,18 @@ static float hilo(float x) {
     return h + bf16_rne(x - h);
 }
 
+/* three bf16: hi + mid + lo, 24 bits of mantissa (fp32 but for its rounding) */
+static float hilo3(float x) {
+    const float h = bf16_rne(x), m = bf16_rne(x - h);
+
+    return h + m + bf16_rne(x - h - m);
+}
+
 static float rnd(unsigned flags, unsigned bit, float x) {
     if (!(flags & bit))
         return x;
+    if (flags & (bit << 15))
+        return hilo3(x);
     return (flags & (bit << 11)) ? hilo(x) : bf16_rne(x);
 }
 
@@ -142,9 +151,9 @@ void pn_ik_probe_attend(const pn_ik_probe *pb, unsigned f, int block, float *out
     keep = calloc((size_t)block, 1);
     if (!qs || !rr || !kr || !o || !sc || !tmp || !col || !wacc || !keep)
         abort();
-    /* The query and its scale: the card multiplies bf16 Q by a bf16 scale and packs Qs; at hi / lo the
-     * scale is folded in fp32 first (the reader's softfloat), then split. */
-    if ((f & PN_IK_PROBE_IN) && !(f & PN_IK_PROBE_HL_IN)) {
+    /* The query and its scale: the card multiplies bf16 Q by a bf16 scale and packs Qs; at hi / lo or three
+     * bf16 the scale is folded in fp32 first (the reader's softfloat), then split. */
+    if ((f & PN_IK_PROBE_IN) && !(f & (PN_IK_PROBE_HL_IN | PN_IK_PROBE_H3_IN))) {
         const float sc16 = bf16_rne(pb->scale);
 
         for (int i = 0; i < hd; i++)

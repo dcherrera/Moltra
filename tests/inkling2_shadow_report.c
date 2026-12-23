@@ -240,6 +240,15 @@ int main(int argc, char **argv) {
             printf("  %-3s card-X %5d  only-X %5d  fix+X16 %5d\n", pts[p], flips(vindex(n1), k, -1, 0, MAX_POS, 0),
                    flips(vindex(n2), k, -1, 0, MAX_POS, 0), flips(vindex(n3), k, -1, 0, MAX_POS, 0));
         }
+        printf("\nwhat is left in the fix: fix with one point exact (fix-X), without the hi / lo carry, all three bf16\n");
+        for (int p = 0; p < 4; p++) {
+            char n1[16];
+
+            snprintf(n1, sizeof n1, "fix-%s", pts[p]);
+            printf("  %-3s fix-X %5d\n", pts[p], flips(vindex(n1), k, -1, 0, MAX_POS, 0));
+        }
+        printf("  fix-CY %d, fix3 %d (fix %d, orders %d..%d)\n", flips(vindex("fix-CY"), k, -1, 0, MAX_POS, 0),
+               flips(vindex("fix3"), k, -1, 0, MAX_POS, 0), flips(vindex("fix"), k, -1, 0, MAX_POS, 0), fmin, fmax);
     }
 
     printf("\nflips by stored layer (records, ensemble max, nodense, card, fix):\n");

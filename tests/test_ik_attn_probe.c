@@ -6,7 +6,8 @@
  *         orders 0, 2, 3, 4, 5, 6 bit for bit (block and tree flags), and differs from order 1 (so the
  *         comparison can fail). Every arithmetic stays near the double reference, and the weights sum to 1.
  *         The card model is far from it (each point rounds), and hi / lo is at least 30x closer than bf16 at
- *         every point. The exact sink seed moves the sink weight toward the reference.
+ *         every point, and three bf16 at least 4x closer than hi / lo. The exact sink seed moves the sink weight
+ *         toward the reference.
  */
 #include <math.h>
 #include <stdio.h>
@@ -48,7 +49,7 @@ int main(void) {
     static float ref[HD], out[HD], ord[HD];
     static double w[N + 1];
     const int swa_cases[2] = {0, 40};
-    double worst_fp32 = 0.0, e_card = 0.0, e_bf[4] = {0}, e_hl[4] = {0}, sink_bf = 0.0, sink_x = 0.0;
+    double worst_fp32 = 0.0, e_card = 0.0, e_bf[4] = {0}, e_hl[4] = {0}, e_h3[4] = {0}, sink_bf = 0.0, sink_x = 0.0;
     int differ1 = 0, bitexact = 1;
 
     for (int trial = 0; trial < 40; trial++) {
@@ -100,6 +101,8 @@ int main(void) {
             e_bf[p] += rel(out, ref, HD);
             pn_ik_probe_attend(&pb, bit | (bit << 11), 256, out, NULL, NULL);
             e_hl[p] += rel(out, ref, HD);
+            pn_ik_probe_attend(&pb, bit | (bit << 15), 256, out, NULL, NULL);
+            e_h3[p] += rel(out, ref, HD);
         }
         pn_ik_probe_attend(&pb, PN_IK_PROBE_IN, 256, out, NULL, w);
         sink_bf += fabs(w[N] - wref[N]);
@@ -108,7 +111,7 @@ int main(void) {
     }
     printf("fp32 worst rel %.3g; card mean rel %.3g\n", worst_fp32, e_card / 40);
     for (int p = 0; p < 4; p++)
-        printf("point %d: bf16 %.3g, hi/lo %.3g\n", p, e_bf[p] / 40, e_hl[p] / 40);
+        printf("point %d: bf16 %.3g, hi/lo %.3g, three bf16 %.3g\n", p, e_bf[p] / 40, e_hl[p] / 40, e_h3[p] / 40);
     printf("sink weight error: bf16 seed %.3g, exact seed %.3g\n", sink_bf / 40, sink_x / 40);
     check(bitexact, "fp32 probe == flash orders 0, 2-6 bit for bit; weights sum to 1");
     check(differ1 >= 30, "order 1 differs from the probe's order 0 (the comparison can fail)");
@@ -116,6 +119,8 @@ int main(void) {
     check(e_card / 40 > 100.0 * worst_fp32, "the card model is far from fp32 (its points round)");
     for (int p = 0; p < 4; p++)
         check(e_bf[p] > 30.0 * e_hl[p] && e_bf[p] / 40 > 10.0 * worst_fp32, "a point: hi / lo >= 30x closer than bf16");
+    for (int p = 0; p < 4; p++)
+        check(e_hl[p] > 4.0 * e_h3[p], "a point: three bf16 >= 4x closer than hi / lo");
     check(sink_x < 0.5 * sink_bf, "the exact sink seed halves the sink weight's error");
     printf("%s\n", failures ? "FAIL" : "PASS");
     return failures != 0;
