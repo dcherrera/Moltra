@@ -4,6 +4,9 @@
  * @file   inkling2_attnprobe.h
  * @brief  One attention head under a chosen arithmetic: fp64, the fp32 flash form, or the card's ikattn
  *         model with each of its rounding points at bf16, at hi / lo precision, or exact.
+ * @status New 2026-12-22 (Inkling p150 build 12: where the card attention loses routing agreement).
+ * @issues None
+ * @todo None
  *
  * The card model follows resident_ikattn_compute.c: Qs = Q x scale, S = Qs . K^T + R . B^T accumulated in
  * fp32 and packed, m = max(sink, rowmax S), P = exp(S - m) packed, l and O carried (hi / lo, 2^-17) and
@@ -14,9 +17,6 @@
  * bit too, to hi + lo (two bf16, about 2^-17 relative). IN is q, the scale, r, the bias table and the sink.
  * PN_IK_PROBE_SINKX seeds the sum with exp(sink - bf16(sink)), so a rounded sink seed costs nothing.
  *
- * @status New 2026-12-22 (Inkling p150 build 12: where the card attention loses routing agreement).
- * @issues None
- * @todo None
  */
 #ifndef PN_INKLING2_ATTNPROBE_H
 #define PN_INKLING2_ATTNPROBE_H
