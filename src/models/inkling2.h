@@ -140,6 +140,9 @@ typedef struct {
     /* With attn_bf16 == PN_IK_ATTN_FLASH and no rounding bit: which fp32 summation order (0..7,
      * inkling2_sumorder.h). Ignored when a rounding bit is set. */
     unsigned attn_order;
+    /* CPU only: nonzero, every head's attention is pn_ik_probe_attend under these PN_IK_PROBE_* flags (the card
+     * model, inkling2_attnprobe.h); it wins over attn_bf16. */
+    unsigned probe_attn;
     /* head_fn with head_topn in 1..PN_IK_HEAD_MAX_N: the head's matmul and a top-N run there, and pn_ik_step's
      * logits row is -inf outside those N ids (their softcapped values on them); 0: the whole row (mv_fn / CPU). */
     pn_ik_head_fn head_fn;
@@ -194,6 +197,8 @@ void pn_ik_set_trace(pn_ik_trace_fn fn, void *user);
 /** Profile (tests, PN_IK_PROFILE): 1 resets and starts the host-wall accounting per op family of pn_ik_step, 0
  *  stops it. pn_ik_profile_report writes one line a family (ms a token, the dense-matmul share). Not thread-safe. */
 void pn_ik_set_profile(int on);
+/* CPU only: the shadow probe's records to f (inkling2_forward.c, inkling2_attnprobe.h); NULL off. */
+void pn_ik_set_shadow(FILE *f);
 void pn_ik_profile_report(FILE *f, double tokens);
 
 /* ---- ops (inkling2_ops.c), exposed for the per-op tests ---- */

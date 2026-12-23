@@ -413,6 +413,7 @@ PN_SRC = \
 	src/models/inkling2_ops.c \
 	src/models/inkling2_forward.c \
 	src/models/inkling2_sumorder.c \
+	src/models/inkling2_attnprobe.c \
 	src/models/inkling2_engine.c \
 	src/models/inkling2_tt.c \
 	src/models/qwen4exp_load.c \
@@ -1950,6 +1951,14 @@ tests/inkling2_fwd_gate: tests/inkling2_fwd_gate.c
 tests/test_ik_sum_order: tests/test_ik_sum_order.c src/models/inkling2_sumorder.c src/models/inkling2_sumorder.h
 	$(CC) $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -ffp-contract=off -o $@ tests/test_ik_sum_order.c \
 		src/models/inkling2_sumorder.c -lm
+# The shadow probe's report: per-variant local routing flips and step errors, the replay check.
+tests/inkling2_shadow_report: tests/inkling2_shadow_report.c src/models/inkling2_attnprobe.h
+	$(CC) $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -o $@ tests/inkling2_shadow_report.c -lm
+# The attention probe: fp32 equals the flash orders bit for bit, the card's points round, hi / lo is closer.
+tests/test_ik_attn_probe: tests/test_ik_attn_probe.c src/models/inkling2_attnprobe.c src/models/inkling2_attnprobe.h \
+		src/models/inkling2_sumorder.c src/models/inkling2_sumorder.h
+	$(CC) $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -ffp-contract=off -o $@ tests/test_ik_attn_probe.c \
+		src/models/inkling2_attnprobe.c src/models/inkling2_sumorder.c -lm
 test-inkling2-release: tests/inkling2_release_gate
 	./tests/inkling2_release_gate
 	! PN_TILED_RED=1 ./tests/inkling2_release_gate

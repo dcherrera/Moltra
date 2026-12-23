@@ -11,13 +11,17 @@
  *                   the best unchosen key (fp32; 0 on the card, which does not report them).
  *
  *   inkling2_fwd_dump MODEL.gguf TOKENS OUT POSITIONS [--threads N] [--bf16-moe] [--bf16-dense] [--bf16-attn MASK]
- *                     [--sum-order N] [--card] [--dense] [--topn N] [--attn] [--proj] [--pre]
+ *                     [--sum-order N] [--probe-attn FLAGS] [--shadow FILE] [--card] [--dense] [--topn N] [--attn] [--proj] [--pre]
  *
  * MODEL: the metadata GGUF with PN_FTTW_ORACLE=<release .fttw>. TOKENS: ids or a ".txt" prompt
  * (inkling2_tokens.h). --bf16-moe: the CPU forward rounds the MoE operands as the card does (the bf16-operand
  * floor). --bf16-dense: the dense matmuls' inputs and outputs too (the stage-B floor). --bf16-attn MASK: the attention
  * as the card's flash decode, rounded to bf16 at the PN_IK_ATTN_BF16_* points in MASK (127 all; 128 the flash form unrounded; inkling2.h).
  * --sum-order N (0..7, with MASK 128 and no rounding bit): which fp32 association of that flash form (inkling2_sumorder.h). A rounding bit ignores it.
+ * --probe-attn FLAGS (CPU only): every head's attention as inkling2_attnprobe.h's card model under FLAGS
+ * (PN_IK_PROBE_*; 79 the card's points, 30831 the hi / lo fix); wins over --bf16-attn.
+ * --shadow FILE (CPU only): at every visit, each inkling2_attnprobe.h variant's attention carried to that visit's
+ * router, one record a visit to FILE; the trajectory and the three files are unchanged by it.
  * --card: the MoE of every
  * visit runs on the p150 (inkling2_tt.h; USE_TT builds), over the same FTTW; --dense with it: the dense matmuls
  * too (PN_IK_TT_DENSE); --topn N with both: the head on the card too (PN_IK_TT_HEAD), only its top N crossing (the
@@ -125,6 +129,7 @@ int main(int argc, char **argv) {
     pn_ik_model *m;
     pn_ik_state *s;
     route_sink route = {0};
+    FILE *shadow = NULL;
     int n = 0, *tokens, positions, card = 0, dense = 0, topn = 0, attn = 0, proj = 0, pre = 0, threads = 1, failed = 0;
     float *logits;
     uint64_t h = 0xcbf29ce484222325ull, ha = 0xcbf29ce484222325ull;
@@ -137,7 +142,7 @@ int main(int argc, char **argv) {
 
     if (argc < 5) {
         fprintf(stderr, "usage: %s MODEL.gguf TOKENS OUT POSITIONS [--threads N] [--bf16-moe] [--bf16-dense] [--bf16-attn MASK] "
-                        "[--sum-order N] [--card] [--dense] "
+                        "[--sum-order N] [--probe-attn FLAGS] [--shadow FILE] [--card] [--dense] "
                         "[--topn N] [--attn] [--proj] [--pre]\n", argv[0]);
         return 2;
     }
@@ -160,6 +165,12 @@ int main(int argc, char **argv) {
             if (ord >= PN_IK_SUM_ORDERS)
                 return fprintf(stderr, "sum-order %u is not in 0..%u\n", ord, PN_IK_SUM_ORDERS - 1), 2;
             m->attn_order = ord;
+        }
+        else if (strcmp(argv[a], "--probe-attn") == 0 && a + 1 < argc)
+            m->probe_attn = (unsigned)strtoul(argv[++a], NULL, 0);
+        else if (strcmp(argv[a], "--shadow") == 0 && a + 1 < argc) {
+            if (!(shadow = fopen(argv[++a], "wb")))
+                return fprintf(stderr, "cannot write %s\n", argv[a]), 1;
         }
         else if (strcmp(argv[a], "--card") == 0)
             card = 1;
@@ -186,7 +197,7 @@ int main(int argc, char **argv) {
 #ifdef USE_TT
         const char *fttw = getenv("PN_FTTW_ORACLE");
 
-        if (m->moe_bf16 || m->dense_bf16 || m->attn_bf16 || (topn && (!dense || topn > PN_IK_HEAD_MAX_N)) ||
+        if (m->moe_bf16 || m->dense_bf16 || m->attn_bf16 || m->probe_attn || (topn && (!dense || topn > PN_IK_HEAD_MAX_N)) ||
             !(tt = pn_ik_tt_open(m, fttw, dense ? PN_IK_TT_DENSE | (topn ? PN_IK_TT_HEAD : 0u) : 0u)))
             return fprintf(stderr, "--card: needs PN_FTTW_ORACLE, no --bf16-*, --topn 1-64 only with --dense, and the "
                                    "card\n"), 1;
@@ -200,6 +211,8 @@ int main(int argc, char **argv) {
 #else
         return fprintf(stderr, "--card: built without USE_TT\n"), 2;
 #endif
+        if (shadow)
+            return fprintf(stderr, "--shadow: CPU only\n"), 2;
     } else if (topn || attn || proj || pre) {
         return fprintf(stderr, "--topn / --attn: need --card --dense\n"), 2;
     }
@@ -220,6 +233,7 @@ int main(int argc, char **argv) {
     if (route.k > MAX_K || !logits || !s || !fpos || !flog || !route.f)
         return fprintf(stderr, "setup failed\n"), 1;
     pn_ik_set_trace(on_trace, &route);
+    pn_ik_set_shadow(shadow);
     pn_ik_set_profile(getenv("PN_IK_PROFILE") != NULL);
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (int p = 0; p < positions && !failed; p++) {
@@ -248,9 +262,14 @@ int main(int argc, char **argv) {
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     pn_ik_set_trace(NULL, NULL);
+    pn_ik_set_shadow(NULL);
+    if (shadow)
+        failed |= fclose(shadow) != 0;
     failed |= route.bad | (fclose(fpos) != 0) | (fclose(flog) != 0) | (fclose(route.f) != 0);
     if (m->attn_bf16)
         printf("attention floor: bf16 mask %u sum-order %u\n", m->attn_bf16, m->attn_order);
+    if (m->probe_attn)
+        printf("attention: probe flags %u\n", m->probe_attn);
     printf("positions %d, %s%s%s%s, %.3f tok/s, logits fnv64 %016llx, argmax fnv64 %016llx: %s\n", positions,
            card ? (dense ? "card MoE + dense" : "card MoE") : "CPU",
            topn && attn ? (pre ? " + head top-N + the whole visit" : proj ? " + head top-N + attention + projections"

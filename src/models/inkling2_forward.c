@@ -20,6 +20,7 @@
 #include "../formats/gguf_dequant.h"
 #include "inkling2.h"
 #include "inkling2_sumorder.h"
+#include "inkling2_attnprobe.h"
 
 #define MAX_BLOCKS 16
 
@@ -355,6 +356,114 @@ static void attend_floor(const pn_ik_model *m, const pn_ik_layer *L, int il, con
     free(s), free(qs), free(o), free(rr), free(keep);
 }
 
+/* Every head under pn_ik_probe_attend(m->probe_attn): the card model with its points chosen. */
+static void attend_probe(const pn_ik_model *m, const pn_ik_layer *L, int il, const pn_ik_slot *sl, int pos,
+                         const float *q, const float *r, const float *sink, float *out) {
+    const pn_ik_hparams *hp = &m->hp;
+    const int hd = hp->head_dim, KD = hd * hp->n_head_kv, group = hp->n_head / hp->n_head_kv;
+
+    for (int h = 0; h < hp->n_head; h++) {
+        const int g = h / group;
+        const pn_ik_probe pb = {q + h * hd, r + h * hp->n_rel, sl->k + (size_t)g * (size_t)hd,
+                                sl->v + (size_t)g * (size_t)hd, L->rel_bias, pos + 1, hd, KD, hp->n_rel,
+                                L->rel_bias ? L->rel_rows : 0, hp->is_swa[il] ? hp->swa : 0, sink[h],
+                                1.0f / sqrtf((float)hd)};
+
+        pn_ik_probe_attend(&pb, m->probe_attn, 256, out + (size_t)h * (size_t)hd, NULL, NULL);
+    }
+}
+
+/* ===== The shadow probe (CPU only; inkling2_fwd_dump --shadow) =====
+ * At every visit of the trajectory the forward runs, each pn_ik_probe_variants[] attention is computed from the
+ * same q, r, sink and K / V cache, carried through the gate, W_o, the post conv (a copy of its history), the
+ * residual / block mix, the loop controller and the FFN norm to the router, and its top-k set recorded. The
+ * trajectory itself is untouched: one visit's perturbation each, no cascade. */
+static FILE *g_shadow;
+static float *g_sh_a;                    /* [NV][E] each variant's attention contribution */
+static float g_sh_err[PN_IK_PROBE_NV][3]; /* score RMS, weight L1, output relative error vs variant 0 */
+static int g_sh_pos = -1, g_sh_visit;
+
+void pn_ik_set_shadow(FILE *f) {
+    g_shadow = f;
+    g_sh_pos = -1;
+    g_sh_visit = 0;
+}
+
+static void shadow_attn(const pn_ik_model *m, const pn_ik_layer *L, int il, const pn_ik_slot *sl, int pos,
+                        const float *q, const float *r, const float *sink, const float *gate, const float *base) {
+    const pn_ik_hparams *hp = &m->hp;
+    const int E = hp->n_embd, hd = hp->head_dim, KD = hd * hp->n_head_kv, group = hp->n_head / hp->n_head_kv;
+    const int QD = hd * hp->n_head, n = pos + 1, H = hp->n_head, past = hp->conv - 1;
+    const float scale = 1.0f / sqrtf((float)hd);
+    pn_ik_model plain = *m;
+    float *ov = zalloc((size_t)QD), *o0 = zalloc((size_t)QD), *qs = zalloc((size_t)hd), *wo = zalloc((size_t)E);
+    float *hist = zalloc((size_t)(past > 0 ? past : 1) * (size_t)E);
+    double *s0 = calloc((size_t)H * (size_t)n, sizeof(double)), *w0 = calloc((size_t)H * (size_t)(n + 1), sizeof(double));
+    double *sv = calloc((size_t)n, sizeof(double)), *wv = calloc((size_t)n + 1, sizeof(double));
+
+    if (!s0 || !w0 || !sv || !wv)
+        abort();
+    plain.moe_bf16 = 0, plain.dense_bf16 = 0, plain.attn_bf16 = 0;
+    if (!g_sh_a)
+        g_sh_a = zalloc((size_t)PN_IK_PROBE_NV * (size_t)E);
+    for (int vi = 0; vi < PN_IK_PROBE_NV; vi++) {
+        const pn_ik_probe_variant *V = &pn_ik_probe_variants[vi];
+        double es = 0.0, ew = 0.0, eo = 0.0, no = 0.0;
+        long ns = 0;
+
+        for (int h = 0; h < H && V->kind < 2; h++) {
+            const int g = h / group;
+            float *out = ov + (size_t)h * (size_t)hd;
+
+            if (V->kind == 1) {
+                for (int i = 0; i < hd; i++)
+                    qs[i] = q[h * hd + i] * scale;
+                pn_ik_flash_order(qs, r + h * hp->n_rel, sl->k + (size_t)g * (size_t)hd, sl->v + (size_t)g * (size_t)hd,
+                                  L->rel_bias, n, hd, KD, hp->n_rel, L->rel_bias ? L->rel_rows : 0,
+                                  hp->is_swa[il] ? hp->swa : 0, sink[h], V->flags, out);
+                continue;
+            }
+            {
+                const pn_ik_probe pb = {q + h * hd, r + h * hp->n_rel, sl->k + (size_t)g * (size_t)hd,
+                                        sl->v + (size_t)g * (size_t)hd, L->rel_bias, n, hd, KD, hp->n_rel,
+                                        L->rel_bias ? L->rel_rows : 0, hp->is_swa[il] ? hp->swa : 0, sink[h], scale};
+                double *sd = vi == 0 ? s0 + (size_t)h * (size_t)n : sv, *wd = vi == 0 ? w0 + (size_t)h * (size_t)(n + 1) : wv;
+
+                pn_ik_probe_attend(&pb, V->flags, V->block, out, sd, wd);
+                if (vi == 0)
+                    continue;
+                for (int j = 0; j < n; j++) {
+                    const double d = sv[j] - s0[(size_t)h * (size_t)n + (size_t)j];
+
+                    if (pb.swa > 0 && (n - 1) - j >= pb.swa)
+                        continue;
+                    es += d * d, ns++;
+                }
+                for (int j = 0; j <= n; j++)
+                    ew += fabs(wv[j] - w0[(size_t)h * (size_t)(n + 1) + (size_t)j]);
+            }
+        }
+        if (V->kind == 2)
+            memcpy(ov, o0, (size_t)QD * sizeof(float));
+        if (V->kind == 3)
+            memcpy(ov, base, (size_t)QD * sizeof(float));
+        if (vi == 0)
+            memcpy(o0, ov, (size_t)QD * sizeof(float));
+        for (int i = 0; i < QD; i++)
+            eo += (double)(ov[i] - o0[i]) * (double)(ov[i] - o0[i]), no += (double)o0[i] * (double)o0[i];
+        g_sh_err[vi][0] = V->kind == 0 && ns ? (float)sqrt(es / (double)ns) : (V->kind == 0 ? 0.0f : NAN);
+        g_sh_err[vi][1] = V->kind == 0 ? (float)(ew / (double)H) : NAN;
+        g_sh_err[vi][2] = no > 0.0 ? (float)sqrt(eo / no) : 0.0f;
+        for (int i = 0; i < QD; i++)
+            ov[i] *= sigmoidf(gate[i]);
+        mv(V->kind == 2 ? &plain : m, &L->wo, ov, wo);
+        if (past > 0)
+            memcpy(hist, sl->ha, (size_t)past * (size_t)E * sizeof(float));
+        pn_ik_conv(wo, L->post_conv, hist, hp->conv, E, NULL, 0, g_sh_a + (size_t)vi * (size_t)E);
+    }
+    free(ov), free(o0), free(qs), free(wo), free(hist), free(s0), free(w0), free(sv), free(wv);
+}
+
 /* The visit's MoE on the backend (the card); the routing trace from its choice. */
 static int moe_backend(const pn_ik_model *m, int il, int slot, const float *x, float *y) {
     const int k = m->hp.n_expert_used;
@@ -607,7 +716,9 @@ static void attention(const pn_ik_model *m, const pn_ik_state *s, const pn_ik_la
         return;
     }
     prof_enter(P_ATTEND);
-    if (m->attn_bf16)
+    if (m->probe_attn)
+        attend_probe(m, L, il, sl, pos, q, r, sink, o);
+    else if (m->attn_bf16)
         attend_floor(m, L, il, sl, pos, q, r, sink, o);
     else
         attend(m, L, il, sl, pos, q, r, sink, o);
@@ -615,6 +726,8 @@ static void attention(const pn_ik_model *m, const pn_ik_state *s, const pn_ik_la
     TRACE("kqv_out", slot, o, QD);
     prof_enter(P_GATE_O);
     mv(m, &L->wgate, in[0], gate);
+    if (g_shadow)
+        shadow_attn(m, L, il, sl, pos, q, r, sink, gate, o);
     if (m->attn_bf16 & PN_IK_ATTN_BF16_GATE)
         for (int i = 0; i < QD; i++)
             o[i] = bf16f(bf16f(sigmoidf(gate[i])) * o[i]);
@@ -626,6 +739,88 @@ static void attention(const pn_ik_model *m, const pn_ik_state *s, const pn_ik_la
     prof_leave();
     TRACE("attn_out", slot, a, E);
     free(q), free(kp), free(vp), free(r), free(sink), free(o), free(gate), free(wo), free(tk), free(tv);
+}
+
+/* The router's top-k as moe() takes it, and every expert's selection key. */
+static void shadow_select(const pn_ik_model *m, const pn_ik_layer *L, const float *x_in, int16_t *ids, float *sel) {
+    const int E = m->hp.n_embd, n = m->hp.n_expert, k = m->hp.n_expert_used;
+    float *x = zalloc((size_t)E);
+    unsigned char *taken = calloc((size_t)n, 1);
+
+    if (!taken)
+        abort();
+    memcpy(x, x_in, (size_t)E * sizeof(float));
+    if (m->moe_bf16)
+        bf16_all(x, E);
+    pn_qmv(&L->router, x, sel);
+    for (int e = 0; e < n; e++)
+        sel[e] = sigmoidf(sel[e]) + (L->router_bias ? L->router_bias[e] : 0.0f);
+    for (int t = 0; t < k; t++) {
+        int best = -1;
+
+        for (int e = 0; e < n; e++)
+            if (!taken[e] && (best < 0 || sel[e] > sel[best]))
+                best = e;
+        taken[best] = 1;
+        ids[t] = (int16_t)best;
+    }
+    free(x), free(taken);
+}
+
+/* The rest of the visit to the router for every shadow variant; one record a visit:
+ * int32 position, visit, layer, ip; then per variant int16 ids[k], float k-th key, best unchosen key,
+ * score RMS, weight L1, output error, attention-contribution error, key RMS (the last five vs variant 0). */
+static void shadow_route(const pn_ik_model *m, const pn_ik_layer *L, int il, int ip, int pos, const float *cur,
+                         const block_list *blocks, const float *msgs) {
+    const int E = m->hp.n_embd, n = m->hp.n_expert, k = m->hp.n_expert_used;
+    pn_ik_model plain = *m;
+    float *a2 = zalloc((size_t)E), *x = zalloc((size_t)E), *y = zalloc((size_t)E);
+    float *sel = zalloc((size_t)n * (size_t)PN_IK_PROBE_NV);
+    int16_t ids[PN_IK_PROBE_NV][16];
+    int32_t head[4];
+
+    plain.moe_bf16 = 0, plain.dense_bf16 = 0, plain.attn_bf16 = 0;
+    if (pos != g_sh_pos)
+        g_sh_pos = pos, g_sh_visit = 0;
+    head[0] = pos, head[1] = g_sh_visit++, head[2] = il, head[3] = ip;
+    fwrite(head, sizeof head, 1, g_shadow);
+    for (int vi = 0; vi < PN_IK_PROBE_NV; vi++) {
+        const pn_ik_model *mm = pn_ik_probe_variants[vi].kind == 2 ? &plain : m;
+        const float *av = g_sh_a + (size_t)vi * (size_t)E;
+
+        for (int i = 0; i < E; i++)
+            a2[i] = ip % m->hp.block == 0 ? av[i] : cur[i] + av[i];
+        pn_ik_mix((const float *const *)blocks->v, blocks->n, a2, L->ffn_query, 1, E, x);
+        if (msgs) {
+            control(mm, L, 3, x, msgs + 3 * E, y);
+            memcpy(x, y, (size_t)E * sizeof(float));
+        }
+        pn_ik_rmsnorm(x, L->ffn_norm, E, m->hp.eps, x);
+        shadow_select(mm, L, x, ids[vi], sel + (size_t)vi * (size_t)n);
+    }
+    for (int vi = 0; vi < PN_IK_PROBE_NV; vi++) {
+        const float *sv = sel + (size_t)vi * (size_t)n, *a0 = g_sh_a, *av = g_sh_a + (size_t)vi * (size_t)E;
+        float rec[7], next = -FLT_MAX;
+        double da = 0.0, na = 0.0, dk = 0.0;
+
+        for (int e = 0; e < n; e++) {
+            int in = 0;
+
+            for (int t = 0; t < k; t++)
+                in |= ids[vi][t] == e;
+            if (!in)
+                next = fmaxf(next, sv[e]);
+            dk += (double)(sv[e] - sel[e]) * (double)(sv[e] - sel[e]);
+        }
+        for (int i = 0; i < E; i++)
+            da += (double)(av[i] - a0[i]) * (double)(av[i] - a0[i]), na += (double)a0[i] * (double)a0[i];
+        rec[0] = sv[ids[vi][k - 1]], rec[1] = next;
+        rec[2] = g_sh_err[vi][0], rec[3] = g_sh_err[vi][1], rec[4] = g_sh_err[vi][2];
+        rec[5] = na > 0.0 ? (float)sqrt(da / na) : 0.0f, rec[6] = (float)sqrt(dk / (double)n);
+        fwrite(ids[vi], sizeof(int16_t), (size_t)k, g_shadow);
+        fwrite(rec, sizeof rec, 1, g_shadow);
+    }
+    free(a2), free(x), free(y), free(sel);
 }
 
 /* One layer visit: physical layer il, cache slot `slot`, position in the stack ip; msgs [4][E] or NULL.
@@ -665,6 +860,8 @@ static int layer_visit(const pn_ik_model *m, int il, int slot, int ip, pn_ik_sta
         }
         pn_ik_rmsnorm(x, L->ffn_norm, E, m->hp.eps, x);
     }
+    if (g_shadow)
+        shadow_route(m, L, il, ip, s->n_pos, cur, blocks, msgs);
     prof_leave();
     prof_enter(P_MOE);
     rc = moe(m, L, il, slot, x, y);
