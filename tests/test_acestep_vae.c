@@ -29,9 +29,10 @@
 #define AUD 2
 #define DC 2
 #define NB 3
-#define MAXT 128
+#define MAXT 256
 
 static const int MULT[NB] = { 1, 2, 4 }, RATIO[NB] = { 2, 2, 4 };
+static const int ECIN[NB] = { 2, 2, 4 }, ECOUT[NB] = { 2, 4, 8 };  /* encoder: DC x [1, m...], strides in order */
 static const int CIN[NB] = { 8, 4, 2 }, COUT[NB] = { 4, 2, 2 }, STR[NB] = { 4, 2, 2 };
 
 static int failures;
@@ -60,6 +61,8 @@ typedef struct {
     int n;
 } model_t;
 static model_t M;
+static int DEC_N;     /* tensors of the decoder alone */
+static int WRITE_N;   /* tensors write_model writes (0: all) */
 
 /* A tensor of HF shape d0 x d1 x d2 (outermost first), F32 (bf16 = 0) or BF16. */
 static void add(const char *name, int d0, int d1, int d2, int bf16, float offset, float scale)
@@ -130,6 +133,27 @@ static void build_model(void)
     }
     add_snake("decoder.snake1", DC);
     add("decoder.conv2.weight", AUD, DC, 7, 0, 0, 0.3f);
+    DEC_N = M.n;  /* the encoder's tensors come after: the decoder's values do not move */
+    add("encoder.conv1.weight", DC, AUD, 7, 0, 0, 0.3f);
+    add("encoder.conv1.bias", DC, 0, 0, 1, 0, 0.1f);
+    for (int b = 0; b < NB; b++) {
+        for (int r = 1; r <= 3; r++) {
+            snprintf(n, sizeof(n), "encoder.block.%d.res_unit%d.snake1", b, r), add_snake(n, ECIN[b]);
+            snprintf(n, sizeof(n), "encoder.block.%d.res_unit%d.conv1.weight", b, r),
+                add(n, ECIN[b], ECIN[b], 7, 0, 0, 0.3f);
+            snprintf(n, sizeof(n), "encoder.block.%d.res_unit%d.conv1.bias", b, r), add(n, ECIN[b], 0, 0, 1, 0, 0.1f);
+            snprintf(n, sizeof(n), "encoder.block.%d.res_unit%d.snake2", b, r), add_snake(n, ECIN[b]);
+            snprintf(n, sizeof(n), "encoder.block.%d.res_unit%d.conv2.weight", b, r),
+                add(n, ECIN[b], ECIN[b], 1, 0, 0, 0.3f);
+            snprintf(n, sizeof(n), "encoder.block.%d.res_unit%d.conv2.bias", b, r), add(n, ECIN[b], 0, 0, 1, 0, 0.1f);
+        }
+        snprintf(n, sizeof(n), "encoder.block.%d.snake1", b), add_snake(n, ECIN[b]);
+        snprintf(n, sizeof(n), "encoder.block.%d.conv1.weight", b), add(n, ECOUT[b], ECIN[b], 2 * RATIO[b], 0, 0, 0.3f);
+        snprintf(n, sizeof(n), "encoder.block.%d.conv1.bias", b), add(n, ECOUT[b], 0, 0, 1, 0, 0.1f);
+    }
+    add_snake("encoder.snake1", ECOUT[NB - 1]);
+    add("encoder.conv2.weight", 2 * LAT, ECOUT[NB - 1], 3, 0, 0, 0.3f);
+    add("encoder.conv2.bias", 2 * LAT, 0, 0, 1, 0, 0.1f);
 }
 
 static int write_model(const char *path, const char *arch, uint32_t hop)
@@ -142,7 +166,7 @@ static int write_model(const char *path, const char *arch, uint32_t hop)
     pn_gguf_kv_add_arr(&kv, "oobleck.channel_multiples", GGUF_TYPE_INT32, MULT, NB);
     pn_gguf_kv_add_arr(&kv, "oobleck.downsampling_ratios", GGUF_TYPE_INT32, RATIO, NB);
     ft_gguf_kv_add_u32(&kv, "oobleck.hop_length", hop);
-    int rc = kv.failed ? -1 : ft_gguf_write_file(path, kv.bytes, kv.used, kv.count, M.t, (uint32_t)M.n, 32);
+    int rc = kv.failed ? -1 : ft_gguf_write_file(path, kv.bytes, kv.used, kv.count, M.t, (uint32_t)(WRITE_N ? WRITE_N : M.n), 32);
     ft_gguf_kv_free(&kv);
     return rc;
 }
@@ -239,6 +263,51 @@ static int stop_now(void *u)
     return 1;
 }
 
+/* The encoder vs the reference (a length that is a multiple of the hop and one that is not), tiles vs one window,
+ * and a decoder-only file refusing to encode. */
+static void test_encode(pn_ace_vae *v, const char *dir)
+{
+    enum { N = 16 * 100 };
+    static float a[AUD * N], got[(N / 16 + 1) * LAT], tiled[(N / 16 + 1) * LAT];
+    static double want[(N / 16 + 1) * LAT];
+    for (int i = 0; i < AUD * N; i++)
+        a[i] = rnd(0.8f);
+    CHECK(v->enc.loaded, "encoder not loaded");
+    const int lens[2] = { 16 * 20, 16 * 20 + 10 };
+    for (int k = 0; k < 2; k++) {
+        static float pl[AUD * (16 * 20 + 10)];
+        for (int c = 0; c < AUD; c++)
+            memcpy(pl + c * lens[k], a + c * N, sizeof(float) * lens[k]);
+        const int T = pn_ace_vae_encode(v, pl, lens[k], got), Tw = ref_encode(pl, lens[k], want);
+        double e = 0, mag = 0;
+        for (int i = 0; T == Tw && i < T * LAT; i++)
+            e = fmax(e, fabs(got[i] - want[i])), mag = fmax(mag, fabs(want[i]));
+        CHECK(T == 20 && T == Tw && e <= 2e-5 * fmax(1.0, mag), "encode n %d: T %d (want %d), error %.3g (mag %.3g)",
+              lens[k], T, Tw, e, mag);
+    }
+    /* tiles: 60-frame windows, 20 frames of context (> the receptive field) give the one-window result */
+    const int T = pn_ace_vae_encode(v, a, N, got);
+    const int Tt = pn_ace_vae_encode_tiled(v, a, N, 60, 20, tiled, NULL, NULL);
+    CHECK(T == 100 && Tt == T && memcmp(got, tiled, sizeof(float) * (size_t)T * LAT) == 0,
+          "tiled encode: %d frames (one window %d), differs", Tt, T);
+    const int Ts = pn_ace_vae_encode_tiled(v, a, N, 60, 1, tiled, NULL, NULL);
+    CHECK(Ts == T && memcmp(got, tiled, sizeof(float) * (size_t)T * LAT) != 0, "1 frame of context changes nothing");
+    CHECK(pn_ace_vae_encode_tiled(v, a, N, 60, 20, tiled, stop_now, NULL) == -2, "cancel");
+    /* a file without the encoder */
+    char path[256];
+    snprintf(path, sizeof(path), "%s/decoder_only.gguf", dir);
+    WRITE_N = DEC_N;
+    CHECK(write_model(path, "oobleck-vae", 16) == 0, "write");
+    WRITE_N = 0;
+    pn_gguf_file *f = pn_gguf_open(path);
+    pn_ace_vae d;
+    CHECK(f && pn_ace_vae_load(&d, f, pn_voc_ops_cpu()) == 0 && !d.enc.loaded && pn_ace_vae_encode(&d, a, N, got) == -1,
+          "decoder-only file");
+    if (f)
+        pn_gguf_close(f);
+    pn_ace_vae_free(&d);
+}
+
 int main(void)
 {
     const char *dir = "build/test_acestep_vae";
@@ -259,6 +328,7 @@ int main(void)
     }
     test_decode(&v);
     test_tiles(&v);
+    test_encode(&v, dir);
     float lat[200 * LAT] = { 0 }, *a = malloc(sizeof(float) * AUD * 200 * 16);
     CHECK(pn_ace_vae_decode_tiled(&v, lat, 200, 20, 4, a, stop_now, NULL) == -2, "cancel");
     free(a);

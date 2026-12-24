@@ -8,6 +8,14 @@
 set -u
 D=build/acestep_vae_red
 MUTANTS='
+src/models/acestep_vae.c|s/const int pad = \(b->stride \+ 1\) \/ 2, k = 2 \* b->stride/const int pad = b->stride \/ 2 + 1, k = 2 * b->stride/
+src/models/acestep_vae.c|s/latent\[\(size_t\)t \* v->latent_ch \+ c\] = out\[\(size_t\)c \* T \+ t\];/latent[(size_t)t * v->latent_ch + c] = out[(size_t)(c + v->latent_ch) * T + t];/
+src/models/acestep_vae.c|s/b->c_in = dc \* \(i == 0 \? 1 : m\[i - 1\]\);/b->c_in = dc * m[i];/
+src/models/acestep_vae.c|s/o->axpbz\(\(size_t\)ch \* len, 1\.0f, &x, 1\.0f, &y, &x\);\n            \}\n            snake\(v, ch, len, &b->alpha, &b->beta, &x, &y\);/o->axpbz((size_t)ch * len, 1.0f, \&x, 0.0f, \&y, \&x);\n            }\n            snake(v, ch, len, \&b->alpha, \&b->beta, \&x, \&y);/
+src/models/acestep_vae.c|s/const int trim0 = \(int\)lroundf\(\(float\)\(core - w0\) \* \(float\)per_sample\);/const int trim0 = 0;/
+src/models/acestep_vae.c|s/conv1d\(v, ch, 2 \* v->latent_ch, len, 3, 1,/conv1d(v, ch, 2 * v->latent_ch, len, 1, 1,/
+src/models/acestep_vae.c|s/snake\(v, ch, len, &e->alpha, &e->beta, &x, &y\);/o->axpbz((size_t)ch * len, 1.0f, \&x, 0.0f, NULL, \&y);/
+src/models/acestep_vae.c|s/if \(pn_gguf_find_tensor\(f, "encoder\.conv1\.weight"\) && load_encoder/if (0 \&\& load_encoder/
 src/models/acestep_vae.c|s/const pn_voc_snake p = \{ 1, c, t, 1, 1, 1e-9f \};/const pn_voc_snake p = { 1, c, t, 1, 0, 1e-9f };/
 src/models/acestep_vae.c|s/const pn_voc_snake p = \{ 1, c, t, 1, 1, 1e-9f \};/const pn_voc_snake p = { 1, c, t, 0, 1, 1e-9f };/
 src/models/acestep_vae.c|s/b->stride, 1, b->stride \/ 2,/b->stride, 1, 0,/
