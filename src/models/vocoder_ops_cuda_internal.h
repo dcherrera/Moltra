@@ -23,7 +23,15 @@ typedef struct {
     uintptr_t base;
     size_t bytes;
     fc_buffer *buf;
+    size_t cls;                /* the buffer's real size (its cache class) */
 } vc_alloc;
+
+/* A freed buffer kept for reuse (cudaFree synchronises the device and cuMemAlloc is slow; the
+ * models allocate around nearly every op). */
+typedef struct {
+    size_t cls;
+    fc_buffer *buf;
+} vc_cached;
 
 typedef struct {
     fc_cuda_ctx *fc;
@@ -31,6 +39,8 @@ typedef struct {
     size_t n_allocs, cap_allocs;
     uintptr_t next_base;
     size_t bytes, peak;
+    vc_cached *cache;
+    size_t n_cache, cap_cache, cache_bytes;
     unsigned long long launches;
     int failed;
     char err[256];
@@ -63,6 +73,22 @@ void vc_rc(int rc, const char *what);
 fc_buffer *vc_scratch(int which, size_t n);
 /* The periodic Hann window of n on the die (cached for the last n). */
 fc_buffer *vc_hann(int n);
+
+/* A device buffer of at least n floats from the cache (contents not kept), and back. */
+fc_buffer *vc_tmp(size_t n);
+void vc_tmp_put(fc_buffer *b, size_t n);
+
+/* vocoder_ops_cuda_conv.c: PN_VOC_CUDA_CONV=direct|gemm (default auto) and the GEMM convolutions
+ * (groups 1). 0 when done, 1 when the shape is not for this path (run the direct kernel), -1 on
+ * a failure (the error is set). */
+#define VC_CONV_AUTO 0
+#define VC_CONV_DIRECT 1
+#define VC_CONV_GEMM 2
+int vc_conv_mode(void);
+int vc_conv1d_gemm(const fc_voc_conv1d_shape *s, fc_buffer *x, fc_buffer *w, fc_buffer *bias,
+                   fc_buffer *y);
+int vc_convt1d_gemm(const fc_voc_conv1d_shape *s, fc_buffer *x, fc_buffer *w, fc_buffer *bias,
+                    fc_buffer *y);
 
 /* vocoder_ops_cuda_dsp.c */
 void vc_lstm_seq(int t, int hidden, int reverse, const pn_vbuf *gates_x, const pn_vbuf *w_hh,

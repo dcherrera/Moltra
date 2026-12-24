@@ -7,7 +7,7 @@
 #
 #   1. builds tests/test_vocoder_ops_cuda and tests/kokoro_cuda_check (USE_CUDA=1; FOUNDRY from
 #      the environment or the Makefile's default);
-#   2. test_vocoder_ops_cuda must pass; rebuilt with VC_RED=1, 2, 3 it must fail; then the
+#   2. test_vocoder_ops_cuda must pass; rebuilt with VC_RED=1 .. 5 it must fail; then the
 #      clean build again;
 #   3. with a model: kokoro_cuda_check <model> <voice> <ids> [seed] must pass (durations
 #      identical, waveform SNR vs the CPU >= 35 dB, line by line); its @assay lines are kept;
@@ -53,7 +53,7 @@ note "die CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-unset}"
 rc=$?
 note "ops rc=$rc: $(grep -E 'FAIL|launches|within' "$OUT/ops.txt" | head -12 | tr -s ' ' | tr '\n' ';')"
 [ "$rc" = 0 ] || fail "test_vocoder_ops_cuda"
-for red in 1 2 3; do
+for red in 1 2 3 4 5; do
     build_ops "$red" || fail "red build $red"
     ./tests/test_vocoder_ops_cuda > "$OUT/red$red.txt" 2>&1
     rrc=$?
