@@ -591,6 +591,9 @@ LOCAL_SRC = $(wildcard src/local/*.c)
 # Monocypher 4.0.3 (lib/monocypher/README.md): Ed25519 + BLAKE2b for the catalog
 # signature. Vendored, CC0-1.0 OR BSD-2-Clause.
 MONOCYPHER_SRC = lib/monocypher/monocypher.c lib/monocypher/monocypher-ed25519.c
+# POST /v1/audio/transcriptions: multipart parser, request / response bodies, the route.
+QWEN3_ASR_SERVE_SRC = src/serve/multipart.c src/serve/transcription_request.c src/serve/openai_audio.c
+SERVE_SRC += $(QWEN3_ASR_SERVE_SRC)
 # POST /v1/audio/generations (songs): request / response bodies, the route.
 ACESTEP_SERVE_SRC = src/serve/music_backend.c src/serve/music_request.c src/serve/openai_music.c
 SERVE_SRC += $(ACESTEP_SERVE_SRC)
@@ -1217,6 +1220,10 @@ tests/test_embeddings_request: tests/test_embeddings_request.c src/serve/embeddi
 	$(CC) $(CFLAGS) -o $@ tests/test_embeddings_request.c src/serve/embeddings_request.c \
 		src/serve/json_reader.c src/serve/json_writer.c src/serve/base64.c -lm $(LDFLAGS)
 
+tests/test_multipart: tests/test_multipart.c src/serve/multipart.c src/serve/transcription_request.c \
+		src/serve/json_writer.c $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_multipart.c src/serve/multipart.c src/serve/transcription_request.c \
+		src/serve/json_writer.c -lm $(LDFLAGS)
 tests/test_music_request: tests/test_music_request.c src/serve/music_request.c \
 		src/serve/json_reader.c src/serve/json_writer.c src/serve/base64.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_music_request.c src/serve/music_request.c \
@@ -2346,6 +2353,11 @@ tests/test_unload_closes_watch: tests/test_unload_closes_watch.c src/serve/model
 # reimplementation of them. No GPU, no model file, no network.
 tests/test_serve_nonstream_disconnect: tests/test_serve_nonstream_disconnect.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_serve_nonstream_disconnect.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# POST /v1/audio/transcriptions through the real handler with a fake backend (no model).
+tests/test_openai_audio: tests/test_openai_audio.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_openai_audio.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # POST /v1/audio/generations through the real handler with a fake music backend (no model).

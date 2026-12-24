@@ -1095,6 +1095,13 @@ bool mr_model_is_minicpm(const pn_model *model)
     return model && model->config.arch == PN_ARCH_LLAMA && model->chat_add_bos;
 }
 
+static mr_transcriber_fn g_transcriber_fn;
+
+void mr_set_transcriber_fn(mr_transcriber_fn fn)
+{
+    g_transcriber_fn = fn;
+}
+
 int mr_snapshot(mr_registry *reg, mr_info *out, int max)
 {
     if (!reg || !out || max <= 0)
@@ -1147,6 +1154,7 @@ int mr_snapshot(mr_registry *reg, mr_info *out, int max)
         pn_model_attn_residency_read(e->model, &out[n].attn);
         out[n].minicpm_tool_dialect = mr_model_is_minicpm(e->model);
         out[n].reasoning_efforts = e->model && e->model->chat_style == PN_CHAT_QWEN4;
+        out[n].transcription = g_transcriber_fn && g_transcriber_fn(e->model);
         out[n].music = oai_music_model_makes_music(e->model) != 0;
         out[n].refs = e->refs;
         out[n].watch_refs = e->watch_refs;

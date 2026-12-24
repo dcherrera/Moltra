@@ -247,6 +247,9 @@ typedef struct {
                                          * low, off). /v1/models lists the levels
                                          * only for such a model, so a client sends
                                          * the field only where it is honoured. */
+    bool     transcription;             /* the installed audio backend transcribes with
+                                         * this model (mr_set_transcriber_fn): /v1/models and
+                                         * the loaded rows list "transcription". */
     bool     music;                     /* the installed music backend makes songs with
                                          * this model (openai_music.h): /v1/models and
                                          * the loaded rows list "music". */
@@ -551,5 +554,10 @@ bool mr_model_is_minicpm(const pn_model *model);
 
 /** Snapshot up to `max` resident models into out[]; returns the count. */
 int mr_snapshot(mr_registry *reg, mr_info *out, int max);
+
+/** Which models transcribe audio, for mr_info.transcription (the audio route installs it
+ *  with its backend; NULL = none). Set before serving. */
+typedef int (*mr_transcriber_fn)(const pn_model *model);
+void mr_set_transcriber_fn(mr_transcriber_fn fn);
 
 #endif /* PN_SERVE_MODEL_REGISTRY_H */
