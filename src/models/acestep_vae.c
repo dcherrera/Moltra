@@ -2,8 +2,8 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   acestep_vae.c
- * @brief  ACE-Step Oobleck VAE decoder (see acestep_vae.h): GGUF load with shape checks, the decoder chain on the
- *         vocoder ops, and overlap-discard tiling.
+ * @brief  ACE-Step Oobleck VAE (see acestep_vae.h): GGUF load with shape checks, the decoder chain on the vocoder
+ *         ops and its overlap-discard tiling; the encoder (audio -> latent mean) and the reference's tiled encode.
  *
  * @status Done.
  * @issues None
@@ -17,6 +17,9 @@
 #include <string.h>
 
 #include "../core/pn_log.h"
+
+static int load_encoder(pn_ace_vae *v, pn_gguf_file *f, int dc, const int32_t *m, const int32_t *s, int n);
+static void free_encoder(pn_ace_vae *v);
 
 static float bf16f(uint16_t b)
 {
@@ -86,24 +89,13 @@ static int conv(const pn_ace_vae *v, pn_gguf_file *f, const char *prefix, int c_
     return load(v, f, n, (uint64_t)c_out, 0, 0, bias);
 }
 
-static int load_block(pn_ace_vae *v, pn_gguf_file *f, int i)
+/* The three dilated residual units `<p>.res_unit{1,2,3}` at C channels (decoder and encoder alike). */
+static int load_res(const pn_ace_vae *v, pn_gguf_file *f, const char *p, int C, pn_ace_vae_res *res)
 {
-    pn_ace_vae_block *b = &v->blk[i];
-    char p[96], q[128];
-    snprintf(p, sizeof(p), "decoder.block.%d", i);
-    snprintf(q, sizeof(q), "%s.snake1", p);
-    if (snake_params(v, f, q, b->c_in, &b->alpha, &b->beta))
-        return -1;
-    /* ConvTranspose1d weight [c_in][c_out][2s] */
-    snprintf(q, sizeof(q), "%s.conv_t1.weight", p);
-    if (load(v, f, q, 2 * (uint64_t)b->stride, (uint64_t)b->c_out, (uint64_t)b->c_in, &b->w))
-        return -1;
-    snprintf(q, sizeof(q), "%s.conv_t1.bias", p);
-    if (load(v, f, q, (uint64_t)b->c_out, 0, 0, &b->bias))
-        return -1;
-    const int dil[3] = { 1, 3, 9 }, C = b->c_out;
+    char q[128];
+    const int dil[3] = { 1, 3, 9 };
     for (int r = 0; r < 3; r++) {
-        pn_ace_vae_res *u = &b->res[r];
+        pn_ace_vae_res *u = &res[r];
         u->dilation = dil[r];
         snprintf(q, sizeof(q), "%s.res_unit%d.snake1", p, r + 1);
         if (snake_params(v, f, q, C, &u->a1, &u->b1))
@@ -119,6 +111,24 @@ static int load_block(pn_ace_vae *v, pn_gguf_file *f, int i)
             return -1;
     }
     return 0;
+}
+
+static int load_block(pn_ace_vae *v, pn_gguf_file *f, int i)
+{
+    pn_ace_vae_block *b = &v->blk[i];
+    char p[96], q[128];
+    snprintf(p, sizeof(p), "decoder.block.%d", i);
+    snprintf(q, sizeof(q), "%s.snake1", p);
+    if (snake_params(v, f, q, b->c_in, &b->alpha, &b->beta))
+        return -1;
+    /* ConvTranspose1d weight [c_in][c_out][2s] */
+    snprintf(q, sizeof(q), "%s.conv_t1.weight", p);
+    if (load(v, f, q, 2 * (uint64_t)b->stride, (uint64_t)b->c_out, (uint64_t)b->c_in, &b->w))
+        return -1;
+    snprintf(q, sizeof(q), "%s.conv_t1.bias", p);
+    if (load(v, f, q, (uint64_t)b->c_out, 0, 0, &b->bias))
+        return -1;
+    return load_res(v, f, p, b->c_out, b->res);
 }
 
 int pn_ace_vae_load(pn_ace_vae *v, pn_gguf_file *f, const pn_voc_ops *ops)
@@ -162,6 +172,8 @@ int pn_ace_vae_load(pn_ace_vae *v, pn_gguf_file *f, const pn_voc_ops *ops)
     if (snake_params(v, f, "decoder.snake1", dc, &v->alpha, &v->beta) ||
         conv(v, f, "decoder.conv2", v->audio_ch, dc, 7, &v->w2, NULL))
         goto fail;
+    if (pn_gguf_find_tensor(f, "encoder.conv1.weight") && load_encoder(v, f, dc, m, s, n))
+        goto fail;
     if (pn_gguf_get_u32(f, "oobleck.hop_length", (uint32_t)v->hop) != (uint32_t)v->hop) {
         pn_logf("acestep vae: oobleck.hop_length disagrees with the strides (%d)\n", v->hop);
         goto fail;
@@ -190,6 +202,7 @@ void pn_ace_vae_free(pn_ace_vae *v)
                 o->release(all[k]);
         }
     }
+    free_encoder(v);
     memset(v, 0, sizeof(*v));
 }
 
@@ -298,4 +311,161 @@ int pn_ace_vae_decode_tiled(const pn_ace_vae *v, const float *latent, int T, int
     }
     free(tile);
     return rc;
+}
+
+/* ---- encoder (audio -> latents) --------------------------------------------------------------------------- */
+
+/* `encoder.*` with channels dc * [1, m...] and the strides in order (diffusers OobleckEncoder). 0 or -1. */
+static int load_encoder(pn_ace_vae *v, pn_gguf_file *f, int dc, const int32_t *m, const int32_t *s, int n)
+{
+    pn_ace_vae_enc *e = &v->enc;
+    char p[96], q[128];
+    if (conv(v, f, "encoder.conv1", dc, v->audio_ch, 7, &e->w1, &e->b1))
+        return -1;
+    for (int i = 0; i < n; i++) {
+        pn_ace_vae_eblock *b = &e->blk[i];
+        b->c_in = dc * (i == 0 ? 1 : m[i - 1]);
+        b->c_out = dc * m[i];
+        b->stride = s[i];
+        snprintf(p, sizeof(p), "encoder.block.%d", i);
+        if (load_res(v, f, p, b->c_in, b->res))
+            return -1;
+        snprintf(q, sizeof(q), "%s.snake1", p);
+        if (snake_params(v, f, q, b->c_in, &b->alpha, &b->beta))
+            return -1;
+        snprintf(q, sizeof(q), "%s.conv1", p);
+        if (conv(v, f, q, b->c_out, b->c_in, 2 * b->stride, &b->w, &b->bias))
+            return -1;
+    }
+    const int top = dc * m[n - 1];
+    if (snake_params(v, f, "encoder.snake1", top, &e->alpha, &e->beta) ||
+        conv(v, f, "encoder.conv2", 2 * v->latent_ch, top, 3, &e->w2, &e->b2))
+        return -1;
+    e->loaded = 1;
+    return 0;
+}
+
+static void free_encoder(pn_ace_vae *v)
+{
+    const pn_voc_ops *o = v->ops;
+    pn_ace_vae_enc *e = &v->enc;
+    pn_vbuf *top[] = { &e->w1, &e->b1, &e->alpha, &e->beta, &e->w2, &e->b2 };
+    for (size_t i = 0; i < sizeof(top) / sizeof(top[0]); i++)
+        o->release(top[i]);
+    for (int i = 0; i < PN_ACE_VAE_MAX_BLOCKS; i++) {
+        pn_ace_vae_eblock *b = &e->blk[i];
+        o->release(&b->alpha), o->release(&b->beta), o->release(&b->w), o->release(&b->bias);
+        for (int r = 0; r < 3; r++) {
+            pn_ace_vae_res *u = &b->res[r];
+            pn_vbuf *all[] = { &u->a1, &u->b1, &u->w1, &u->c1, &u->a2, &u->b2, &u->w2, &u->c2 };
+            for (size_t k = 0; k < 8; k++)
+                o->release(all[k]);
+        }
+    }
+}
+
+/* Output length of a Conv1d with kernel k, stride s, padding p (PyTorch). */
+static int conv_out(int len, int k, int s, int p) { return len + 2 * p < k ? 0 : (len + 2 * p - k) / s + 1; }
+
+int pn_ace_vae_encode(const pn_ace_vae *v, const float *audio, int n, float *latent)
+{
+    const pn_voc_ops *o = v->ops;
+    const pn_ace_vae_enc *e = &v->enc;
+    if (!e->loaded || n <= 0)
+        return -1;
+    size_t cap = (size_t)v->audio_ch * n;
+    int len = n;
+    for (int i = 0; i < v->n_blocks; i++) {  /* the widest activation over the stages */
+        const pn_ace_vae_eblock *b = &e->blk[i];
+        if ((size_t)b->c_in * len > cap)
+            cap = (size_t)b->c_in * len;
+        len = conv_out(len, 2 * b->stride, b->stride, (b->stride + 1) / 2);
+        if ((size_t)b->c_out * len > cap)
+            cap = (size_t)b->c_out * len;
+    }
+    const int T = len;
+    if (T <= 0)
+        return -1;
+    if ((size_t)2 * v->latent_ch * T > cap)
+        cap = (size_t)2 * v->latent_ch * T;
+    pn_vbuf x = { 0 }, y = { 0 }, z = { 0 };
+    float *out = malloc(sizeof(float) * 2 * (size_t)v->latent_ch * T);
+    int rc = !out || o->alloc(&x, cap) || o->alloc(&y, cap) || o->alloc(&z, cap) ||
+             o->upload(&z, audio, (size_t)v->audio_ch * n);
+    if (!rc) {
+        int ch = e->blk[0].c_in;
+        len = n;
+        conv1d(v, v->audio_ch, ch, len, 7, 1, &e->w1, &e->b1, &z, &x);
+        for (int i = 0; i < v->n_blocks; i++) {
+            const pn_ace_vae_eblock *b = &e->blk[i];
+            for (int r = 0; r < 3; r++) {
+                const pn_ace_vae_res *u = &b->res[r];
+                snake(v, ch, len, &u->a1, &u->b1, &x, &y);
+                conv1d(v, ch, ch, len, 7, u->dilation, &u->w1, &u->c1, &y, &z);
+                snake(v, ch, len, &u->a2, &u->b2, &z, &z);
+                conv1d(v, ch, ch, len, 1, 1, &u->w2, &u->c2, &z, &y);
+                o->axpbz((size_t)ch * len, 1.0f, &x, 1.0f, &y, &x);
+            }
+            snake(v, ch, len, &b->alpha, &b->beta, &x, &y);
+            const int pad = (b->stride + 1) / 2, k = 2 * b->stride, lo = conv_out(len, k, b->stride, pad);
+            const pn_voc_conv1d p = { 1, ch, len, b->c_out, k, b->stride, 1, 1, pad, lo };
+            o->conv1d(&p, &y, &b->w, &b->bias, &x);
+            len = lo;
+            ch = b->c_out;
+        }
+        snake(v, ch, len, &e->alpha, &e->beta, &x, &y);
+        conv1d(v, ch, 2 * v->latent_ch, len, 3, 1, &e->w2, &e->b2, &y, &z);
+        rc = o->download(out, &z, (size_t)2 * v->latent_ch * len);
+    }
+    for (int t = 0; !rc && t < T; t++)  /* channel-first mean [C][T] -> time-major [T][C] */
+        for (int c = 0; c < v->latent_ch; c++)
+            latent[(size_t)t * v->latent_ch + c] = out[(size_t)c * T + t];
+    free(out);
+    o->release(&x), o->release(&y), o->release(&z);
+    return rc ? -1 : T;
+}
+
+int pn_ace_vae_encode_tiled(const pn_ace_vae *v, const float *audio, int n, int chunk, int overlap, float *latent,
+                            int (*cancel)(void *), void *user)
+{
+    const int hop = v->hop;
+    int a_chunk = chunk * hop, a_ov = overlap * hop;
+    while (a_chunk - 2 * a_ov <= 0 && a_ov > 0)
+        a_ov /= 2;
+    if (n <= a_chunk || chunk <= 0)
+        return pn_ace_vae_encode(v, audio, n, latent);
+    const int stride = a_chunk - 2 * a_ov, max_win = stride + 2 * a_ov;
+    float *win = malloc(sizeof(float) * (size_t)v->audio_ch * max_win);
+    float *lat = malloc(sizeof(float) * (size_t)v->latent_ch * (max_win / hop + 2));
+    int pos = 0, rc = win && lat ? 0 : -1;
+    double per_sample = 0;
+    for (int i = 0; !rc && i * stride < n; i++) {
+        if (cancel && cancel(user)) {
+            rc = -2;
+            break;
+        }
+        const int core = i * stride, core_end = core + stride < n ? core + stride : n;
+        const int w0 = core - a_ov > 0 ? core - a_ov : 0, w1 = core_end + a_ov < n ? core_end + a_ov : n;
+        const int wl = w1 - w0;
+        for (int c = 0; c < v->audio_ch; c++)
+            memcpy(win + (size_t)c * wl, audio + (size_t)c * n + w0, sizeof(float) * (size_t)wl);
+        const int tt = pn_ace_vae_encode(v, win, wl, lat);
+        if (tt < 0) {
+            rc = -1;
+            break;
+        }
+        if (i == 0)
+            per_sample = (double)tt / wl;  /* the reference reads the rate off the first window */
+        const int trim0 = (int)lroundf((float)(core - w0) * (float)per_sample);
+        const int trim1 = (int)lroundf((float)(w1 - core_end) * (float)per_sample);
+        const int keep = (trim1 > 0 ? tt - trim1 : tt) - trim0;
+        if (keep > 0) {
+            memcpy(latent + (size_t)pos * v->latent_ch, lat + (size_t)trim0 * v->latent_ch,
+                   sizeof(float) * (size_t)keep * v->latent_ch);
+            pos += keep;
+        }
+    }
+    free(win);
+    free(lat);
+    return rc ? rc : pos;
 }
