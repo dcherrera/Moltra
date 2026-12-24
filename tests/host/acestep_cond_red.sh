@@ -8,6 +8,13 @@
 set -u
 D=build/acestep_cond_red
 MUTANTS='
+src/models/acestep_modes.c|s/\(in_region \? 1\.0f : 0\.0f\)/1.0f/
+src/models/acestep_modes.c|s/in_region \|\| t >= n_src \?/t >= n_src ?/
+src/models/acestep_modes.c|s/            memcpy\(cover, rt, sizeof\(float\) \* \(size_t\)keep \* L\);\n//
+src/models/acestep_modes.c|s/        if \(t < t0 \|\| t >= t1\)/        if (t < t0)/
+src/models/acestep_modes.c|s/            if \(i < s0 \|\| i >= s1\)/            if (i >= s1)/
+src/models/acestep_modes.c|s/\(st < 0\.0f \? lpad : dur \+ lpad\)/(dur + lpad)/
+src/models/acestep_modes.c|s/memcpy\(p \+ \(size_t\)c \* total \+ ls,/memcpy(p + (size_t)c * total,/
 src/models/acestep_fsq.c|s/\(float\)\(levels - 1\) \* \(tanhf\(raw\[d\]\) \+ 1\.0f\) \/ 2\.0f \+ 0\.5f\);/(float)(levels - 1) * (raw[d] + 1.0f) \/ 2.0f + 0.5f);/
 src/models/acestep_fsq.c|s/\(tanhf\(raw\[d\]\) \+ 1\.0f\) \/ 2\.0f \+ 0\.5f\);/(tanhf(raw[d]) + 1.0f) \/ 2.0f);/
 src/models/acestep_detok.c|s/memcpy\(x \+ \(size_t\)g \* S \* H, c->tok_cls, sizeof\(float\) \* H\);/memset(x + (size_t)g * S * H, 0, sizeof(float) * H);/

@@ -27,6 +27,7 @@ extern "C" {
 #define PN_ACE_LM_FILE "acestep-5Hz-lm-1.7B.gguf"
 #define PN_ACE_DEFAULT_DURATION 30.0  /* DiT-only, when none is given */
 #define PN_ACE_LM_MAX_SEQ 6144        /* prompt (lyrics up to 2,048 ids) + 3,000 codes of a 10-minute song */
+#define PN_ACE_REF_MAX_S 30           /* seconds of a timbre reference the encoder reads */
 
 /** The whole model: the DiT side, the VAE and (optional) the LM. */
 typedef struct {
@@ -46,10 +47,24 @@ typedef struct {
     pn_ace_lm_opts lm;
     pn_ace_sample_opts sample;
     int vae_chunk, vae_overlap;  /* 0: the defaults */
+    pn_ace_mode mode;            /* edit modes need the VAE encoder; they run without the planner */
+    const float *src;            /* cover / repaint: the source song, interleaved stereo at 48 kHz */
+    size_t src_n;                /* its frames */
+    double start_s, end_s;       /* repaint: the region (end < 0: the source end; past an end: extend) */
+    float strength;              /* cover: the share of the steps on the source, 0 .. 1 (0 = 1) */
+    const float *ref;            /* a reference song for the timbre (interleaved, 48 kHz; up to 30 s used), or NULL */
+    size_t ref_n;
 } pn_acestep_song_req;
 
 /** Defaults: plan on, LM and sampler defaults, seed 0. */
 void pn_acestep_song_defaults(pn_acestep_song_req *r);
+
+/**
+ * Set the edit task by name (NULL / "text2music", "cover", "repaint", "extend") on r (r->src, src_n, start_s, end_s,
+ * strength already set; end_s <= 0 = the source end). Extend regenerates from the source end to duration_s. 0, or -1
+ * with the reason in err.
+ */
+int pn_acestep_song_task(pn_acestep_song_req *r, const char *task, double duration_s, char *err, size_t err_cap);
 
 typedef struct {
     float *pcm;             /* interleaved [frames][channels] */

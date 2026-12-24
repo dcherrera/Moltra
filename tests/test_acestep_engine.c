@@ -112,6 +112,32 @@ static void test_generate_refusals(void)
     pn_music_result_free(NULL);
 }
 
+/* Edit tasks: an unknown task, a missing source, a strength out of range, an extend that does not extend. */
+static void test_task_refusals(void)
+{
+    pn_model fake;
+    memset(&fake, 0, sizeof(fake));
+    fake.config.arch = PN_ARCH_ACESTEP;
+    fake.weights = &fake;  /* refused before it is read */
+    static const float pcm[2 * 480] = { 0 };
+    pn_music_req q[4];
+    const char *why[4] = { "task", "source", "strength", "extend" };
+    for (int i = 0; i < 4; i++) {
+        memset(&q[i], 0, sizeof(q[i]));
+        q[i].prompt = "x", q[i].src_pcm = pcm, q[i].src_n = 480;
+    }
+    q[0].task = "remix";
+    q[1].task = "cover", q[1].src_pcm = NULL;
+    q[2].task = "cover", q[2].strength = 1.5;
+    q[3].task = "extend", q[3].duration_s = 0;  /* no length past the 10 ms source */
+    pn_music_result out;
+    char err[128];
+    for (int i = 0; i < 4; i++) {
+        const int rc = pn_music_generate(&fake, &q[i], NULL, NULL, &out, err, sizeof(err));
+        CHECK(rc == PN_MUSIC_GEN_INVALID && strstr(err, why[i]), "task case %d: rc %d [%s]", i, rc, err);
+    }
+}
+
 static void test_bad_dir_load(const char *dir)
 {
     char d[256], p[320], err[256] = "";
@@ -173,6 +199,7 @@ int main(void)
     remove("build/test_acestep_engine/ingot/acestep-v15-turbo.gguf.ingot");
     test_dir_detect(dir);
     test_generate_refusals();
+    test_task_refusals();
     test_backend();
     test_bad_dir_load(dir);
     if (failures) {
