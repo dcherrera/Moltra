@@ -7,7 +7,8 @@
  *         comparison can fail). Every arithmetic stays near the double reference, and the weights sum to 1.
  *         The card model is far from it (each point rounds), and hi / lo is at least 30x closer than bf16 at
  *         every point, and three bf16 at least 4x closer than hi / lo. The exact sink seed moves the sink weight
- *         toward the reference.
+ *         toward the reference. The card's hi / lo form (PN_IK_PROBE_LL) equals the plain probe bit for bit when no
+ *         point is hi / lo, and with the fix's points differs from it yet stays within 1.5x of the fix's own error.
  */
 #include <math.h>
 #include <stdio.h>
@@ -50,7 +51,8 @@ int main(void) {
     static double w[N + 1];
     const int swa_cases[2] = {0, 40};
     double worst_fp32 = 0.0, e_card = 0.0, e_bf[4] = {0}, e_hl[4] = {0}, e_h3[4] = {0}, sink_bf = 0.0, sink_x = 0.0;
-    int differ1 = 0, bitexact = 1;
+    double ll_fix = 0.0, fix_ref = 0.0, llfix_ref = 0.0;
+    int differ1 = 0, bitexact = 1, ll_same = 1, ll_moves = 0;
 
     for (int trial = 0; trial < 40; trial++) {
         const int swa = swa_cases[trial & 1];
@@ -104,6 +106,25 @@ int main(void) {
             pn_ik_probe_attend(&pb, bit | (bit << 15), 256, out, NULL, NULL);
             e_h3[p] += rel(out, ref, HD);
         }
+        /* the card's hi / lo form */
+        {
+            static float a[HD], b[HD];
+            const unsigned fix = PN_IK_PROBE_POINTS | PN_IK_PROBE_CARRY | PN_IK_PROBE_HILO | PN_IK_PROBE_SINKX;
+            const unsigned plain[3] = {0u, PN_IK_PROBE_POINTS | PN_IK_PROBE_CARRY, PN_IK_PROBE_KV | PN_IK_PROBE_S};
+
+            for (int c = 0; c < 3; c++) {
+                pn_ik_probe_attend(&pb, plain[c], 256, a, NULL, NULL);
+                pn_ik_probe_attend(&pb, plain[c] | PN_IK_PROBE_LL, 256, b, NULL, NULL);
+                ll_same &= memcmp(a, b, sizeof a) == 0;
+            }
+            pn_ik_probe_attend(&pb, fix, 256, a, NULL, NULL);
+            pn_ik_probe_attend(&pb, fix | PN_IK_PROBE_LL, 256, b, NULL, NULL);
+            ll_moves += memcmp(a, b, sizeof a) != 0;
+            if (rel(b, a, HD) > ll_fix)
+                ll_fix = rel(b, a, HD);
+            fix_ref += rel(a, ref, HD);
+            llfix_ref += rel(b, ref, HD);
+        }
         pn_ik_probe_attend(&pb, PN_IK_PROBE_IN, 256, out, NULL, w);
         sink_bf += fabs(w[N] - wref[N]);
         pn_ik_probe_attend(&pb, PN_IK_PROBE_IN | PN_IK_PROBE_SINKX, 256, out, NULL, w);
@@ -122,6 +143,11 @@ int main(void) {
     for (int p = 0; p < 4; p++)
         check(e_hl[p] > 4.0 * e_h3[p], "a point: three bf16 >= 4x closer than hi / lo");
     check(sink_x < 0.5 * sink_bf, "the exact sink seed halves the sink weight's error");
+    printf("card hi / lo form: worst rel to the fix %.3g; fix %.3g and card form %.3g from the reference\n", ll_fix,
+           fix_ref / 40, llfix_ref / 40);
+    check(ll_same, "the card's form == the plain probe bit for bit with no hi / lo point");
+    check(ll_moves >= 30 && llfix_ref < 1.5 * fix_ref,
+          "the card's form moves the fix, and stays within 1.5x of its error (the lo x lo products cost little)");
     printf("%s\n", failures ? "FAIL" : "PASS");
     return failures != 0;
 }
