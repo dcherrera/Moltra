@@ -11,7 +11,8 @@
 #      clean build again;
 #   3. with a model: kokoro_cuda_check <model> <voice> <ids> [seed] must pass (durations
 #      identical, waveform SNR vs the CPU >= 35 dB, line by line); its @assay lines are kept;
-#      then on 3 lines with a 200 dB bound it must fail.
+#      then on 3 lines with a 200 dB bound it must fail. CPU_REF=<dir> compares against a CPU dump
+#      (kokoro_cuda_check --cpu-dump, made on a CPU box) instead of running the CPU oracle here.
 #
 #   bash tests/run_vocoder_cuda_gate.sh <out dir> [<kokoro.gguf|.ingot> <voice> <ids.txt> [seed]] [build]
 # Writes <out>/DONE (BUILT for "build", no GPU) or <out>/FAILED; <out>/summary.txt,
@@ -63,7 +64,7 @@ build_ops "" || fail "restore build"
 
 if [ -n "$MODEL" ]; then
     mkdir -p "$OUT/wav"
-    ./tests/kokoro_cuda_check "$MODEL" "$VOICE" "$IDS" "$SEED" "$OUT/wav" > "$OUT/kokoro.txt" 2>&1
+    ./tests/kokoro_cuda_check "$MODEL" "$VOICE" "$IDS" "$SEED" "$OUT/wav" ${CPU_REF:+--cpu-ref "$CPU_REF"} > "$OUT/kokoro.txt" 2>&1
     rc=$?
     grep '^@assay metric' "$OUT/kokoro.txt" | tee -a "$OUT/metrics.txt"
     note "kokoro rc=$rc: $(grep -E '^load on|^kokoro_cuda_check' "$OUT/kokoro.txt" | tr -s ' ' | tr '\n' ';')"
@@ -71,7 +72,7 @@ if [ -n "$MODEL" ]; then
     [ "$rc" = 0 ] || fail "kokoro_cuda_check rc=$rc"
     # Red: the same check with an SNR bound no build can meet must fail.
     grep -P "\t" "$IDS" | head -3 > "$OUT/ids_red.txt"
-    KOKORO_MIN_SNR_DB=200 ./tests/kokoro_cuda_check "$MODEL" "$VOICE" "$OUT/ids_red.txt" "$SEED" > "$OUT/kokoro_red.txt" 2>&1
+    KOKORO_MIN_SNR_DB=200 ./tests/kokoro_cuda_check "$MODEL" "$VOICE" "$OUT/ids_red.txt" "$SEED" ${CPU_REF:+--cpu-ref "$CPU_REF"} > "$OUT/kokoro_red.txt" 2>&1
     rrc=$?
     note "kokoro red (200 dB bound) rc=$rrc: $(grep -E '^kokoro_cuda_check' "$OUT/kokoro_red.txt")"
     [ "$rrc" = 1 ] || fail "kokoro red did not fail (rc=$rrc)"
