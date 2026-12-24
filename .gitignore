@@ -170,6 +170,8 @@ tests/test_model_unload_reclaim
 tests/test_embed_row
 tests/test_embed_model
 tests/test_embeddings_request
+tests/test_multipart
+tests/test_openai_audio
 
 # Serve-scheduler + PC-batched gate binaries (source tracked, binary not)
 tests/test_serve_sched_qwen35

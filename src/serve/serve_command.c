@@ -71,6 +71,7 @@
 #include "../accel/die_manager.h"
 #include "gateway_mode.h"
 #include "gateway_request_gate.h"
+#include "openai_audio.h"
 #include "openai_embeddings.h"
 #include "http_server.h"
 #include "model_admin.h"
@@ -436,6 +437,19 @@ static int dispatch(int cfd, serve_ctx *ctx, const hs_request *req)
             return 0;
         }
         oai_handle_embeddings(cfd, ctx->reg, req->body);
+        pn_serve_generation_leave();
+        return 0;
+    }
+    if (strcmp(req->method, "POST") == 0 &&
+        strcmp(req->path, "/v1/audio/transcriptions") == 0) {
+        /* Bracketed like chat: a drain waits for an in-flight transcription too. */
+        if (pn_serve_generation_enter() != 0) {
+            hs_send_error_ex(cfd, 503, "server_shutting_down",
+                             "the server is shutting down; retry shortly",
+                             "Retry-After: 1\r\n");
+            return 0;
+        }
+        oai_handle_transcriptions(cfd, ctx->reg, req);
         pn_serve_generation_leave();
         return 0;
     }
