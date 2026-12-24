@@ -23,6 +23,8 @@
 #include "../src/core/engine.h"
 #include "../src/models/llama.h"
 #include "../src/models/zimage.h"
+#include "../src/formats/gguf_ingot.h"
+#include "ingot/container/ingot_writer.h"
 #include "zimage_tiny.h"
 
 #define DIR "build/test_zimage_model"
@@ -627,6 +629,54 @@ static void test_sigmas_and_manual_euler(void) {
     zim_close(m);
 }
 
+/* The q8 profile: DiT matrices (rows a multiple of 32) and the text encoder in Q8_0; close to the oracle. */
+static void test_q8_profile(void) {
+    zim_model *o = zim_open(ZPATH, ZIM_TE_F32), *q = zim_open_q8(ZPATH);
+    ASSERT_TRUE(o && q);
+    ASSERT_INT_EQ(PN_DIT_W_Q8_0, (int)q->layers[0].q.type);
+    ASSERT_INT_EQ(PN_DIT_W_Q8_0, (int)q->cap_lin.type);
+    ASSERT_INT_EQ(PN_DIT_W_BF16, (int)q->x_emb.type);      /* 16 inputs: not a Q8_0 row */
+    ASSERT_INT_EQ(PN_DIT_W_BF16, (int)q->vae.conv_in.type);
+    ASSERT_INT_EQ(ZIM_TE_Q8_0, (int)q->te_format);
+    enum { LH = 8, LW = 8, NC = 6 };
+    float x[TZ_IN * LH * LW], cap[NC * TZ_CAP], a[TZ_IN * LH * LW], b[TZ_IN * LH * LW];
+    fill(x, sizeof(x) / 4, 71), fill(cap, sizeof(cap) / 4, 72);
+    ASSERT_INT_EQ(0, zim_dit_forward(o, x, LH, LW, 0.5f, cap, NC, a));
+    ASSERT_INT_EQ(0, zim_dit_forward(q, x, LH, LW, 0.5f, cap, NC, b));
+    const float e = rel_err(b, a, sizeof(a) / 4);
+    printf("    q8 DiT vs oracle rel err %.3g\n", (double)e);
+    ASSERT_TRUE(e > 0.0f && e < 0.05f);
+    zim_close(o), zim_close(q);
+}
+
+/* The kept .ingot of the same file: every profile gives the plain file's bytes; the engine takes it. */
+static void test_ingot_loads_like_gguf(void) {
+    ingot_encode_options opt = { .threads = 2 };
+    ingot_encode_stats st;
+    ASSERT_INT_EQ(0, ingot_encode_file(ZPATH, DIR "/tiny_zimage.ingot", &opt, &st));
+    enum { LH = 8, LW = 8, NC = 6, N = TZ_IN * LH * LW };
+    float x[N], cap[NC * TZ_CAP], a[N], b[N];
+    fill(x, N, 81), fill(cap, sizeof(cap) / 4, 82);
+    for (int q8 = 0; q8 < 2; q8++) {
+        zim_model *g = q8 ? zim_open_q8(ZPATH) : zim_open(ZPATH, ZIM_TE_F32);
+        zim_model *c = q8 ? zim_open_q8(DIR "/tiny_zimage.ingot") : zim_open(DIR "/tiny_zimage.ingot", ZIM_TE_F32);
+        ASSERT_TRUE(g && c && pn_gguf_is_coded(c->gguf));
+        ASSERT_INT_EQ(0, zim_dit_forward(g, x, LH, LW, 0.5f, cap, NC, a));
+        ASSERT_INT_EQ(0, zim_dit_forward(c, x, LH, LW, 0.5f, cap, NC, b));
+        ASSERT_TRUE(memcmp(a, b, sizeof(a)) == 0);
+        float *fg = NULL, *fc = NULL;
+        int ng = 0, nc = 0;
+        ASSERT_INT_EQ(0, zim_te_encode(g, "abc", &fg, &ng));
+        ASSERT_INT_EQ(0, zim_te_encode(c, "abc", &fc, &nc));
+        ASSERT_TRUE(ng == nc && memcmp(fg, fc, (size_t)ng * TZ_CAP * 4) == 0);
+        free(fg), free(fc);
+        zim_close(g), zim_close(c);
+    }
+    pn_model *pm = pn_load(DIR "/tiny_zimage.ingot");
+    ASSERT_TRUE(pm && pm->config.arch == PN_ARCH_ZIMAGE);
+    pn_model_free(pm);
+}
+
 static void test_missing_tensor_refused(void) {
     ASSERT_INT_EQ(0, tz_write(&TZ, DIR "/missing.gguf", "dit.layers.1.feed_forward.w2.weight"));
     ASSERT_NULL(zim_open(DIR "/missing.gguf", ZIM_TE_F32));
@@ -664,6 +714,8 @@ int main(void) {
     RUN_TEST(te_view_equals_plain_qwen3);
     RUN_TEST(sample_deterministic_and_cancel);
     RUN_TEST(sigmas_and_manual_euler);
+    RUN_TEST(q8_profile);
+    RUN_TEST(ingot_loads_like_gguf);
     RUN_TEST(missing_tensor_refused);
     RUN_TEST(engine_arch_hook);
     tz_free(&TZ);

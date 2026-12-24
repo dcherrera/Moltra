@@ -129,12 +129,17 @@ typedef struct zim_model {
     ft_tokenizer *tok;
     pn_model *te;                /* loaded on demand (zim_te_load), NULL otherwise */
     zim_te_format te_format;
+    int dit_q8;                  /* DiT matrices quantised to Q8_0 at load (the q8 profiles) */
     /* owned host copies of every bf16 vector converted at load (freed at close) */
     void **owned;
     int n_owned, cap_owned;
     pn_dit_buf **bufs;
     int n_bufs, cap_bufs;
 } zim_model;
+
+/** A tensor's bytes (a coded file: decoded in place first), or NULL; release gives a coded tensor's memory back. */
+const void *zim_tensor_acquire(zim_model *m, const char *name);
+void zim_tensor_release(zim_model *m, const char *name);
 
 /** True when the GGUF is a Z-Image file (general.architecture "zimage"). */
 int zim_is_zimage_gguf(pn_gguf_file *gguf);
@@ -148,6 +153,12 @@ int zim_is_zimage_gguf(pn_gguf_file *gguf);
 zim_model *zim_open(const char *path, zim_te_format te_format);
 /** The same over an open GGUF; with owns_gguf, zim_close (and a failed load) closes it. */
 zim_model *zim_from_gguf(pn_gguf_file *gguf, zim_te_format te_format, int owns_gguf);
+/**
+ * The q8 profile: as zim_open, with every DiT matrix whose rows are a multiple of 32 quantised to
+ * Q8_0 at load (the reference quantiser, one tensor at a time; the bf16 pages are only read) and
+ * the text encoder as Q8_0. The VAE stays as stored (f32 math).
+ */
+zim_model *zim_open_q8(const char *path);
 void zim_close(zim_model *m);
 
 /** Tokenize `prompt` through the model's template: prefix + prompt + suffix, specials as single ids. */
