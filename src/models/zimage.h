@@ -1,0 +1,196 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   zimage.h
+ * @brief  Z-Image (S3-DiT text-to-image): the model struct and its entry points: load one GGUF
+ *         (DiT + text encoder + VAE), encode a prompt, run the DiT, decode latents, sample an image.
+ *
+ * @status None
+ * @issues None
+ * @todo   None
+ */
+
+/*
+ * The orchestration is written once over the DiT op table (pn_dit_ops.h) and the VAE op extension
+ * below; only the op backend differs per target. Activations are f32. The text encoder is the
+ * dense Qwen3 decoder (llama.c) through an in-memory view of the file's `te` tensors, run through
+ * its first `zimage.te.block_count` layers with every row out, no final norm.
+ */
+#ifndef PN_ZIMAGE_H
+#define PN_ZIMAGE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "../diffusion/pn_dit_ops.h"
+#include "../diffusion/pn_diff_sched.h"
+#include "../formats/gguf.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define ZIM_MAX_BLOCKS 64
+#define ZIM_VAE_LEVELS 4
+#define ZIM_VAE_MAX_RES 4   /* resnets per level (layers_per_block + 1 in the decoder) */
+
+/** Text-encoder weight format at load: F32 (the oracle: f32 math on the stored bf16 values) or Q8_0. */
+typedef enum { ZIM_TE_F32 = 0, ZIM_TE_Q8_0 = 1 } zim_te_format;
+
+/** VAE ops (Z-Image's extension of the DiT op table). Activations are planar [C][H][W]. */
+typedef struct zim_vae_ops {
+    /** y = GroupNorm(x) * gamma + beta, `groups` groups over C channels of hw values; then SiLU if silu. */
+    int (*group_norm)(void *be, pn_dit_buf *y, const pn_dit_buf *x, const pn_dit_buf *gamma, const pn_dit_buf *beta,
+                      int c, size_t hw, int groups, float eps, int silu);
+    /**
+     * y[w.out][ho][wo] = conv(x[c][h][w]) with a k x k kernel (w: out x c*k*k, (c, ky, kx) order, bias),
+     * stride s, zero padding top / left / bottom / right. ho, wo follow from the padding.
+     */
+    int (*conv2d)(void *be, pn_dit_buf *y, const pn_dit_buf *x, const pn_dit_weight *w, int c, int h, int wd, int k,
+                  int s, int pt, int pl, int pb, int pr);
+    /** y[c][2h][2w] = nearest 2x upsample of x[c][h][w]. */
+    int (*upsample2x)(void *be, pn_dit_buf *y, const pn_dit_buf *x, int c, int h, int w);
+    /** y[cols][rows] = x[rows][cols]^T. */
+    int (*transpose)(void *be, pn_dit_buf *y, const pn_dit_buf *x, int rows, int cols);
+} zim_vae_ops;
+
+/** The CPU VAE ops (thread count shared with pn_dit_ops_cpu). */
+const zim_vae_ops *zim_vae_ops_cpu(void);
+/** Test hook: im2col floats per conv chunk (0 = the default 16M); results do not depend on it. */
+void zim_vae_cpu_set_chunk_floats(size_t n);
+
+/** One transformer block (refiner or main). Norm gammas are backend buffers. */
+typedef struct {
+    pn_dit_weight q, k, v, o, w1, w2, w3, ada;   /* ada.data NULL: no modulation (context refiner) */
+    pn_dit_buf *norm_q, *norm_k, *an1, *an2, *fn1, *fn2;
+} zim_block;
+
+/** One VAE resnet: GN, conv, GN, conv, optional 1x1 shortcut (shortcut.data NULL: identity). */
+typedef struct {
+    pn_dit_buf *n1g, *n1b, *n2g, *n2b;
+    pn_dit_weight c1, c2, shortcut;
+    int cin, cout;
+} zim_resnet;
+
+/** The VAE mid-block attention (single head over the latent's pixels). */
+typedef struct {
+    pn_dit_buf *ng, *nb;
+    pn_dit_weight q, k, v, o;
+} zim_vae_attn;
+
+/** The VAE decoder. */
+typedef struct {
+    pn_dit_weight conv_in, conv_out, up_conv[ZIM_VAE_LEVELS];
+    zim_resnet mid[2], up[ZIM_VAE_LEVELS][ZIM_VAE_MAX_RES];
+    zim_vae_attn mid_attn;
+    pn_dit_buf *norm_out_g, *norm_out_b;
+    int ch[ZIM_VAE_LEVELS];   /* block_out_channels */
+    int n_res;                /* resnets per decoder level */
+    int latent_ch, out_ch, groups;
+    float scaling, shift, eps;
+} zim_vae;
+
+typedef struct pn_model pn_model;
+typedef struct ft_tokenizer ft_tokenizer;
+
+/** The model. */
+typedef struct zim_model {
+    pn_gguf_file *gguf;
+    int owns_gguf;               /* zim_close closes gguf */
+    const pn_dit_ops *ops;
+    const zim_vae_ops *vops;
+    /* DiT config */
+    int dim, n_layers, n_refiners, heads, head_dim, in_ch, patch, cap_dim, ffn, seq_multi;
+    int axes_dims[3];
+    float theta, t_scale, eps, qk_eps, final_eps;
+    /* DiT weights */
+    pn_dit_weight x_emb, cap_lin, t_mlp0, t_mlp2, final_ada, final_lin;
+    pn_dit_buf *cap_norm;
+    float *x_pad, *cap_pad;      /* host rows of dim floats */
+    zim_block noise_ref[2], ctx_ref[2], layers[ZIM_MAX_BLOCKS];
+    zim_vae vae;
+    /* sampler */
+    float sched_shift;
+    int steps;
+    /* text encoder */
+    int te_layers, te_hidden, max_prompt_tokens;
+    char *prompt_prefix, *prompt_suffix;
+    ft_tokenizer *tok;
+    pn_model *te;                /* loaded on demand (zim_te_load), NULL otherwise */
+    zim_te_format te_format;
+    /* owned host copies of every bf16 vector converted at load (freed at close) */
+    void **owned;
+    int n_owned, cap_owned;
+    pn_dit_buf **bufs;
+    int n_bufs, cap_bufs;
+} zim_model;
+
+/** True when the GGUF is a Z-Image file (general.architecture "zimage"). */
+int zim_is_zimage_gguf(pn_gguf_file *gguf);
+
+/**
+ * Open a Z-Image GGUF and map its DiT and VAE (the text encoder loads on demand). Weights stay
+ * in their stored format; the CPU backend decodes each GEMM's rows to f32 as it runs.
+ *
+ * @return the model, or NULL with a stderr line naming the missing tensor or bad shape
+ */
+zim_model *zim_open(const char *path, zim_te_format te_format);
+/** The same over an open GGUF; with owns_gguf, zim_close (and a failed load) closes it. */
+zim_model *zim_from_gguf(pn_gguf_file *gguf, zim_te_format te_format, int owns_gguf);
+void zim_close(zim_model *m);
+
+/** Tokenize `prompt` through the model's template: prefix + prompt + suffix, specials as single ids. */
+int zim_te_tokenize(zim_model *m, const char *prompt, uint32_t **ids, int *n);
+
+/** Load / free the text encoder (F32 or Q8_0 copies of its layers). 0 or -1. */
+int zim_te_load(zim_model *m);
+void zim_te_unload(zim_model *m);
+
+/**
+ * Caption features of a prompt: rows [n][te_hidden] (malloc'd) = the encoder's last run layer's
+ * output, all positions. Loads the encoder if needed. 0 or -1.
+ */
+int zim_te_encode(zim_model *m, const char *prompt, float **feats, int *n);
+
+/**
+ * One DiT forward: the model's raw output (before the sampler's sign flip) for latent
+ * x[in_ch][lh][lw] at noise level sigma, caption features cap[n_cap][cap_dim]. 0 or -1.
+ */
+int zim_dit_forward(zim_model *m, const float *x, int lh, int lw, float sigma, const float *cap, int n_cap,
+                    float *out);
+
+/** Decode a latent [latent_ch][lh][lw] to planar RGB [3][8 lh][8 lw] in [-1, 1] (unclamped). 0 or -1. */
+int zim_vae_decode(zim_model *m, const float *latent, int lh, int lw, float *rgb);
+
+/** Per-step observer: the latent after step `done` of `total` (1-based); nonzero cancels. */
+typedef int (*zim_step_fn)(int done, int total, const float *latent, size_t n, void *user);
+
+/** A text-to-image request. */
+typedef struct {
+    const float *cap;            /* caption features [n_cap][cap_dim] */
+    int n_cap;
+    int width, height;           /* multiples of 16 */
+    uint64_t seed;
+    const float *noise;          /* optional initial latent (overrides the seed), latent-sized */
+    zim_step_fn on_step;
+    void *user;
+} zim_sample_req;
+
+/**
+ * Sample: the initial noise (seeded Philox, or req->noise), the Euler loop over the shifted flow
+ * table, the decoded image. latent_out (optional) gets the final latent. Returns 0, -2 when
+ * cancelled, -1 on error.
+ */
+int zim_sample(zim_model *m, const zim_sample_req *req, float *latent_out, uint8_t *rgb_out);
+
+/** The model's sigma table (shift, steps from the file). 0 or -1. */
+int zim_sigmas(const zim_model *m, pn_diff_sigmas *out);
+
+/** `moltra image ...` (argv[0] = "image"). */
+int pn_zimage_cli_main(int argc, char **argv);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* PN_ZIMAGE_H */
