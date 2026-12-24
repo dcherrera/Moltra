@@ -69,7 +69,8 @@ static void write_json_files(void)
     put("merges.txt", "#version: 0.2\na b\nc d\n");
     put("tokenizer_config.json",
         "{\"eos_token\":\"<|im_end|>\",\"pad_token\":\"<|endoftext|>\",\"added_tokens_decoder\":{"
-        "\"20\":{\"content\":\"<|endoftext|>\",\"special\":true},\"21\":{\"content\":\"<|im_start|>\",\"special\":true},"
+        "\"20\":{\"content\":\"<|endoftext|>\",\"special\":true},"
+        "\"21\":{\"content\":\"<|im_start|>\",\"special\":true},"
         "\"22\":{\"content\":\"<|im_end|>\",\"special\":true},\"23\":{\"content\":\"<tts_pad>\",\"special\":true}}}");
 }
 
@@ -102,6 +103,8 @@ static int write_sources(int codec_wrong)
     fs_writer_add_tensor(a, "talker.model.text_embedding.weight", FS_DTYPE_BF16, se, 2, emb);
     fs_writer_add_tensor(a, "talker.code_predictor.lm_head.0.weight", FS_DTYPE_BF16, sh, 2, head);
     fs_writer_add_tensor(a, "speaker_encoder.fc.weight", FS_DTYPE_BF16, sf, 3, fc);
+    fs_writer_add_tensor(a, "talker.model.codec_embedding.weight", FS_DTYPE_BF16, sh, 2, head);
+    fs_writer_add_tensor(a, "talker.codec_head.weight", FS_DTYPE_BF16, sh, 2, fc);
     fs_writer_add_tensor(b, "decoder.decoder.0.conv.weight", FS_DTYPE_F32, sc, 3, conv);
     if (codec_wrong)
         fs_writer_add_tensor(b, "decoder.quantizer.rvq_first.vq.layers.0._codebook.embedding_sum", FS_DTYPE_I32, sb,
@@ -109,7 +112,8 @@ static int write_sources(int codec_wrong)
     else
         fs_writer_add_tensor(b, "decoder.quantizer.rvq_first.vq.layers.0._codebook.embedding_sum", FS_DTYPE_F32, sb,
                              2, cb);
-    int ok = fs_writer_save(a, DIR "/model.safetensors") && fs_writer_save(b, DIR "/speech_tokenizer/model.safetensors");
+    int ok = fs_writer_save(a, DIR "/model.safetensors") &&
+             fs_writer_save(b, DIR "/speech_tokenizer/model.safetensors");
     fs_writer_free(a);
     fs_writer_free(b);
     return ok ? 0 : -1;
@@ -128,13 +132,16 @@ static void check_output(void)
     if (!g)
         return;
     CHECK(strcmp(pn_gguf_get_str(g, "general.architecture"), "qwen3tts") == 0);
-    CHECK(g->n_tensors == 7);
+    CHECK(g->n_tensors == 9);
     pn_gguf_tensor_info *q = pn_gguf_find_tensor(g, "blk.0.attn_q.weight");
     CHECK(q && q->type == GGUF_QUANT_BF16 && q->n_dims == 2 && q->dims[0] == 4 && q->dims[1] == 4);
     const uint16_t *qd = pn_gguf_tensor_data(g, "blk.0.attn_q.weight");
     CHECK(qd && qd[0] == 0x3f80 && qd[15] == 0x3f8f);
     CHECK(pn_gguf_find_tensor(g, "output_norm.weight") != NULL);
     CHECK(pn_gguf_find_tensor(g, "talker.model.layers.0.self_attn.q_proj.weight") == NULL);
+    const uint16_t *te = pn_gguf_tensor_data(g, "token_embd.weight"), *ow = pn_gguf_tensor_data(g, "output.weight");
+    CHECK(te && te[11] == 0x410b && ow && ow[0] == 0x4200);
+    CHECK(pn_gguf_find_tensor(g, "talker.codec_head.weight") == NULL);
     pn_gguf_tensor_info *emb = pn_gguf_find_tensor(g, "talker.model.text_embedding.weight");
     CHECK(emb && emb->dims[0] == 4 && emb->dims[1] == 24);
     const uint16_t *hd = pn_gguf_tensor_data(g, "talker.code_predictor.lm_head.0.weight");

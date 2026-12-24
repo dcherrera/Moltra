@@ -5,8 +5,8 @@
  * @brief  Qwen3-TTS-12Hz Hugging Face checkpoint -> one GGUF, arch `qwen3tts`.
  *
  * Sources: `model.safetensors` (talker, code predictor, speaker encoder; BF16) and `speech_tokenizer/
- * model.safetensors` (the 12.5 Hz codec; F32), copied as stored, dims in GGUF order. Talker decoder layers and norm
- * get llama.cpp names (the Qwen3-ASR converter's map) for the dense loader; other model tensors keep their HF names;
+ * model.safetensors` (the 12.5 Hz codec; F32), copied as stored, dims in GGUF order. The talker is a Qwen3 LM over
+ * the codec vocab: layers, norm, codec embedding (token_embd) and codec head (output) get llama.cpp names; the rest HF;
  * codec tensors get a `codec.` prefix. Keys: `qwen3tts.*` (talker, llama-style), `qwen3tts.cp.*` (code predictor),
  * codec / token ids, sampling defaults, the three configs verbatim, the Qwen2 byte-BPE tokenizer, sha256 of both.
  *

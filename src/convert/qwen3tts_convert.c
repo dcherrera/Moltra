@@ -64,6 +64,12 @@ static int out_name(int src, const char *name, char *out, size_t cap)
         return snprintf(out, cap, "%s%s", Q3T_CODEC_PREFIX, name) < (int)cap ? 0 : -1;
     if (strncmp(name, TALKER "model.layers.", tl + 13) == 0 || strcmp(name, TALKER "model.norm.weight") == 0)
         return q3a_gguf_name(name + tl, out, cap);
+    /* the talker is a Qwen3 LM over the codec vocabulary: its codec embedding and head are the token table and
+     * the output; text rows come in as embedding overrides */
+    if (strcmp(name, TALKER "model.codec_embedding.weight") == 0)
+        return snprintf(out, cap, "token_embd.weight") < (int)cap ? 0 : -1;
+    if (strcmp(name, TALKER "codec_head.weight") == 0)
+        return snprintf(out, cap, "output.weight") < (int)cap ? 0 : -1;
     return snprintf(out, cap, "%s", name) < (int)cap ? 0 : -1;
 }
 
