@@ -26,6 +26,7 @@ void pn_voc_cpu_lstm_seq(int t, int hidden, int reverse, const pn_vbuf *gates_x,
                          pn_vbuf *y, int out_row);
 void pn_voc_cpu_attn(const pn_voc_attn *p, const pn_vbuf *q, const pn_vbuf *k, const pn_vbuf *v,
                      const pn_vbuf *bias, pn_vbuf *out);
+void pn_voc_cpu_transpose(int batch, int rows, int cols, const pn_vbuf *x, pn_vbuf *y);
 void pn_voc_cpu_upsample_nearest(int rows, int t_in, int factor, const pn_vbuf *x, pn_vbuf *y);
 void pn_voc_cpu_interp_linear(int rows, int t_in, int t_out, const pn_vbuf *x, pn_vbuf *y);
 void pn_voc_cpu_pad_reflect(int rows, int t, int left, int right, const pn_vbuf *x, pn_vbuf *y);

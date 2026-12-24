@@ -95,7 +95,8 @@ typedef struct {
 } pn_voc_istft;
 
 typedef struct {
-    int heads, t_q, t_k, dim;  /* q [heads][t_q][dim], k / v [heads][t_k][dim], out [heads][t_q][dim] */
+    int heads, t_q, t_k, dim;  /* q [t_q][heads * dim], k / v [t_k][heads * dim], out [t_q][heads * dim]:
+                                * the channel-last rows a linear layer produces, head h at h * dim */
     float scale;               /* usually 1 / sqrt(dim) */
 } pn_voc_attn;
 
@@ -152,6 +153,9 @@ typedef struct pn_voc_ops {
     /* softmax(q k^T * scale + bias) v; bias [heads][t_q][t_k] or NULL (mask with -1e30, not -inf) */
     void (*attn)(const pn_voc_attn *p, const pn_vbuf *q, const pn_vbuf *k, const pn_vbuf *v,
                  const pn_vbuf *bias, pn_vbuf *out);
+
+    /* y[b][c][r] = x[b][r][c] (rows x cols -> cols x rows, per batch) */
+    void (*transpose)(int batch, int rows, int cols, const pn_vbuf *x, pn_vbuf *y);
 
     /* resampling along t ([rows][t_in] -> [rows][t_out]) */
     void (*upsample_nearest)(int rows, int t_in, int factor, const pn_vbuf *x, pn_vbuf *y);

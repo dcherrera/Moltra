@@ -178,11 +178,13 @@ void pn_voc_cpu_attn(const pn_voc_attn *p, const pn_vbuf *q, const pn_vbuf *k, c
 
     if (!scores)
         return;
+    size_t row = (size_t)p->heads * p->dim;
+
     for (int h = 0; h < p->heads; h++) {
-        const float *qh = q->ptr + (size_t)h * p->t_q * p->dim;
-        const float *kh = k->ptr + (size_t)h * p->t_k * p->dim;
-        const float *vh = v->ptr + (size_t)h * p->t_k * p->dim;
-        float *oh = out->ptr + (size_t)h * p->t_q * p->dim;
+        const float *qh = q->ptr + (size_t)h * p->dim;
+        const float *kh = k->ptr + (size_t)h * p->dim;
+        const float *vh = v->ptr + (size_t)h * p->dim;
+        float *oh = out->ptr + (size_t)h * p->dim;
 
         for (int i = 0; i < p->t_q; i++) {
             float mx = -FLT_MAX;
@@ -191,7 +193,7 @@ void pn_voc_cpu_attn(const pn_voc_attn *p, const pn_vbuf *q, const pn_vbuf *k, c
             for (int j = 0; j < p->t_k; j++) {
                 float acc = 0.0f;
                 for (int d = 0; d < p->dim; d++)
-                    acc += qh[(size_t)i * p->dim + d] * kh[(size_t)j * p->dim + d];
+                    acc += qh[(size_t)i * row + d] * kh[(size_t)j * row + d];
                 acc *= p->scale;
                 if (bias && bias->ptr)
                     acc += bias->ptr[((size_t)h * p->t_q + i) * p->t_k + j];
@@ -204,11 +206,11 @@ void pn_voc_cpu_attn(const pn_voc_attn *p, const pn_vbuf *q, const pn_vbuf *k, c
                 sum += scores[j];
             }
             for (int d = 0; d < p->dim; d++)
-                oh[(size_t)i * p->dim + d] = 0.0f;
+                oh[(size_t)i * row + d] = 0.0f;
             for (int j = 0; j < p->t_k; j++) {
                 float w = sum > 0.0 ? (float)(scores[j] / sum) : 0.0f;
                 for (int d = 0; d < p->dim; d++)
-                    oh[(size_t)i * p->dim + d] += w * vh[(size_t)j * p->dim + d];
+                    oh[(size_t)i * row + d] += w * vh[(size_t)j * row + d];
             }
         }
     }
@@ -399,4 +401,14 @@ cleanup:
     free(im);
     free(re);
     free(win);
+}
+
+void pn_voc_cpu_transpose(int batch, int rows, int cols, const pn_vbuf *x, pn_vbuf *y)
+{
+    size_t plane = (size_t)rows * cols;
+
+    for (int b = 0; b < batch; b++)
+        for (int r = 0; r < rows; r++)
+            for (int c = 0; c < cols; c++)
+                y->ptr[b * plane + (size_t)c * rows + r] = x->ptr[b * plane + (size_t)r * cols + c];
 }

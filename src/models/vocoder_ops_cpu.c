@@ -357,6 +357,7 @@ const pn_voc_ops *pn_voc_ops_cpu(void)
         .group_norm = pn_voc_cpu_group_norm,
         .lstm_seq = pn_voc_cpu_lstm_seq,
         .attn = pn_voc_cpu_attn,
+        .transpose = pn_voc_cpu_transpose,
         .upsample_nearest = pn_voc_cpu_upsample_nearest,
         .interp_linear = pn_voc_cpu_interp_linear,
         .pad_reflect = pn_voc_cpu_pad_reflect,

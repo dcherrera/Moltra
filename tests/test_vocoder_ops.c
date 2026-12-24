@@ -321,7 +321,7 @@ static void check_attn(void)
             for (int j = 0; j < TK; j++) {
                 s[j] = 0;
                 for (int d = 0; d < D; d++)
-                    s[j] += (double)q.ptr[(h * TQ + i) * D + d] * k.ptr[(h * TK + j) * D + d];
+                    s[j] += (double)q.ptr[i * HD * D + h * D + d] * k.ptr[j * HD * D + h * D + d];
                 s[j] = s[j] * 0.5 + bias.ptr[(h * TQ + i) * TK + j];
                 if (s[j] > mx)
                     mx = s[j];
@@ -331,8 +331,8 @@ static void check_attn(void)
             for (int d = 0; d < D; d++) {
                 double acc = 0;
                 for (int j = 0; j < TK; j++)
-                    acc += s[j] / sum * v.ptr[(h * TK + j) * D + d];
-                want[(h * TQ + i) * D + d] = acc;
+                    acc += s[j] / sum * v.ptr[j * HD * D + h * D + d];
+                want[i * HD * D + h * D + d] = acc;
             }
         }
     OPS->attn(&p, &q, &k, &v, &bias, &out);
@@ -366,6 +366,17 @@ static void check_resampling(void)
     CHECK(y.ptr[3] == 2 && y.ptr[4] == 1, "reflect right");
     OPS->concat_rows(1, 1, 1, 3, &x, &x, &y);
     CHECK(y.ptr[3] == 1 && y.ptr[5] == 3, "concat rows");
+    OPS->transpose(1, 1, 3, &x, &y);
+    CHECK(y.ptr[0] == 1 && y.ptr[2] == 3, "transpose 1x3");
+    {
+        pn_vbuf m = buf_zero(6), mt = buf_zero(6);
+        for (int i = 0; i < 6; i++)
+            m.ptr[i] = (float)i;
+        OPS->transpose(1, 2, 3, &m, &mt);
+        CHECK(mt.ptr[1] == 3 && mt.ptr[2] == 1 && mt.ptr[5] == 5, "transpose 2x3 -> 3x2");
+        OPS->release(&m);
+        OPS->release(&mt);
+    }
     OPS->release(&x);
     OPS->release(&y);
     OPS->release(&z);
