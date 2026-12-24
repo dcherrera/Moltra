@@ -3,8 +3,15 @@
 /**
  * @file   pn_dit_ops.h
  * @brief  The diffusion-transformer op table: the operations a DiT forward is written in, behind one
- *         struct of function pointers so the orchestration is the same code on every backend (CPU
- *         here; CUDA and Metal tables implement the same contract).
+ *         struct of function pointers so the orchestration is the same code on every backend.
+ *
+ * @status None
+ * @issues None
+ * @todo   None
+ */
+
+/*
+ * CPU here; CUDA and Metal tables implement the same contract.
  *
  * Tensors are backend buffers of f32 (`pn_dit_buf`, host memory on the CPU, device memory on a GPU),
  * row-major: an activation of `rows` tokens x `dim` features is rows * dim floats. Weights are
@@ -12,10 +19,6 @@
  * returns 0, or -1 on bad arguments or a backend failure. Element ops round every product before its
  * add and use the reference's formulas (each documented below), so backends can agree bit for bit
  * on everything but the GEMM and attention sums, whose order is the backend's.
- *
- * @status None
- * @issues None
- * @todo   None
  */
 #ifndef PN_DIT_OPS_H
 #define PN_DIT_OPS_H
