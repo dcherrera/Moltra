@@ -263,8 +263,12 @@ HOST_ADMIT_SRC = src/core/mem/pn_host_admission.c src/core/mem/pn_host_signals.c
 # gguf_dequant.c links these too. foundry's ft_bfp.c is the one block-float codec.
 TILED_SRC = src/formats/gguf_tiled.c $(FOUNDRY)/tt/convert/ft_bfp.c
 
+# Qwen3-ASR shared core (CPU reference; the CUDA op table is QWEN3_ASR_CUDA_SRC).
+QWEN3_ASR_SRC = src/audio/wav.c src/audio/resample.c src/models/qwen3_asr_ops_cpu.c src/models/qwen3_asr_encoder.c
+
 PN_SRC = \
 	src/core/engine.c \
+	$(QWEN3_ASR_SRC) \
 	src/core/embed.c \
 	src/core/load_guard.c \
 	src/core/load_progress.c \
@@ -2932,3 +2936,13 @@ tests/test_local_p2p: CFLAGS += -DPN_LOCAL_TEST_CATALOG_KEY
 # Regenerate src/core/bpe_unicode_classes.h (UCD=path to UnicodeData.txt, UCD_VERSION=16.0.0)
 tools/gen_bpe_unicode_classes: tools/gen_bpe_unicode_classes.c
 	$(CC) -std=c11 -O2 -Wall -Wextra -o $@ tools/gen_bpe_unicode_classes.c
+
+# Qwen3-ASR shared core unit tests (self-contained: the core files only).
+tests/test_audio_wav: tests/test_audio_wav.c src/audio/wav.c src/audio/wav.h
+	$(CC) $(CFLAGS) -o $@ tests/test_audio_wav.c src/audio/wav.c -lm
+tests/test_audio_resample: tests/test_audio_resample.c src/audio/resample.c src/audio/resample.h
+	$(CC) $(CFLAGS) -o $@ tests/test_audio_resample.c src/audio/resample.c -lm
+tests/test_qwen3_asr_ops: tests/test_qwen3_asr_ops.c $(QWEN3_ASR_SRC) src/models/qwen3_asr.h
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tests/test_qwen3_asr_ops.c src/models/qwen3_asr_ops_cpu.c src/models/qwen3_asr_encoder.c -lm
+# The reference op table keeps its sum order: no fast-math reassociation, no fused multiply-add.
+$(LIB_OBJDIR)/src/models/qwen3_asr_ops_cpu.c.o $(LIB_OBJDIR)/src/models/qwen3_asr_encoder.c.o: CFLAGS += -fno-fast-math -ffp-contract=off
