@@ -63,7 +63,12 @@ static void write_json_files(void)
     put("generation_config.json", "{\"do_sample\":true,\"repetition_penalty\":1.05,\"temperature\":0.9,\"top_p\":1.0,"
                                   "\"top_k\":50,\"subtalker_temperature\":0.8,\"subtalker_top_k\":40,"
                                   "\"subtalker_top_p\":1.0,\"max_new_tokens\":8192}");
-    put("speech_tokenizer/config.json", "{\"model_type\":\"qwen3_tts_tokenizer_12hz\",\"output_sample_rate\":24000}");
+    put("speech_tokenizer/config.json",
+        "{\"model_type\":\"qwen3_tts_tokenizer_12hz\",\"output_sample_rate\":24000,\"decoder_config\":{"
+        "\"codebook_size\":2048,\"codebook_dim\":512,\"latent_dim\":1024,\"hidden_size\":512,"
+        "\"num_attention_heads\":16,\"head_dim\":64,\"num_hidden_layers\":8,\"intermediate_size\":1024,"
+        "\"sliding_window\":72,\"decoder_dim\":1536,\"num_quantizers\":16,\"rope_theta\":10000,"
+        "\"rms_norm_eps\":1e-05,\"upsample_rates\":[8,5,4,3],\"upsampling_ratios\":[2,2]}}");
     put("vocab.json", "{\"a\":0,\"b\":1,\"c\":2,\"d\":3,\"e\":4,\"f\":5,\"g\":6,\"h\":7,\"i\":8,\"j\":9,\"k\":10,"
                       "\"l\":11,\"m\":12,\"n\":13,\"o\":14,\"p\":15,\"q\":16,\"r\":17,\"s\":18,\"assistant\":19}");
     put("merges.txt", "#version: 0.2\na b\nc d\n");
@@ -174,6 +179,10 @@ static void check_output(void)
     CHECK(pn_gguf_get_u32(g, "qwen3tts.sampling.max_new_tokens", 0) == 8192);
     const char *cfg = pn_gguf_get_str(g, "qwen3tts.codec.config_json");
     CHECK(cfg && strstr(cfg, "qwen3_tts_tokenizer_12hz") != NULL);
+    CHECK(pn_gguf_get_u32(g, "qwen3tts.codec.decoder_dim", 0) == 1536);
+    CHECK(pn_gguf_get_u32(g, "qwen3tts.codec.attention.sliding_window", 0) == 72);
+    pn_gguf_arr *rates = pn_gguf_get_arr(g, "qwen3tts.codec.upsample_rates");
+    CHECK(rates && rates->n == 4 && ((int32_t *)rates->data)[3] == 3);
     CHECK(pn_gguf_get_str(g, "qwen3tts.config_json") != NULL);
     CHECK(pn_gguf_get_arr_n(g, "tokenizer.ggml.tokens") == 24);
     CHECK(pn_gguf_get_arr_n(g, "qwen3tts.source.sha256") == 2);
@@ -191,6 +200,10 @@ int main(void)
     check_output();
     CHECK(write_sources(1) == 0);
     CHECK(convert() != 0);   /* an I32 codec tensor (F32-sized: only the dtype check refuses it) */
+    CHECK(write_sources(0) == 0);
+    put("speech_tokenizer/config.json", "{\"model_type\":\"qwen3_tts_tokenizer_12hz\"}");
+    CHECK(convert() != 0);   /* no decoder_config */
+    write_json_files();
     remove(DIR "/speech_tokenizer/model.safetensors");
     CHECK(convert() != 0);   /* no codec file */
     if (failures) {

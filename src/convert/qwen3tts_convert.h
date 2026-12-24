@@ -8,7 +8,8 @@
  * model.safetensors` (the 12.5 Hz codec; F32), copied as stored, dims in GGUF order. The talker is a Qwen3 LM over
  * the codec vocab: layers, norm, codec embedding (token_embd) and codec head (output) get llama.cpp names; the rest HF;
  * codec tensors get a `codec.` prefix. Keys: `qwen3tts.*` (talker, llama-style), `qwen3tts.cp.*` (code predictor),
- * codec / token ids, sampling defaults, the three configs verbatim, the Qwen2 byte-BPE tokenizer, sha256 of both.
+ * codec hyper-parameters and ids, token ids, sampling defaults, the three configs verbatim, the byte-BPE tokenizer,
+ * sha256 of both.
  *
  * @status Done.
  * @issues None
