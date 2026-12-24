@@ -264,7 +264,7 @@ HOST_ADMIT_SRC = src/core/mem/pn_host_admission.c src/core/mem/pn_host_signals.c
 TILED_SRC = src/formats/gguf_tiled.c $(FOUNDRY)/tt/convert/ft_bfp.c
 
 # Qwen3-ASR shared core (CPU reference; the CUDA op table is QWEN3_ASR_CUDA_SRC).
-QWEN3_ASR_SRC = src/audio/wav.c src/audio/resample.c src/models/qwen3_asr_ops_cpu.c src/models/qwen3_asr_encoder.c
+QWEN3_ASR_SRC = src/models/qwen3_asr_ops_cpu.c src/models/qwen3_asr_encoder.c
 
 PN_SRC = \
 	src/core/engine.c \
@@ -488,6 +488,7 @@ PN_SRC = \
 # Audio + text core shared by the speech and music models: FFT / STFT / mel, WAV / FLAC / MP3 out,
 # post-processing, text normalisation and sentence splitting, the 1-D vocoder op table (CPU).
 AUDIO_SRC = src/audio/fft.c src/audio/stft.c src/audio/mel_fb.c src/audio/md5.c \
+	src/audio/wav.c src/audio/resample.c src/audio/log_mel.c \
 	src/audio/wav_write.c src/audio/flac_enc.c src/audio/mp3_enc.c src/audio/mp3_huff.c \
 	src/audio/mp3_tables.c src/audio/audio_encode.c src/audio/audio_post.c
 TEXT_SRC = src/text/text_num.c src/text/text_norm.c src/text/text_norm_words.c src/text/sentences.c
@@ -2949,6 +2950,7 @@ tools/gen_bpe_unicode_classes: tools/gen_bpe_unicode_classes.c
 
 # Audio + text core tests: plain C, no engine, no model.
 TTS_CORE_TESTS = tests/test_audio_fft tests/test_audio_stft tests/test_audio_mel \
+	tests/test_audio_log_mel \
 	tests/test_audio_encode tests/test_audio_mp3 tests/test_audio_post tests/test_text_norm \
 	tests/test_text_sentences tests/test_vocoder_ops
 $(TTS_CORE_TESTS): tests/%: tests/%.c $(TTS_SRC) $(TTS_HDR)
