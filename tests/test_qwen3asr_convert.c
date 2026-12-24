@@ -58,7 +58,7 @@ static void write_json_files(void)
     put("model.safetensors.index.json",
         "{\"weight_map\":{\"thinker.model.norm.weight\":\"s2.safetensors\","
         "\"thinker.model.embed_tokens.weight\":\"s1.safetensors\",\"thinker.lm_head.weight\":\"s2.safetensors\","
-        "\"thinker.audio_tower.conv2d1.weight\":\"s1.safetensors\"}}");
+        "\"thinker.audio_tower.conv2d1.weight\":\"s1.safetensors\",\"thinker.model.layers.0.self_attn.q_norm.weight\":\"s2.safetensors\"}}");
     put("vocab.json", "{\"a\":0,\"b\":1,\"c\":2,\"d\":3,\"e\":4,\"f\":5,\"g\":6,\"h\":7,\"i\":8,\"j\":9,\"k\":10,"
                       "\"l\":11,\"m\":12,\"n\":13,\"o\":14,\"p\":15,\"q\":16,\"r\":17,\"s\":18,\"t\":19}");
     put("merges.txt", "#version: 0.2\na b\nc d\r\ne f\n");
@@ -87,6 +87,7 @@ static int write_shards(int untied, int f32_norm)
     fs_writer_add_tensor(a, "thinker.model.embed_tokens.weight", FS_DTYPE_BF16, se, 2, embed);
     fs_writer_add_tensor(a, "thinker.audio_tower.conv2d1.weight", FS_DTYPE_BF16, sc, 4, conv);
     fs_writer_add_tensor(b, "thinker.lm_head.weight", FS_DTYPE_BF16, se, 2, head);
+    fs_writer_add_tensor(b, "thinker.model.layers.0.self_attn.q_norm.weight", FS_DTYPE_BF16, sn, 1, norm);
     static float normf[4] = { 1, 2, 3, 4 };
     if (f32_norm)
         fs_writer_add_tensor(b, "thinker.model.norm.weight", FS_DTYPE_F32, sn, 1, normf);
@@ -130,18 +131,19 @@ static void check_tied_output(void)
     if (!g)
         return;
     CHECK(strcmp(pn_gguf_get_str(g, "general.architecture"), "qwen3asr") == 0);
-    CHECK(g->n_tensors == 3);
-    CHECK(pn_gguf_find_tensor(g, "lm_head.weight") == NULL);
+    CHECK(g->n_tensors == 4);
+    CHECK(pn_gguf_find_tensor(g, "blk.0.attn_q_norm.weight") != NULL);
+    CHECK(pn_gguf_find_tensor(g, "output.weight") == NULL);
     pn_gguf_tensor_info *conv = pn_gguf_find_tensor(g, "audio_tower.conv2d1.weight");
     CHECK(conv && conv->n_dims == 4 && conv->dims[0] == 3 && conv->dims[1] == 3 && conv->dims[2] == 1 &&
           conv->dims[3] == 2 && conv->type == GGUF_QUANT_BF16);
     const uint16_t *cd = pn_gguf_tensor_data(g, "audio_tower.conv2d1.weight");
     CHECK(cd && cd[0] == 0x4000 && cd[17] == 0x4011);
-    pn_gguf_tensor_info *emb = pn_gguf_find_tensor(g, "model.embed_tokens.weight");
+    pn_gguf_tensor_info *emb = pn_gguf_find_tensor(g, "token_embd.weight");
     CHECK(emb && emb->dims[0] == 4 && emb->dims[1] == 27);
-    CHECK(pn_gguf_find_kv(g, "qwen3asr.text.tied_head") && pn_gguf_find_kv(g, "qwen3asr.text.tied_head")->value.b);
+    CHECK(pn_gguf_find_kv(g, "qwen3asr.tied_head") && pn_gguf_find_kv(g, "qwen3asr.tied_head")->value.b);
     CHECK(pn_gguf_get_u32(g, "qwen3asr.audio.chunk_frames", 0) == 100);
-    CHECK(pn_gguf_get_u32(g, "qwen3asr.text.attention.head_count_kv", 0) == 8);
+    CHECK(pn_gguf_get_u32(g, "qwen3asr.attention.head_count_kv", 0) == 8);
     CHECK(pn_gguf_get_u32(g, "qwen3asr.token.asr_text", 0) == 24);
     CHECK(pn_gguf_get_u32(g, "tokenizer.ggml.eos_token_id", 0) == 22);
     CHECK(pn_gguf_get_u32(g, "tokenizer.ggml.padding_token_id", 0) == 20);
@@ -164,10 +166,10 @@ static void check_head_kept(int expect_tied)
     CHECK(g != NULL);
     if (!g)
         return;
-    CHECK(g->n_tensors == 4);
-    const uint16_t *h = pn_gguf_tensor_data(g, "lm_head.weight");
+    CHECK(g->n_tensors == 5);
+    const uint16_t *h = pn_gguf_tensor_data(g, "output.weight");
     CHECK(h && h[50] == (uint16_t)((0x3f80 + 50) ^ (expect_tied ? 0 : 1)));
-    pn_gguf_kv *kv = pn_gguf_find_kv(g, "qwen3asr.text.tied_head");
+    pn_gguf_kv *kv = pn_gguf_find_kv(g, "qwen3asr.tied_head");
     CHECK(kv && kv->value.b == (expect_tied != 0));
     pn_gguf_close(g);
 }

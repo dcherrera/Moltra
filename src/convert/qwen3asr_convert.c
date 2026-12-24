@@ -36,7 +36,8 @@ static int head_is_tied(const q3a_model *m)
 }
 
 /* The output table; skips the head when deduplicated. Returns the count, or -1 (stderr). */
-static int build_table(const q3a_model *m, int skip_head, pn_gguf_stream_tensor *tab)
+static int build_table(const q3a_model *m, int skip_head, pn_gguf_stream_tensor *tab, char (*out_names)[96],
+                       const char **src)
 {
     const size_t plen = strlen(Q3A_PREFIX);
     int n = 0;
@@ -48,8 +49,10 @@ static int build_table(const q3a_model *m, int skip_head, pn_gguf_stream_tensor 
         const void *data = q3a_tensor(m, name, &info);
         int ok = data && strncmp(name, Q3A_PREFIX, plen) == 0 && info->dtype == FS_DTYPE_BF16 && info->ndim >= 1 &&
                  info->ndim <= 4;
+        ok = ok && q3a_gguf_name(name + plen, out_names[n], sizeof(out_names[n])) == 0;
         if (ok) {
-            tab[n].name = name + plen;
+            tab[n].name = out_names[n];
+            src[n] = name;
             tab[n].n_dims = (uint32_t)info->ndim;
             for (int d = 0; d < 4; d++)
                 tab[n].dims[d] = d < info->ndim ? (uint64_t)info->shape[info->ndim - 1 - d] : 1;
@@ -65,13 +68,11 @@ static int build_table(const q3a_model *m, int skip_head, pn_gguf_stream_tensor 
     return n;
 }
 
-static int stream_tensors(const q3a_model *m, const pn_gguf_stream_tensor *tab, int n, pn_gguf_stream *w)
+static int stream_tensors(const q3a_model *m, const char *const *src, int n, pn_gguf_stream *w)
 {
     for (int i = 0; i < n; i++) {
-        char src[256];
-        snprintf(src, sizeof(src), "%s%s", Q3A_PREFIX, tab[i].name);
         fs_tensor_info *info = NULL;
-        const unsigned char *data = q3a_tensor(m, src, &info);
+        const unsigned char *data = q3a_tensor(m, src[i], &info);
         size_t total = info ? info->data_size : 0;
         fs_free_info(info);
         if (!data)
@@ -96,13 +97,15 @@ int pn_qwen3asr_convert(const pn_q3asr_conv_opts *o)
     pn_gguf_stream *w = NULL;
     int rc = -1, tied = head_is_tied(&m);
     pn_gguf_stream_tensor *tab = calloc((size_t)m.n_names, sizeof(*tab));
-    int n = tab ? build_table(&m, tied && !o->keep_head, tab) : -1;
+    char (*names)[96] = calloc((size_t)m.n_names, sizeof(*names));
+    const char **src = calloc((size_t)m.n_names, sizeof(*src));
+    int n = tab && names && src ? build_table(&m, tied && !o->keep_head, tab, names, src) : -1;
     if (n < 0 || q3a_metadata(&m, o, tied, &kv) != 0)
         goto out;
     printf("tied_head %s, %d tensors%s\n", tied ? "yes" : "no", n, tied && !o->keep_head ? " (head left out)" : "");
     if (o->metadata_only)
         n = 0;
-    if (!(w = pn_gguf_stream_open(o->out, &kv, tab, (uint64_t)n)) || stream_tensors(&m, tab, n, w) != 0)
+    if (!(w = pn_gguf_stream_open(o->out, &kv, tab, (uint64_t)n)) || stream_tensors(&m, src, n, w) != 0)
         goto out;
     rc = pn_gguf_stream_close(w);
     w = NULL;
@@ -115,6 +118,8 @@ out:
     if (rc != 0)
         fprintf(stderr, "qwen3asr_convert: writing %s failed\n", o->out);
     free(tab);
+    free(names);
+    free((void *)src);
     ft_gguf_kv_free(&kv);
     q3a_model_close(&m);
     return rc;

@@ -4,10 +4,11 @@
  * @file   qwen3asr_convert.h
  * @brief  Qwen3-ASR Hugging Face checkpoint (BF16 safetensors) -> one BF16 GGUF, arch `qwen3asr`.
  *
- * Every tensor is copied as stored (BF16 bytes, no conversion), named as on Hugging Face minus the
- * `thinker.` prefix, dims in GGUF order. The tied output head is left out when it is byte-equal to
- * the token embedding (`qwen3asr.text.tied_head` = true). Metadata: the audio and text hyper-
- * parameters, the special token ids, the Qwen2 byte-BPE tokenizer (vocab.json + merges.txt +
+ * Every tensor is copied as stored (BF16 bytes, no conversion), dims in GGUF order: the audio tower under its
+ * Hugging Face name minus `thinker.`, the text decoder under llama.cpp names (token_embd, blk.N.*, output_norm,
+ * output) with llama-style `qwen3asr.*` keys, so the dense Qwen3 loader reads it unchanged. The tied output head is
+ * left out when it is byte-equal to the token embedding (`qwen3asr.tied_head` = true). Metadata: the audio and text
+ * hyper-parameters, the special token ids, the Qwen2 byte-BPE tokenizer (vocab.json + merges.txt +
  * tokenizer_config.json), the chat template and the source shards' sha256. Deterministic.
  *
  * @status Done.

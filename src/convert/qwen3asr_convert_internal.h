@@ -58,6 +58,9 @@ char *q3a_read_file(const q3a_model *m, const char *rel);
 /** sha256 hex of a file, or -1. */
 int q3a_sha256_file(const char *path, char hex[65]);
 
+/** The output name of a tensor (HF name minus `thinker.`): llama.cpp names for the decoder. 0, or -1. */
+int q3a_gguf_name(const char *bare, char *out, size_t cap);
+
 /** All metadata of the output. 0 or -1 (stderr). */
 int q3a_metadata(const q3a_model *m, const pn_q3asr_conv_opts *o, int tied_head, ft_gguf_kv_buffer *kv);
 

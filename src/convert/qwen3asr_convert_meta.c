@@ -19,7 +19,7 @@
 #include "hf_bpe_tokenizer.h"
 
 #define A(s) "qwen3asr.audio." s
-#define T(s) "qwen3asr.text." s
+#define T(s) "qwen3asr." s   /* the decoder: llama-style keys, as the dense loader reads them */
 
 static void u32(ft_gguf_kv_buffer *kv, const char *k, int v)
 {
@@ -51,6 +51,7 @@ static void hparams(const q3a_config *c, int tied_head, ft_gguf_kv_buffer *kv)
     u32(kv, T("context_length"), c->t_ctx);
     ft_gguf_kv_add_f32(kv, T("attention.layer_norm_rms_epsilon"), c->t_eps);
     ft_gguf_kv_add_f32(kv, T("rope.freq_base"), c->t_rope_theta);
+    u32(kv, T("rope.dimension_count"), c->t_head_dim);
     pn_gguf_kv_add_arr(kv, T("rope.mrope_section"), GGUF_TYPE_INT32, c->mrope, 3);
     pn_gguf_kv_add_bool(kv, T("tied_head"), tied_head != 0);
 }
