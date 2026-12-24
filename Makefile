@@ -496,7 +496,7 @@ TEXT_SRC = src/text/text_num.c src/text/text_norm.c src/text/text_norm_words.c s
 # English G2P (reads its lexicons from a kokoro GGUF, so it links the GGUF reader).
 G2P_SRC = src/text/g2p_en.c src/text/g2p_lex.c src/text/g2p_fallback.c src/text/g2p_nrl.c \
 	src/text/g2p_nrl_rules.c
-TTS_SRC = $(AUDIO_SRC) $(TEXT_SRC) src/models/vocoder_ops_cpu.c src/models/vocoder_ops_cpu_dsp.c \
+TTS_SRC = $(AUDIO_SRC) $(TEXT_SRC) src/models/vocoder_ops_cpu.c src/models/vocoder_ops_cpu_dsp.c src/models/vocoder_ops_cpu_seq.c \
 	src/models/tts.c
 KOKORO_SRC = src/models/kokoro_load.c src/models/kokoro_blocks.c src/models/kokoro_text.c \
 	src/models/kokoro_decoder.c src/models/tts_kokoro.c src/models/tts_open.c \

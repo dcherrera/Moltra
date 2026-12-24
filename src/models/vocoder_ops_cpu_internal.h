@@ -38,5 +38,8 @@ void pn_voc_cpu_sinegen(const pn_voc_sinegen *p, const pn_vbuf *f0, const pn_vbu
 void pn_voc_cpu_stft_mag_phase(int batch, int n_fft, int hop, int t, const pn_vbuf *x, pn_vbuf *mag,
                                pn_vbuf *phase);
 void pn_voc_cpu_istft_head(const pn_voc_istft *p, const pn_vbuf *x, pn_vbuf *y);
+void pn_voc_cpu_rms_norm(int rows, int dim, float eps, const pn_vbuf *x, const pn_vbuf *w, pn_vbuf *y);
+void pn_voc_cpu_rope_neox(int rows, int heads, int dim, int pos0, float theta, pn_vbuf *x);
+void pn_voc_cpu_gather_rows(int rows, int dim, const pn_vbuf *table, const int *ids, int accumulate, pn_vbuf *y);
 
 #endif /* PN_MODELS_VOCODER_OPS_CPU_INTERNAL_H */
