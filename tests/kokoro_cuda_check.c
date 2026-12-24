@@ -299,6 +299,10 @@ int main(int argc, char **argv)
         pn_kokoro_out_free(&og);
     }
     fclose(in);
+    if (getenv("PN_VOC_CUDA_PROFILE") && atoi(getenv("PN_VOC_CUDA_PROFILE"))) {
+        printf("die time per op (every launch synced, %.2f s audio):\n", audio_total);
+        pn_voc_cuda_profile_report(stdout);
+    }
     pn_voc_cuda_bytes(&dev_peak);
     if (audio_total > 0) {
         printf("@assay metric step=0 die_vs_cpu_min_snr_db=%.2f\n", worst_snr);

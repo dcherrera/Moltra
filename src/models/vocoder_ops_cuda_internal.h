@@ -41,6 +41,11 @@ typedef struct {
     int window_n;
     fc_buffer *cu;             /* attention window bounds {0, cu_t} (ints) */
     int cu_t;
+    /* PN_VOC_CUDA_PROFILE=1: every launch synced, wall time per op (vc_rc's name) */
+    int prof;
+    double prof_last;
+    struct { const char *what; unsigned long long calls; double s; } prof_ops[64];
+    int n_prof;
 } vc_state;
 
 extern vc_state vc_g;
