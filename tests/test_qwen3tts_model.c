@@ -332,7 +332,8 @@ int main(void)
     for (int i = 0; i < NM * 20; i++)
         mel[i] = rnd(1.0f);
     CHECK(pn_q3tts_spk_embed(tm->ops, &tm->spk, mel, 20, xv) == 0, "x-vector");
-    pn_q3tts_gen_opts x = { .text = "hello", .lang = "english", .xvec = xv, .max_frames = 3, .greedy = 1 };
+    /* seeded draws: a small logit shift from the speaker row moves some draw; an ignored row moves none */
+    pn_q3tts_gen_opts x = { .text = "hello", .lang = "english", .xvec = xv, .max_frames = 3, .seed = 11 };
     CHECK(pn_q3tts_generate(m, &x, &b, &fb, err, sizeof(err)) == 0 && fb >= 1, "generate with a speaker row: %s",
           err);
     float xv2[D];   /* a different voice: the speaker row's content must reach the talker */
