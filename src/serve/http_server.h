@@ -213,6 +213,18 @@ int hs_send_sse_event(int client_fd, const char *event, const char *json_data);
  * client is gone. */
 int hs_end_sse(int client_fd);
 
+/**
+ * Begin a streamed body of unknown length (Transfer-Encoding: chunked) with the given
+ * Content-Type; the same send timeout as hs_begin_sse. Returns 0, or -1 when the client is gone.
+ */
+int hs_begin_chunked(int client_fd, const char *content_type);
+
+/** Send one chunk (len > 0; nothing is sent for 0). Returns 0, or -1 when the client is gone. */
+int hs_send_chunk(int client_fd, const void *data, size_t len);
+
+/** End a chunked body (the zero-length chunk). Returns 0, or -1 when the client is gone. */
+int hs_end_chunked(int client_fd);
+
 /** Close a client connection. */
 void hs_close(int client_fd);
 

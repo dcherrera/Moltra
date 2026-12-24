@@ -522,6 +522,49 @@ int hs_end_sse(int client_fd)
     return write_all(client_fd, done, sizeof(done) - 1);
 }
 
+/* The SSE send timeout on a stream socket (see hs_begin_sse). */
+static void set_stream_timeout(int client_fd)
+{
+    int ms = hs_sse_send_timeout_ms();
+    if (ms > 0) {
+        struct timeval tv = { .tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000 };
+        if (setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0)
+            fprintf(stderr, "serve: SO_SNDTIMEO on a stream failed: %s\n", strerror(errno));
+    }
+}
+
+int hs_begin_chunked(int client_fd, const char *content_type)
+{
+    set_stream_timeout(client_fd);
+    char header[256 + HS_THREAD_HEADERS_MAX];
+    int hn = snprintf(header, sizeof(header),
+                      "HTTP/1.1 200 OK\r\n"
+                      "Content-Type: %s\r\n"
+                      "Transfer-Encoding: chunked\r\n"
+                      "Cache-Control: no-cache\r\n"
+                      "Access-Control-Allow-Origin: *\r\n"
+                      "Connection: close\r\n%s\r\n", content_type, t_response_headers);
+    if (hn <= 0 || (size_t)hn >= sizeof(header))
+        return -1;
+    return write_all(client_fd, header, (size_t)hn);
+}
+
+int hs_send_chunk(int client_fd, const void *data, size_t len)
+{
+    char head[24];
+    if (len == 0)
+        return 0;
+    int hn = snprintf(head, sizeof(head), "%zx\r\n", len);
+    if (write_all(client_fd, head, (size_t)hn) != 0 || write_all(client_fd, data, len) != 0)
+        return -1;
+    return write_all(client_fd, "\r\n", 2);
+}
+
+int hs_end_chunked(int client_fd)
+{
+    return write_all(client_fd, "0\r\n\r\n", 5);
+}
+
 void hs_close(int client_fd)
 {
     close(client_fd);
