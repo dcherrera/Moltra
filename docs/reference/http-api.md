@@ -17,6 +17,7 @@ All bodies are JSON unless noted (SSE for streaming).
 | `GET` | `/v1/models` | list models | client |
 | `POST` | `/v1/chat/completions` | chat completion | client |
 | `POST` | `/v1/embeddings` | text embeddings | client |
+| `POST` | `/v1/audio/transcriptions` | speech to text | client |
 | `GET` | `/admin/models` | list live model instances | operator |
 | `POST` | `/admin/models/load` | load a model | operator |
 | `POST` | `/admin/models/unload` | unload a model | operator |
@@ -567,6 +568,72 @@ All errors use the OpenAI shape (`error.type`, `error.code`, `error.param`).
 | 503 | `server_shutting_down` | Server is draining |
 
 Source: `openai_embeddings.c`, `embeddings_request.c`, `src/core/embed.c`.
+
+---
+
+## POST /v1/audio/transcriptions
+
+OpenAI-compatible speech to text, from a speech model (one the installed transcription
+backend recognises). The body is `multipart/form-data`:
+
+```sh
+curl -s localhost:8080/v1/audio/transcriptions -F file=@clip.wav -F model=qwen3-asr-1.7b
+curl -sN localhost:8080/v1/audio/transcriptions -F file=@clip.wav -F stream=true
+```
+
+### Request fields
+
+| Field | Notes |
+|---|---|
+| `file` | Required: the audio file part (with a filename). WAV in this version. Up to `PN_AUDIO_MAX_BYTES` (default 25 MB). |
+| `model` | Routed like chat: with one model loaded any name reaches it (outside gateway mode). |
+| `language` | ISO-639-1 code (`en`, `fr`, `zh`; `yue` Cantonese, `tl`/`fil` Filipino) or the language's English name, any case. Forces that language; absent = detected. |
+| `prompt` | Free text that biases the transcript (names, terms). |
+| `response_format` | `json` (default), `text` or `verbose_json`. `srt` / `vtt` are refused (no timestamps). |
+| `temperature` | `0` only: decoding is greedy. |
+| `stream` | `true` for SSE. |
+| `timestamp_granularities[]` | Refused: no timestamps. |
+
+Other fields are ignored. One transcription runs at a time per model; a second request
+waits for the first. A client sending `Expect: 100-continue` (curl does for bodies past
+1 KiB) gets the interim `100 Continue` at once.
+
+### Response — 200
+
+`json`: `{"text":"…","usage":{"type":"duration","seconds":12.480,"output_tokens":41}}`.
+`text`: the transcript and a newline, `Content-Type: text/plain`.
+`verbose_json`: adds `task` (`"transcribe"`), `language` (lowercase English name, `""`
+when no speech was found) and `duration` (seconds); no segments.
+
+`stream=true`: one SSE event per decoded piece,
+`data: {"type":"transcript.text.delta","delta":"…"}`, then
+`data: {"type":"transcript.text.done","text":"…","usage":{…}}`. An error before the first
+piece is a plain HTTP error (below); after it, the stream ends with
+`data: {"type":"error","error":{"code":"…"}}`.
+
+Audio with no speech gives `"text":""`. Each request writes one `[usage]` line
+(`id=tx-…`, `completion` = text tokens).
+
+`GET /v1/models` and Moltra Local's `GET /local/models/loaded` add
+`"capabilities":["transcription"]` to a speech model's row.
+
+### Error responses
+
+| Status | `code` | Condition |
+|--------|--------|-----------|
+| 400 | `invalid_multipart` | Not `multipart/form-data` with a boundary; truncated or malformed body |
+| 400 | `missing_required_parameter` | No `file` part |
+| 400 | `invalid_value` | Empty file; bad `response_format`, `stream` or `temperature` value; field too long |
+| 400 | `unsupported_value` | `srt` / `vtt`; `temperature` other than 0; a language the model does not speak |
+| 400 | `unsupported_parameter` | `timestamp_granularities` |
+| 400 | `invalid_audio` | The file is not audio the model reads |
+| 400 | `model_not_supported` | The model does not transcribe (or no transcription backend is installed) |
+| 404 | `model_not_found` | Several models loaded (or gateway mode) and `model` matches none |
+| 413 | `file_too_large` | Body or file over `PN_AUDIO_MAX_BYTES` |
+| 503 | `no_models_loaded` | No model loaded |
+| 503 | `server_shutting_down` | Server is draining |
+
+Source: `openai_audio.c`, `transcription_request.c`, `multipart.c`.
 
 ---
 

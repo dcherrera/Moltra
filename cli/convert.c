@@ -13,13 +13,20 @@
 #include "pth/pth.h"
 #include "safetensors/safetensors.h"
 
+#include "convert_tts.h"
+
 static void print_usage(const char *prog) {
     fprintf(stderr, "Usage: %s <input.pth> -o <output.safetensors> [--inspect]\n", prog);
+    fprintf(stderr, "       %s kokoro <hf_dir> <misaki_dir> -o <out.gguf> [--revision R]\n", prog);
     fprintf(stderr, "\nOptions:\n");
     fprintf(stderr, "  --inspect   Print tensor table and exit (no conversion)\n");
 }
 
 int main(int argc, char **argv) {
+    int tts_rc = pn_convert_tts_main(argc, argv);
+    if (tts_rc >= 0)
+        return tts_rc;
+
     const char *input = NULL;
     const char *output = NULL;
     int inspect = 0;

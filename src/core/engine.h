@@ -35,6 +35,7 @@ typedef enum {
     PN_ARCH_BONSAI,       /* PrismML Bonsai-27B: qwen35-family hybrid, dense SwiGLU FFN + native ternary (own forward entry, shares qwen35moe blocks) */
     PN_ARCH_QWEN4EXP,     /* Qwen4 (GGUF arch "qwen4exp"): hyper-connection streams, sparse attention, n-gram engram */
     PN_ARCH_INKLING2,     /* Inkling 2 Mini (GGUF arch "inkling2_loop"): looped core, attention residuals, sigmoid MoE */
+    PN_ARCH_KOKORO,       /* Kokoro-82M (GGUF arch "kokoro"): text-to-speech (tts.h); no token forward */
     PN_ARCH_ZIMAGE,       /* Z-Image (GGUF arch "zimage"): text-to-image DiT + text encoder + VAE; no token forward */
     PN_ARCH_UNKNOWN,
 } pn_arch;

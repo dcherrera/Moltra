@@ -292,6 +292,7 @@ A `moltra router` subcommand fans across separate serve processes.
 | **RWKV-X** | hybrid recurrent + sparse attention, WKV-7 kernel |
 | **Pixtral** | vision-language, continuous-batch decoder for bulk OCR |
 | **Qwen3-Embedding** | text embeddings over `/v1/embeddings` (last-token pooling, unit vectors) |
+| **Kokoro-82M** | text to speech on the CPU: `moltra speak --model kokoro-82m.gguf --voice af_heart --text "..." --out x.wav` (54 preset voices, WAV / FLAC / MP3) |
 
 **Formats:** GGUF (v2/v3, K-quants and legacy) and safetensors, mmap'd zero-copy.
 Per-model quants, measured throughput and a runnable command:
