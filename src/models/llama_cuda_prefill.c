@@ -159,7 +159,8 @@ tm_tensor *pn_llama_prefill_cuda(pn_model *model, const uint32_t *tokens,
     for (int i0 = 0; i0 < n_tokens; i0 += chunk) {
         int n = n_tokens - i0 < chunk ? n_tokens - i0 : chunk;
         stage_rows(model, g, tokens, embd_rows, i0, n);
-        for (int layer = 0; layer < g->n_layers; layer++)
+        int diag_layers = getenv("PN_DIAG_LAYERS") ? atoi(getenv("PN_DIAG_LAYERS")) : g->n_layers;
+        for (int layer = 0; layer < diag_layers; layer++)
             if (prefill_layer(model, g, layer, pos0 + i0, n) != 0) {
                 fprintf(stderr, "llama: flash prefill refused (pos %d, %d rows)\n", pos0 + i0, n);
                 return NULL;   /* device rows past kv_valid are unused; state unchanged */
