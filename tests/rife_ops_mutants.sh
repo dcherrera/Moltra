@@ -9,7 +9,7 @@ mut() {  # name sed-expression expect(pass|fail)
     sed "$2" src/models/rife_ops_cpu.c > "$D/rife_ops_cpu.c"
     if [ "$3" = fail ] && cmp -s src/models/rife_ops_cpu.c "$D/rife_ops_cpu.c"; then echo "$1: not applied"; fail=1; return; fi
     rm -f "$D/t"
-    cp src/models/rife.h "$D/"
+    cp src/models/rife.h src/models/rife_ops_cpu_internal.h "$D/"
     cc -std=c11 -O1 -fno-fast-math -ffp-contract=off -I. -o "$D/t" tests/test_rife_ops.c "$D/rife_ops_cpu.c" -lm \
         || { echo "$1: does not build"; fail=1; return; }
     if "$D/t" >/dev/null 2>&1; then got=pass; else got=fail; fi
