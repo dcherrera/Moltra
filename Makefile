@@ -509,8 +509,10 @@ KOKORO_SRC = src/models/kokoro_load.c src/models/kokoro_blocks.c src/models/koko
 	src/models/speak_command.c src/models/tts_model.c
 QWEN3TTS_SRC = src/models/qwen3tts_codec.c src/models/qwen3tts_voice.c src/models/qwen3tts_sample.c
 QWEN3TTS_TEST_SRC = $(QWEN3TTS_SRC) src/core/sampling_modifiers.c
+# The Qwen3-TTS attachment (GGUF -> weights); part of libmoltra only.
+QWEN3TTS_MODEL_SRC = src/models/qwen3tts_load.c src/models/qwen3tts_talker.c
 TTS_HDR = $(wildcard src/audio/*.h src/text/*.h) src/models/vocoder_ops.h tests/audio_check.h
-PN_SRC += $(TTS_SRC) $(KOKORO_SRC) $(QWEN3TTS_SRC) $(G2P_SRC)
+PN_SRC += $(TTS_SRC) $(KOKORO_SRC) $(QWEN3TTS_SRC) $(QWEN3TTS_MODEL_SRC) $(G2P_SRC)
 
 # Oracle numerics (src/oracle/, the qwen4exp oracle blocks): llama.cpp's CPU rounding, bit for
 # bit. An archive with its own flags — never -ffast-math, no FP contraction (a fused multiply-add
@@ -3114,6 +3116,11 @@ $(TTS_CORE_TESTS): tests/%: tests/%.c $(TTS_SRC) $(TTS_HDR)
 # Qwen3-TTS sampling chain (penalty, masks, temperature, top-k / top-p, seeded draw).
 tests/test_qwen3tts_sample: tests/test_qwen3tts_sample.c src/models/qwen3tts_sample.c src/models/qwen3tts_sample.h src/core/sampling_modifiers.c
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3tts_sample.c src/models/qwen3tts_sample.c src/core/sampling_modifiers.c -lm
+
+# Qwen3-TTS end to end on a tiny random checkpoint (convert, pn_load, generate, decode): run under the guard.
+tests/test_qwen3tts_model: tests/test_qwen3tts_model.c $(PN_SRC) $(FOUNDRY_SRC) $(QWEN3TTS_CONVERT_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3tts_model.c $(sort $(PN_SRC) $(FOUNDRY_SRC) $(QWEN3TTS_CONVERT_SRC)) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # The Qwen3-TTS speaker encoder: mel vs a direct DFT, ECAPA vs a double reference.
 tests/test_qwen3tts_voice: tests/test_qwen3tts_voice.c $(QWEN3TTS_SRC) $(TTS_SRC) $(TTS_HDR) src/models/qwen3tts_voice.h

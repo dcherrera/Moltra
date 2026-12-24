@@ -176,6 +176,7 @@ static const char* arch_prefix(pn_arch arch) {
         case PN_ARCH_QWEN2:   return "qwen2";
         case PN_ARCH_QWEN3:   return "qwen3";
         case PN_ARCH_QWEN3_ASR: return "qwen3asr";
+        case PN_ARCH_QWEN3_TTS: return "qwen3tts";
         case PN_ARCH_PHI:     return "phi3";
         case PN_ARCH_MIXTRAL: return "llama";
         default:              return "llama";
