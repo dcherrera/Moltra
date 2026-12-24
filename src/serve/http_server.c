@@ -34,6 +34,8 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 /* Write all `len` bytes, retrying short/interrupted writes. Returns 0 on
@@ -84,6 +86,35 @@ int hs_listen(const char *host, int port)
     if (listen(fd, 16) < 0) {
         fprintf(stderr, "serve: listen() failed: %s\n", strerror(errno));
         close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int hs_listen_unix(const char *path)
+{
+    signal(SIGPIPE, SIG_IGN);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    if (!path || strlen(path) >= sizeof(addr.sun_path)) {
+        fprintf(stderr, "serve: unix socket path too long\n");
+        return -1;
+    }
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, strlen(path) + 1);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        fprintf(stderr, "serve: socket(AF_UNIX) failed: %s\n", strerror(errno));
+        return -1;
+    }
+    unlink(path);   /* a stale socket from a process that died */
+    mode_t old = umask(0177);   /* the socket is born 0600: no window where others can connect */
+    int rc = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+    umask(old);
+    if (rc < 0 || chmod(path, 0600) < 0 || listen(fd, 16) < 0) {
+        fprintf(stderr, "serve: unix socket %s: %s\n", path, strerror(errno));
+        close(fd);
+        unlink(path);
         return -1;
     }
     return fd;
