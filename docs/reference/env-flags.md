@@ -100,6 +100,7 @@ read once into a static cache on first call and never re-read.
 
 | Flag | Values | Default | Parse | Effect | Source |
 |------|--------|---------|-------|--------|--------|
+| `PN_AUDIO_MAX_BYTES` | integer (bytes) | `26214400` (25 MB) | `strtoull`; 0 or unparseable = default | Largest audio file `POST /v1/audio/transcriptions` takes (413 past it). | `openai_audio.c` |
 | `PN_THREADS` | integer | `0` (auto) | `atoi` | CPU thread-pool size for `USE_THREADS` builds. `0` = auto-detect. | `engine.c:772` |
 | `PN_ASYNC_POLL_US` | integer 50–20000 | `500` | `atol`, clamped `[50, 20000]` | Async step poll interval in microseconds (exponential backoff up to this cap). | `serve_generation.c:422` |
 | `PN_HOST_RESERVE_BYTES` | integer (bytes) | `max(1 GiB, 15% × MemTotal)` | `strtoull` | Override host RAM reserve held off-limits for admission. Values ≤0 or unparseable fall back to the formula. | `pn_memwatch.c:62` |
@@ -114,6 +115,7 @@ read once into a static cache on first call and never re-read.
 | `PN_TT_AVOID_DRAM_BANKS` | bank list, e.g. `1` or `1,5` | unset (every bank used) | comma-separated bank numbers; a list naming every bank is ignored | (Tenstorrent) Hold the named card DRAM banks' free space at device open so activation staging and weight placement skip them; prints the MiB held. For a card whose DRAM bank returns wrong data to core traffic while host reads and writes look clean. Costs that bank's capacity. | `pn_tt_device.c:485` |
 | `PN_TT_BF16_RESIDENT` | `1` | unset (off) | `atoi == 1` | (Tenstorrent) Place BF16 dense weights as resident `rtriad_bf16` matvecs instead of keeping them on the host. | `pn_tt_mixw_arm.c` |
 | `PN_IK_CARD` | `moe`, `dense`, `0` | unset (CPU) | string compare | (Tenstorrent, Inkling 2) `moe`: every visit's router and experts on the card; `dense`: the dense matmuls too (with `PN_TT_BF16_RESIDENT=1`, resident). Weights from the FTTW at `PN_FTTW_ORACLE`; the load fails if the card backend does not open. | `inkling2_engine.c` |
+| `PN_IK_TT_ATTN`, `PN_IK_TT_PROJ`, `PN_IK_TT_PRE` | `0` | on with `PN_IK_CARD=dense` | `0` = off | (Tenstorrent, Inkling 2) every visit's attention (`ikattn`, hi / lo), its controllers, norms and projections, and its pre-ops (convs, clips, norms, K / V cache in the reader) on the card. `PN_IK_TT_ATTN=0` keeps the attention side on the host; `PN_IK_TT_PRE=0` or `PN_IK_TT_PROJ=0` keeps the pre-ops there (the PRE program needs the projections on the card). | `inkling2_engine.c` |
 
 ---
 

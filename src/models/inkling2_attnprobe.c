@@ -3,7 +3,7 @@
 /**
  * @file   inkling2_attnprobe.c
  * @brief  One attention head under a chosen arithmetic (inkling2_attnprobe.h).
- * @status New 2026-12-22.
+ * @status New 2026-12-22; the card's hi / lo form (PN_IK_PROBE_LL) 2026-12-23.
  * @issues None
  * @todo None
  * Compiled without fast-math reassociation or contraction: the association is part of the arithmetic.
@@ -129,6 +129,151 @@ static void attend_f64(const pn_ik_probe *pb, float *out, double *s, double *w) 
     free(p);
 }
 
+/* x at point `bit` as the card's pair: hi / lo with the point's HL bit, hi = bf16 and lo 0 at bf16, x and 0 when the
+ * point is not rounded. */
+static void split(unsigned flags, unsigned bit, float x, float *h, float *l) {
+    if (!(flags & bit)) {
+        *h = x, *l = 0.0f;
+        return;
+    }
+    *h = bf16_rne(x);
+    *l = (flags & ((bit << 11) | (bit << 15))) ? bf16_rne(x - *h) : 0.0f;
+}
+
+/* sum ah.bh + ah.bl + al.bh, each 32-wide chunk's three passes in turn (the card's matmul accumulation) */
+static float dot_ll(const float *ah, const float *al, const float *bh, const float *bl, int n) {
+    float acc = 0.0f;
+
+    for (int c0 = 0; c0 < n; c0 += 32) {
+        const int c1 = c0 + 32 < n ? c0 + 32 : n;
+
+        for (int i = c0; i < c1; i++)
+            acc += ah[i] * bh[i];
+        for (int i = c0; i < c1; i++)
+            acc += ah[i] * bl[i];
+        for (int i = c0; i < c1; i++)
+            acc += al[i] * bh[i];
+    }
+    return acc;
+}
+
+/* PN_IK_PROBE_LL: the card's hi / lo form (inkling2_attnprobe.h). */
+static void attend_ll(const pn_ik_probe *pb, unsigned f, int block, float *out, double *s, double *w) {
+    const int n = pb->n, hd = pb->hd, nr = pb->n_rel;
+    float *qh = calloc((size_t)hd, sizeof(float)), *ql = calloc((size_t)hd, sizeof(float));
+    float *kh = calloc((size_t)hd, sizeof(float)), *kl = calloc((size_t)hd, sizeof(float));
+    float *rh = calloc((size_t)nr + 1, sizeof(float)), *rl = calloc((size_t)nr + 1, sizeof(float));
+    float *bh = calloc((size_t)nr + 1, sizeof(float)), *bl = calloc((size_t)nr + 1, sizeof(float));
+    float *oh = calloc((size_t)hd, sizeof(float)), *ph = calloc((size_t)block, sizeof(float));
+    float *pl = calloc((size_t)block, sizeof(float)), *vh = calloc((size_t)block, sizeof(float));
+    float *vl = calloc((size_t)block, sizeof(float));
+    double *wacc = calloc((size_t)n + 1, sizeof(double));
+    unsigned char *keep = calloc((size_t)block, 1);
+    float mx, sh, l, ws;
+
+    if (!qh || !ql || !kh || !kl || !rh || !rl || !bh || !bl || !oh || !ph || !pl || !vh || !vl || !wacc || !keep)
+        abort();
+    if ((f & PN_IK_PROBE_IN) && !(f & (PN_IK_PROBE_HL_IN | PN_IK_PROBE_H3_IN))) {
+        const float sc16 = bf16_rne(pb->scale);
+
+        for (int i = 0; i < hd; i++)
+            qh[i] = bf16_rne(bf16_rne(pb->q[i]) * sc16);
+    } else {
+        for (int i = 0; i < hd; i++)
+            split(f, PN_IK_PROBE_IN, pb->q[i] * pb->scale, &qh[i], &ql[i]);
+    }
+    for (int t = 0; t < nr; t++)
+        split(f, PN_IK_PROBE_IN, pb->r[t], &rh[t], &rl[t]);
+    split(f, PN_IK_PROBE_IN, pb->sink, &mx, &sh);
+    l = (f & PN_IK_PROBE_SINKX) ? expf(pb->sink - mx) : 1.0f;
+    ws = l;
+    for (int b0 = 0; b0 < n; b0 += block) {
+        const int nb = n - b0 < block ? n - b0 : block;
+        float mn = mx, lsum = 0.0f, c;
+
+        for (int t = 0; t < nb; t++) {
+            const int j = b0 + t, dist = (n - 1) - j;
+            float acc, lo;
+
+            keep[t] = (unsigned char)live(pb, j);
+            ph[t] = pl[t] = 0.0f;
+            if (!keep[t])
+                continue;
+            for (int i = 0; i < hd; i++)
+                split(f, PN_IK_PROBE_KV, pb->k[(size_t)j * (size_t)pb->kd + (size_t)i], &kh[i], &kl[i]);
+            acc = dot_ll(qh, ql, kh, kl, hd);
+            if (pb->bias && dist < pb->rel_rows) {
+                for (int t2 = 0; t2 < nr; t2++)
+                    split(f, PN_IK_PROBE_IN, pb->bias[(size_t)dist * (size_t)nr + (size_t)t2], &bh[t2], &bl[t2]);
+                acc += dot_ll(rh, rl, bh, bl, nr);
+            }
+            split(f, PN_IK_PROBE_S, acc, &ph[t], &lo);
+            pl[t] = lo;
+            if (s)
+                s[j] = (double)ph[t] + (double)lo;
+            mn = fmaxf(mn, ph[t]);
+        }
+        for (int t = 0; t < nb; t++) {
+            if (!keep[t]) {
+                if (s)
+                    s[b0 + t] = 0.0;
+                continue;
+            }
+            split(f, PN_IK_PROBE_P, expf((ph[t] - mn) + pl[t]), &ph[t], &pl[t]);
+        }
+        for (int t0 = 0; t0 < nb; t0 += 32) {
+            const int t1 = t0 + 32 < nb ? t0 + 32 : nb;
+
+            for (int t = t0; t < t1; t++)
+                lsum += ph[t];
+            for (int t = t0; t < t1; t++)
+                lsum += pl[t];
+        }
+        c = expf(mx - mn);
+        l = l * c + lsum;
+        if (f & PN_IK_PROBE_CARRY)
+            l = hilo(l);
+        for (int i = 0; i < hd; i++) {
+            float pv = 0.0f;
+
+            for (int t = 0; t < nb; t++)
+                split(f, PN_IK_PROBE_KV, pb->v[(size_t)(b0 + t) * (size_t)pb->kd + (size_t)i], &vh[t], &vl[t]);
+            for (int t0 = 0; t0 < nb; t0 += 32) {
+                const int t1 = t0 + 32 < nb ? t0 + 32 : nb;
+
+                for (int t = t0; t < t1; t++)
+                    pv += ph[t] * vh[t];
+                for (int t = t0; t < t1; t++)
+                    pv += ph[t] * vl[t];
+                for (int t = t0; t < t1; t++)
+                    pv += pl[t] * vh[t];
+            }
+            oh[i] = oh[i] * c + pv;
+            if (f & PN_IK_PROBE_CARRY)
+                oh[i] = hilo(oh[i]);
+        }
+        for (int j = 0; j < b0; j++)
+            wacc[j] *= (double)c;
+        for (int t = 0; t < nb; t++)
+            wacc[b0 + t] = (double)ph[t] + (double)pl[t];
+        ws *= c;
+        mx = mn;
+    }
+    {
+        const float inv = 1.0f / l;
+
+        for (int i = 0; i < hd; i++)
+            out[i] = oh[i] * inv;
+    }
+    if (w) {
+        for (int j = 0; j < n; j++)
+            w[j] = wacc[j] / (double)l;
+        w[n] = (double)ws / (double)l;
+    }
+    free(qh), free(ql), free(kh), free(kl), free(rh), free(rl), free(bh), free(bl), free(oh), free(ph), free(pl);
+    free(vh), free(vl), free(wacc), free(keep);
+}
+
 void pn_ik_probe_attend(const pn_ik_probe *pb, unsigned f, int block, float *out, double *s, double *w) {
     const int n = pb->n, hd = pb->hd, nr = pb->n_rel;
     const int tdot = (f & PN_IK_PROBE_TREE_DOT) != 0, tsum = (f & PN_IK_PROBE_TREE_SUM) != 0;
@@ -144,6 +289,10 @@ void pn_ik_probe_attend(const pn_ik_probe *pb, unsigned f, int block, float *out
     }
     if (block <= 0)
         block = 256;
+    if (f & PN_IK_PROBE_LL) {
+        attend_ll(pb, f, block, out, s, w);
+        return;
+    }
     qs = calloc((size_t)hd, sizeof(float)), rr = calloc((size_t)nr + 1, sizeof(float));
     kr = calloc((size_t)hd, sizeof(float)), o = calloc((size_t)hd, sizeof(float));
     sc = calloc((size_t)block, sizeof(float)), tmp = calloc((size_t)scratch, sizeof(float));
