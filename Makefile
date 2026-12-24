@@ -2921,18 +2921,24 @@ golden: tests/gen_golden_qwen35
 	./tests/gen_golden_qwen35
 
 # Converter CLI (pantheon-convert: the old name, a symlink). `moltra-convert qwen3-asr` is the
-# Qwen3-ASR HF -> GGUF converter (src/convert/qwen3asr_*.c).
+# Qwen3-ASR HF -> GGUF converter (src/convert/qwen3asr_*.c); `moltra-convert rife` the RIFE 4.25
+# torch checkpoint -> GGUF converter (src/convert/rife_convert.c).
 # Narration converters: torch .pt reader, GGUF writer, JSON reader, sha256.
 TTS_CONVERT_SRC = cli/convert_tts.c src/convert/kokoro_convert.c src/convert/torch_zip.c \
 	src/convert/torch_pickle.c src/formats/gguf_kv_write.c src/serve/json_reader.c \
 	src/serve/json_writer.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(FOUNDRY)/tt/convert/ft_sha256.c
+RIFE_CONVERT_OWN = src/convert/rife_convert.c src/models/rife_arch.c src/formats/gguf_stream_write.c \
+	src/formats/gguf.c src/formats/gguf_dequant.c $(TILED_SRC) $(HOST_ADMIT_SRC) src/core/pn_log.c
+RIFE_CONVERT_SRC = $(RIFE_CONVERT_OWN) src/formats/gguf_kv_write.c $(FOUNDRY)/pth/pth.c \
+	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
 QWEN3ASR_CONVERT_SRC = $(wildcard src/convert/qwen3asr_*.c) src/convert/hf_bpe_tokenizer.c src/formats/gguf_stream_write.c \
 	src/formats/gguf_kv_write.c src/formats/gguf.c src/formats/gguf_dequant.c src/core/pn_log.c $(TILED_SRC) \
 	$(HOST_ADMIT_SRC) src/serve/json_reader.c src/serve/json_writer.c \
 	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
 # Qwen3-TTS HF -> GGUF converter (src/convert/qwen3tts_*.c): reuses the ASR converter's name map, sha256 and BPE writer.
 QWEN3TTS_CONVERT_SRC = $(wildcard src/convert/qwen3tts_*.c) $(QWEN3ASR_CONVERT_SRC)
-CONVERT_CLI_SRC = $(sort $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c $(TTS_CONVERT_SRC) $(QWEN3ASR_CONVERT_SRC) $(wildcard src/convert/qwen3tts_*.c))
+CONVERT_CLI_SRC = $(sort $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c $(TTS_CONVERT_SRC) $(QWEN3ASR_CONVERT_SRC) $(wildcard src/convert/qwen3tts_*.c) \
+	$(RIFE_CONVERT_OWN))
 moltra-convert: cli/convert.c $(CONVERT_CLI_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ cli/convert.c $(CONVERT_CLI_SRC) -lm
 	@rm -f pantheon-convert
@@ -2953,6 +2959,10 @@ tests/test_qwen3tts_convert: tests/test_qwen3tts_convert.c $(QWEN3TTS_CONVERT_SR
 # The Qwen3-ASR converter on a tiny synthetic checkpoint the test writes under build/
 tests/test_qwen3asr_convert: tests/test_qwen3asr_convert.c $(QWEN3ASR_CONVERT_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3asr_convert.c $(QWEN3ASR_CONVERT_SRC) -lm
+
+# The RIFE converter on synthetic torch checkpoints the test writes under build/scratch/
+tests/test_rife_convert: tests/test_rife_convert.c $(RIFE_CONVERT_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_rife_convert.c $(RIFE_CONVERT_SRC) -lm
 
 pantheon-convert: moltra-convert
 
