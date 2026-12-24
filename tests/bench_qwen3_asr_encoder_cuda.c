@@ -9,7 +9,8 @@
  *   @assay metric step=<s> ms_per_audio_s=<v> ms=<v>
  *   @assay done status=ok (or status=fail when an encode fails)
  * The GEMM arm comes from PN_ASR_CUDA_GEMM (default: the weight type's batched matvec; sgemm: f32
- * weights through cuBLAS). Kernel counts per encode: run it under nvprof --print-gpu-summary.
+ * weights through cuBLAS). After each timed encode an untimed one counts driver calls (fc_call_census):
+ *   census: <n> launches (<per audio s>), <syncs>, <h2d>, <d2h>
  *
  * Usage: bench_qwen3_asr_encoder_cuda [seconds ...]   (default 10 30 120)
  * NOT part of the suite (needs a CUDA die). Exit 0 when every encode ran.
@@ -20,6 +21,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "cuda/fc_cuda.h"
 #include "../src/models/qwen3_asr.h"
 #include "../src/models/qwen3_asr_ops_cuda.h"
 
@@ -130,6 +132,15 @@ int main(int argc, char **argv)
         double t0 = now_ms();
         int erc = mel && out ? pn_asr_encode(o, &hp, &w, mel, frames, out, &n_tok) : -1;
         double ms = now_ms() - t0;
+        /* Census: one more encode, untimed, counting driver calls (fc_call_census). */
+        fc_call_census c0, c1;
+        if (erc == 0 && k >= 0) {
+            fc_call_census_enable(1);
+            fc_call_census_read(&c0);
+            erc = pn_asr_encode(o, &hp, &w, mel, frames, out, &n_tok);
+            fc_call_census_read(&c1);
+            fc_call_census_enable(0);
+        }
         free(mel);
         free(out);
         if (erc != 0) {
@@ -139,8 +150,13 @@ int main(int argc, char **argv)
         }
         if (k < 0)
             continue;
+        unsigned long long launches = c1.launches - c0.launches;
         printf("encode %d s: %.1f ms, %.2f ms/audio s, %d tokens\n", sec, ms, ms / sec, n_tok);
-        printf("@assay metric step=%d ms_per_audio_s=%.3f ms=%.1f\n", sec, ms / sec, ms);
+        printf("  census: %llu launches (%.1f per audio s), %llu syncs, %llu h2d, %llu d2h\n", launches,
+               (double)launches / sec, c1.syncs - c0.syncs, (c1.h2d_sync + c1.h2d_async) - (c0.h2d_sync + c0.h2d_async),
+               (c1.d2h_sync + c1.d2h_async) - (c0.d2h_sync + c0.d2h_async));
+        printf("@assay metric step=%d ms_per_audio_s=%.3f ms=%.1f launches_per_audio_s=%.1f\n", sec, ms / sec, ms,
+               (double)launches / sec);
     }
     printf("@assay done status=ok\n");
     pn_asr_ops_cuda_free(o);
