@@ -2061,6 +2061,10 @@ static void prefill_attn_pre_range(int start, int end, void *arg) {
  *                         owned tm_tensor via *out_last. Used by prefill.
  *   commit_pos != 0    -> advance state->pos by P (prefill). Verify passes 0 so
  *                         the K/V just written stays uncommitted (free rollback).
+ *   n_run > 0         -> run only layers [0, n_run) (early exit; the rest of the
+ *                         stack and the final norm are skipped).
+ *   all_hidden != NULL -> copy every row of the residual stream after the last
+ *                         layer run, before the final RMSNorm, into all_hidden[P*n_embd].
  *
  * Returns 0 on success, -1 on unsupported model / allocation failure (state left
  * untouched in that case). */
@@ -2068,7 +2072,7 @@ static int llama_batch_forward_seq(pn_model *model, const uint32_t *tokens,
                                    const float *const *embd_rows, int n_tokens,
                                    pn_state *state, tm_tensor **out_last,
                                    float *all_logits, float *out_last_hidden,
-                                   int commit_pos) {
+                                   int commit_pos, int n_run, float *all_hidden) {
     if (out_last) *out_last = NULL;
     if (!model || !state || !model->weights || n_tokens <= 0) return -1;
 
@@ -2221,7 +2225,8 @@ static int llama_batch_forward_seq(pn_model *model, const uint32_t *tokens,
     float scale = 1.0f / sqrtf((float)head_dim);
 
     /* 2. Transformer layers. */
-    for (int layer = 0; layer < cfg->n_layer; layer++) {
+    const int n_layers_run = n_run > 0 && n_run < cfg->n_layer ? n_run : cfg->n_layer;
+    for (int layer = 0; layer < n_layers_run; layer++) {
         pn_llama_qlayer *l = &qw->layers[layer];
 
         /* --- Attention --- */
@@ -2334,6 +2339,8 @@ static int llama_batch_forward_seq(pn_model *model, const uint32_t *tokens,
      *    - out_last: only the last row (prefill's returned logits are for the
      *      last token), matching the sequential path via a single pn_qmv. */
     int rc = 0;
+    if (all_hidden)
+        memcpy(all_hidden, hidden, (size_t)P * (size_t)n_embd * sizeof(float));
     if (all_logits) {
         for (int p = 0; p < P; p++)
             pn_vrms_norm_f32(hidden + (size_t)p * n_embd, qw->output_norm,
@@ -2393,7 +2400,7 @@ tm_tensor* pn_llama_prefill(pn_model *model, const uint32_t *tokens,
                             pn_state *state) {
     tm_tensor *last = NULL;
     if (llama_batch_forward_seq(model, tokens, embd_rows, n_tokens, state,
-                                &last, NULL, NULL, /*commit_pos=*/1) != 0)
+                                &last, NULL, NULL, /*commit_pos=*/1, 0, NULL) != 0)
         return NULL;
     return last;
 }
@@ -2406,7 +2413,7 @@ int pn_llama_verify(pn_model *model, const uint32_t *tokens,
                     pn_state *state, float *out_logits) {
     if (!out_logits) return -1;
     return llama_batch_forward_seq(model, tokens, embd_rows, n_tokens, state,
-                                   NULL, out_logits, NULL, /*commit_pos=*/0);
+                                   NULL, out_logits, NULL, /*commit_pos=*/0, 0, NULL);
 }
 
 /* Embedding pass: the same batched forward, but the output is the last row's
@@ -2415,7 +2422,16 @@ int pn_llama_last_hidden(pn_model *model, const uint32_t *tokens, int n_tokens,
                          pn_state *state, float *out_hidden) {
     if (!out_hidden) return -1;
     return llama_batch_forward_seq(model, tokens, NULL, n_tokens, state,
-                                   NULL, NULL, out_hidden, /*commit_pos=*/1);
+                                   NULL, NULL, out_hidden, /*commit_pos=*/1, 0, NULL);
+}
+
+/* Hidden-rows pass: the same batched forward through layers [0, n_layers), every row of
+ * the residual stream out, no final norm, no LM head (see header contract). */
+int pn_llama_hidden_rows(pn_model *model, const uint32_t *tokens, int n_tokens, int n_layers,
+                         pn_state *state, float *out_rows) {
+    if (!out_rows) return -1;
+    return llama_batch_forward_seq(model, tokens, NULL, n_tokens, state,
+                                   NULL, NULL, NULL, /*commit_pos=*/1, n_layers, out_rows);
 }
 
 int pn_llama_forward_batch(pn_model *model, const uint32_t *tokens,

@@ -211,6 +211,11 @@ int hs_read_request(int client_fd, hs_request *req)
         const char *e = strstr(auth, "\r\n");
         req->authorization = strndup(auth, e ? (size_t)(e - auth) : strlen(auth));
     }
+    const char *ctype = find_header(buf, "Content-Type");
+    if (ctype) {
+        const char *e = strstr(ctype, "\r\n");
+        req->content_type = strndup(ctype, e ? (size_t)(e - ctype) : strlen(ctype));
+    }
 
     /* Body: read Content-Length bytes past the header terminator. */
     size_t body_offset = (size_t)(header_end - buf) + 4;
@@ -234,6 +239,11 @@ int hs_read_request(int client_fd, hs_request *req)
         size_t have = len - body_offset;
         if (have > content_length) have = content_length;
         memcpy(req->body, buf + body_offset, have);
+        /* A client that sent "Expect: 100-continue" (curl does past 1 KiB) holds the body
+         * back until told to go on; without this it stalls about a second first. */
+        const char *expect = find_header(buf, "Expect");
+        if (have < content_length && expect && strncasecmp(expect, "100-continue", 12) == 0)
+            write_all(client_fd, "HTTP/1.1 100 Continue\r\n\r\n", 25);
         size_t got = have;
         while (got < content_length) {
             ssize_t n = read(client_fd, req->body + got, content_length - got);
@@ -257,6 +267,7 @@ void hs_request_free(hs_request *req)
     free(req->session_id);
     free(req->replica);
     free(req->tenant);
+    free(req->content_type);
     free(req->authorization);
     memset(req, 0, sizeof(*req));
 }
@@ -335,20 +346,26 @@ int hs_thread_principal_admin(void)
     return t_principal_admin;
 }
 
-void hs_send_json(int client_fd, int status, const char *json_body)
+void hs_send_body(int client_fd, int status, const char *content_type, const char *body,
+                  size_t blen)
 {
-    size_t blen = json_body ? strlen(json_body) : 0;
-    char header[256 + HS_THREAD_HEADERS_MAX];
+    char header[320 + HS_THREAD_HEADERS_MAX];
     int hn = snprintf(header, sizeof(header),
                       "HTTP/1.1 %d %s\r\n"
-                      "Content-Type: application/json\r\n"
+                      "Content-Type: %s\r\n"
                       "Content-Length: %zu\r\n"
                       "Access-Control-Allow-Origin: *\r\n"
                       "Connection: close\r\n%s\r\n",
-                      status, reason_phrase(status), blen, t_response_headers);
+                      status, reason_phrase(status), content_type, blen, t_response_headers);
     if (hn < 0 || (size_t)hn >= sizeof(header)) return;
     if (write_all(client_fd, header, (size_t)hn) != 0) return;
-    if (blen) write_all(client_fd, json_body, blen);
+    if (blen) write_all(client_fd, body, blen);
+}
+
+void hs_send_json(int client_fd, int status, const char *json_body)
+{
+    hs_send_body(client_fd, status, "application/json", json_body,
+                 json_body ? strlen(json_body) : 0);
 }
 
 void hs_send_error(int client_fd, int status, const char *type,
@@ -483,6 +500,16 @@ int hs_send_sse_comment(int client_fd, const char *text)
 {
     if (write_all(client_fd, ": ", 2) != 0 ||
         write_all(client_fd, text, strlen(text)) != 0)
+        return -1;
+    return write_all(client_fd, "\n\n", 2);
+}
+
+int hs_send_sse_event(int client_fd, const char *event, const char *json_data)
+{
+    if (write_all(client_fd, "event: ", 7) != 0 ||
+        write_all(client_fd, event, strlen(event)) != 0 ||
+        write_all(client_fd, "\ndata: ", 7) != 0 ||
+        write_all(client_fd, json_data, strlen(json_data)) != 0)
         return -1;
     return write_all(client_fd, "\n\n", 2);
 }

@@ -6,6 +6,9 @@
  *         (big values 1-31, count1 A/B) and the polyphase synthesis window D[512], recovered from
  *         an independent decoder, minimp3 (CC0, github.com/lieff/minimp3; not vendored: pass
  *         the directory holding minimp3.h).
+ * @status None
+ * @issues None
+ * @todo   None
  *
  * Huffman codes: minimp3 stores each table as a multi-level lookup array; this tool parses those
  * arrays from the header text and walks every bit pattern through the same lookup rule, which
@@ -17,10 +20,6 @@
  *
  * Build: cc -O2 -I<minimp3 dir> tools/gen_mp3_tables.c -o build/gen_mp3_tables -lm
  * Run:   build/gen_mp3_tables <minimp3 dir>/minimp3.h > src/audio/mp3_tables.c
- *
- * @status None
- * @issues None
- * @todo   None
  */
 #define MINIMP3_IMPLEMENTATION
 #define MINIMP3_FLOAT_OUTPUT

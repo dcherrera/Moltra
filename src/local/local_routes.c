@@ -25,6 +25,7 @@
 #include "local_host_routes.h"
 #include "local_key_routes.h"
 #include "local_model_routes.h"
+#include "local_serving.h"
 #include "local_people_routes.h"
 #include "local_relay_routes.h"
 #include "local_seats_routes.h"
@@ -32,6 +33,26 @@
 #include "local_uninstall.h"
 
 /* Snapshot the box: host facts + the card tree. */
+/* See local_routes.h. */
+void pn_local_desktop_units(const pn_local_ctx *ctx, const pn_host_info *host, pn_hw_report *hw)
+{
+    uint64_t budget = ctx->mem_budget ? ctx->mem_budget : host->ram_total;
+
+    for (int i = 0; i < hw->n_units; i++) {
+        pn_hw_unit *u = &hw->units[i];
+        if (strcmp(u->type, "cpu") != 0)
+            continue;
+        uint64_t used = u->mem_total > u->mem_free ? u->mem_total - u->mem_free : 0;
+        uint64_t left = budget > used ? budget - used : 0;
+        snprintf(u->type, sizeof(u->type), "%s", ctx->unit_type);
+        u->mem_total = budget;
+        u->mem_device_total = budget;
+        u->mem_free = left < host->ram_free ? left : host->ram_free;
+        if (u->card >= 0 && u->card < hw->n_cards)
+            snprintf(hw->cards[u->card].type, sizeof(hw->cards[u->card].type), "%s", ctx->unit_type);
+    }
+}
+
 void pn_local_snapshot_hardware(pn_local_ctx *ctx, pn_host_info *host, pn_hw_report *hw)
 {
     mr_info models[MR_MAX_MODELS];
@@ -39,6 +60,8 @@ void pn_local_snapshot_hardware(pn_local_ctx *ctx, pn_host_info *host, pn_hw_rep
 
     pn_host_info_collect(ctx->store_dir, ctx->started, host);
     pn_hw_report_build(pn_hw_family_detect(), models, n, host->ram_total, hw);
+    if (ctx->desktop)
+        pn_local_desktop_units(ctx, host, hw);
 }
 
 void pn_local_snapshot_hardware_fresh(pn_local_ctx *ctx, pn_host_info *host, pn_hw_report *hw)
@@ -103,7 +126,7 @@ int pn_local_routes_dispatch(int client_fd, pn_local_ctx *ctx, const hs_request 
 {
     int handled = 0;
 
-    if (pn_local_model_routes(client_fd, ctx, req))
+    if (pn_local_model_routes(client_fd, ctx, req) || pn_local_serving_routes(client_fd, ctx, req))
         return 1;
     if (strncmp(req->path, "/local/", 7) != 0)
         return 0;

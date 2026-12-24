@@ -126,9 +126,9 @@ int pn_unit_place(const pn_hw_report *hw, const pn_unit_request *req, int *units
         snprintf(reason, reason_cap, "bad unit count %d", req->count);
         return -1;
     }
-    if (strcmp(t, "cpu") == 0) {
+    if (pn_unit_type_is_cpu(t)) {
         if (have < 1) {
-            snprintf(reason, reason_cap, "needs the cpu unit free, it is in use");
+            snprintf(reason, reason_cap, "needs the %s unit free, it is in use", t);
             return -1;
         }
         return 0;   /* CPU-resident: no dies */
@@ -166,4 +166,9 @@ int pn_unit_place(const pn_hw_report *hw, const pn_unit_request *req, int *units
     }
     *n_out = place_spread(hw, req, units_out);
     return 0;
+}
+
+bool pn_unit_type_is_cpu(const char *type)
+{
+    return type && (strcmp(type, "cpu") == 0 || strcmp(type, "mac-cpu") == 0);
 }

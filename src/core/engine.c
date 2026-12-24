@@ -24,6 +24,8 @@
 #include "spec_draft_aim.h"
 #include "spec_sampling_chooser.h"
 #include "../models/bonsai.h"
+#include "../models/tts.h"
+#include "../models/zimage.h"
 #include "../models/qwen4exp.h"
 #include "../models/qwen4exp_serve.h"
 #include "../models/inkling2_engine.h"
@@ -256,6 +258,20 @@ pn_forward_fn pn_get_forward_fn(pn_arch arch) {
     }
 }
 
+/* A speech model has no token forward: generation on it is refused. */
+static tm_tensor *kokoro_no_token_forward(pn_model *model, uint32_t token, pn_state *state) {
+    (void)model, (void)token, (void)state;
+    pn_logf("engine: a Kokoro model speaks text (pn_tts_synthesize, moltra speak), not tokens");
+    return NULL;
+}
+
+/* An image model has no token forward: generation on it is refused. */
+static tm_tensor *zimage_no_token_forward(pn_model *model, uint32_t token, pn_state *state) {
+    (void)model, (void)token, (void)state;
+    fprintf(stderr, "engine: a Z-Image model generates images (moltra image), not tokens\n");
+    return NULL;
+}
+
 static pn_arch detect_arch_from_gguf(pn_gguf_file *gguf) {
     const char *arch = pn_gguf_get_str(gguf, "general.architecture");
     if (!arch) return PN_ARCH_UNKNOWN;
@@ -269,6 +285,7 @@ static pn_arch detect_arch_from_gguf(pn_gguf_file *gguf) {
     if (strcmp(arch, "qwen2") == 0) return PN_ARCH_QWEN2;
     if (strcmp(arch, "qwen3") == 0) return PN_ARCH_QWEN3;
     if (strcmp(arch, "qwen3asr") == 0) return PN_ARCH_QWEN3_ASR;
+    if (strcmp(arch, "zimage") == 0) return PN_ARCH_ZIMAGE;
     if (strcmp(arch, "phi") == 0)   return PN_ARCH_PHI;
     if (strcmp(arch, "phi3") == 0)  return PN_ARCH_PHI;
     if (strcmp(arch, "mistral") == 0) return PN_ARCH_MISTRAL;
@@ -304,6 +321,7 @@ static pn_arch detect_arch_from_gguf(pn_gguf_file *gguf) {
                                               : PN_ARCH_QWEN35MOE;
     if (strcmp(arch, "qwen4exp") == 0) return PN_ARCH_QWEN4EXP;
     if (strcmp(arch, "inkling2_loop") == 0) return PN_ARCH_INKLING2;
+    if (strcmp(arch, "kokoro") == 0) return PN_ARCH_KOKORO;
 
     pn_logf("engine: unknown architecture '%s'\n", arch);
     return PN_ARCH_UNKNOWN;
@@ -1249,6 +1267,25 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         pn_logf("engine: no architecture detected, trying llama\n");
         arch = PN_ARCH_LLAMA;
     }
+    /* Kokoro: its own loader reads the file (plain GGUF or a kept .ingot) on the CPU (tts.h). */
+    if (arch == PN_ARCH_KOKORO) {
+        char why[256] = "out of memory";
+        pn_model *model = calloc(1, sizeof(pn_model));
+        pn_tts *t = NULL;
+
+        pn_gguf_close(gguf);
+        if (!model || !(model->path = strdup(path)) || !(t = pn_tts_open(path, why, sizeof(why)))) {
+            pn_load_guard_refuse(path, why);
+            if (model) free(model->path);
+            free(model);
+            return NULL;
+        }
+        model->config.arch = arch;
+        model->weights = t;
+        model->forward = kokoro_no_token_forward;
+        return model;
+    }
+
     /* Only the Qwen4 loader decodes a coded GGUF's tensors (layer by layer at upload); every other
      * loader reads the mapping directly, whose coded bytes fault. */
     /* Qwen3-ASR decodes every tensor once here (it computes from the decoded weights on the CPU). */
@@ -1257,8 +1294,8 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         pn_gguf_close(gguf);
         return NULL;
     }
-    if (pn_gguf_is_coded(gguf) && arch != PN_ARCH_QWEN4EXP && arch != PN_ARCH_QWEN3_ASR) {
-        pn_load_guard_refuse(path, "a .ingot weights file loads only for Qwen4 (decoded at load)");
+    if (pn_gguf_is_coded(gguf) && arch != PN_ARCH_QWEN4EXP && arch != PN_ARCH_ZIMAGE && arch != PN_ARCH_QWEN3_ASR) {
+        pn_load_guard_refuse(path, "a .ingot weights file loads only for Qwen4, Z-Image and Qwen3-ASR (decoded at load)");
         pn_gguf_close(gguf);
         return NULL;
     }
@@ -1524,6 +1561,16 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
             model->weights = w;
             model->forward = pn_llama_forward_f32;
         }
+    } else if (arch == PN_ARCH_ZIMAGE) {
+        /* Z-Image: an image model (zimage.h); `moltra image` and the image API drive it. */
+        zim_model *zm = zim_from_gguf(gguf, ZIM_TE_F32, 0);
+        if (!zm) {
+            pn_model_free(model);
+            pn_gguf_close(gguf);
+            return NULL;
+        }
+        model->weights = zm;
+        model->forward = zimage_no_token_forward;
     } else {
         pn_logf("pn_load: architecture not yet supported\n");
         pn_model_free(model);
@@ -1645,10 +1692,16 @@ void pn_model_free(pn_model *model) {
             pn_gguf_file *gguf = pn_qwen35moe_gguf(qw);
             pn_qwen35moe_free(qw);
             if (gguf) pn_gguf_close(gguf);
+        } else if (model->config.arch == PN_ARCH_KOKORO) {
+            pn_tts_close((pn_tts *)model->weights);
         } else if (model->config.arch == PN_ARCH_QWEN4EXP) {
             pn_qwen4exp_engine_close((pn_qwen4exp_engine *)model->weights);
         } else if (model->config.arch == PN_ARCH_INKLING2) {
             pn_inkling2_engine_close((pn_ik_engine *)model->weights);
+        } else if (model->config.arch == PN_ARCH_ZIMAGE) {
+            pn_gguf_file *gguf = ((zim_model *)model->weights)->gguf;
+            zim_close((zim_model *)model->weights);
+            if (gguf) pn_gguf_close(gguf);
         } else if (model->config.arch == PN_ARCH_BONSAI) {
             void *bw = model->weights;
             pn_gguf_file *gguf = pn_bonsai_gguf(bw);
@@ -1730,6 +1783,12 @@ pn_state* pn_state_new(pn_model *model) {
         return state;
     }
 
+    /* Kokoro: a speech model keeps no token state. */
+    if (model->config.arch == PN_ARCH_KOKORO) {
+        state->arena = NULL;
+        return state;
+    }
+
     /* Inkling 2 Mini: every visit's KV and convolution state, ctx positions (inkling2_engine.h). */
     if (model->config.arch == PN_ARCH_INKLING2) {
         state->arena = NULL;
@@ -1737,6 +1796,12 @@ pn_state* pn_state_new(pn_model *model) {
             free(state);
             return NULL;
         }
+        return state;
+    }
+
+    /* Z-Image: an image model keeps no token state. */
+    if (model->config.arch == PN_ARCH_ZIMAGE) {
+        state->arena = NULL;
         return state;
     }
 
@@ -1810,6 +1875,10 @@ pn_state* pn_state_new(pn_model *model) {
 
 void pn_state_free(pn_state *state) {
     if (!state) return;
+    if (state->config && state->config->arch == PN_ARCH_KOKORO) {
+        free(state);
+        return;
+    }
     if (state->config && state->config->arch == PN_ARCH_RWKVX) {
         pn_rwkvx_state_free(state->kv_cache);
         free(state);
@@ -1832,6 +1901,10 @@ void pn_state_free(pn_state *state) {
     }
     if (state->config && state->config->arch == PN_ARCH_INKLING2) {
         pn_inkling2_state_release(state);
+        free(state);
+        return;
+    }
+    if (state->config && state->config->arch == PN_ARCH_ZIMAGE) {
         free(state);
         return;
     }
@@ -1870,6 +1943,8 @@ void pn_state_reset(pn_state *state) {
         pn_inkling2_state_reset(state);
         return;
     }
+    if (state->config && state->config->arch == PN_ARCH_KOKORO)
+        return;
     state->pos = 0;
     pn_llama_kv_cache *kv = (pn_llama_kv_cache *)state->kv_cache;
     if (kv) {
@@ -4529,9 +4604,22 @@ void pn_output_free(pn_output *out) {
 int pn_synthesize(pn_model *model, pn_state *state,
                   const char *text, float **out_samples,
                   int *out_sample_rate) {
-    (void)model; (void)state; (void)text; (void)out_samples; (void)out_sample_rate;
-    pn_logf("pn_synthesize: not yet supported (requires TTS model)\n");
-    return -1;
+    pn_tts_result r;
+    char err[256];
+
+    (void)state;
+    if (!model || model->config.arch != PN_ARCH_KOKORO) {
+        pn_logf("pn_synthesize: not a speech model");
+        return -1;
+    }
+    if (pn_tts_synthesize(model, text, NULL, NULL, NULL, &r, err, sizeof(err)) != 0 || r.n > INT32_MAX) {
+        pn_logf("pn_synthesize: %s", r.n > INT32_MAX ? "audio too long" : err);
+        pn_tts_result_free(&r);
+        return -1;
+    }
+    *out_samples = r.pcm;
+    *out_sample_rate = r.rate;
+    return (int)r.n;
 }
 
 int pn_attach_vision(pn_model *model, const char *mmproj_path) {
