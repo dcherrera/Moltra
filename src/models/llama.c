@@ -157,6 +157,7 @@ static int is_supported_quant(pn_gguf_quant type) {
     switch (type) {
         case GGUF_QUANT_F32:
         case GGUF_QUANT_F16:
+        case GGUF_QUANT_BF16:
         case GGUF_QUANT_Q4_0:
         case GGUF_QUANT_Q8_0:
         case GGUF_QUANT_Q4_K:
