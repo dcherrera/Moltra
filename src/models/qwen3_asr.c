@@ -7,8 +7,11 @@
  *         its embedding -> batched prefill -> greedy decode to a stop token -> the reference repetition fix and
  *         parse. Also pn_transcribe (the plain wrapper) and the audio helpers of moltra.h.
  *
- * @status Done for one pass (up to 1200 s).
- * @issues Audio past 1200 s is refused; the low-energy split of the reference is a later step.
+ * Audio past 1200 s is split at a low-energy point near each 1200 s mark (the reference split_audio_into_chunks);
+ * the pieces' texts are joined.
+ *
+ * @status Done.
+ * @issues None
  * @todo   None
  */
 #include <math.h>
@@ -89,24 +92,13 @@ static int build_prompt(pn_model *m, const pn_asr_hparams *hp, int n_audio, cons
     return rc ? -1 : 0;
 }
 
-/* 16 kHz, peak-normalised (the reference float_range_normalize), at least 0.5 s. */
+/* 16 kHz, peak-normalised (the reference float_range_normalize). */
 static float *prepare_pcm(const float *pcm, size_t n, int rate, int want_rate, size_t *n_out)
 {
     float *x = NULL;
     size_t m = 0;
     if (pn_resample(pcm, n, rate, want_rate, &x, &m) != 0)
         return NULL;
-    size_t min_n = (size_t)(MIN_SECONDS * want_rate);
-    if (m < min_n) {
-        float *g = realloc(x, min_n * sizeof(float));
-        if (!g) {
-            free(x);
-            return NULL;
-        }
-        x = g;
-        memset(x + m, 0, (min_n - m) * sizeof(float));
-        m = min_n;
-    }
     float peak = 0.0f;
     for (size_t i = 0; i < m; i++)
         peak = fabsf(x[i]) > peak ? fabsf(x[i]) : peak;
@@ -231,31 +223,21 @@ static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok
     return n;
 }
 
-int pn_asr_transcribe(pn_model *model, pn_state *state, const float *pcm, size_t n, int sample_rate,
-                      const pn_asr_opts *opts, pn_asr_delta_fn on_delta, void *user, pn_asr_result *out)
+
+/* One pass over prepared 16 kHz audio (at least 0.5 s). */
+static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr_model *a, const float *x, size_t m,
+                            const pn_asr_opts *opts, pn_asr_delta_fn on_delta, void *user, pn_asr_result *out)
 {
-    memset(out, 0, sizeof(*out));
-    const pn_qwen3_asr_model *a = model ? model->asr : NULL;
-    if (!a || !state || !pcm || n == 0 || sample_rate <= 0) {
-        fprintf(stderr, "pn_asr_transcribe: %s\n", a ? "no audio" : "not a speech-recognition model");
-        return -1;
-    }
     const pn_asr_hparams *hp = &a->hp;
-    size_t m = 0;
-    float *x = prepare_pcm(pcm, n, sample_rate, hp->sample_rate, &m), *mel = NULL, *emb = NULL;
+    float *mel = NULL, *emb = NULL;
     tok_list t = { 0 };
     raw_text raw = { calloc(1, 1), 0, 1, 0, opts && opts->language && opts->language[0] };
     int rc = -1, frames = (int)pn_log_mel_frames(m, hp->hop), n_audio = 0, audio_at = 0;
-    out->audio_s = (double)n / sample_rate;
-    if (!x || !raw.raw || out->audio_s > MAX_SECONDS) {
-        fprintf(stderr, "pn_asr_transcribe: %s\n", out->audio_s > MAX_SECONDS ? "audio longer than 1200 s" : "out of memory");
-        goto out;
-    }
     double t0 = now_s();
     int chunks = (frames + hp->chunk_frames - 1) / hp->chunk_frames;
     mel = malloc((size_t)hp->n_mels * (size_t)frames * sizeof(float));
     emb = malloc((size_t)chunks * PN_ASR_CHUNK_TOKENS * (size_t)hp->out_dim * sizeof(float));
-    if (!mel || !emb || pn_log_mel(x, m, hp->sample_rate, hp->n_fft, hp->hop, hp->n_mels, mel) != 0 ||
+    if (!raw.raw || !mel || !emb || pn_log_mel(x, m, hp->sample_rate, hp->n_fft, hp->hop, hp->n_mels, mel) != 0 ||
         pn_asr_encode(pn_asr_ops_cpu(), hp, &a->enc, mel, frames, emb, &n_audio) != 0 ||
         model->config.n_embd != hp->out_dim)
         goto out;
@@ -280,11 +262,68 @@ int pn_asr_transcribe(pn_model *model, pn_state *state, const float *pcm, size_t
     }
     rc = out->text ? 0 : -1;
 out:
-    free(x);
     free(mel);
     free(emb);
     free(t.v);
     free(raw.raw);
+    return rc;
+}
+
+/* Fold one piece into the whole: texts joined with no separator, languages as "A,B" without repeats in a row. */
+static int merge_piece(pn_asr_result *all, const pn_asr_result *p, int first)
+{
+    size_t a = all->text ? strlen(all->text) : 0, b = strlen(p->text);
+    char *g = realloc(all->text, a + b + 1);
+    if (!g)
+        return -1;
+    memcpy(g + a, p->text, b + 1);
+    all->text = g;
+    const char *last = strrchr(all->language, ',');
+    last = last ? last + 1 : all->language;
+    if (p->language[0] && strcmp(last, p->language) != 0) {
+        size_t l = strlen(all->language);
+        snprintf(all->language + l, sizeof(all->language) - l, "%s%s", l ? "," : "", p->language);
+    }
+    all->no_speech = (first || all->no_speech) && p->no_speech;
+    all->n_tokens += p->n_tokens;
+    all->encode_s += p->encode_s;
+    all->prefill_s += p->prefill_s;
+    all->decode_s += p->decode_s;
+    return 0;
+}
+
+int pn_asr_transcribe(pn_model *model, pn_state *state, const float *pcm, size_t n, int sample_rate,
+                      const pn_asr_opts *opts, pn_asr_delta_fn on_delta, void *user, pn_asr_result *out)
+{
+    memset(out, 0, sizeof(*out));
+    const pn_qwen3_asr_model *a = model ? model->asr : NULL;
+    if (!a || !state || !pcm || n == 0 || sample_rate <= 0) {
+        fprintf(stderr, "pn_asr_transcribe: %s\n", a ? "no audio" : "not a speech-recognition model");
+        return -1;
+    }
+    size_t m = 0, starts[256], min_n = (size_t)(MIN_SECONDS * a->hp.sample_rate);
+    float *x = prepare_pcm(pcm, n, sample_rate, a->hp.sample_rate, &m), *piece = NULL;
+    out->audio_s = (double)n / sample_rate;
+    size_t k = x ? pn_asr_split_points(x, m, a->hp.sample_rate, MAX_SECONDS, starts, 256) : 0;
+    int rc = x && k > 0 ? 0 : -1;
+    out->text = rc == 0 ? calloc(1, 1) : NULL;
+    for (size_t i = 0; rc == 0 && i < k; i++) {
+        size_t s = starts[i], e = i + 1 < k ? starts[i + 1] : m, len = e - s < min_n ? min_n : e - s;
+        pn_asr_result p;
+        memset(&p, 0, sizeof(p));
+        free(piece);
+        piece = calloc(len, sizeof(float));
+        rc = piece ? 0 : -1;
+        if (rc == 0) {
+            memcpy(piece, x + s, (e - s) * sizeof(float));
+            rc = transcribe_piece(model, state, a, piece, len, opts, on_delta, user, &p) || merge_piece(out, &p, i == 0);
+        }
+        free(p.text);
+    }
+    free(piece);
+    free(x);
+    if (rc != 0)
+        pn_asr_result_free(out);
     return rc;
 }
 
