@@ -468,6 +468,16 @@ int hs_send_sse_comment(int client_fd, const char *text)
     return write_all(client_fd, "\n\n", 2);
 }
 
+int hs_send_sse_event(int client_fd, const char *event, const char *json_data)
+{
+    if (write_all(client_fd, "event: ", 7) != 0 ||
+        write_all(client_fd, event, strlen(event)) != 0 ||
+        write_all(client_fd, "\ndata: ", 7) != 0 ||
+        write_all(client_fd, json_data, strlen(json_data)) != 0)
+        return -1;
+    return write_all(client_fd, "\n\n", 2);
+}
+
 int hs_end_sse(int client_fd)
 {
     /* sizeof-1, not a hand-counted 13 — "data: [DONE]\n\n" is 14 bytes; writing 13

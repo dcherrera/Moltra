@@ -268,8 +268,9 @@ static void write_loaded_status(json_writer *jw, pn_local_ctx *ctx, const pn_loa
                   prog && prog->phase == PN_LOAD_PHASE_UNLOADING ? "unloading" : "loaded",
                   row->n_dies > 0 ? e->hardware.unit_type : "cpu", row->sessions_used,
                   row->slots_held, row->seat_free ? "true" : "false");
-        if (row->transcription)
-            jw_raw(jw, ",\"capabilities\":[\"transcription\"]");
+        if (row->transcription || row->music)
+            jw_printf(jw, ",\"capabilities\":[%s%s%s]", row->transcription ? "\"transcription\"" : "",
+                      row->transcription && row->music ? "," : "", row->music ? "\"music\"" : "");
         write_progress(jw, prog);
         jw_raw(jw, "}");
         return;

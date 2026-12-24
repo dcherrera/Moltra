@@ -1342,10 +1342,12 @@ void oai_handle_models(int client_fd, mr_registry *reg)
          * see docs/reference/http-api.md. */
         if (info[i].context_window > 0)
             jw_printf(&jw, ",\"context_window\":%d", info[i].context_window);
-        /* `capabilities` — present for a speech model: POST /v1/audio/transcriptions
-         * answers with it. Additive; omitted for every other model. */
-        if (info[i].transcription)
-            jw_raw(&jw, ",\"capabilities\":[\"transcription\"]");
+        /* `capabilities` — what the model answers beyond chat: "transcription" (POST
+         * /v1/audio/transcriptions), "music" (POST /v1/audio/generations). Additive; omitted
+         * for a model with neither. */
+        if (info[i].transcription || info[i].music)
+            jw_printf(&jw, ",\"capabilities\":[%s%s%s]", info[i].transcription ? "\"transcription\"" : "",
+                      info[i].transcription && info[i].music ? "," : "", info[i].music ? "\"music\"" : "");
         /* `tool_choice_required_with_thinking` — a client may send
          * tool_choice "required" with thinking ON and rely on it: the think
          * block stays free and the turn ends in a parsed tool call (the

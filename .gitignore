@@ -172,6 +172,8 @@ tests/test_embed_model
 tests/test_embeddings_request
 tests/test_multipart
 tests/test_openai_audio
+tests/test_music_request
+tests/test_openai_music
 
 # Serve-scheduler + PC-batched gate binaries (source tracked, binary not)
 tests/test_serve_sched_qwen35

@@ -201,6 +201,10 @@ int hs_send_sse(int client_fd, const char *json_data);
  * `text` must not contain a newline. Returns 0, or -1 when the client is gone. */
 int hs_send_sse_comment(int client_fd, const char *text);
 
+/** Send one named SSE event: "event: <event>\ndata: <json>\n\n" (event and json without
+ * newlines). Returns 0, or -1 when the client is gone. */
+int hs_send_sse_event(int client_fd, const char *event, const char *json_data);
+
 /** Send the terminal "data: [DONE]\n\n" SSE event. Returns 0, or -1 when the
  * client is gone. */
 int hs_end_sse(int client_fd);
