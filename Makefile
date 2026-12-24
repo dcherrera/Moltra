@@ -2922,8 +2922,8 @@ moltra-convert: cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safete
 	@ln -s moltra-convert pantheon-convert
 
 # The RIFE converter on synthetic torch checkpoints the test writes under build/scratch/
-tests/test_rife_convert: tests/test_rife_convert.c $(RIFE_CONVERT_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_rife_convert.c $(RIFE_CONVERT_SRC) -lm
+tests/test_rife_convert: tests/test_rife_convert.c $(RIFE_CONVERT_SRC) src/models/rife_load.c $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_rife_convert.c $(RIFE_CONVERT_SRC) src/models/rife_load.c -lm
 pantheon-convert: moltra-convert
 
 # RIFE ops: the C reference is built without fast-math or FMA contraction (products rounded before
