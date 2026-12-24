@@ -36,7 +36,8 @@
 #define NTXT 4
 #define NLYR 6
 #define VOC 10
-#define MAXT 64
+#define POOL 3
+#define MAXT 96
 
 static int failures;
 #define CHECK(cond, ...)                                                                                     \
@@ -124,21 +125,25 @@ static void add_encoder(const char *p, int in_dim)
     snprintf(n, sizeof(n), "%s.norm.weight", p), add(&M, n, H, 0, 0, 1, 0.2f);
 }
 
+static int levels_last = 5;
 static int write_model(const char *path, const char *arch)
 {
     ft_gguf_kv_buffer kv = { 0 };
     ft_gguf_kv_add_string(&kv, "general.architecture", arch);
     const char *keys[] = { "hidden_size", "intermediate_size", "num_attention_heads", "num_key_value_heads",
                            "head_dim", "sliding_window", "text_hidden_dim", "timbre_hidden_dim", "timbre_fix_frame",
-                           "num_lyric_encoder_hidden_layers", "num_timbre_encoder_hidden_layers", "silence_frames" };
-    const int vals[] = { H, FF, NH, NKV, HD, WIN, TD, TB, TF, NLAYER, NLAYER, SF };
-    for (int i = 0; i < 12; i++) {
+                           "num_lyric_encoder_hidden_layers", "num_timbre_encoder_hidden_layers", "silence_frames",
+                           "num_attention_pooler_hidden_layers", "pool_window_size", "audio_acoustic_hidden_dim" };
+    const int vals[] = { H, FF, NH, NKV, HD, WIN, TD, TB, TF, NLAYER, NLAYER, SF, NLAYER, POOL, TB };
+    for (int i = 0; i < 15; i++) {
         char k[96];
         snprintf(k, sizeof(k), "acestep.%s", keys[i]);
         ft_gguf_kv_add_u32(&kv, k, (uint32_t)vals[i]);
     }
     ft_gguf_kv_add_f32(&kv, "acestep.rms_norm_eps", 1e-6f);
     ft_gguf_kv_add_f32(&kv, "acestep.rope_theta", 1000000.0f);
+    const int32_t levels[6] = { 8, 8, 8, 5, 5, levels_last };
+    pn_gguf_kv_add_arr(&kv, "acestep.fsq_input_levels", GGUF_TYPE_INT32, levels, 6);
     int rc = kv.failed ? -1 : ft_gguf_write_file(path, kv.bytes, kv.used, kv.count, M.t, (uint32_t)M.n, 32);
     ft_gguf_kv_free(&kv);
     return rc;
@@ -146,16 +151,13 @@ static int write_model(const char *path, const char *arch)
 
 #include "acestep_ref_ops.inc"
 
-/* A bidirectional Qwen3 encoder (pre-norm attention + SwiGLU, even layers sliding), final norm. */
-static void ref_encoder(const char *p, const double *x, int rows, int in_dim, double *out)
+/* The bidirectional Qwen3 layers of `p` (pre-norm attention + SwiGLU, even layers sliding) and its final norm, on
+ * h[rows][H] in place. */
+static void ref_layers(const char *p, double *h, int rows)
 {
     char f[96];
-    double h[16 * H], n[16 * H], q[16 * NH * HD], k[16 * NKV * HD], v[16 * NKV * HD], att[16 * NH * HD];
+    double n[16 * H], q[16 * NH * HD], k[16 * NKV * HD], v[16 * NKV * HD], att[16 * NH * HD];
     double g[16 * FF], u[16 * FF], o[16 * H];
-    snprintf(f, sizeof(f), "%s.embed_tokens.weight", p);
-    const double *ew = V(f, 0);
-    snprintf(f, sizeof(f), "%s.embed_tokens.bias", p);
-    ref_linear(x, rows, in_dim, ew, V(f, 0), H, h);
     for (int l = 0; l < NLAYER; l++) {
 #define W(sfx) (snprintf(f, sizeof(f), "%s.layers.%%d." sfx, p), V(f, l))
         memcpy(n, h, sizeof(double) * rows * H);
@@ -182,7 +184,17 @@ static void ref_encoder(const char *p, const double *x, int rows, int in_dim, do
     }
     snprintf(f, sizeof(f), "%s.norm.weight", p);
     ref_rms(h, rows, H, V(f, 0));
-    memcpy(out, h, sizeof(double) * rows * H);
+}
+
+/* An encoder: embed_tokens (+ bias), then ref_layers. */
+static void ref_encoder(const char *p, const double *x, int rows, int in_dim, double *out)
+{
+    char f[96];
+    snprintf(f, sizeof(f), "%s.embed_tokens.weight", p);
+    const double *ew = V(f, 0);
+    snprintf(f, sizeof(f), "%s.embed_tokens.bias", p);
+    ref_linear(x, rows, in_dim, ew, V(f, 0), H, out);
+    ref_layers(p, out, rows);
 }
 
 static void ref_encode(const float *text, const float *lyric, const float *timbre, int n_timbre, double *out)
@@ -236,6 +248,53 @@ static void test_encode(pn_ace_cond *c)
     free(want);
 }
 
+/* codes -> FSQ values (digits least significant first over [8, 8, 8, 5, 5, 5]) -> project_out -> embed -> + special
+ * per patch -> layers over each code's patches -> proj_out. */
+static void ref_detok(const int *codes, int n, double *out)
+{
+    static const int lv[6] = { 8, 8, 8, 5, 5, 5 };
+    for (int i = 0; i < n; i++) {
+        double fsq[6], qz[H], e[H], h[POOL * H];
+        for (int d = 0, s = 1; d < 6; s *= lv[d], d++)
+            fsq[d] = (double)((codes[i] / s) % lv[d]) / ((lv[d] - 1) / 2.0) - 1.0;
+        ref_linear(fsq, 1, 6, V("tokenizer.quantizer.project_out.weight", 0), V("tokenizer.quantizer.project_out.bias", 0),
+                   H, qz);
+        ref_linear(qz, 1, H, V("detokenizer.embed_tokens.weight", 0), V("detokenizer.embed_tokens.bias", 0), H, e);
+        const double *sp = V("detokenizer.special_tokens", 0);
+        for (int p = 0; p < POOL; p++)
+            for (int j = 0; j < H; j++)
+                h[p * H + j] = e[j] + sp[p * H + j];
+        ref_layers("detokenizer", h, POOL);
+        ref_linear(h, POOL, H, V("detokenizer.proj_out.weight", 0), V("detokenizer.proj_out.bias", 0), TB,
+                   out + (size_t)i * POOL * TB);
+    }
+}
+
+static void test_detok(pn_ace_cond *c)
+{
+    const int codes[3] = { 0, 63999, 12345 }, rows = 3 * POOL;
+    float hints[3 * POOL * TB], ctx[2 * 8 * TB];
+    double want[3 * POOL * TB], mag;
+    CHECK(pn_ace_cond_detok(c, codes, 3, hints, NULL, NULL) == 0, "detok");
+    ref_detok(codes, 3, want);
+    double e = max_err(hints, want, rows * TB, &mag);
+    CHECK(e <= 2e-5 * fmax(1.0, mag), "detok: max error %.3g (magnitude %.3g)", e, mag);
+    const int bad[1] = { 64000 };
+    CHECK(pn_ace_cond_detok(c, bad, 1, hints, NULL, NULL) == -1, "code 64000 accepted");
+    /* context: 8 frames, hints for the first 5, silence after; mask 1 */
+    CHECK(pn_ace_cond_context(c, hints, 5, 8, ctx) == 0, "context");
+    const double *sil = V("silence_latent", 0);
+    int ok = 1;
+    for (int t = 0; t < 8; t++)
+        for (int j = 0; j < TB; j++) {
+            ok &= ctx[t * 2 * TB + j] == (t < 5 ? hints[t * TB + j] : (float)sil[t * TB + j]);
+            ok &= ctx[t * 2 * TB + TB + j] == 1.0f;
+        }
+    CHECK(ok, "context frames: hints then silence, mask 1");
+    CHECK(pn_ace_cond_context(c, NULL, 0, 8, ctx) == 0 && ctx[2 * TB * 7] == (float)sil[7 * TB], "context (silence)");
+    CHECK(pn_ace_cond_context(c, NULL, 0, SF + 1, ctx) == -1, "context longer than the silence latent accepted");
+}
+
 static void test_lookup(const char *dir)
 {
     char path[256];
@@ -269,6 +328,12 @@ int main(void)
     add_encoder("encoder.timbre_encoder", TB);
     add(&M, "encoder.text_projector.weight", H, TD, 0, 0, 0.3f);
     add(&M, "silence_latent", SF, TB, 1, 0, 1.0f);
+    add_encoder("detokenizer", H);
+    add(&M, "tokenizer.quantizer.project_out.weight", H, 6, 0, 0, 0.3f);
+    add(&M, "tokenizer.quantizer.project_out.bias", H, 0, 0, 0, 0.1f);
+    add(&M, "detokenizer.proj_out.weight", TB, H, 0, 0, 0.3f);
+    add(&M, "detokenizer.proj_out.bias", TB, 0, 0, 0, 0.1f);
+    add(&M, "detokenizer.special_tokens", POOL, H, 0, 0, 0.5f);
     char path[256];
     snprintf(path, sizeof(path), "%s/tiny.gguf", dir);
     CHECK(write_model(path, "acestep-dit") == 0, "write");
@@ -280,9 +345,18 @@ int main(void)
         return 1;
     }
     test_encode(&c);
+    test_detok(&c);
     pn_ace_cond_free(&c);
     pn_gguf_close(f);
     test_lookup(dir);
+    levels_last = 4;
+    snprintf(path, sizeof(path), "%s/bad_levels.gguf", dir);
+    CHECK(write_model(path, "acestep-dit") == 0, "write");
+    f = pn_gguf_open(path);
+    CHECK(f && pn_ace_cond_load(&c, f, pn_dit_ops_cpu(1)) == -1, "FSQ levels [8, 8, 8, 5, 5, 4] accepted");
+    if (f)
+        pn_gguf_close(f);
+    levels_last = 5;
     snprintf(path, sizeof(path), "%s/wrong_arch.gguf", dir);
     CHECK(write_model(path, "qwen3") == 0, "write");
     f = pn_gguf_open(path);

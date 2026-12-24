@@ -46,6 +46,11 @@ typedef struct pn_ace_cond {
     float eps, rope_theta;
     pn_ace_encoder lyric, timbre;
     pn_dit_weight text_proj;  /* text_dim -> hidden, no bias */
+    pn_ace_encoder detok;     /* detokenizer: embed hidden -> hidden, 2 layers, norm */
+    pn_dit_weight fsq_out;    /* tokenizer.quantizer.project_out: FSQ values -> hidden */
+    pn_dit_weight detok_out;  /* detokenizer.proj_out: hidden -> latent_ch */
+    float *special;           /* detokenizer.special_tokens [pool][hidden], host */
+    int pool, latent_ch;
     const float *silence;     /* [silence_frames][timbre_dim], in the GGUF */
     int silence_frames;
     pn_ace_owner own;
@@ -58,8 +63,27 @@ void pn_ace_cond_free(pn_ace_cond *c);
 /** Rows of the text encoder's `token_embd.weight` for ids[0 .. n) into out[n][dim] (f32). 0, or -1 (bad id). */
 int pn_ace_cond_lyric_lookup(pn_gguf_file *te, const int *ids, int n, int dim, float *out);
 
+/**
+ * The encoder layer stack + final norm of `e` on h[rows][hidden] (already embedded; h is overwritten): attention and
+ * RoPE positions restart every `group` rows (0 = one sequence). Result into out[rows][hidden] (host). 0 or -1.
+ */
+int pn_ace_cond_layers(const pn_ace_cond *c, const pn_ace_encoder *e, pn_dit_buf *h, int rows, int group, float *out);
+
 /** Rows of the packed condition for these lengths: lyric + 1 + text. */
 int pn_ace_cond_rows(int n_text, int n_lyric);
+
+/**
+ * Detokenize LM codes (0 .. 63,999) into hints[n * pool][latent_ch] (25 Hz latents): FSQ values, project_out, embed,
+ * + special_tokens per patch, the 2 layers over each code's `pool` patches, norm, proj_out. `dump` gets
+ * "detok_output". 0, or -1 (bad code).
+ */
+int pn_ace_cond_detok(const pn_ace_cond *c, const int *codes, int n, float *hints, pn_ace_dump_fn dump, void *user);
+
+/**
+ * Context latents ctx[T][2 * latent_ch]: per frame the source (hints[t] while t < n_hints, else the silence latent;
+ * hints NULL = silence only) then the chunk mask (1: every frame generated). 0 or -1 (T beyond the silence latent).
+ */
+int pn_ace_cond_context(const pn_ace_cond *c, const float *hints, int n_hints, int T, float *ctx);
 
 /**
  * Encode: text[n_text][text_dim] (the text encoder's final states), lyric[n_lyric][text_dim] (lyric token

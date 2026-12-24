@@ -17,6 +17,11 @@ src/models/acestep_cond.c|s/o->rope\(BE, q, cs, sn, rows, c->heads, c->head_dim,
 src/models/acestep_cond.c|s/o->rms_norm\(BE, n, h, L->post_norm, rows/o->rms_norm(BE, n, h, L->in_norm, rows/
 src/models/acestep_cond.c|s/\(size_t\)ids\[i\] \* dim \+ j/(size_t)ids[i] + j/
 src/models/acestep_cond.c|s/L->sliding \? c->window : -1/-1/
+src/models/acestep_detok.c|s/pn_ace_cond_layers\(c, &c->detok, h, \(int\)rows, c->pool, x\)/pn_ace_cond_layers(c, \&c->detok, h, (int)rows, 0, x)/
+src/models/acestep_detok.c|s/c->special\[\(r % c->pool\) \* H \+ j\]/c->special[(r \/ c->pool % c->pool) * H + j]/
+src/models/acestep_detok.c|s/ctx\[\(size_t\)t \* 2 \* L \+ L \+ j\] = 1\.0f;/ctx[(size_t)t * 2 * L + L + j] = 0.0f;/
+src/models/acestep_detok.c|s/hints && t < n_hints/hints \&\& t <= n_hints/
+src/models/acestep_cond.c|s/o->copy\(BE, att, g0 \* qd, s\[3\], 0, n \* qd\)/o->copy(BE, att, 0, s[3], 0, n * qd)/
 '
 copy_tree() {
     rm -rf "$D" && mkdir -p "$D"
