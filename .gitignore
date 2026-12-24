@@ -227,6 +227,7 @@ tests/test_qwen35_ckpt_band
 tests/test_*
 tests/bench_*
 tests/gen_golden_*
+tests/*_check
 !tests/*.c
 !tests/*.h
 !tests/*.py

@@ -487,11 +487,14 @@ AUDIO_SRC = src/audio/fft.c src/audio/stft.c src/audio/mel_fb.c src/audio/md5.c 
 	src/audio/wav_write.c src/audio/flac_enc.c src/audio/mp3_enc.c src/audio/mp3_huff.c \
 	src/audio/mp3_tables.c src/audio/audio_encode.c src/audio/audio_post.c
 TEXT_SRC = src/text/text_num.c src/text/text_norm.c src/text/text_norm_words.c src/text/sentences.c
+# English G2P (reads its lexicons from a kokoro GGUF, so it links the GGUF reader).
+G2P_SRC = src/text/g2p_en.c src/text/g2p_lex.c src/text/g2p_fallback.c src/text/g2p_nrl.c \
+	src/text/g2p_nrl_rules.c
 TTS_SRC = $(AUDIO_SRC) $(TEXT_SRC) src/models/vocoder_ops_cpu.c src/models/vocoder_ops_cpu_dsp.c
 KOKORO_SRC = src/models/kokoro_load.c src/models/kokoro_blocks.c src/models/kokoro_text.c \
 	src/models/kokoro_decoder.c
 TTS_HDR = $(wildcard src/audio/*.h src/text/*.h) src/models/vocoder_ops.h tests/audio_check.h
-PN_SRC += $(TTS_SRC) $(KOKORO_SRC)
+PN_SRC += $(TTS_SRC) $(KOKORO_SRC) $(G2P_SRC)
 
 # Oracle numerics (src/oracle/, the qwen4exp oracle blocks): llama.cpp's CPU rounding, bit for
 # bit. An archive with its own flags — never -ffast-math, no FP contraction (a fused multiply-add
@@ -2972,4 +2975,17 @@ tests/test_torch_zip: tests/test_torch_zip.c src/convert/torch_zip.c src/convert
 # Kokoro CPU forward vs the ONNX reference dump (by hand: needs the model file).
 tests/kokoro_ref_check: tests/kokoro_ref_check.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/kokoro_ref_check.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# G2P vs reference phoneme strings (by hand: needs the model's lexicons).
+tests/g2p_samples_check: tests/g2p_samples_check.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/g2p_samples_check.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# G2P without the model: a tiny lexicon GGUF and a fake espeak-ng shared object.
+build/tests-out/fake_espeak.so: tests/fake_espeak.c
+	@mkdir -p build/tests-out
+	$(CC) -shared -fPIC -O1 -o $@ tests/fake_espeak.c
+tests/test_g2p_en: tests/test_g2p_en.c build/tests-out/fake_espeak.so $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_g2p_en.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
