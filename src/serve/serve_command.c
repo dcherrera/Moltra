@@ -89,6 +89,7 @@
 #include "signal_handlers.h"
 #include "serve_spec_mtp_cuda.h"
 #include "reasoning_budget.h"
+#include "../models/acestep_backend.h"
 
 #ifdef USE_CUDA
 #include "cuda/fc_cuda.h"
@@ -780,6 +781,8 @@ static int refuse_dies_without_backend(const serve_model_arg *specs, int n_specs
 
 int pn_serve_main(int argc, char **argv)
 {
+    /* Songs: ACE-Step models answer POST /v1/audio/generations (before any listener, so /v1/models sees them). */
+    oai_music_set_backend(pn_acestep_music_backend());
     serve_model_arg specs[MR_MAX_MODELS];
     int n_specs = 0;
     const char *config_path = NULL;

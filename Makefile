@@ -2905,7 +2905,7 @@ tests/test_acestep_prompt: tests/test_acestep_prompt.c src/models/acestep_prompt
 # The ACE-Step DiT on a tiny synthetic GGUF vs a double-precision reference (red proof: tests/host/acestep_dit_red.sh)
 ACESTEP_DIT_SRC = src/models/acestep_dit.c src/models/acestep_dit_load.c src/models/acestep_wload.c
 tests/test_acestep_dit: tests/test_acestep_dit.c tests/acestep_dit_ref.inc tests/acestep_ref_ops.inc $(ACESTEP_DIT_SRC) $(DIFFUSION_LIB) $(INGOT_LIB) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_acestep_dit.c $(ACESTEP_DIT_SRC) src/formats/gguf.c src/formats/gguf_ingot.c src/formats/gguf_kv_write.c \
+	$(CC) $(CFLAGS) -o $@ tests/test_acestep_dit.c $(ACESTEP_DIT_SRC) src/formats/gguf.c src/formats/gguf_ingot.c src/core/pn_log.c src/formats/gguf_kv_write.c \
 		$(FOUNDRY)/tt/convert/ft_gguf_write.c $(FOUNDRY)/safetensors/safetensors.c $(DIFFUSION_LIB) $(INGOT_LIB) -lm $(LDFLAGS) $(LDFLAGS_BLAS)
 
 # The ACE-Step condition encoder on a tiny synthetic GGUF vs a double-precision reference
@@ -2913,7 +2913,7 @@ tests/test_acestep_dit: tests/test_acestep_dit.c tests/acestep_dit_ref.inc tests
 tests/test_acestep_cond: tests/test_acestep_cond.c tests/acestep_ref_ops.inc src/models/acestep_cond.c src/models/acestep_detok.c \
 		src/models/acestep_wload.c $(DIFFUSION_LIB) $(INGOT_LIB) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_acestep_cond.c src/models/acestep_cond.c src/models/acestep_detok.c src/models/acestep_fsq.c \
-		src/models/acestep_wload.c src/formats/gguf.c src/formats/gguf_ingot.c \
+		src/models/acestep_wload.c src/formats/gguf.c src/formats/gguf_ingot.c src/core/pn_log.c \
 		src/formats/gguf_kv_write.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(FOUNDRY)/safetensors/safetensors.c \
 		$(DIFFUSION_LIB) $(INGOT_LIB) -lm $(LDFLAGS) $(LDFLAGS_BLAS)
 
@@ -3106,7 +3106,7 @@ $(TTS_CORE_TESTS): tests/%: tests/%.c $(TTS_SRC) $(TTS_HDR)
 tests/test_acestep_vae: tests/test_acestep_vae.c tests/acestep_vae_ref.inc src/models/acestep_vae.c src/models/acestep_vae.h \
 		src/models/acestep_audio.c src/models/acestep_wload.c $(TTS_SRC) $(TTS_HDR) $(INGOT_LIB) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_acestep_vae.c src/models/acestep_vae.c src/models/acestep_audio.c src/models/acestep_wload.c \
-		src/formats/gguf.c src/formats/gguf_ingot.c src/formats/gguf_kv_write.c $(FOUNDRY)/tt/convert/ft_gguf_write.c \
+		src/formats/gguf.c src/formats/gguf_ingot.c src/core/pn_log.c src/formats/gguf_kv_write.c $(FOUNDRY)/tt/convert/ft_gguf_write.c \
 		$(FOUNDRY)/safetensors/safetensors.c $(TTS_SRC) $(INGOT_LIB) -lm $(LDFLAGS) $(LDFLAGS_BLAS)
 
 # Regenerate src/audio/mp3_tables.c from an independent decoder (MINIMP3=dir holding minimp3.h,
@@ -3125,3 +3125,9 @@ tests/test_acestep_lm_fsm: tests/test_acestep_lm_fsm.c tests/acestep_lm_tiny.inc
 tests/test_acestep_lm: tests/test_acestep_lm.c tests/acestep_lm_tiny.inc $(ACESTEP_LM_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_acestep_lm.c $(PN_SRC) $(FOUNDRY_SRC) \
 		$(FOUNDRY)/tt/convert/ft_gguf_write.c -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The ACE-Step engine glue: model directory, caps, status, pn_music_generate's refusals, a bad directory load
+# (red proof: tests/host/acestep_engine_red.sh)
+tests/test_acestep_engine: tests/test_acestep_engine.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_acestep_engine.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)

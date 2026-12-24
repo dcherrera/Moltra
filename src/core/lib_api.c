@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 
 #include "../../include/moltra.h"
+#include "../models/acestep_engine.h"
 #include "engine.h"
 #include "engine_pool.h"
 #include "load_progress.h"
@@ -156,6 +157,8 @@ unsigned pn_model_caps(const pn_model *model)
 {
     if (!model)
         return 0;
+    if (model->config.arch == PN_ARCH_ACESTEP)
+        return PN_CAP_MUSIC;
     return pn_embed_dim(model) > 0 ? PN_CAP_EMBED : PN_CAP_CHAT;
 }
 
@@ -177,5 +180,10 @@ int pn_model_status_get(const pn_model *model, pn_model_status *out)
     out->backend = pn_model_on_accelerator(model) ? "accelerator" : "cpu";
     out->weights_bytes = model->path && stat(model->path, &st) == 0 ? (uint64_t)st.st_size : 0;
     out->host_bytes = model->host_admitted;
+    if (model->config.arch == PN_ARCH_ACESTEP) {
+        out->arch = "acestep";
+        out->weights_bytes = pn_acestep_engine_bytes(model);
+        pn_acestep_engine_rtf(model, &out->rtf_last, &out->rtf_p50, &out->audio_s_total);
+    }
     return 0;
 }

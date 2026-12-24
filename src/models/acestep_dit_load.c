@@ -15,6 +15,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "../core/pn_log.h"
+
 static float elem(const pn_gguf_tensor_info *ti, const void *d, size_t i)
 {
     return pn_ace_w_elem(ti, d, i);
@@ -142,7 +145,7 @@ static int cfg_int(pn_gguf_file *f, const char *key, int *out)
 {
     uint32_t v = pn_gguf_get_u32(f, key, 0);
     if (!v)
-        fprintf(stderr, "acestep dit: missing or zero %s\n", key);
+        pn_logf("acestep dit: missing or zero %s\n", key);
     *out = (int)v;
     return v ? 0 : -1;
 }
@@ -154,7 +157,7 @@ int pn_ace_dit_load(pn_ace_dit *m, pn_gguf_file *f, const pn_dit_ops *ops)
     m->own.ops = ops;
     const char *arch = pn_gguf_get_str(f, "general.architecture");
     if (!arch || strcmp(arch, "acestep-dit") != 0) {
-        fprintf(stderr, "acestep dit: general.architecture is %s, want acestep-dit\n", arch ? arch : "(none)");
+        pn_logf("acestep dit: general.architecture is %s, want acestep-dit\n", arch ? arch : "(none)");
         return -1;
     }
     int bad = cfg_int(f, "acestep.hidden_size", &m->hidden) | cfg_int(f, "acestep.intermediate_size", &m->inter) |
@@ -169,7 +172,7 @@ int pn_ace_dit_load(pn_ace_dit *m, pn_gguf_file *f, const pn_dit_ops *ops)
     if (bad || m->layers > PN_ACE_DIT_MAX_LAYERS || m->eps <= 0 || m->rope_theta <= 0 || !sl ||
         sl->elem_type != GGUF_TYPE_INT32 || sl->n != (uint64_t)m->layers || m->heads % m->kv_heads ||
         m->in_ch <= m->out_ch || m->head_dim % 2) {
-        fprintf(stderr, "acestep dit: bad hyper-parameters / sliding_layers\n");
+        pn_logf("acestep dit: bad hyper-parameters / sliding_layers\n");
         return -1;
     }
     const pn_gguf_tensor_info *ti = pn_gguf_find_tensor(f, "decoder.condition_embedder.weight");

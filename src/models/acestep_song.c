@@ -15,6 +15,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "../core/pn_log.h"
 #include "acestep_wload.h"
 
 /* dir/name, or dir/name.ingot when only the kept copy is there; NULL when neither. */
@@ -30,7 +31,7 @@ static char *part(const char *dir, const char *name)
     snprintf(p, n, "%s/%s.ingot", dir, name);
     if (access(p, R_OK) == 0)
         return p;
-    fprintf(stderr, "acestep: %s/%s (or its .ingot) is missing\n", dir, name);
+    pn_logf("acestep: %s/%s (or its .ingot) is missing\n", dir, name);
     free(p);
     return NULL;
 }
@@ -121,7 +122,7 @@ int pn_acestep_song_make(pn_acestep_model *m, const pn_acestep_song_req *r, pn_a
 {
     memset(out, 0, sizeof(*out));
     if (r->plan && !m->lm_f) {
-        fprintf(stderr, "acestep: a planned song needs the LM (open the model with it, or plan off)\n");
+        pn_logf("acestep: a planned song needs the LM (open the model with it, or plan off)\n");
         return -1;
     }
     if (pn_ace_lm_meta_from(&out->plan, &r->prompt) != 0)
@@ -150,7 +151,7 @@ int pn_acestep_song_make(pn_acestep_model *m, const pn_acestep_song_req *r, pn_a
     float *audio = x0 ? malloc(sizeof(float) * frames * (size_t)ch) : NULL;
     out->pcm = audio ? malloc(sizeof(float) * frames * (size_t)ch) : NULL;
     if (!out->pcm) {
-        fprintf(stderr, "acestep: no room for %d latent frames\n", T);
+        pn_logf("acestep: no room for %d latent frames\n", T);
         rc = -1;
     }
     if (!rc && progress && progress("encode", 0, 1, user))

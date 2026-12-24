@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../core/pn_log.h"
 #include "../diffusion/pn_dit_host.h"
 #include "acestep_fsq.h"
 
@@ -64,7 +65,7 @@ static int fsq_levels_ok(pn_gguf_file *f)
     int ok = a && a->elem_type == GGUF_TYPE_INT32 && a->n == PN_ACE_FSQ_DIMS &&
              memcmp(a->data, want, sizeof(want)) == 0;
     if (!ok)
-        fprintf(stderr, "acestep cond: acestep.fsq_input_levels is not [8, 8, 8, 5, 5, 5]\n");
+        pn_logf("acestep cond: acestep.fsq_input_levels is not [8, 8, 8, 5, 5, 5]\n");
     return ok;
 }
 
@@ -72,7 +73,7 @@ static int cfg(pn_gguf_file *f, const char *key, int *out)
 {
     *out = (int)pn_gguf_get_u32(f, key, 0);
     if (!*out)
-        fprintf(stderr, "acestep cond: missing or zero %s\n", key);
+        pn_logf("acestep cond: missing or zero %s\n", key);
     return *out ? 0 : -1;
 }
 
@@ -98,7 +99,7 @@ int pn_ace_cond_load(pn_ace_cond *c, pn_gguf_file *f, const pn_dit_ops *ops)
     if (bad || n_lyric > PN_ACE_ENC_MAX_LAYERS || n_timbre > PN_ACE_ENC_MAX_LAYERS || n_detok > PN_ACE_ENC_MAX_LAYERS ||
         c->latent_ch != c->timbre_dim || c->eps <= 0 ||
         c->rope_theta <= 0 || c->heads % c->kv_heads) {
-        fprintf(stderr, "acestep cond: not an acestep-dit GGUF or bad hyper-parameters\n");
+        pn_logf("acestep cond: not an acestep-dit GGUF or bad hyper-parameters\n");
         return -1;
     }
     const pn_gguf_tensor_info *ti;
@@ -132,7 +133,7 @@ int pn_ace_cond_lyric_lookup(pn_gguf_file *te, const int *ids, int n, int dim, f
     const void *d = pn_gguf_tensor_data(te, "token_embd.weight");
     if (!ti || !d || ti->n_dims != 2 || ti->dims[0] != (uint64_t)dim ||
         (ti->type != GGUF_QUANT_BF16 && ti->type != GGUF_QUANT_F32)) {
-        fprintf(stderr, "acestep cond: the text encoder has no usable token_embd.weight\n");
+        pn_logf("acestep cond: the text encoder has no usable token_embd.weight\n");
         return -1;
     }
     for (int i = 0; i < n; i++) {
