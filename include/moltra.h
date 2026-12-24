@@ -422,6 +422,29 @@ char* pn_transcribe(pn_model *model, pn_state *state,
                     const float *audio_samples, int n_samples,
                     int sample_rate);
 
+/* ---- Moltra Local in desktop mode: for a program on this machine ---- */
+
+typedef struct {
+    const char *listen_unix;      /* the socket (made 0600; keep its folder 0700) */
+    const char *store_dir;        /* model store; its state/ folder holds the session registry */
+    const char *catalog_url;      /* the signed catalog, as Moltra Local fetches it; NULL = the default */
+    const char *unit_type;        /* the host CPU unit's type, NULL = "mac-cpu" */
+    uint64_t mem_budget_bytes;    /* what loads may use, 0 = the RAM; a load that does not fit is refused */
+    int threads;
+} pn_local_desktop_opts;
+
+/*
+ * Serve Moltra Local's model routes (the /local/models/ family, /local/catalog, /local/hardware,
+ * /admin/models/unload and the /v1/ API) on a unix socket with no pairing, keys, people,
+ * relay, hosts or LAN discovery: the socket's mode is the access control (docs/local/README.md, Desktop
+ * mode). Blocks until pn_local_desktop_stop. 0, or -1 with the reason in err.
+ * Thread-safe: no (one per process). Reentrant: no. Signal-safe: no
+ */
+int pn_local_desktop_run(const pn_local_desktop_opts *opts, char *err, size_t err_cap);
+
+/* Ask a running desktop serve to stop (drains, then returns from pn_local_desktop_run). Signal-safe: yes */
+void pn_local_desktop_stop(void);
+
 /*
  * Text-to-speech: synthesize audio from text.
  * Writes audio samples to *out_samples (caller frees with free()).
@@ -725,6 +748,65 @@ int pn_embed_tokens(pn_model *model, pn_state *state, const uint32_t *ids,
  */
 float* pn_embed(pn_model *model, pn_state *state,
                 const char *text, int *n_dims_out);
+
+/* ============================================================
+ * Embedding Moltra in another program
+ *
+ * Library rules: no exit() / abort() on the load and inference paths of the CPU and CUDA dense models (a
+ * failure returns NULL or an error with its reason); nothing printed to stdout; log lines go to the function
+ * set with pn_set_log_fn (default stderr). Process-wide state a program shares between loads: the CPU thread
+ * pool (one, created by the first load, sized by pn_open's threads or PN_THREADS, freed with the last model),
+ * host-RAM admission totals, the memory watch, the live load-progress slots (8) and the log sink. Several
+ * models may be loaded at once; loads run one per thread at a time (progress and cancel are per thread).
+ * Environment variables still tune the engine as they do for the CLI.
+ * ============================================================ */
+
+/** Receives every log line (no trailing newline). Called on the logging thread. */
+typedef void (*pn_log_fn)(const char *line, void *user);
+
+/**
+ * Send log lines to `fn` (NULL = back to stderr). Thread-safe: yes. Reentrant: yes. Signal-safe: no
+ */
+void pn_set_log_fn(pn_log_fn fn, void *user);
+
+/** Load progress: fraction 0..1 and a stage name ("open", "layers", "ready"). */
+typedef void (*pn_load_progress_fn)(double fraction, const char *stage, void *user);
+
+typedef struct {
+    const char *profile;          /* "mac-bf16", "cpu", ...: a "mac-" / "cpu" profile loads on the CPU only;
+                                   * NULL = the model's default placement */
+    int threads;                  /* CPU threads for the shared pool if this load creates it; 0 = default */
+    pn_load_progress_fn progress; /* may be NULL */
+    void *user;
+    const volatile int *cancel;   /* nonzero = stop: the load frees everything and returns NULL */
+} pn_open_opts;
+
+/**
+ * Load a model with options. NULL on failure (or cancel) with the reason in err. A cancel is seen before the
+ * load, at every layer a loader reports, and before returning.
+ * Thread-safe: yes (one load per thread). Reentrant: no. Signal-safe: no
+ */
+pn_model *pn_open(const char *path, const pn_open_opts *opts, char *err, size_t err_cap);
+
+#define PN_CAP_CHAT       1u
+#define PN_CAP_EMBED      2u
+#define PN_CAP_TRANSCRIBE 4u
+
+/** What a loaded model can do (PN_CAP_*). */
+unsigned pn_model_caps(const pn_model *model);
+
+typedef struct {
+    const char *arch, *profile, *backend;  /* e.g. "qwen3", "mac-bf16", "cpu" */
+    uint64_t weights_bytes;                /* the model file on disk */
+    uint64_t host_bytes;                   /* host RAM the load admitted (weight copies) */
+    int busy;                              /* a request is running */
+    double decode_tok_s;                   /* last request (0 = none yet) */
+    double rtf_last, rtf_p50;              /* transcription: wall / audio seconds (0 = none) */
+    double audio_s_total;                  /* audio seconds transcribed since load */
+} pn_model_status;
+
+/** Fill `out` for `model`. 0, or -1 for a NULL model. */
+int pn_model_status_get(const pn_model *model, pn_model_status *out);
 
 #ifdef __cplusplus
 }

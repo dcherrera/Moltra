@@ -265,6 +265,8 @@ TILED_SRC = src/formats/gguf_tiled.c $(FOUNDRY)/tt/convert/ft_bfp.c
 
 PN_SRC = \
 	src/core/engine.c \
+	src/core/lib_api.c \
+	src/core/pn_log.c \
 	src/core/embed.c \
 	src/core/load_guard.c \
 	src/core/load_progress.c \
@@ -815,6 +817,11 @@ libmoltra.a: $(LIB_OBJS)
 	@rm -f libpantheon.a
 	@ln -s libmoltra.a libpantheon.a
 	@echo "built $@ (public header: include/moltra.h)"
+
+# A program embedding libmoltra.a (moltra.h only, plus the GGUF writer to make its tiny model).
+tests/test_lib_embed: tests/test_lib_embed.c libmoltra.a $(FOUNDRY)/tt/convert/ft_gguf_write.c
+	$(CC) $(CFLAGS) -o $@ tests/test_lib_embed.c $(FOUNDRY)/tt/convert/ft_gguf_write.c libmoltra.a \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 	@echo "link with: -lmoltra $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA) -lm"
 
 libpantheon.a: libmoltra.a
@@ -873,6 +880,8 @@ LOCAL_TESTS_FULL += tests/test_local_box_identity
 # People registry P5: loads, keys and seats by person.
 LOCAL_TESTS_FULL += tests/test_local_loads_by_person tests/test_local_serve_principal \
 	tests/test_local_seats
+# Desktop mode: the mac-cpu budget, the fit refusal, load cancel.
+LOCAL_TESTS_FULL += tests/test_local_desktop_fit
 
 # Build + run tests. Every tests/test_*.c is a host test that `make test` builds and runs, except
 # TESTS_NOT_IN_SUITE (run by hand: GPU, TT card, model file or long runs) and TESTS_BUILD_ONLY. A new
@@ -1047,9 +1056,9 @@ tests/test_simd: tests/test_simd.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 
 # Clean-room property tests for the CPU vector kernels (spec-derived, flag-independent).
 tests/test_simd_props: tests/test_simd_props.c src/accel/simd.c src/accel/simd.h \
-		src/formats/gguf_dequant.c src/formats/gguf.c src/formats/gguf_dequant.h src/formats/gguf.h
+		src/formats/gguf_dequant.c src/formats/gguf.c src/core/pn_log.c src/formats/gguf_dequant.h src/formats/gguf.h
 	$(CC) $(CFLAGS) -o $@ tests/test_simd_props.c src/accel/simd.c \
-		src/formats/gguf_dequant.c src/formats/gguf.c $(TILED_SRC) $(HOST_ADMIT_SRC) -lm
+		src/formats/gguf_dequant.c src/formats/gguf.c src/core/pn_log.c $(TILED_SRC) $(HOST_ADMIT_SRC) -lm
 
 tests/test_chat: tests/test_chat.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_chat.c $(PN_SRC) $(FOUNDRY_SRC) \
@@ -1324,9 +1333,9 @@ tests/test_attn_ring_retry: tests/test_attn_ring_retry.c \
 # -fno-fast-math: the reference attention must propagate NaN/inf the way the device does,
 # or isfinite() folds to 1 and the gate is vacuous.
 tests/test_mtp_ring_clear: tests/test_mtp_ring_clear.c src/models/qwen35moe_mtp_ring.c \
-		src/formats/gguf_dequant.c src/formats/gguf.c $(ALL_HDR)
+		src/formats/gguf_dequant.c src/formats/gguf.c src/core/pn_log.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -fno-fast-math -o $@ tests/test_mtp_ring_clear.c \
-		src/models/qwen35moe_mtp_ring.c src/formats/gguf_dequant.c src/formats/gguf.c \
+		src/models/qwen35moe_mtp_ring.c src/formats/gguf_dequant.c src/formats/gguf.c src/core/pn_log.c \
 		$(TILED_SRC) $(HOST_ADMIT_SRC) -lm $(LDFLAGS)
 
 # Llama-family session snapshot (the primitive session export/restore rides on
@@ -1929,9 +1938,9 @@ tests/test_pretok_props: tests/test_pretok_props.c $(PN_SRC) $(FOUNDRY_SRC) $(AL
 	$(CC) $(CFLAGS) -o $@ tests/test_pretok_props.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
-tests/test_dequant_props: tests/test_dequant_props.c src/formats/gguf_dequant.c src/formats/gguf.c \
+tests/test_dequant_props: tests/test_dequant_props.c src/formats/gguf_dequant.c src/formats/gguf.c src/core/pn_log.c \
 		src/formats/gguf_dequant.h src/formats/gguf.h
-	$(CC) $(CFLAGS) -o $@ tests/test_dequant_props.c src/formats/gguf_dequant.c src/formats/gguf.c \
+	$(CC) $(CFLAGS) -o $@ tests/test_dequant_props.c src/formats/gguf_dequant.c src/formats/gguf.c src/core/pn_log.c \
 		$(TILED_SRC) $(HOST_ADMIT_SRC) -lm
 
 tests/test_rwkvx: tests/test_rwkvx.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
@@ -1945,7 +1954,7 @@ tests/test_qwen35moe: tests/test_qwen35moe.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 # Qwen4 HF BF16 checkpoint -> GGUF converter. Standalone: the converter, the GGUF
 # writers / dequant, the JSON reader and foundry's safetensors reader + sha256.
 QWEN4EXP_CONVERT_SRC = $(wildcard src/convert/*.c) src/formats/gguf_stream_write.c \
-	src/formats/gguf_kv_write.c src/formats/gguf_encode.c src/formats/gguf.c src/formats/gguf_dequant.c \
+	src/formats/gguf_kv_write.c src/formats/gguf_encode.c src/formats/gguf.c src/core/pn_log.c src/formats/gguf_dequant.c \
 	$(TILED_SRC) $(HOST_ADMIT_SRC) src/serve/json_reader.c src/serve/json_writer.c \
 	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c \
 	$(FOUNDRY)/tt/convert/ft_gguf_write.c
@@ -1968,12 +1977,12 @@ tests/qwen4exp_load_check: tests/qwen4exp_load_check.c $(QWEN4EXP_LOAD_TEST_SRC)
 # Hparams, name map in both layouts, engram shard. The tiny model is
 # written by tests/qwen4exp_tiny*.c under build/test_qwen4exp/.
 QWEN4EXP_TINY_SRC = tests/qwen4exp_tiny.c tests/qwen4exp_tiny_meta.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
-QWEN4EXP_LOAD_TEST_SRC = $(QWEN4EXP_TINY_SRC) src/models/qwen4exp_load.c src/formats/gguf.c \
+QWEN4EXP_LOAD_TEST_SRC = $(QWEN4EXP_TINY_SRC) src/models/qwen4exp_load.c src/formats/gguf.c src/core/pn_log.c \
 	src/formats/gguf_dequant.c src/formats/gguf_kv_write.c src/formats/gguf_encode.c \
 	$(TILED_SRC) $(HOST_ADMIT_SRC) $(INGOT_LIB) $(FOUNDRY)/safetensors/safetensors.c
 # Inkling 2 Mini CPU reference: the tiny inkling2_loop model (tests/inkling2_tiny.h).
 INKLING2_TINY_SRC = tests/inkling2_tiny.c tests/qwen4exp_tiny_meta.c $(FOUNDRY)/tt/convert/ft_gguf_write.c \
-	src/formats/gguf_kv_write.c src/formats/gguf_encode.c src/formats/gguf_dequant.c src/formats/gguf.c \
+	src/formats/gguf_kv_write.c src/formats/gguf_encode.c src/formats/gguf_dequant.c src/formats/gguf.c src/core/pn_log.c \
 	$(TILED_SRC) $(HOST_ADMIT_SRC) $(INGOT_LIB) $(FOUNDRY)/safetensors/safetensors.c
 tests/gen_inkling2_tiny: tests/gen_inkling2_tiny.c $(INKLING2_TINY_SRC) tests/inkling2_tiny.h $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/gen_inkling2_tiny.c $(INKLING2_TINY_SRC) -lm
@@ -2490,7 +2499,7 @@ tests/test_think_flip_backlog: tests/test_think_flip_backlog.c src/serve/serve_e
 # PN_MIXW_BFP4 repack in gguf_fttw_repack), with
 # fixtures built by foundry's own converter. Green run, then the red run (one tile per column
 # decoded with its exponent off by one) which must FAIL.
-FTTW_ORACLE_TEST_SRC = tests/test_fttw_oracle.c src/formats/gguf.c src/formats/gguf_dequant.c \
+FTTW_ORACLE_TEST_SRC = tests/test_fttw_oracle.c src/formats/gguf.c src/core/pn_log.c src/formats/gguf_dequant.c \
 	src/formats/gguf_tiled.c src/formats/gguf_fttw_overlay.c src/formats/gguf_fttw_repack.c \
 	src/core/qweight.c src/core/qweight_tiled.c \
 	src/accel/simd.c $(HOST_ADMIT_SRC) $(THREADPOOL_SRC) \
@@ -2502,9 +2511,9 @@ FTTW_ORACLE_TEST_SRC = tests/test_fttw_oracle.c src/formats/gguf.c src/formats/g
 # The oracle's tile-column decode (NEON fast path) vs foundry's codec + the scalar transpose, and the
 # fused one-row matvec vs pn_dot_f32 over that reference.
 tests/test_tiled_fast_decode: tests/test_tiled_fast_decode.c src/formats/gguf_tiled.c src/formats/gguf_tiled.h \
-	src/accel/simd.c src/formats/gguf_dequant.c src/formats/gguf.c $(HOST_ADMIT_SRC) $(FOUNDRY)/tt/convert/ft_bfp.c
+	src/accel/simd.c src/formats/gguf_dequant.c src/formats/gguf.c src/core/pn_log.c $(HOST_ADMIT_SRC) $(FOUNDRY)/tt/convert/ft_bfp.c
 	$(CC) $(CFLAGS) -o $@ tests/test_tiled_fast_decode.c src/formats/gguf_tiled.c src/accel/simd.c \
-		src/formats/gguf_dequant.c src/formats/gguf.c $(HOST_ADMIT_SRC) $(FOUNDRY)/tt/convert/ft_bfp.c -lm
+		src/formats/gguf_dequant.c src/formats/gguf.c src/core/pn_log.c $(HOST_ADMIT_SRC) $(FOUNDRY)/tt/convert/ft_bfp.c -lm
 
 tests/test_fttw_oracle: $(FTTW_ORACLE_TEST_SRC)
 	$(CC) $(CFLAGS) -o $@ $(FTTW_ORACLE_TEST_SRC) -lm $(LDFLAGS) $(LDFLAGS_BLAS)
@@ -3063,4 +3072,13 @@ tests/test_tts_model: tests/test_tts_model.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 # A text set -> phoneme-id chunks as the driver plans them (by hand: needs the model).
 tests/kokoro_text_ids: tests/kokoro_text_ids.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/kokoro_text_ids.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The serve's sockets are close-on-exec (children never hold them).
+tests/test_http_cloexec: tests/test_http_cloexec.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_http_cloexec.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# Moltra Local desktop mode over a unix socket (curl --unix-socket).
+tests/test_local_desktop: tests/test_local_desktop.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_local_desktop.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)

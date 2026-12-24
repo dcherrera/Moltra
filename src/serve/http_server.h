@@ -84,6 +84,10 @@ int hs_auth_check(int client_fd, const hs_request *req);
  */
 int hs_listen(const char *host, int port);
 
+/* Listen on a unix socket at `path` (a stale one is replaced), mode 0600 from birth: only this user connects.
+ * The caller keeps the folder 0700. Returns the listening fd, or -1 (stderr). */
+int hs_listen_unix(const char *path);
+
 /** Accept one client connection. Returns the client fd, or -1 on error. */
 int hs_accept(int listen_fd);
 
