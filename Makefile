@@ -481,6 +481,16 @@ PN_SRC = \
 	src/models/qwen35moe_state_snapshot.c \
 	src/models/bonsai_forward.c
 
+# Audio + text core shared by the speech and music models: FFT / STFT / mel, WAV / FLAC / MP3 out,
+# post-processing, text normalisation and sentence splitting, the 1-D vocoder op table (CPU).
+AUDIO_SRC = src/audio/fft.c src/audio/stft.c src/audio/mel_fb.c src/audio/md5.c \
+	src/audio/wav_write.c src/audio/flac_enc.c src/audio/mp3_enc.c src/audio/mp3_huff.c \
+	src/audio/mp3_tables.c src/audio/audio_encode.c src/audio/audio_post.c
+TEXT_SRC = src/text/text_num.c src/text/text_norm.c src/text/text_norm_words.c src/text/sentences.c
+TTS_SRC = $(AUDIO_SRC) $(TEXT_SRC) src/models/vocoder_ops_cpu.c src/models/vocoder_ops_cpu_dsp.c
+TTS_HDR = $(wildcard src/audio/*.h src/text/*.h) src/models/vocoder_ops.h tests/audio_check.h
+PN_SRC += $(TTS_SRC)
+
 # Oracle numerics (src/oracle/, the qwen4exp oracle blocks): llama.cpp's CPU rounding, bit for
 # bit. An archive with its own flags — never -ffast-math, no FP contraction (a fused multiply-add
 # or a reassociated sum changes the bits) — listed last in PN_SRC so every link resolves it.
@@ -2957,3 +2967,17 @@ tests/test_local_p2p: CFLAGS += -DPN_LOCAL_TEST_CATALOG_KEY
 # Regenerate src/core/bpe_unicode_classes.h (UCD=path to UnicodeData.txt, UCD_VERSION=16.0.0)
 tools/gen_bpe_unicode_classes: tools/gen_bpe_unicode_classes.c
 	$(CC) -std=c11 -O2 -Wall -Wextra -o $@ tools/gen_bpe_unicode_classes.c
+
+# Audio + text core tests: plain C, no engine, no model.
+TTS_CORE_TESTS = tests/test_audio_fft tests/test_audio_stft tests/test_audio_mel \
+	tests/test_audio_encode tests/test_audio_mp3 tests/test_audio_post tests/test_text_norm \
+	tests/test_text_sentences tests/test_vocoder_ops
+$(TTS_CORE_TESTS): tests/%: tests/%.c $(TTS_SRC) $(TTS_HDR)
+	$(CC) $(CFLAGS) -o $@ $< $(TTS_SRC) -lm $(LDFLAGS_BLAS)
+
+# Regenerate src/audio/mp3_tables.c from an independent decoder (MINIMP3=dir holding minimp3.h,
+# github.com/lieff/minimp3, CC0; not vendored).
+mp3-tables:
+	$(CC) -O2 -w -I$(MINIMP3) -o build/gen_mp3_tables tools/gen_mp3_tables.c -lm
+	build/gen_mp3_tables $(MINIMP3)/minimp3.h > src/audio/mp3_tables.c
+.PHONY: mp3-tables
