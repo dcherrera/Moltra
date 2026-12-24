@@ -123,13 +123,41 @@ static int write_png(const char *path, const uint8_t *rgb, int w, int h) {
     return ok ? 0 : -1;
 }
 
+/* A PNG of exactly w x h: packed RGB and, when it has one, the alpha plane. 0 or -1. */
+static int load_png(const char *path, int w, int h, uint8_t **rgb, uint8_t **alpha) {
+    FILE *f = fopen(path, "rb");
+    unsigned char *bytes = NULL;
+    long n = -1;
+    if (f && fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) > 0 && fseek(f, 0, SEEK_SET) == 0 &&
+        (bytes = malloc((size_t)n)) && fread(bytes, 1, (size_t)n, f) != (size_t)n)
+        n = -1;
+    if (f)
+        fclose(f);
+    int pw = 0, ph = 0;
+    int rc = n > 0 && bytes ? pn_png_decode(bytes, (size_t)n, rgb, &pw, &ph, alpha) : -1;
+    free(bytes);
+    if (rc == 0 && (pw != w || ph != h)) {
+        fprintf(stderr, "zimage: %s is %dx%d, the request is %dx%d\n", path, pw, ph, w, h);
+        free(*rgb), *rgb = NULL;
+        if (alpha)
+            free(*alpha), *alpha = NULL;
+        rc = -1;
+    } else if (rc != 0) {
+        fprintf(stderr, "zimage: cannot read %s as PNG\n", path);
+    }
+    return rc;
+}
+
 static void usage(void) {
     fprintf(stderr, "usage: moltra image --model Z.gguf --prompt TEXT [--size WxH] [--seed N] [-o out.png]\n"
-                    "                    [--te f32|q8] [--threads N] [--dump DIR] [--cap te.npy] [--noise noise.npy]\n");
+                    "                    [--te f32|q8] [--threads N] [--dump DIR] [--cap te.npy] [--noise noise.npy]\n"
+                    "                    [--init base.png [--strength S] [--mask repaint.png]]\n");
 }
 
 int pn_zimage_cli_main(int argc, char **argv) {
     const char *model = NULL, *prompt = NULL, *out = "out.png", *dump = NULL, *cap_in = NULL, *noise_in = NULL;
+    const char *init_in = NULL, *mask_in = NULL;
+    float strength = -1.0f;
     int w = 512, h = 512, threads = 0;
     unsigned long long seed = 42;
     zim_te_format tef = ZIM_TE_F32;
@@ -147,13 +175,17 @@ int pn_zimage_cli_main(int argc, char **argv) {
         else if (strcmp(a, "--dump") == 0 && v) dump = v;
         else if (strcmp(a, "--cap") == 0 && v) cap_in = v;
         else if (strcmp(a, "--noise") == 0 && v) noise_in = v;
+        else if (strcmp(a, "--init") == 0 && v) init_in = v;
+        else if (strcmp(a, "--mask") == 0 && v) mask_in = v;
+        else if (strcmp(a, "--strength") == 0 && v) strength = strtof(v, NULL);
         else used = 0;
         if (!used) {
             usage();
             return 2;
         }
     }
-    if (!model || (!prompt && !cap_in) || w < 16 || h < 16 || w % 16 || h % 16) {
+    if (!model || (!prompt && !cap_in) || w < 16 || h < 16 || w % 16 || h % 16 || (mask_in && !init_in) ||
+        (strength != -1.0f && !(strength > 0.0f && strength <= 1.0f))) {
         usage();
         return 2;
     }
@@ -167,6 +199,9 @@ int pn_zimage_cli_main(int argc, char **argv) {
     fprintf(stderr, "zimage: loaded in %.1f s\n", now_s() - t0);
     float *cap = NULL, *noise = NULL, *lat = NULL;
     uint8_t *rgb = NULL;
+    float *init_lat = NULL, *mask_lat = NULL;
+    uint8_t *init_rgb = NULL, *mask_full = NULL;
+    double enc_s = 0;
     int n_cap = 0, rc = 1;
     char p[1200];
     t0 = now_s();
@@ -197,10 +232,40 @@ int pn_zimage_cli_main(int argc, char **argv) {
         if (npy_save(p, cap, sh, 3) != 0)
             goto done;
     }
+    /* image-to-image / inpaint: the init image encoded, the mask (white or alpha 0 = repaint) at latent size */
+    if (init_in) {
+        float *planar = malloc((size_t)3 * w * h * sizeof(float));
+        init_lat = malloc(ln * sizeof(float));
+        t0 = now_s();
+        int ok = planar && init_lat && load_png(init_in, w, h, &init_rgb, NULL) == 0;
+        if (ok)
+            pn_rgb_to_planar(init_rgb, w, h, planar);
+        ok = ok && zim_vae_encode(m, planar, h, w, init_lat) == 0;
+        enc_s = now_s() - t0;
+        free(planar);
+        if (!ok) {
+            fprintf(stderr, "zimage: cannot encode %s (the model needs its VAE encoder)\n", init_in);
+            goto done;
+        }
+    }
+    if (mask_in) {
+        uint8_t *mrgb = NULL, *malpha = NULL;
+        mask_full = malloc((size_t)w * h);
+        mask_lat = malloc((size_t)lh * lw * sizeof(float));
+        if (!mask_full || !mask_lat || load_png(mask_in, w, h, &mrgb, &malpha) != 0)
+            goto done;
+        for (size_t i = 0; i < (size_t)w * h; i++)
+            mask_full[i] = (malpha && malpha[i] == 0) || mrgb[3 * i] >= 128;
+        free(mrgb), free(malpha);
+        zim_mask_to_latent(mask_full, w, h, mask_lat);
+    }
     lat = malloc(ln * sizeof(float));
     rgb = malloc((size_t)3 * w * h);
     dump_ctx dc = { dump, lh, lw, m->in_ch };
-    zim_sample_req req = { cap, n_cap, w, h, (uint64_t)seed, noise, dump_step, &dc };
+    zim_sample_req req = { .cap = cap, .n_cap = n_cap, .width = w, .height = h, .seed = (uint64_t)seed, .noise = noise,
+                           .on_step = dump_step, .user = &dc };
+    req.init = init_lat, req.mask = mask_lat;
+    req.strength = strength > 0.0f ? strength : mask_lat ? 1.0f : 0.6f;
     t0 = now_s();
     if (!lat || !rgb || zim_sample(m, &req, lat, NULL) != 0)
         goto done;
@@ -211,6 +276,8 @@ int pn_zimage_cli_main(int argc, char **argv) {
     const double vae_s = now_s() - t0;
     if (dec == 0) {
         pn_rgb_from_planar(img, w, h, rgb);
+        if (mask_full)
+            zim_inpaint_paste(rgb, init_rgb, mask_full, w, h, 8);
         if (dump) {
             const long sh[4] = { 1, 3, h, w };
             snprintf(p, sizeof(p), "%s/image.npy", dump);
@@ -219,11 +286,11 @@ int pn_zimage_cli_main(int argc, char **argv) {
     }
     free(img);
     if (dec == 0 && write_png(out, rgb, w, h) == 0) {
-        fprintf(stderr, "zimage: %s  te %.1f s  dit %.1f s  vae %.1f s\n", out, te_s, dit_s, vae_s);
+        fprintf(stderr, "zimage: %s  te %.1f s  enc %.1f s  dit %.1f s  vae %.1f s\n", out, te_s, enc_s, dit_s, vae_s);
         rc = 0;
     }
 done:
-    free(cap), free(noise), free(lat), free(rgb);
+    free(cap), free(noise), free(lat), free(rgb), free(init_lat), free(mask_lat), free(init_rgb), free(mask_full);
     zim_close(m);
     return rc;
 }
