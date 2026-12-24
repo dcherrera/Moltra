@@ -7,6 +7,7 @@
  * prints, per length:
  *   encode <s> s: <ms> ms, <ms per audio s> ms/audio s, <tokens> tokens
  *   @assay metric step=<s> ms_per_audio_s=<v> ms=<v>
+ *   @assay done status=ok (or status=fail when an encode fails)
  * The GEMM arm comes from PN_ASR_CUDA_GEMM (default: the weight type's batched matvec; sgemm: f32
  * weights through cuBLAS). Kernel counts per encode: run it under nvprof --print-gpu-summary.
  *
@@ -133,6 +134,7 @@ int main(int argc, char **argv)
         free(out);
         if (erc != 0) {
             fprintf(stderr, "bench: encode of %d s failed\n", sec);
+            printf("@assay done status=fail reason=encode\n");
             return 1;
         }
         if (k < 0)
@@ -140,6 +142,7 @@ int main(int argc, char **argv)
         printf("encode %d s: %.1f ms, %.2f ms/audio s, %d tokens\n", sec, ms, ms / sec, n_tok);
         printf("@assay metric step=%d ms_per_audio_s=%.3f ms=%.1f\n", sec, ms / sec, ms);
     }
+    printf("@assay done status=ok\n");
     pn_asr_ops_cuda_free(o);
     return 0;
 }
