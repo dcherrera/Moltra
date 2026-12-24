@@ -39,6 +39,7 @@ typedef enum {
     PN_ARCH_QWEN3_ASR,    /* Qwen3-ASR (GGUF arch "qwen3asr"): audio encoder + a Qwen3 dense decoder (loaded as qwen3) */
     PN_ARCH_KOKORO,       /* Kokoro-82M (GGUF arch "kokoro"): text-to-speech (tts.h); no token forward */
     PN_ARCH_ZIMAGE,       /* Z-Image (GGUF arch "zimage"): text-to-image DiT + text encoder + VAE; no token forward */
+    PN_ARCH_ACESTEP,      /* ACE-Step 1.5 (a model directory: DiT, text encoder, VAE, LM): songs; no token forward */
     PN_ARCH_RIFE,         /* RIFE 4.25 (GGUF arch "rife"): frame interpolation (pn_interp_frames); no token forward */
     PN_ARCH_QWEN3_TTS,    /* Qwen3-TTS (GGUF arch "qwen3tts"): talker = a Qwen3 LM over codec ids (loaded as qwen3) */
     PN_ARCH_UNKNOWN,

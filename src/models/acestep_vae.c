@@ -16,6 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../core/pn_log.h"
+
 static float bf16f(uint16_t b)
 {
     uint32_t u = (uint32_t)b << 16;
@@ -32,18 +34,18 @@ static int load(const pn_ace_vae *v, pn_gguf_file *f, const char *name, uint64_t
     const uint64_t want[3] = { d0, d1, d2 };
     size_t n = 1;
     if (!ti) {
-        fprintf(stderr, "acestep vae: missing tensor %s\n", name);
+        pn_logf("acestep vae: missing tensor %s\n", name);
         return -1;
     }
     for (uint32_t i = 0; i < ti->n_dims; i++)
         n *= (size_t)ti->dims[i];
     for (int i = 0; i < 3; i++)
         if ((i < (int)ti->n_dims ? ti->dims[i] : 1) != (want[i] ? want[i] : 1)) {
-            fprintf(stderr, "acestep vae: %s has the wrong shape (dim %d)\n", name, i);
+            pn_logf("acestep vae: %s has the wrong shape (dim %d)\n", name, i);
             return -1;
         }
     if (ti->n_dims > 3 || (ti->type != GGUF_QUANT_F32 && ti->type != GGUF_QUANT_BF16)) {
-        fprintf(stderr, "acestep vae: %s has an unexpected type %d\n", name, (int)ti->type);
+        pn_logf("acestep vae: %s has an unexpected type %d\n", name, (int)ti->type);
         return -1;
     }
     const void *d = pn_gguf_tensor_data(f, name);
@@ -132,7 +134,7 @@ int pn_ace_vae_load(pn_ace_vae *v, pn_gguf_file *f, const pn_voc_ops *ops)
     if (!arch || strcmp(arch, "oobleck-vae") != 0 || !mult || !ratio || mult->elem_type != GGUF_TYPE_INT32 ||
         ratio->elem_type != GGUF_TYPE_INT32 || mult->n != ratio->n || mult->n < 1 ||
         mult->n > PN_ACE_VAE_MAX_BLOCKS || dc <= 0 || v->latent_ch <= 0 || v->audio_ch <= 0) {
-        fprintf(stderr, "acestep vae: not an oobleck-vae GGUF or bad oobleck.* keys\n");
+        pn_logf("acestep vae: not an oobleck-vae GGUF or bad oobleck.* keys\n");
         return -1;
     }
     /* decoder: channels dc * [1, m...] reversed, strides reversed (diffusers OobleckDecoder) */
@@ -147,7 +149,7 @@ int pn_ace_vae_load(pn_ace_vae *v, pn_gguf_file *f, const pn_voc_ops *ops)
         b->c_out = dc * (i == n - 1 ? 1 : m[n - 2 - i]);
         b->stride = s[n - 1 - i];
         if (b->stride <= 0 || b->stride % 2) {
-            fprintf(stderr, "acestep vae: stride %d (odd strides are not supported)\n", b->stride);
+            pn_logf("acestep vae: stride %d (odd strides are not supported)\n", b->stride);
             return -1;
         }
         v->hop *= b->stride;
@@ -161,7 +163,7 @@ int pn_ace_vae_load(pn_ace_vae *v, pn_gguf_file *f, const pn_voc_ops *ops)
         conv(v, f, "decoder.conv2", v->audio_ch, dc, 7, &v->w2, NULL))
         goto fail;
     if (pn_gguf_get_u32(f, "oobleck.hop_length", (uint32_t)v->hop) != (uint32_t)v->hop) {
-        fprintf(stderr, "acestep vae: oobleck.hop_length disagrees with the strides (%d)\n", v->hop);
+        pn_logf("acestep vae: oobleck.hop_length disagrees with the strides (%d)\n", v->hop);
         goto fail;
     }
     return 0;

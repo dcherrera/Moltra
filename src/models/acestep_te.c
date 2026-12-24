@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "../core/bpe_specials.h"
+#include "../core/pn_log.h"
 #include "acestep_wload.h"
 #include "llama.h"
 #include "llama_view.h"
@@ -30,7 +31,7 @@ int pn_ace_te_load(pn_ace_te *te, pn_gguf_file *f, int max_tokens)
     te->eps = pn_gguf_get_f32(f, "qwen3.attention.layer_norm_rms_epsilon", 0.0f);
     te->max_tokens = max_tokens;
     if (!arch || strcmp(arch, "qwen3") != 0 || te->hidden <= 0 || te->eps <= 0 || max_tokens <= 0) {
-        fprintf(stderr, "acestep te: not a qwen3 text encoder GGUF\n");
+        pn_logf("acestep te: not a qwen3 text encoder GGUF\n");
         return -1;
     }
     const pn_gguf_tensor_info *ti;
@@ -39,7 +40,7 @@ int pn_ace_te_load(pn_ace_te *te, pn_gguf_file *f, int max_tokens)
     te->tok = te->out_norm ? pn_tokenizer_from_gguf(f) : NULL;
     te->end_id = te->tok ? ft_token_to_id(te->tok, "<|endoftext|>") : -1;
     if (!te->tok || te->end_id < 0) {
-        fprintf(stderr, "acestep te: no output_norm, tokenizer or <|endoftext|>\n");
+        pn_logf("acestep te: no output_norm, tokenizer or <|endoftext|>\n");
         pn_ace_te_free(te);
         return -1;
     }
@@ -49,7 +50,7 @@ int pn_ace_te_load(pn_ace_te *te, pn_gguf_file *f, int max_tokens)
                                    NULL, NULL, NULL };
     te->model = pn_llama_view_model(pn_llama_view(f, &o), PN_ARCH_QWEN3);
     if (!te->model || te->model->config.n_embd != te->hidden) {
-        fprintf(stderr, "acestep te: the text encoder does not load as Qwen3\n");
+        pn_logf("acestep te: the text encoder does not load as Qwen3\n");
         pn_ace_te_free(te);
         return -1;
     }

@@ -3713,6 +3713,12 @@ tests/test_acestep_lm: tests/test_acestep_lm.c tests/acestep_lm_tiny.inc $(ACEST
 	$(CC) $(CFLAGS) -o $@ tests/test_acestep_lm.c $(PN_SRC) $(FOUNDRY_SRC) \
 		$(FOUNDRY)/tt/convert/ft_gguf_write.c -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# The ACE-Step engine glue: model directory, caps, status, pn_music_generate's refusals, a bad directory load
+# (red proof: tests/host/acestep_engine_red.sh)
+tests/test_acestep_engine: tests/test_acestep_engine.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_acestep_engine.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # Desktop mode with a real model over the socket: refusal, cancel (held open by the test-only hook), serving.
 tests/test_local_desktop_load: CFLAGS += -DPN_LOCAL_TEST_CATALOG_KEY -DPN_LOCAL_TEST_LOAD_HOLD
 tests/test_local_desktop_load: tests/test_local_desktop_load.c tests/local_test_support.h $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
