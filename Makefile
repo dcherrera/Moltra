@@ -489,9 +489,16 @@ AUDIO_SRC = src/audio/fft.c src/audio/stft.c src/audio/mel_fb.c src/audio/md5.c 
 	src/audio/wav_write.c src/audio/flac_enc.c src/audio/mp3_enc.c src/audio/mp3_huff.c \
 	src/audio/mp3_tables.c src/audio/audio_encode.c src/audio/audio_post.c
 TEXT_SRC = src/text/text_num.c src/text/text_norm.c src/text/text_norm_words.c src/text/sentences.c
-TTS_SRC = $(AUDIO_SRC) $(TEXT_SRC) src/models/vocoder_ops_cpu.c src/models/vocoder_ops_cpu_dsp.c
+# English G2P (reads its lexicons from a kokoro GGUF, so it links the GGUF reader).
+G2P_SRC = src/text/g2p_en.c src/text/g2p_lex.c src/text/g2p_fallback.c src/text/g2p_nrl.c \
+	src/text/g2p_nrl_rules.c
+TTS_SRC = $(AUDIO_SRC) $(TEXT_SRC) src/models/vocoder_ops_cpu.c src/models/vocoder_ops_cpu_dsp.c \
+	src/models/tts.c
+KOKORO_SRC = src/models/kokoro_load.c src/models/kokoro_blocks.c src/models/kokoro_text.c \
+	src/models/kokoro_decoder.c src/models/tts_kokoro.c src/models/tts_open.c \
+	src/models/speak_command.c src/models/tts_model.c
 TTS_HDR = $(wildcard src/audio/*.h src/text/*.h) src/models/vocoder_ops.h tests/audio_check.h
-PN_SRC += $(TTS_SRC)
+PN_SRC += $(TTS_SRC) $(KOKORO_SRC) $(G2P_SRC)
 
 # Oracle numerics (src/oracle/, the qwen4exp oracle blocks): llama.cpp's CPU rounding, bit for
 # bit. An archive with its own flags — never -ffast-math, no FP contraction (a fused multiply-add
@@ -623,6 +630,9 @@ LOCAL_SRC = $(wildcard src/local/*.c)
 # Monocypher 4.0.3 (lib/monocypher/README.md): Ed25519 + BLAKE2b for the catalog
 # signature. Vendored, CC0-1.0 OR BSD-2-Clause.
 MONOCYPHER_SRC = lib/monocypher/monocypher.c lib/monocypher/monocypher-ed25519.c
+# POST /v1/audio/transcriptions: multipart parser, request / response bodies, the route.
+QWEN3_ASR_SERVE_SRC = src/serve/multipart.c src/serve/transcription_request.c src/serve/openai_audio.c
+SERVE_SRC += $(QWEN3_ASR_SERVE_SRC)
 # POST /v1/audio/generations (songs): request / response bodies, the route.
 ACESTEP_SERVE_SRC = src/serve/music_backend.c src/serve/music_request.c src/serve/openai_music.c
 SERVE_SRC += $(ACESTEP_SERVE_SRC)
@@ -1295,6 +1305,10 @@ tests/test_embeddings_request: tests/test_embeddings_request.c src/serve/embeddi
 	$(CC) $(CFLAGS) -o $@ tests/test_embeddings_request.c src/serve/embeddings_request.c \
 		src/serve/json_reader.c src/serve/json_writer.c src/serve/base64.c -lm $(LDFLAGS)
 
+tests/test_multipart: tests/test_multipart.c src/serve/multipart.c src/serve/transcription_request.c \
+		src/serve/json_writer.c $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_multipart.c src/serve/multipart.c src/serve/transcription_request.c \
+		src/serve/json_writer.c -lm $(LDFLAGS)
 tests/test_music_request: tests/test_music_request.c src/serve/music_request.c \
 		src/serve/json_reader.c src/serve/json_writer.c src/serve/base64.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_music_request.c src/serve/music_request.c \
@@ -2426,6 +2440,11 @@ tests/test_serve_nonstream_disconnect: tests/test_serve_nonstream_disconnect.c $
 	$(CC) $(CFLAGS) -o $@ tests/test_serve_nonstream_disconnect.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# POST /v1/audio/transcriptions through the real handler with a fake backend (no model).
+tests/test_openai_audio: tests/test_openai_audio.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_openai_audio.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # POST /v1/audio/generations through the real handler with a fake music backend (no model).
 tests/test_openai_music: tests/test_openai_music.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_openai_music.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
@@ -2916,8 +2935,13 @@ tests/test_acestep_dcw: tests/test_acestep_dcw.c src/models/acestep_dcw.c src/mo
 	$(CC) $(CFLAGS) -o $@ tests/test_acestep_dcw.c src/models/acestep_dcw.c -lm
 
 # Converter CLI (pantheon-convert: the old name, a symlink)
-moltra-convert: cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c
-	$(CC) $(CFLAGS) -o $@ cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c -lm
+# Narration converters: torch .pt reader, GGUF writer, JSON reader, sha256.
+TTS_CONVERT_SRC = cli/convert_tts.c src/convert/kokoro_convert.c src/convert/torch_zip.c \
+	src/convert/torch_pickle.c src/formats/gguf_kv_write.c src/serve/json_reader.c \
+	src/serve/json_writer.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(FOUNDRY)/tt/convert/ft_sha256.c
+moltra-convert: cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c $(TTS_CONVERT_SRC)
+	$(CC) $(CFLAGS) -o $@ cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c \
+		$(TTS_CONVERT_SRC) -lm
 	@rm -f pantheon-convert
 	@ln -s moltra-convert pantheon-convert
 
@@ -3071,7 +3095,7 @@ tools/gen_bpe_unicode_classes: tools/gen_bpe_unicode_classes.c
 # Audio + text core tests: plain C, no engine, no model.
 TTS_CORE_TESTS = tests/test_audio_fft tests/test_audio_stft tests/test_audio_mel \
 	tests/test_audio_encode tests/test_audio_mp3 tests/test_audio_post tests/test_text_norm \
-	tests/test_text_sentences tests/test_vocoder_ops
+	tests/test_text_sentences tests/test_vocoder_ops tests/test_tts_driver
 $(TTS_CORE_TESTS): tests/%: tests/%.c $(TTS_SRC) $(TTS_HDR)
 	$(CC) $(CFLAGS) -o $@ $< $(TTS_SRC) -lm $(LDFLAGS_BLAS)
 
@@ -3089,6 +3113,39 @@ mp3-tables:
 	$(CC) -O2 -w -I$(MINIMP3) -o build/gen_mp3_tables tools/gen_mp3_tables.c -lm
 	build/gen_mp3_tables $(MINIMP3)/minimp3.h > src/audio/mp3_tables.c
 .PHONY: mp3-tables
+
+# PyTorch .pt reader (zip + whitelisted pickle) on archives the test builds.
+tests/test_torch_zip: tests/test_torch_zip.c src/convert/torch_zip.c src/convert/torch_pickle.c \
+		src/convert/torch_zip.h src/convert/torch_zip_internal.h tests/audio_check.h
+	$(CC) $(CFLAGS) -o $@ tests/test_torch_zip.c src/convert/torch_zip.c src/convert/torch_pickle.c
+
+# Kokoro CPU forward vs the ONNX reference dump (by hand: needs the model file).
+tests/kokoro_ref_check: tests/kokoro_ref_check.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/kokoro_ref_check.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# G2P vs reference phoneme strings (by hand: needs the model's lexicons).
+tests/g2p_samples_check: tests/g2p_samples_check.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/g2p_samples_check.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# G2P without the model: a tiny lexicon GGUF and a fake espeak-ng shared object.
+build/tests-out/fake_espeak.so: tests/fake_espeak.c
+	@mkdir -p build/tests-out
+	$(CC) -shared -fPIC -O1 -o $@ tests/fake_espeak.c
+tests/test_g2p_en: tests/test_g2p_en.c build/tests-out/fake_espeak.so $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_g2p_en.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The public narration calls on pn_load models (PN_KOKORO_GGUF=<gguf> adds the real-model checks).
+tests/test_tts_model: tests/test_tts_model.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_tts_model.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# A text set -> phoneme-id chunks as the driver plans them (by hand: needs the model).
+tests/kokoro_text_ids: tests/kokoro_text_ids.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/kokoro_text_ids.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # The ACE-Step LM planner: CoT state machine, prompts, sampler (tokenizer only), then the planner on a tiny LM
 # (red proofs: tests/host/acestep_lm_fsm_red.sh, tests/host/acestep_lm_red.sh)
