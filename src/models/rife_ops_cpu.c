@@ -14,6 +14,7 @@
  */
 
 #include "rife.h"
+#include "rife_ops_cpu_internal.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -52,8 +53,7 @@ static int cpu_fill(void *be, float *dst, float v, size_t n)
     return 0;
 }
 
-/* im2col rows k = ci * 9 + ky * 3 + kx, columns = output pixels; padding 1 reads zeros. */
-static void im2col3x3(float *col, const float *x, int c_in, int h, int w, int stride, int oh, int ow)
+void pn_rife_cpu_im2col3x3(float *col, const float *x, int c_in, int h, int w, int stride, int oh, int ow)
 {
     size_t p = (size_t)oh * ow;
     for (int ci = 0; ci < c_in; ci++)
@@ -70,6 +70,52 @@ static void im2col3x3(float *col, const float *x, int c_in, int h, int w, int st
                     }
                 }
             }
+}
+
+void pn_rife_cpu_bias_act(float *y, const float *bias, int c_out, size_t np, int act)
+{
+    for (int co = 0; co < c_out; co++) {
+        float b = bias ? bias[co] : 0.0f;
+        float *yr = y + (size_t)co * np;
+        for (size_t j = 0; j < np; j++) {
+            float v = yr[j] + b;
+            yr[j] = act ? leaky(v) : v;
+        }
+    }
+}
+
+void pn_rife_cpu_col2im4x4s2(float *y, const float *cols, const float *bias, int c_out, int h, int w)
+{
+    size_t np = (size_t)h * w;
+    int oh = 2 * h, ow = 2 * w;
+    for (int co = 0; co < c_out; co++)
+        for (int oy = 0; oy < oh; oy++)
+            for (int ox = 0; ox < ow; ox++) {
+                float acc = 0.0f;
+                for (int ky = (oy + 1) & 1; ky < 4; ky += 2) {
+                    int iy = (oy + 1 - ky) / 2;
+                    if (iy < 0 || iy >= h)
+                        continue;
+                    for (int kx = (ox + 1) & 1; kx < 4; kx += 2) {
+                        int ix = (ox + 1 - kx) / 2;
+                        if (ix < 0 || ix >= w)
+                            continue;
+                        acc = acc + cols[((size_t)co * 16 + ky * 4 + kx) * np + (size_t)iy * w + ix];
+                    }
+                }
+                y[((size_t)co * oh + oy) * ow + ox] = acc + (bias ? bias[co] : 0.0f);
+            }
+}
+
+int pn_rife_cpu_conv_check(const pn_rife_conv *p, const float *y, const float *x, const float *wt)
+{
+    return p && y && x && wt && p->c_in > 0 && p->c_out > 0 && p->h > 0 && p->w > 0 &&
+           (p->stride == 1 || p->stride == 2) ? 0 : -1;
+}
+
+int pn_rife_cpu_convt_check(const pn_rife_convt *p, const float *y, const float *x, const float *wt)
+{
+    return p && y && x && wt && p->c_in > 0 && p->c_out > 0 && p->h > 0 && p->w > 0 ? 0 : -1;
 }
 
 /* y[m][p] = sum_k a[m][k] * b[k][p], k ascending; a row-major [m][k] with row stride lda. */
@@ -93,8 +139,7 @@ static int cpu_conv3x3(void *be, const pn_rife_conv *p, float *y, const float *x
                        const float *bias)
 {
     (void)be;
-    if (!p || !y || !x || !wt || p->c_in <= 0 || p->c_out <= 0 || p->h <= 0 || p->w <= 0 ||
-        (p->stride != 1 && p->stride != 2))
+    if (pn_rife_cpu_conv_check(p, y, x, wt))
         return -1;
     int oh = (p->h + p->stride - 1) / p->stride, ow = (p->w + p->stride - 1) / p->stride;
     size_t np = (size_t)oh * ow;
@@ -102,30 +147,22 @@ static int cpu_conv3x3(void *be, const pn_rife_conv *p, float *y, const float *x
     float *col = malloc((size_t)k * np * sizeof(float));
     if (!col)
         return -1;
-    im2col3x3(col, x, p->c_in, p->h, p->w, p->stride, oh, ow);
+    pn_rife_cpu_im2col3x3(col, x, p->c_in, p->h, p->w, p->stride, oh, ow);
     gemm_rows(y, wt, (size_t)k, col, p->c_out, k, np);
     free(col);
-    for (int co = 0; co < p->c_out; co++) {
-        float b = bias ? bias[co] : 0.0f;
-        float *yr = y + (size_t)co * np;
-        for (size_t j = 0; j < np; j++) {
-            float v = yr[j] + b;
-            yr[j] = p->leaky ? leaky(v) : v;
-        }
-    }
+    pn_rife_cpu_bias_act(y, bias, p->c_out, np, p->leaky);
     return 0;
 }
 
 /*
  * cols[co * 16 + ky * 4 + kx][iy * w + ix] = sum_ci wt[ci][co][ky][kx] * x[ci][iy][ix] (ci ascending);
- * then y[co][oy][ox] = sum over the taps with oy = 2 iy - 1 + ky, ox = 2 ix - 1 + kx (ky, kx
- * ascending) + bias. The weight is read transposed: row (co, ky, kx) has stride c_out * 16 in ci.
+ * then col2im. The weight is read transposed: row (co, ky, kx) has stride c_out * 16 in ci.
  */
 static int cpu_convt4x4s2(void *be, const pn_rife_convt *p, float *y, const float *x, const float *wt,
                           const float *bias)
 {
     (void)be;
-    if (!p || !y || !x || !wt || p->c_in <= 0 || p->c_out <= 0 || p->h <= 0 || p->w <= 0)
+    if (pn_rife_cpu_convt_check(p, y, x, wt))
         return -1;
     int h = p->h, w = p->w, m = p->c_out * 16;
     size_t np = (size_t)h * w;
@@ -143,24 +180,7 @@ static int cpu_convt4x4s2(void *be, const pn_rife_convt *p, float *y, const floa
             }
         }
     }
-    int oh = 2 * h, ow = 2 * w;
-    for (int co = 0; co < p->c_out; co++)
-        for (int oy = 0; oy < oh; oy++)
-            for (int ox = 0; ox < ow; ox++) {
-                float acc = 0.0f;
-                for (int ky = (oy + 1) & 1; ky < 4; ky += 2) {
-                    int iy = (oy + 1 - ky) / 2;
-                    if (iy < 0 || iy >= h)
-                        continue;
-                    for (int kx = (ox + 1) & 1; kx < 4; kx += 2) {
-                        int ix = (ox + 1 - kx) / 2;
-                        if (ix < 0 || ix >= w)
-                            continue;
-                        acc = acc + cols[((size_t)co * 16 + ky * 4 + kx) * np + (size_t)iy * w + ix];
-                    }
-                }
-                y[((size_t)co * oh + oy) * ow + ox] = acc + (bias ? bias[co] : 0.0f);
-            }
+    pn_rife_cpu_col2im4x4s2(y, cols, bias, p->c_out, h, w);
     free(cols);
     return 0;
 }
