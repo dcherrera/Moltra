@@ -284,3 +284,4 @@ tests/inkling2_fwd_dump
 tests/inkling2_fwd_gate
 tests/inkling2_shadow_report
 tests/test_tt_inkling_dense
+tests/test_qwen3_asr_ops_cuda

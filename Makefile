@@ -265,10 +265,13 @@ TILED_SRC = src/formats/gguf_tiled.c $(FOUNDRY)/tt/convert/ft_bfp.c
 
 # Qwen3-ASR shared core (CPU reference; the CUDA op table is QWEN3_ASR_CUDA_SRC).
 QWEN3_ASR_SRC = src/models/qwen3_asr_ops_cpu.c src/models/qwen3_asr_encoder.c
+# The CUDA op table (Lane K; compiled in every build, empty without USE_CUDA).
+QWEN3_ASR_CUDA_SRC = src/models/qwen3_asr_ops_cuda.c
 
 PN_SRC = \
 	src/core/engine.c \
 	$(QWEN3_ASR_SRC) \
+	$(QWEN3_ASR_CUDA_SRC) \
 	src/core/embed.c \
 	src/core/load_guard.c \
 	src/core/load_progress.c \
@@ -849,6 +852,7 @@ LOCAL_TESTS_FULL += tests/test_local_loads_by_person tests/test_local_serve_prin
 # test needs only its build rule. A test run with flags or env (selftests, red runs) lists its
 # commands in TEST_RUNS_<name>, in order, joined with &&.
 TESTS_NOT_IN_SUITE = \
+	test_qwen3_asr_ops_cuda \
 	test_2die_swap \
 	test_batch_decode_correct \
 	test_batch_decoder \
@@ -2970,5 +2974,9 @@ tests/test_audio_resample: tests/test_audio_resample.c src/audio/resample.c src/
 	$(CC) $(CFLAGS) -o $@ tests/test_audio_resample.c src/audio/resample.c -lm
 tests/test_qwen3_asr_ops: tests/test_qwen3_asr_ops.c $(QWEN3_ASR_SRC) src/models/qwen3_asr.h
 	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tests/test_qwen3_asr_ops.c src/models/qwen3_asr_ops_cpu.c src/models/qwen3_asr_encoder.c -lm
+# The CUDA op table against the CPU table at the model's shapes (ONE die; not in the suite).
+tests/test_qwen3_asr_ops_cuda: tests/test_qwen3_asr_ops_cuda.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_ops_cuda.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # The reference op table keeps its sum order: no fast-math reassociation, no fused multiply-add.
 $(LIB_OBJDIR)/src/models/qwen3_asr_ops_cpu.c.o $(LIB_OBJDIR)/src/models/qwen3_asr_encoder.c.o: CFLAGS += -fno-fast-math -ffp-contract=off
