@@ -6,6 +6,10 @@
  *         JSON in (music_request.h); a json body with base64 audio, the raw audio file, or an
  *         SSE stream of progress events out.
  *
+ * @status complete
+ * @issues None
+ * @todo   None
+ *
  * The route knows nothing about music models: a music backend does the work (plan, condition,
  * diffuse, decode, then encode the PCM as FLAC / WAV / MP3). The engine installs its backend at
  * serve start; tests install a fake one. Without a backend, or for a model the backend does not
@@ -20,10 +24,6 @@
  * then "event: done" data = the json body, or "event: error" data {"error":{..}}. A request
  * refused before the work starts is a plain HTTP error. The client closing the connection
  * (any output) cancels at the backend's next progress report.
- *
- * @status complete
- * @issues None
- * @todo   None
  */
 #ifndef PN_SERVE_OPENAI_MUSIC_H
 #define PN_SERVE_OPENAI_MUSIC_H

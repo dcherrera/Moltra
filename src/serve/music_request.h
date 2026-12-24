@@ -6,6 +6,10 @@
  *         its response bodies and SSE events. No model, no registry: the handler
  *         (openai_music.h) runs the generation in between.
  *
+ * @status complete
+ * @issues None
+ * @todo   None
+ *
  * Request fields (JSON): `prompt` (required, the style / caption), `model`, `lyrics`
  * ("" = instrumental), `duration` (seconds, 10-600; absent = the model picks, or 30 without
  * a plan), `bpm` (30-300), `key` ("<A-G>[#|b|♯|♭] major|minor"), `time_signature` (2, 3, 4,
@@ -15,10 +19,6 @@
  * 3; absent = the model's default), `response_format` ("flac" default, "wav", "mp3"),
  * `output` ("json" default, "binary": the raw file, n = 1, no stream), `stream` (SSE
  * progress). Unknown fields are ignored. Refusals are 400 with the field named.
- *
- * @status complete
- * @issues None
- * @todo   None
  */
 #ifndef PN_SERVE_MUSIC_REQUEST_H
 #define PN_SERVE_MUSIC_REQUEST_H
