@@ -160,6 +160,7 @@ static int is_supported_quant(pn_gguf_quant type) {
     switch (type) {
         case GGUF_QUANT_F32:
         case GGUF_QUANT_F16:
+        case GGUF_QUANT_BF16:
         case GGUF_QUANT_Q4_0:
         case GGUF_QUANT_Q8_0:
         case GGUF_QUANT_Q4_K:
@@ -2974,16 +2975,23 @@ tm_tensor* pn_llama_forward_f32(pn_model *model, uint32_t token, pn_state *state
     int head_dim = cfg->n_embd / cfg->n_head;
     int n_kv_groups = cfg->n_head / cfg->n_kv_head;
 
-    /* 1. Token embedding lookup */
-    int64_t tok_shape[] = { 1 };
-    int32_t tok_val = (int32_t)token;
-    tm_tensor *tok_idx = tm_from_data(&tok_val, tok_shape, 1, TM_I32);
-    tm_tensor *hidden = tm_embedding(w->tok_embd, tok_idx);
-    tm_free(tok_idx);
-
-    tm_tensor *h = tm_squeeze(hidden, 0);
-    tm_free(hidden);
-    hidden = h;
+    /* 1. Token embedding lookup, or the caller's embedding row (state->embd_override) */
+    tm_tensor *hidden;
+    if (state->embd_override) {
+        int64_t row_shape[] = { cfg->n_embd };
+        tm_tensor *row = tm_from_data((void *)state->embd_override, row_shape, 1, TM_F32);
+        hidden = row ? tm_clone(row) : NULL;
+        tm_free(row);
+    } else {
+        int64_t tok_shape[] = { 1 };
+        int32_t tok_val = (int32_t)token;
+        tm_tensor *tok_idx = tm_from_data(&tok_val, tok_shape, 1, TM_I32);
+        tm_tensor *looked_up = tm_embedding(w->tok_embd, tok_idx);
+        tm_free(tok_idx);
+        hidden = tm_squeeze(looked_up, 0);
+        tm_free(looked_up);
+    }
+    if (!hidden) return NULL;
 
     /* 2. Transformer layers */
     for (int layer = 0; layer < cfg->n_layer; layer++) {
