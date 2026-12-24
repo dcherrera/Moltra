@@ -539,12 +539,12 @@ ZIMAGE_SRC    = $(filter-out %_cuda.c %_metal.c,$(wildcard src/models/zimage*.c)
 ZIMAGE_OBJS   = $(addprefix $(ZIMAGE_OBJDIR)/,$(notdir $(ZIMAGE_SRC:.c=.o)))
 ZIMAGE_CFLAGS = $(filter-out -ffast-math -Ofast -O3,$(CFLAGS)) -O2 -fno-fast-math -ffp-contract=off
 PN_SRC += $(ZIMAGE_LIB)
-# RIFE (src/models/rife*.c, CPU parts): frame interpolation, with the strict FP flags of its C reference
-# (RIFE_CFLAGS below: products rounded before their adds) and the build's feature flags (rife_model.c
-# reads the engine's pn_model). Ahead of DIFFUSION_LIB, whose PNG codec the CLI uses.
+# RIFE (src/models/rife*.c; rife_ops_cuda.c in a CUDA build): frame interpolation, with the strict FP
+# flags of its C reference (RIFE_CFLAGS below: products rounded before their adds) and the build's feature
+# flags (rife_model.c reads the engine's pn_model). Ahead of DIFFUSION_LIB, whose PNG codec the CLI uses.
 RIFE_OBJDIR = build/rife
 RIFE_LIB    = $(RIFE_OBJDIR)/libpn_rife.a
-RIFE_SRC    = $(filter-out %_cuda.c %_metal.c,$(wildcard src/models/rife*.c))
+RIFE_SRC    = $(filter-out $(if $(USE_CUDA),,%_cuda.c) %_metal.c,$(wildcard src/models/rife*.c))
 RIFE_OBJS   = $(addprefix $(RIFE_OBJDIR)/,$(notdir $(RIFE_SRC:.c=.o)))
 PN_SRC += $(RIFE_LIB)
 PN_SRC += $(DIFFUSION_LIB)

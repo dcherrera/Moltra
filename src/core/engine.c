@@ -1292,14 +1292,20 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         model->forward = kokoro_no_token_forward;
         return model;
     }
-    /* RIFE: its own loader reads the file (plain GGUF or a kept .ingot) on the CPU (rife_model.h). */
+    /* RIFE: its own loader reads the file (plain GGUF or a kept .ingot): on one die in a CUDA build (the
+     * placement's first, else 0), else on the host (rife_model.h). */
     if (arch == PN_ARCH_RIFE) {
         char why[256] = "out of memory";
         pn_model *model = calloc(1, sizeof(pn_model));
         pn_rife_model *r = NULL;
+#ifdef USE_CUDA
+        const int die = opts && opts->cpu_only ? -1 : dies && n_dies > 0 ? dies[0] : 0;
+#else
+        const int die = -1;
+#endif
 
         pn_gguf_close(gguf);
-        if (!model || !(model->path = strdup(path)) || !(r = pn_rife_model_open(path, why, sizeof(why)))) {
+        if (!model || !(model->path = strdup(path)) || !(r = pn_rife_model_open(path, die, why, sizeof(why)))) {
             pn_logf("pn_load: %s", why);
             pn_load_guard_refuse(path, why);
             if (model) free(model->path);

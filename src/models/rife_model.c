@@ -29,11 +29,17 @@
 #include "src/core/engine.h"
 #include "src/formats/gguf.h"
 #include "src/formats/gguf_ingot.h"
+#ifdef USE_CUDA
+#include "rife_ops_cuda.h"
+#endif
 
 struct pn_rife_model {
     pn_gguf_file *gguf;
     pn_rife_weights w;
     const pn_rife_ops *ops;
+    pn_rife_ops *cuda;                /* the die's table (USE_CUDA), or NULL */
+    float *dev_w[PN_RIFE_TENSORS];   /* the weights on the die, or NULL (host backends read the file) */
+    const float *t[PN_RIFE_TENSORS]; /* the weights the net reads */
     pthread_mutex_t lock;            /* one request at a time */
     pn_rife_net *net;
     int h, w_px;                     /* the net's frame size */
@@ -54,7 +60,33 @@ static double now_s(void)
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
-pn_rife_model *pn_rife_model_open(const char *path, char *err, size_t err_cap)
+/* Move the model to GPU die `die`: its op table, and the weights uploaded. */
+static int to_die(pn_rife_model *m, int die, char *err, size_t err_cap)
+{
+#ifdef USE_CUDA
+    pn_rife_tensor_spec spec[PN_RIFE_TENSORS];
+    pn_rife_expected(spec);
+    if (!(m->cuda = pn_rife_ops_cuda_new(die, err, err_cap)))
+        return -1;
+    m->ops = m->cuda;
+    for (int i = 0; i < PN_RIFE_TENSORS; i++) {
+        const size_t n = (size_t)pn_rife_numel(&spec[i]);
+        if (!(m->dev_w[i] = m->ops->alloc(m->ops->backend, n)) ||
+            m->ops->upload(m->ops->backend, m->dev_w[i], m->w.t[i], n) != 0) {
+            snprintf(err, err_cap, "cannot upload the weights to die %d", die);
+            return -1;
+        }
+        m->t[i] = m->dev_w[i];
+    }
+    return 0;
+#else
+    (void)m;
+    snprintf(err, err_cap, "die %d asked of a build without CUDA", die);
+    return -1;
+#endif
+}
+
+pn_rife_model *pn_rife_model_open(const char *path, int die, char *err, size_t err_cap)
 {
     pn_rife_model *m = calloc(1, sizeof(*m));
     if (!m) {
@@ -69,6 +101,8 @@ pn_rife_model *pn_rife_model_open(const char *path, char *err, size_t err_cap)
     if (!ops || strcmp(ops, "cpu") != 0)
         m->ops = pn_rife_ops_blas();
 #endif
+    if (getenv("PN_RIFE_OPS") && strcmp(getenv("PN_RIFE_OPS"), "cpu") == 0)
+        die = -1;
     m->gguf = pn_gguf_open_any(path);
     if (!m->gguf) {
         snprintf(err, err_cap, "cannot open %s", path);
@@ -79,6 +113,10 @@ pn_rife_model *pn_rife_model_open(const char *path, char *err, size_t err_cap)
         goto fail;
     }
     if (pn_rife_bind(m->gguf, &m->w, err, err_cap) != 0)
+        goto fail;
+    for (int i = 0; i < PN_RIFE_TENSORS; i++)
+        m->t[i] = m->w.t[i];
+    if (die >= 0 && to_die(m, die, err, err_cap) != 0)
         goto fail;
     return m;
 fail:
@@ -108,6 +146,13 @@ void pn_rife_model_close(pn_rife_model *m)
     if (!m)
         return;
     drop_net(m);
+    for (int i = 0; i < PN_RIFE_TENSORS; i++)
+        if (m->dev_w[i])
+            m->ops->free_buf(m->ops->backend, m->dev_w[i]);
+#ifdef USE_CUDA
+    if (m->cuda)
+        pn_rife_ops_cuda_free(m->cuda);
+#endif
     if (m->gguf)
         pn_gguf_close(m->gguf);
     pthread_mutex_destroy(&m->lock);
@@ -144,7 +189,7 @@ static int size_net(pn_rife_model *m, int h, int w, float scale, char *err, size
         return 0;
     drop_net(m);
     const size_t n = (size_t)3 * (size_t)h * (size_t)w;
-    m->net = pn_rife_net_new(m->ops, m->w.t, h, w, m->w.pad_to, scale, err, err_cap);
+    m->net = pn_rife_net_new(m->ops, m->t, h, w, m->w.pad_to, scale, err, err_cap);
     if (!m->net)
         return -1;
     m->host = malloc(n * sizeof(float));

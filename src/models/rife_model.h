@@ -25,13 +25,14 @@ extern "C" {
 typedef struct pn_rife_model pn_rife_model;
 
 /**
- * Open `path` (GGUF or a .ingot of one, arch `rife`), decode a coded file's tensors and bind them.
+ * Open `path` (GGUF or a .ingot of one, arch `rife`), decode a coded file's tensors and bind them. `die` >= 0
+ * (USE_CUDA builds): run on that GPU die, the weights uploaded; -1 (or PN_RIFE_OPS=cpu): on the host.
  *
  * @return  the model, or NULL with the reason in err
  *
  * Thread-safe: yes. Reentrant: yes. Signal-safe: no
  */
-pn_rife_model *pn_rife_model_open(const char *path, char *err, size_t err_cap);
+pn_rife_model *pn_rife_model_open(const char *path, int die, char *err, size_t err_cap);
 void pn_rife_model_close(pn_rife_model *m);
 
 /** Last request's seconds per frame (0 = none yet), frames made since the open, and whether a request runs. */

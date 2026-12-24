@@ -41,6 +41,10 @@ mut $M frames    's/^        m->frames++;$//' fail
 mut $M spf       's/m->s_per_frame = (now_s() - t0) \/ made;/m->s_per_frame = 0;/' fail
 mut $M busy_on   's/^    set_busy(m, 1);$//' fail
 mut $M busy_off  's/^    set_busy(m, 0);$//' fail
+case " ${VARS[*]-} " in *" USE_CUDA=1 "*)  # the die path (test_die)
+    mut $M die_skip  's/    if (die >= 0 \&\& to_die(m, die, err, err_cap) != 0)/    if (0)/' fail
+    mut $M die_wts   's/        m->t\[i\] = m->dev_w\[i\];//' fail ;;
+esac
 C=rife_cli.c
 mut $C control   's/x/x/' pass
 mut $C spacing   's/(float)(i + 1) \/ (float)(n + 1)/(float)(i + 1) \/ (float)n/' fail
