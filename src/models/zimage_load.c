@@ -242,6 +242,42 @@ static int load_vae(zim_model *m) {
     return 0;
 }
 
+/* The encoder, when the file has one (image-to-image and inpaint need it). */
+static int load_vae_encoder(zim_model *m) {
+    zim_vae *v = &m->vae;
+    zim_vae_enc *e = &v->enc;
+    if (!pn_gguf_find_tensor(m->gguf, "vae.encoder.conv_in.weight"))
+        return 0;
+    const int top = v->ch[ZIM_VAE_LEVELS - 1];
+    char n[160];
+    e->n_res = v->n_res - 1;
+    if (mat(m, "vae.encoder.conv_in", v->ch[0], v->out_ch * 9, 1, &e->conv_in))
+        return -1;
+    for (int lvl = 0; lvl < ZIM_VAE_LEVELS; lvl++) {
+        const int cin = v->ch[lvl > 0 ? lvl - 1 : 0], cout = v->ch[lvl];
+        for (int r = 0; r < e->n_res; r++) {
+            snprintf(n, sizeof(n), "vae.encoder.down_blocks.%d.resnets.%d", lvl, r);
+            if (resnet(m, n, r == 0 ? cin : cout, cout, &e->down[lvl][r]))
+                return -1;
+        }
+        if (lvl < ZIM_VAE_LEVELS - 1) {
+            snprintf(n, sizeof(n), "vae.encoder.down_blocks.%d.downsamplers.0.conv", lvl);
+            if (mat(m, n, cout, cout * 9, 1, &e->down_conv[lvl]))
+                return -1;
+        }
+    }
+    if (resnet(m, "vae.encoder.mid_block.resnets.0", top, top, &e->mid[0]) ||
+        vae_attn(m, "vae.encoder.mid_block.attentions.0", top, &e->mid_attn) ||
+        resnet(m, "vae.encoder.mid_block.resnets.1", top, top, &e->mid[1]))
+        return -1;
+    e->norm_out_g = vbuf(m, "vae.encoder.conv_norm_out.weight", top);
+    e->norm_out_b = vbuf(m, "vae.encoder.conv_norm_out.bias", top);
+    if (!e->norm_out_g || !e->norm_out_b || mat(m, "vae.encoder.conv_out", 2 * v->latent_ch, top * 9, 1, &e->conv_out))
+        return -1;
+    v->has_encoder = 1;
+    return 0;
+}
+
 static int load_config(zim_model *m) {
     pn_gguf_file *g = m->gguf;
     m->dim = (int)pn_gguf_get_u32(g, "zimage.dit.embedding_length", 0);
@@ -343,7 +379,7 @@ zim_model *zim_from_gguf(pn_gguf_file *gguf, zim_te_format te_format, int owns_g
     m->te_format = te_format;
     m->gguf = gguf;
     m->owns_gguf = owns_gguf;
-    if (load_config(m) || load_dit(m) || load_vae(m) || !(m->tok = pn_tokenizer_from_gguf(m->gguf))) {
+    if (load_config(m) || load_dit(m) || load_vae(m) || load_vae_encoder(m) || !(m->tok = pn_tokenizer_from_gguf(m->gguf))) {
         zim_close(m);
         return NULL;
     }

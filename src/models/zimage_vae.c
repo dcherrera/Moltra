@@ -121,3 +121,40 @@ int zim_vae_decode(zim_model *m, const float *latent, int lh, int lw, float *rgb
     fb(m, t), fb(m, o), fb(m, x);
     return rc ? -1 : 0;
 }
+
+int zim_vae_encode(zim_model *m, const float *rgb, int h, int w, float *latent) {
+    if (!m || !rgb || !latent || !m->vae.has_encoder || h < 8 || w < 8 || h % 8 || w % 8)
+        return -1;
+    const zim_vae *v = &m->vae;
+    const zim_vae_enc *e = &v->enc;
+    void *be = m->ops->backend;
+    const int top = v->ch[ZIM_VAE_LEVELS - 1];
+    pn_dit_buf *in = nb(m, (size_t)v->out_ch * h * w), *x = nb(m, (size_t)v->ch[0] * h * w);
+    int rc = in && x ? m->ops->upload(be, in, 0, rgb, (size_t)v->out_ch * h * w) : -1;
+    rc = rc ? rc : conv3(m, x, in, &e->conv_in, v->out_ch, h, w);
+    fb(m, in);
+    for (int lvl = 0; rc == 0 && lvl < ZIM_VAE_LEVELS; lvl++) {
+        for (int r = 0; rc == 0 && r < e->n_res; r++)
+            rc = step(m, &e->down[lvl][r], &x, h, w);
+        if (rc == 0 && lvl < ZIM_VAE_LEVELS - 1) {
+            /* stride 2, zero padding 0 left / top and 1 right / bottom */
+            const int c = v->ch[lvl];
+            pn_dit_buf *y = nb(m, (size_t)c * (h / 2) * (w / 2));
+            rc = y ? m->vops->conv2d(be, y, x, &e->down_conv[lvl], c, h, w, 3, 2, 0, 0, 1, 1) : -1;
+            fb(m, x);
+            x = y, h /= 2, w /= 2;
+        }
+    }
+    rc = rc ? rc : step(m, &e->mid[0], &x, h, w);
+    rc = rc ? rc : mid_attn(m, &e->mid_attn, x, top, (size_t)h * w);
+    rc = rc ? rc : step(m, &e->mid[1], &x, h, w);
+    const size_t hw = (size_t)h * w, ln = (size_t)v->latent_ch * hw;
+    pn_dit_buf *t = rc == 0 ? nb(m, (size_t)top * hw) : NULL, *o = rc == 0 ? nb(m, 2 * ln) : NULL;
+    rc = rc || !t || !o ? -1 : m->vops->group_norm(be, t, x, e->norm_out_g, e->norm_out_b, top, hw, v->groups, v->eps, 1);
+    rc = rc ? rc : conv3(m, o, t, &e->conv_out, top, h, w);
+    rc = rc ? rc : m->ops->download(be, latent, o, 0, ln);   /* the mean: the first latent_ch channels */
+    for (size_t i = 0; rc == 0 && i < ln; i++)
+        latent[i] = (latent[i] - v->shift) * v->scaling;
+    fb(m, t), fb(m, o), fb(m, x);
+    return rc ? -1 : 0;
+}

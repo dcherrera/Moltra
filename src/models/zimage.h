@@ -78,12 +78,23 @@ typedef struct {
     pn_dit_weight q, k, v, o;
 } zim_vae_attn;
 
-/** The VAE decoder. */
+/** The VAE encoder (image-to-image, inpaint): conv_in, down levels (resnets, stride-2 conv), mid, out. */
+typedef struct {
+    pn_dit_weight conv_in, conv_out, down_conv[ZIM_VAE_LEVELS];
+    zim_resnet mid[2], down[ZIM_VAE_LEVELS][ZIM_VAE_MAX_RES];
+    zim_vae_attn mid_attn;
+    pn_dit_buf *norm_out_g, *norm_out_b;
+    int n_res;                /* resnets per encoder level (layers_per_block) */
+} zim_vae_enc;
+
+/** The VAE (decoder, and the encoder when the file has it). */
 typedef struct {
     pn_dit_weight conv_in, conv_out, up_conv[ZIM_VAE_LEVELS];
     zim_resnet mid[2], up[ZIM_VAE_LEVELS][ZIM_VAE_MAX_RES];
     zim_vae_attn mid_attn;
     pn_dit_buf *norm_out_g, *norm_out_b;
+    zim_vae_enc enc;
+    int has_encoder;
     int ch[ZIM_VAE_LEVELS];   /* block_out_channels */
     int n_res;                /* resnets per decoder level */
     int latent_ch, out_ch, groups;
@@ -172,6 +183,9 @@ typedef struct {
     int width, height;           /* multiples of 16 */
     uint64_t seed;
     const float *noise;          /* optional initial latent (overrides the seed), latent-sized */
+    const float *init;           /* image-to-image / inpaint: the encoded init latent (zim_vae_encode), or NULL */
+    float strength;              /* (0, 1]: the share of the schedule run from the noised init */
+    const float *mask;           /* inpaint: latent-sized [lh][lw], 1 = repaint, 0 = keep; NULL = none */
     zim_step_fn on_step;
     void *user;
 } zim_sample_req;
@@ -182,6 +196,25 @@ typedef struct {
  * cancelled, -1 on error.
  */
 int zim_sample(zim_model *m, const zim_sample_req *req, float *latent_out, uint8_t *rgb_out);
+
+/** Encode planar RGB [3][h][w] in [-1, 1] to the latent [latent_ch][h / 8][w / 8] (the mean, scaled). 0 or -1. */
+int zim_vae_encode(zim_model *m, const float *rgb, int h, int w, float *latent);
+
+/**
+ * The first schedule step image-to-image runs, diffusers' rule over its steps + 1 timesteps:
+ * int(max(T - T * strength, 0)) with T = steps + 1, computed in double. strength 1 -> 0.
+ */
+int zim_img2img_start(const zim_model *m, float strength);
+
+/** A full-size repaint mask (h x w, nonzero = repaint) at latent size: pixel (8i, 8j) (nearest), as 1 or 0. */
+void zim_mask_to_latent(const uint8_t *mask, int w, int h, float *out);
+
+/**
+ * Paste the init image back outside the repaint mask (rgb, init: packed h x w x 3; mask: h x w, nonzero =
+ * repainted): kept pixels are the init's bytes; inside the mask, within `feather` pixels (chessboard
+ * distance) of a kept pixel, the result blends toward the init.
+ */
+void zim_inpaint_paste(uint8_t *rgb, const uint8_t *init, const uint8_t *mask, int w, int h, int feather);
 
 /** The model's sigma table (shift, steps from the file). 0 or -1. */
 int zim_sigmas(const zim_model *m, pn_diff_sigmas *out);
