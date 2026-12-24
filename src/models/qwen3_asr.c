@@ -116,6 +116,21 @@ static float *prepare_pcm(const float *pcm, size_t n, int rate, int want_rate, s
     return x;
 }
 
+/* PN_ASR_DUMP=<dir>: raw f32 stage dumps for parity checks against a reference (mel, encoder output, step-0 logits). */
+static void dump_stage(const char *name, const float *v, size_t n)
+{
+    const char *dir = getenv("PN_ASR_DUMP");
+    if (!dir || !dir[0])
+        return;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        fwrite(v, sizeof(float), n, f);
+        fclose(f);
+    }
+}
+
 static int argmax(const float *v, int n)
 {
     int best = 0;
@@ -195,6 +210,8 @@ static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok
     }
     free(rows);
     *prefill_s = now_s() - t0;
+    if (logits)
+        dump_stage("logits0.f32", (const float *)logits->data, (size_t)logits->shape[0]);
     int n = 0;
     for (; logits && n < max_new; n++) {
         int tok = argmax((const float *)logits->data, logits->shape[0]);
@@ -242,6 +259,8 @@ int pn_asr_transcribe(pn_model *model, pn_state *state, const float *pcm, size_t
         pn_asr_encode(pn_asr_ops_cpu(), hp, &a->enc, mel, frames, emb, &n_audio) != 0 ||
         model->config.n_embd != hp->out_dim)
         goto out;
+    dump_stage("mel.f32", mel, (size_t)hp->n_mels * (size_t)frames);
+    dump_stage("enc_out.f32", emb, (size_t)n_audio * (size_t)hp->out_dim);
     out->encode_s = now_s() - t0;
     if (build_prompt(model, hp, n_audio, opts, &t, &audio_at) != 0)
         goto out;
