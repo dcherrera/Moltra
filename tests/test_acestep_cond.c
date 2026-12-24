@@ -5,7 +5,8 @@
  * @brief  The ACE-Step condition encoder on a tiny synthetic `acestep-dit` GGUF (lyric and timbre encoders of 2
  *         bidirectional Qwen3 layers each, sliding then full, GQA 4/2 x 8; text projector; silence latent) against
  *         a plain double-precision reference: packing order lyric / timbre (first position) / text, the silence
- *         default for the timbre input, an explicit reference, the lyric token lookup and the loader's refusals.
+ *         default for the timbre input, an explicit reference, the lyric token lookup, the loader's refusals, and the FSQ tokenizer (pooler on CLS + pool
+ *         frames, silence padding, tanh and round-half-up).
  *
  * @status Done.
  * @issues None
@@ -21,6 +22,7 @@
 
 #include "../src/formats/gguf_kv_write.h"
 #include "../src/models/acestep_cond.h"
+#include "../src/models/acestep_fsq.h"
 
 #define H 32
 #define FF 48
@@ -37,7 +39,7 @@
 #define NLYR 6
 #define VOC 10
 #define POOL 3
-#define MAXT 96
+#define MAXT 160
 
 static int failures;
 #define CHECK(cond, ...)                                                                                     \
@@ -295,6 +297,58 @@ static void test_detok(pn_ace_cond *c)
     CHECK(pn_ace_cond_context(c, NULL, 0, SF + 1, ctx) == -1, "context longer than the silence latent accepted");
 }
 
+/* The FSQ tokenizer, written out per group in doubles: projections, CLS first, the pooler layers, project_in on the
+ * CLS row, tanh and round-half-up per dimension. */
+static void ref_tokenize(const float *lat, int T, int *codes)
+{
+    static const int lv[6] = { 8, 8, 8, 5, 5, 5 };
+    const double *sil = V("silence_latent", 0);
+    const int G = (T + POOL - 1) / POOL;
+    for (int g = 0; g < G; g++) {
+        double f[POOL * TB], p[POOL * H], h[(POOL + 1) * H], raw[6];
+        for (int i = 0; i < POOL * TB; i++) {
+            const int t = g * POOL + i / TB, j = i % TB;
+            f[i] = t < T ? lat[t * TB + j] : sil[(t - T) * TB + j];
+        }
+        ref_linear(f, POOL, TB, V("tokenizer.audio_acoustic_proj.weight", 0), V("tokenizer.audio_acoustic_proj.bias", 0),
+                   H, p);
+        ref_linear(p, POOL, H, V("tokenizer.attention_pooler.embed_tokens.weight", 0),
+                   V("tokenizer.attention_pooler.embed_tokens.bias", 0), H, h + H);
+        memcpy(h, V("tokenizer.attention_pooler.special_token", 0), sizeof(double) * H);
+        ref_layers("tokenizer.attention_pooler", h, POOL + 1);
+        ref_linear(h, 1, H, V("tokenizer.quantizer.project_in.weight", 0), V("tokenizer.quantizer.project_in.bias", 0), 6,
+                   raw);
+        int code = 0;
+        for (int d = 0, s = 1; d < 6; s *= lv[d], d++) {
+            int q = (int)floor((lv[d] - 1) * (tanh(raw[d]) + 1.0) / 2.0 + 0.5);
+            q = q < 0 ? 0 : q >= lv[d] ? lv[d] - 1 : q;
+            code += q * s;
+        }
+        codes[g] = code;
+    }
+}
+
+static void test_tokenize(pn_ace_cond *c)
+{
+    float lat[7 * TB];
+    for (int i = 0; i < 7 * TB; i++)
+        lat[i] = rnd(2.0f);
+    CHECK(c->has_tok, "the tokenizer did not load");
+    for (int T = 6; T <= 7; T++) {  /* a multiple of the pool, and one padded with silence */
+        int got[3] = { -1, -1, -1 }, want[3];
+        const int n = pn_ace_cond_tokenize(c, lat, T, got);
+        ref_tokenize(lat, T, want);
+        CHECK(n == (T + POOL - 1) / POOL && memcmp(got, want, sizeof(int) * (size_t)n) == 0,
+              "tokenize T %d: %d codes, [%d %d %d] want [%d %d %d]", T, n, got[0], got[1], got[2], want[0], want[1],
+              want[2]);
+    }
+    int one;
+    CHECK(pn_ace_cond_tokenize(c, lat, 0, &one) == -1, "no frames tokenized");
+    const float lo[6] = { -9, -9, -9, -9, -9, -9 }, hi[6] = { 9, 9, 9, 9, 9, 9 }, mid[6] = { 0, 0, 0, 0, 0, 0 };
+    CHECK(pn_ace_fsq_quantize(lo) == 0 && pn_ace_fsq_quantize(hi) == 63999, "quantizer ends");
+    CHECK(pn_ace_fsq_quantize(mid) == 4 + 4 * 8 + 4 * 64 + 2 * 512 + 2 * 2560 + 2 * 12800, "quantizer middle (half up)");
+}
+
 static void test_lookup(const char *dir)
 {
     char path[256];
@@ -334,6 +388,12 @@ int main(void)
     add(&M, "detokenizer.proj_out.weight", TB, H, 0, 0, 0.3f);
     add(&M, "detokenizer.proj_out.bias", TB, 0, 0, 0, 0.1f);
     add(&M, "detokenizer.special_tokens", POOL, H, 0, 0, 0.5f);
+    add_encoder("tokenizer.attention_pooler", H);  /* after the rest: their values do not move */
+    add(&M, "tokenizer.audio_acoustic_proj.weight", H, TB, 0, 0, 0.3f);
+    add(&M, "tokenizer.audio_acoustic_proj.bias", H, 0, 0, 0, 0.1f);
+    add(&M, "tokenizer.attention_pooler.special_token", 1, H, 0, 0, 0.5f);
+    add(&M, "tokenizer.quantizer.project_in.weight", 6, H, 0, 0, 0.3f);
+    add(&M, "tokenizer.quantizer.project_in.bias", 6, 0, 0, 0, 0.1f);
     char path[256];
     snprintf(path, sizeof(path), "%s/tiny.gguf", dir);
     CHECK(write_model(path, "acestep-dit") == 0, "write");
@@ -346,6 +406,7 @@ int main(void)
     }
     test_encode(&c);
     test_detok(&c);
+    test_tokenize(&c);
     pn_ace_cond_free(&c);
     pn_gguf_close(f);
     test_lookup(dir);

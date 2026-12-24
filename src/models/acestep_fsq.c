@@ -46,6 +46,19 @@ int pn_ace_fsq_encode(const float v[PN_ACE_FSQ_DIMS])
     return code;
 }
 
+int pn_ace_fsq_quantize(const float raw[PN_ACE_FSQ_DIMS])
+{
+    int code = 0, stride = 1;
+    for (int d = 0; d < PN_ACE_FSQ_DIMS; d++) {
+        const int levels = fsq_levels[d];
+        int digit = (int)floorf((float)(levels - 1) * (tanhf(raw[d]) + 1.0f) / 2.0f + 0.5f);
+        digit = digit < 0 ? 0 : digit >= levels ? levels - 1 : digit;
+        code += digit * stride;
+        stride *= levels;
+    }
+    return code;
+}
+
 int pn_ace_code_of_token(int token_id)
 {
     int code = token_id - PN_ACE_AUDIO_CODE_TOKEN0;
