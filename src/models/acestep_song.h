@@ -1,0 +1,76 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   acestep_song.h
+ * @brief  One ACE-Step 1.5 song end to end on the CPU: the model directory (DiT, text encoder, VAE, LM; each a GGUF or
+ *         its kept .ingot), the LM's plan (unless plan is off: DiT-only, 30 s by default), the DiT's latents, the
+ *         VAE, the -1 dBFS post-process -> interleaved 48 kHz stereo f32. Progress by stage: "plan", "encode",
+ *         "diffuse", "decode"; a nonzero return from the callback stops the song.
+ *
+ * @status Done.
+ * @issues None
+ * @todo   None
+ */
+#ifndef PN_ACESTEP_SONG_H
+#define PN_ACESTEP_SONG_H
+
+#include "acestep.h"
+#include "acestep_lm.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define PN_ACE_DIT_FILE "acestep-v15-turbo.gguf"
+#define PN_ACE_TE_FILE "qwen3-embedding-0.6B.gguf"
+#define PN_ACE_VAE_FILE "oobleck-vae.gguf"
+#define PN_ACE_LM_FILE "acestep-5Hz-lm-1.7B.gguf"
+#define PN_ACE_DEFAULT_DURATION 30.0  /* DiT-only, when none is given */
+#define PN_ACE_LM_MAX_SEQ 6144        /* prompt (lyrics up to 2,048 ids) + 3,000 codes of a 10-minute song */
+
+/** The whole model: the DiT side, the VAE and (optional) the LM. */
+typedef struct {
+    pn_acestep core;
+    pn_gguf_file *lm_f;   /* NULL: no planner */
+    pn_ace_lm lm;
+} pn_acestep_model;
+
+/** Open dir/<file> for the four parts (a .gguf, else its .gguf.ingot); with_lm 0 skips the LM. 0 or -1. */
+int pn_acestep_model_open(pn_acestep_model *m, const char *dir, int with_lm, int threads);
+void pn_acestep_model_close(pn_acestep_model *m);
+
+typedef struct {
+    pn_ace_prompt_in prompt;  /* caption, lyrics ("" = instrumental), language, key, time signature, bpm, duration */
+    int plan;                 /* 1: the LM plans (needs the LM); 0: DiT-only */
+    pn_ace_lm_opts lm;
+    pn_ace_sample_opts sample;
+    int vae_chunk, vae_overlap;  /* 0: the defaults */
+} pn_acestep_song_req;
+
+/** Defaults: plan on, LM and sampler defaults, seed 0. */
+void pn_acestep_song_defaults(pn_acestep_song_req *r);
+
+typedef struct {
+    float *pcm;             /* interleaved [frames][channels] */
+    size_t frames;
+    int channels, rate;
+    pn_ace_lm_meta plan;    /* the fields the song was made with (the LM's fill when planned) */
+    int *codes, n_codes;    /* the LM's codes (NULL when DiT-only) */
+    double gain;            /* the post-process gain */
+} pn_acestep_song;
+
+typedef int (*pn_acestep_progress_fn)(const char *stage, int done, int total, void *user);
+
+/** Make one song into `out` (free with pn_acestep_song_free). 0, -1 (with a stderr line) or -2 (stopped). */
+int pn_acestep_song_make(pn_acestep_model *m, const pn_acestep_song_req *r, pn_acestep_song *out,
+                         pn_acestep_progress_fn progress, void *user);
+void pn_acestep_song_free(pn_acestep_song *s);
+
+/** `moltra music` (argv[0] = "music"): exit code 0, 1 (failed) or 2 (usage). */
+int pn_acestep_cli_main(int argc, char **argv);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* PN_ACESTEP_SONG_H */
