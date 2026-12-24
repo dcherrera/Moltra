@@ -4,6 +4,7 @@
  * pantheon-convert: Convert PyTorch .pth files to safetensors format
  *
  * Usage: pantheon-convert <input.pth> -o <output.safetensors> [--inspect]
+ *        moltra-convert qwen3-asr <hf_dir> <out.gguf> [...]   (Qwen3-ASR HF checkpoint -> BF16 GGUF)
  */
 
 #include <stdio.h>
@@ -13,6 +14,8 @@
 #include "pth/pth.h"
 #include "safetensors/safetensors.h"
 
+#include "../src/convert/qwen3asr_convert.h"
+
 static void print_usage(const char *prog) {
     fprintf(stderr, "Usage: %s <input.pth> -o <output.safetensors> [--inspect]\n", prog);
     fprintf(stderr, "\nOptions:\n");
@@ -20,6 +23,8 @@ static void print_usage(const char *prog) {
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "qwen3-asr") == 0)
+        return pn_qwen3asr_convert_main(argc - 1, argv + 1);
     const char *input = NULL;
     const char *output = NULL;
     int inspect = 0;
