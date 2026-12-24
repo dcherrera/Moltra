@@ -487,9 +487,16 @@ AUDIO_SRC = src/audio/fft.c src/audio/stft.c src/audio/mel_fb.c src/audio/md5.c 
 	src/audio/wav_write.c src/audio/flac_enc.c src/audio/mp3_enc.c src/audio/mp3_huff.c \
 	src/audio/mp3_tables.c src/audio/audio_encode.c src/audio/audio_post.c
 TEXT_SRC = src/text/text_num.c src/text/text_norm.c src/text/text_norm_words.c src/text/sentences.c
-TTS_SRC = $(AUDIO_SRC) $(TEXT_SRC) src/models/vocoder_ops_cpu.c src/models/vocoder_ops_cpu_dsp.c
+# English G2P (reads its lexicons from a kokoro GGUF, so it links the GGUF reader).
+G2P_SRC = src/text/g2p_en.c src/text/g2p_lex.c src/text/g2p_fallback.c src/text/g2p_nrl.c \
+	src/text/g2p_nrl_rules.c
+TTS_SRC = $(AUDIO_SRC) $(TEXT_SRC) src/models/vocoder_ops_cpu.c src/models/vocoder_ops_cpu_dsp.c \
+	src/models/tts.c
+KOKORO_SRC = src/models/kokoro_load.c src/models/kokoro_blocks.c src/models/kokoro_text.c \
+	src/models/kokoro_decoder.c src/models/tts_kokoro.c src/models/tts_open.c \
+	src/models/speak_command.c src/models/tts_model.c
 TTS_HDR = $(wildcard src/audio/*.h src/text/*.h) src/models/vocoder_ops.h tests/audio_check.h
-PN_SRC += $(TTS_SRC)
+PN_SRC += $(TTS_SRC) $(KOKORO_SRC) $(G2P_SRC)
 
 # Oracle numerics (src/oracle/, the qwen4exp oracle blocks): llama.cpp's CPU rounding, bit for
 # bit. An archive with its own flags — never -ffast-math, no FP contraction (a fused multiply-add
@@ -2816,8 +2823,13 @@ golden: tests/gen_golden_qwen35
 	./tests/gen_golden_qwen35
 
 # Converter CLI (pantheon-convert: the old name, a symlink)
-moltra-convert: cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c
-	$(CC) $(CFLAGS) -o $@ cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c -lm
+# Narration converters: torch .pt reader, GGUF writer, JSON reader, sha256.
+TTS_CONVERT_SRC = cli/convert_tts.c src/convert/kokoro_convert.c src/convert/torch_zip.c \
+	src/convert/torch_pickle.c src/formats/gguf_kv_write.c src/serve/json_reader.c \
+	src/serve/json_writer.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(FOUNDRY)/tt/convert/ft_sha256.c
+moltra-convert: cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c $(TTS_CONVERT_SRC)
+	$(CC) $(CFLAGS) -o $@ cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c \
+		$(TTS_CONVERT_SRC) -lm
 	@rm -f pantheon-convert
 	@ln -s moltra-convert pantheon-convert
 
@@ -2971,7 +2983,7 @@ tools/gen_bpe_unicode_classes: tools/gen_bpe_unicode_classes.c
 # Audio + text core tests: plain C, no engine, no model.
 TTS_CORE_TESTS = tests/test_audio_fft tests/test_audio_stft tests/test_audio_mel \
 	tests/test_audio_encode tests/test_audio_mp3 tests/test_audio_post tests/test_text_norm \
-	tests/test_text_sentences tests/test_vocoder_ops
+	tests/test_text_sentences tests/test_vocoder_ops tests/test_tts_driver
 $(TTS_CORE_TESTS): tests/%: tests/%.c $(TTS_SRC) $(TTS_HDR)
 	$(CC) $(CFLAGS) -o $@ $< $(TTS_SRC) -lm $(LDFLAGS_BLAS)
 
@@ -2981,3 +2993,36 @@ mp3-tables:
 	$(CC) -O2 -w -I$(MINIMP3) -o build/gen_mp3_tables tools/gen_mp3_tables.c -lm
 	build/gen_mp3_tables $(MINIMP3)/minimp3.h > src/audio/mp3_tables.c
 .PHONY: mp3-tables
+
+# PyTorch .pt reader (zip + whitelisted pickle) on archives the test builds.
+tests/test_torch_zip: tests/test_torch_zip.c src/convert/torch_zip.c src/convert/torch_pickle.c \
+		src/convert/torch_zip.h src/convert/torch_zip_internal.h tests/audio_check.h
+	$(CC) $(CFLAGS) -o $@ tests/test_torch_zip.c src/convert/torch_zip.c src/convert/torch_pickle.c
+
+# Kokoro CPU forward vs the ONNX reference dump (by hand: needs the model file).
+tests/kokoro_ref_check: tests/kokoro_ref_check.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/kokoro_ref_check.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# G2P vs reference phoneme strings (by hand: needs the model's lexicons).
+tests/g2p_samples_check: tests/g2p_samples_check.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/g2p_samples_check.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# G2P without the model: a tiny lexicon GGUF and a fake espeak-ng shared object.
+build/tests-out/fake_espeak.so: tests/fake_espeak.c
+	@mkdir -p build/tests-out
+	$(CC) -shared -fPIC -O1 -o $@ tests/fake_espeak.c
+tests/test_g2p_en: tests/test_g2p_en.c build/tests-out/fake_espeak.so $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_g2p_en.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The public narration calls on pn_load models (PN_KOKORO_GGUF=<gguf> adds the real-model checks).
+tests/test_tts_model: tests/test_tts_model.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_tts_model.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# A text set -> phoneme-id chunks as the driver plans them (by hand: needs the model).
+tests/kokoro_text_ids: tests/kokoro_text_ids.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/kokoro_text_ids.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
