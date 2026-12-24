@@ -247,6 +247,9 @@ typedef struct {
                                          * low, off). /v1/models lists the levels
                                          * only for such a model, so a client sends
                                          * the field only where it is honoured. */
+    bool     music;                     /* the installed music backend makes songs with
+                                         * this model (openai_music.h): /v1/models and
+                                         * the loaded rows list "music". */
     int      refs;                      /* live (in-flight) references */
     int      watch_refs;               /* open /session/watch pins */
     int      replica;                   /* copy number among its name (mr_entry) */

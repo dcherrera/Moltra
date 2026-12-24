@@ -102,6 +102,10 @@ void hs_request_free(hs_request *req);
 /** Send a complete JSON response with the given HTTP status code. */
 void hs_send_json(int client_fd, int status, const char *json_body);
 
+/** Send a complete response of blen bytes with the given Content-Type value. */
+void hs_send_body(int client_fd, int status, const char *content_type, const char *body,
+                  size_t blen);
+
 /**
  * Send an OpenAI-shaped error response:
  *   {"error":{"message":..,"type":..,"code":null}}
@@ -198,6 +202,10 @@ int hs_send_sse(int client_fd, const char *json_data);
  * it is body bytes, so a stall watchdog that counts bytes sees the stream alive.
  * `text` must not contain a newline. Returns 0, or -1 when the client is gone. */
 int hs_send_sse_comment(int client_fd, const char *text);
+
+/** Send one named SSE event: "event: <event>\ndata: <json>\n\n" (event and json without
+ * newlines). Returns 0, or -1 when the client is gone. */
+int hs_send_sse_event(int client_fd, const char *event, const char *json_data);
 
 /** Send the terminal "data: [DONE]\n\n" SSE event. Returns 0, or -1 when the
  * client is gone. */

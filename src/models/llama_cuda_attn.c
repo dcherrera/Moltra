@@ -4,6 +4,9 @@
  * @file llama_cuda_attn.c
  * @brief On-die attention for the single-die CUDA dense forward (Qwen3): the device KV
  *        cache, one decode step, and its CUDA graph.
+ * @status complete
+ * @issues None
+ * @todo None
  *
  * KV: per layer an fp32 [n_kv_head][kv_cap][head_dim] cache on the die (the layout the
  * flash kernels and the host tensors share). kv_cap grows by doubling up to the state's
@@ -16,10 +19,6 @@
  * device position, KV append, split flash decode, o projection + residual, SwiGLU FFN +
  * residual; then the final norm and the LM head. Every position comes from d_pos, so the
  * same launches form a reusable CUDA graph (captured once per kv_cap).
- *
- * @status complete
- * @issues None
- * @todo None
  */
 #include "llama_cuda_internal.h"
 
