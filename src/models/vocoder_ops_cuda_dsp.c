@@ -5,7 +5,8 @@
  * @brief  The CUDA vocoder table's LSTM, attention, layout ops, harmonic source and STFT
  *         heads (vocoder_ops_cuda.h).
  * @status complete
- * @issues interp_linear, attention with a bias and the sinegen uv output set the error.
+ * @issues interp_linear, attention other than self-attention at head dim 64 without a bias, and
+ *         the sinegen uv output set the error.
  * @todo   None
  */
 #ifdef USE_CUDA
@@ -42,19 +43,31 @@ void vc_lstm_seq(int t, int hidden, int reverse, const pn_vbuf *gates_x, const p
 void vc_attn(const pn_voc_attn *p, const pn_vbuf *q, const pn_vbuf *k, const pn_vbuf *v,
              const pn_vbuf *bias, pn_vbuf *out)
 {
-    if (bias && bias->ptr) {
-        vc_fail("attn with a bias is not on the die yet");
+    if ((bias && bias->ptr) || p->t_q != p->t_k || p->dim != 64) {
+        vc_fail("attn: the die runs self-attention, head dim 64, no bias "
+                "(got t_q %d t_k %d dim %d%s)",
+                p->t_q, p->t_k, p->dim, bias && bias->ptr ? ", a bias" : "");
         return;
+    }
+    if (vc_g.cu_t != p->t_q) {   /* one window over the whole sequence */
+        int cu[2] = { 0, p->t_q };
+        if (!vc_g.cu)
+            vc_g.cu = fc_buffer_alloc_ctx(vc_g.fc, sizeof(cu));
+        if (!vc_g.cu) {
+            vc_fail("attn: device out of memory");
+            return;
+        }
+        fc_buffer_from_cpu_n(vc_g.cu, cu, sizeof(cu));
+        vc_g.cu_t = p->t_q;
     }
     int ld = p->heads * p->dim;
     fc_buffer *vq = vc_view(q, (size_t)p->t_q * ld, "attn q");
     fc_buffer *vk = vc_view(k, (size_t)p->t_k * ld, "attn k");
     fc_buffer *vv = vc_view(v, (size_t)p->t_k * ld, "attn v");
     fc_buffer *vo = vc_view(out, (size_t)p->t_q * ld, "attn out");
-    fc_attn_bidir_shape s = { p->heads, p->heads, p->dim, p->t_q, p->t_k, ld, ld, ld, ld, 0, 0,
-                              p->scale };
     if (vq && vk && vv && vo)
-        vc_rc(fc_attn_bidir_ctx(vc_g.fc, vq, vk, vv, vo, &s, NULL, NULL, NULL, 1), "attn");
+        vc_rc(fc_attn_window_bidir_ctx(vc_g.fc, vq, vk, vv, vo, ld, ld, vc_g.cu, 1, p->heads,
+                                       p->scale), "attn");
     vc_put(vq); vc_put(vk); vc_put(vv); vc_put(vo);
 }
 

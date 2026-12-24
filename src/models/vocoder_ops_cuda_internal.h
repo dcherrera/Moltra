@@ -39,6 +39,8 @@ typedef struct {
     size_t scratch_a_n, scratch_b_n;
     fc_buffer *window;         /* periodic Hann of window_n */
     int window_n;
+    fc_buffer *cu;             /* attention window bounds {0, cu_t} (ints) */
+    int cu_t;
 } vc_state;
 
 extern vc_state vc_g;

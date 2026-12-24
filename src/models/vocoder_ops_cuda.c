@@ -398,20 +398,8 @@ static void vc_layer_norm_cl(const pn_voc_norm *p, const pn_vbuf *x, const pn_vb
 static void vc_group_norm(const pn_voc_norm *p, int groups, const pn_vbuf *x,
                           const pn_vbuf *gamma, const pn_vbuf *beta, pn_vbuf *y)
 {
-    size_t n = (size_t)p->channels * p->t;
-    if (p->batch != 1) {
-        vc_fail("group_norm: batch %d (the die kernel takes batch 1)", p->batch);
-        return;
-    }
-    fc_buffer *vx = vc_view(x, n, "group_norm x"), *vy = vc_view(y, n, "group_norm y");
-    fc_buffer *vg = vc_view(gamma, (size_t)p->channels, "group_norm gamma");
-    fc_buffer *vb = vc_view(beta, (size_t)p->channels, "group_norm beta");
-    size_t sb = fc_group_norm_scratch_bytes(p->channels, p->t, groups);
-    fc_buffer *sc = vc_scratch(1, (sb + 3) / 4);
-    if (vx && vy && vg && vb && sc)
-        vc_rc(fc_group_norm_ctx(vc_g.fc, vx, vg, vb, vy, p->channels, p->t, groups, p->eps, 0, sc),
-              "group_norm");
-    vc_put(vx); vc_put(vy); vc_put(vg); vc_put(vb);
+    (void)p; (void)groups; (void)x; (void)gamma; (void)beta; (void)y;
+    vc_fail("group_norm is not on the die yet");
 }
 
 /* ---- the table ---- */
