@@ -2854,10 +2854,17 @@ tests/test_acestep_prompt: tests/test_acestep_prompt.c src/models/acestep_prompt
 	$(CC) $(CFLAGS) -o $@ tests/test_acestep_prompt.c src/models/acestep_prompt.c src/models/acestep_fsq.c -lm
 
 # The ACE-Step DiT on a tiny synthetic GGUF vs a double-precision reference (red proof: tests/host/acestep_dit_red.sh)
-ACESTEP_DIT_SRC = src/models/acestep_dit.c src/models/acestep_dit_load.c
-tests/test_acestep_dit: tests/test_acestep_dit.c tests/acestep_dit_ref.inc $(ACESTEP_DIT_SRC) $(DIFFUSION_LIB) $(ALL_HDR)
+ACESTEP_DIT_SRC = src/models/acestep_dit.c src/models/acestep_dit_load.c src/models/acestep_wload.c
+tests/test_acestep_dit: tests/test_acestep_dit.c tests/acestep_dit_ref.inc tests/acestep_ref_ops.inc $(ACESTEP_DIT_SRC) $(DIFFUSION_LIB) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_acestep_dit.c $(ACESTEP_DIT_SRC) src/formats/gguf.c src/formats/gguf_kv_write.c \
 		$(FOUNDRY)/tt/convert/ft_gguf_write.c $(DIFFUSION_LIB) -lm $(LDFLAGS) $(LDFLAGS_BLAS)
+
+# The ACE-Step condition encoder on a tiny synthetic GGUF vs a double-precision reference
+# (red proof: tests/host/acestep_cond_red.sh)
+tests/test_acestep_cond: tests/test_acestep_cond.c tests/acestep_ref_ops.inc src/models/acestep_cond.c \
+		src/models/acestep_wload.c $(DIFFUSION_LIB) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_acestep_cond.c src/models/acestep_cond.c src/models/acestep_wload.c src/formats/gguf.c \
+		src/formats/gguf_kv_write.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(DIFFUSION_LIB) -lm $(LDFLAGS) $(LDFLAGS_BLAS)
 
 # ACE-Step DCW sampler correction (self-contained).
 tests/test_acestep_dcw: tests/test_acestep_dcw.c src/models/acestep_dcw.c src/models/acestep_dcw.h

@@ -1,0 +1,46 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 David (Corey) Herrera
+#
+# Red proof for tests/test_acestep_cond.c: each mutation of the ACE-Step condition encoder, applied to a copy
+# under build/acestep_cond_red/, must make the test fail; the unmutated copy must pass.
+# Usage: sh tests/host/acestep_cond_red.sh
+set -u
+D=build/acestep_cond_red
+MUTANTS='
+src/models/acestep_cond.c|s/float \*lyr = out, \*tim = out \+ \(size_t\)n_lyric \* H, \*txt = tim \+ H;/float *tim = out, *lyr = out + H, *txt = lyr + (size_t)n_lyric * H;/
+src/models/acestep_cond.c|s/memcpy\(tim, tim_all, H \* sizeof\(float\)\);/memcpy(tim, tim_all + (size_t)(n_timbre - 1) * H, H * sizeof(float));/
+src/models/acestep_cond.c|s/L->sliding = i % 2 == 0;/L->sliding = i % 2 == 1;/
+src/models/acestep_cond.c|s/rc = o->rms_norm\(BE, n, h, e->norm, rows, \(int\)H, c->eps\) \|\| o->download\(BE, out, n, 0, R \* H\);/rc = o->download(BE, out, h, 0, R * H);/
+src/models/acestep_cond.c|s/n_timbre = c->timbre_frames;/n_timbre = c->silence_frames;/
+src/models/acestep_cond.c|s/o->rope\(BE, q, cs, sn, rows, c->heads, c->head_dim, PN_DIT_ROPE_NEOX\) \|\|//
+src/models/acestep_cond.c|s/o->rms_norm\(BE, n, h, L->post_norm, rows/o->rms_norm(BE, n, h, L->in_norm, rows/
+src/models/acestep_cond.c|s/\(size_t\)ids\[i\] \* dim \+ j/(size_t)ids[i] + j/
+src/models/acestep_cond.c|s/L->sliding \? c->window : -1/-1/
+'
+copy_tree() {
+    rm -rf "$D" && mkdir -p "$D"
+    cp -R src tests Makefile "$D/"
+    ln -s "$(pwd)/foundry" "$D/foundry"
+    rm -f "$D/tests/test_acestep_cond"   # never reuse a binary: make 3.81 skips same-second edits
+}
+build_and_run() {
+    (cd "$D" && make -s tests/test_acestep_cond >/dev/null 2>&1 && ./tests/test_acestep_cond >/dev/null 2>&1)
+}
+copy_tree
+if ! build_and_run; then echo "FAIL: the unmutated copy does not pass"; exit 1; fi
+echo "ok:    unmutated copy passes"
+fails=0
+n=0
+mkdir -p build
+printf '%s\n' "$MUTANTS" > build/acestep_cond_red.list
+while IFS='|' read -r file sub; do
+    [ -n "$file" ] || continue
+    n=$((n + 1))
+    copy_tree
+    perl -0pi -e "$sub" "$D/$file"
+    if cmp -s "$file" "$D/$file"; then echo "FAIL: mutant $n did not apply ($file)"; fails=$((fails + 1)); continue; fi
+    if build_and_run; then echo "FAIL: mutant $n SURVIVED ($file: $sub)"; fails=$((fails + 1)); else echo "ok:    mutant $n killed ($file)"; fi
+done < build/acestep_cond_red.list
+rm -rf "$D" build/acestep_cond_red.list
+[ "$fails" -eq 0 ] && echo "acestep_cond_red: all $n mutants killed" || { echo "acestep_cond_red: $fails FAILED"; exit 1; }

@@ -23,17 +23,13 @@
 
 #include "../diffusion/pn_dit_ops.h"
 #include "../formats/gguf.h"
+#include "acestep_wload.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #define PN_ACE_DIT_MAX_LAYERS 32
-
-typedef struct {
-    pn_dit_weight q, k, v, o;
-    pn_dit_buf *q_norm, *k_norm;  /* head_dim floats each */
-} pn_ace_attn_w;
 
 typedef struct {
     pn_dit_buf *sa_norm, *ca_norm, *mlp_norm;
@@ -57,11 +53,7 @@ typedef struct pn_ace_dit {
     float *out_sst;            /* [2][hidden] host: shift, scale */
     float *temb_r, *tproj_r;   /* time_embed_r(0): [hidden], [6][hidden] host */
     pn_ace_dit_layer layer[PN_ACE_DIT_MAX_LAYERS];
-    /* owned memory */
-    pn_dit_buf *bufs[16 * PN_ACE_DIT_MAX_LAYERS + 32];
-    int n_bufs;
-    float *host[4 * PN_ACE_DIT_MAX_LAYERS + 32];
-    int n_host;
+    pn_ace_owner own;
 } pn_ace_dit;
 
 /**
@@ -83,7 +75,7 @@ int pn_ace_dit_cond_build(const pn_ace_dit *m, const float *enc, int rows, pn_ac
 void pn_ace_dit_cond_free(const pn_ace_dit *m, pn_ace_dit_cond *c);
 
 /** A named intermediate (the C reference's stage names): data is rows x cols, row-major, host. */
-typedef void (*pn_ace_dit_dump_fn)(const char *name, const float *data, int rows, int cols, void *user);
+typedef pn_ace_dump_fn pn_ace_dit_dump_fn;
 
 /** Per-length scratch (activations, RoPE tables) for T latent frames; reused across steps. */
 typedef struct {

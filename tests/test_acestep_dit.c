@@ -174,6 +174,7 @@ static int write_model(const char *path, const char *arch)
     return rc;
 }
 
+#include "acestep_ref_ops.inc"
 #include "acestep_dit_ref.inc"
 
 static int n_dumps, saw_layer0, saw_last, saw_q;

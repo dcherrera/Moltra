@@ -15,122 +15,36 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-static float bf16f(uint16_t b)
-{
-    uint32_t u = (uint32_t)b << 16;
-    float f;
-    memcpy(&f, &u, sizeof(f));
-    return f;
-}
-
-/* A tensor's element `i` as f32 (BF16 / F32 only). */
 static float elem(const pn_gguf_tensor_info *ti, const void *d, size_t i)
 {
-    return ti->type == GGUF_QUANT_BF16 ? bf16f(((const uint16_t *)d)[i]) : ((const float *)d)[i];
+    return pn_ace_w_elem(ti, d, i);
 }
 
-/* The tensor `name` with GGUF dims d0, d1, d2 (0 = absent); its data, or NULL with a message. */
 static const void *tensor(pn_gguf_file *f, const char *name, uint64_t d0, uint64_t d1, uint64_t d2,
-                          const pn_gguf_tensor_info **ti_out)
+                          const pn_gguf_tensor_info **ti)
 {
-    const pn_gguf_tensor_info *ti = pn_gguf_find_tensor(f, name);
-    if (!ti) {
-        fprintf(stderr, "acestep dit: missing tensor %s\n", name);
-        return NULL;
-    }
-    uint64_t want[3] = { d0, d1, d2 }, n = 1;
-    for (uint32_t i = 0; i < ti->n_dims; i++)
-        n *= ti->dims[i];
-    for (int i = 0; i < 3; i++) {
-        uint64_t have = i < (int)ti->n_dims ? ti->dims[i] : 1;
-        if (want[i] && have != want[i]) {
-            fprintf(stderr, "acestep dit: %s dim %d is %llu, want %llu\n", name, i, (unsigned long long)have,
-                    (unsigned long long)want[i]);
-            return NULL;
-        }
-    }
-    if (n != (d0 ? d0 : 1) * (d1 ? d1 : 1) * (d2 ? d2 : 1) ||
-        (ti->type != GGUF_QUANT_BF16 && ti->type != GGUF_QUANT_F32)) {
-        fprintf(stderr, "acestep dit: %s has an unexpected size or type %d\n", name, (int)ti->type);
-        return NULL;
-    }
-    *ti_out = ti;
-    return pn_gguf_tensor_data(f, name);
+    return pn_ace_w_tensor(f, name, d0, d1, d2, ti);
 }
 
 static float *own_host(pn_ace_dit *m, size_t n)
 {
-    if (m->n_host >= (int)(sizeof(m->host) / sizeof(m->host[0])))
-        return NULL;
-    float *p = malloc(n * sizeof(float));
-    if (p)
-        m->host[m->n_host++] = p;
-    return p;
-}
-
-/* The tensor as f32 into `out` (n = d0 * d1 * d2 values; `out` NULL = a new owned array). */
-static float *host_f32_to(pn_ace_dit *m, pn_gguf_file *f, const char *name, uint64_t d0, uint64_t d1, uint64_t d2,
-                          float *out)
-{
-    const pn_gguf_tensor_info *ti;
-    const void *d = tensor(f, name, d0, d1, d2, &ti);
-    size_t n = (size_t)(d0 ? d0 : 1) * (d1 ? d1 : 1) * (d2 ? d2 : 1);
-    if (d && !out)
-        out = own_host(m, n);
-    if (!d || !out)
-        return NULL;
-    for (size_t i = 0; i < n; i++)
-        out[i] = elem(ti, d, i);
-    return out;
+    return pn_ace_w_alloc(&m->own, n);
 }
 
 static float *host_f32(pn_ace_dit *m, pn_gguf_file *f, const char *name, uint64_t d0, uint64_t d1, uint64_t d2)
 {
-    return host_f32_to(m, f, name, d0, d1, d2, NULL);
+    return pn_ace_w_host(&m->own, f, name, d0, d1, d2);
 }
 
-/* A backend buffer holding the tensor (n values) as f32. */
 static pn_dit_buf *buf_f32(pn_ace_dit *m, pn_gguf_file *f, const char *name, uint64_t n)
 {
-    float *h = malloc((size_t)n * sizeof(float));
-    if (!h || !host_f32_to(m, f, name, n, 0, 0, h) || m->n_bufs >= (int)(sizeof(m->bufs) / sizeof(m->bufs[0]))) {
-        free(h);
-        return NULL;
-    }
-    pn_dit_buf *b = m->ops->alloc(m->ops->backend, n);
-    int ok = b && m->ops->upload(m->ops->backend, b, 0, h, n) == 0;
-    free(h);
-    if (!ok) {
-        if (b)
-            m->ops->free_buf(m->ops->backend, b);
-        return NULL;
-    }
-    m->bufs[m->n_bufs++] = b;
-    return b;
+    return pn_ace_w_buf(&m->own, f, name, n);
 }
 
-/* A linear layer `prefix`.weight [out][in] (+ `prefix`.bias when with_bias). */
 static int linear(pn_ace_dit *m, pn_gguf_file *f, const char *prefix, int out, int in, int with_bias,
                   pn_dit_weight *w)
 {
-    char name[160];
-    const pn_gguf_tensor_info *ti;
-    snprintf(name, sizeof(name), "%s.weight", prefix);
-    const void *d = tensor(f, name, (uint64_t)in, (uint64_t)out, 0, &ti);
-    if (!d)
-        return -1;
-    w->type = ti->type == GGUF_QUANT_BF16 ? PN_DIT_W_BF16 : PN_DIT_W_F32;
-    w->out = out;
-    w->in = in;
-    w->data = d;
-    w->bias = NULL;
-    if (with_bias) {
-        snprintf(name, sizeof(name), "%s.bias", prefix);
-        if (!(w->bias = host_f32(m, f, name, (uint64_t)out, 0, 0)))
-            return -1;
-    }
-    return 0;
+    return pn_ace_w_linear(&m->own, f, prefix, out, in, with_bias, w);
 }
 
 /* proj_in: Conv1d [hidden][in_ch][patch] -> a GEMM weight [hidden][patch * in_ch] (input = frame pairs). */
@@ -186,25 +100,7 @@ static int temb(pn_ace_dit *m, pn_gguf_file *f, const char *prefix, pn_ace_temb_
 
 static int attn(pn_ace_dit *m, pn_gguf_file *f, const char *prefix, pn_ace_attn_w *a)
 {
-    char p[160];
-    const int q = m->heads * m->head_dim, kv = m->kv_heads * m->head_dim;
-    snprintf(p, sizeof(p), "%s.q_proj", prefix);
-    if (linear(m, f, p, q, m->hidden, 0, &a->q))
-        return -1;
-    snprintf(p, sizeof(p), "%s.k_proj", prefix);
-    if (linear(m, f, p, kv, m->hidden, 0, &a->k))
-        return -1;
-    snprintf(p, sizeof(p), "%s.v_proj", prefix);
-    if (linear(m, f, p, kv, m->hidden, 0, &a->v))
-        return -1;
-    snprintf(p, sizeof(p), "%s.o_proj", prefix);
-    if (linear(m, f, p, m->hidden, q, 0, &a->o))
-        return -1;
-    snprintf(p, sizeof(p), "%s.q_norm.weight", prefix);
-    a->q_norm = buf_f32(m, f, p, (uint64_t)m->head_dim);
-    snprintf(p, sizeof(p), "%s.k_norm.weight", prefix);
-    a->k_norm = buf_f32(m, f, p, (uint64_t)m->head_dim);
-    return a->q_norm && a->k_norm ? 0 : -1;
+    return pn_ace_w_attn(&m->own, f, prefix, m->hidden, m->heads, m->kv_heads, m->head_dim, a);
 }
 
 static int layer(pn_ace_dit *m, pn_gguf_file *f, int i, const int32_t *sliding)
@@ -255,6 +151,7 @@ int pn_ace_dit_load(pn_ace_dit *m, pn_gguf_file *f, const pn_dit_ops *ops)
 {
     memset(m, 0, sizeof(*m));
     m->ops = ops;
+    m->own.ops = ops;
     const char *arch = pn_gguf_get_str(f, "general.architecture");
     if (!arch || strcmp(arch, "acestep-dit") != 0) {
         fprintf(stderr, "acestep dit: general.architecture is %s, want acestep-dit\n", arch ? arch : "(none)");
@@ -297,11 +194,9 @@ fail:
 
 void pn_ace_dit_free(pn_ace_dit *m)
 {
-    for (int i = 0; i < m->n_bufs; i++)
-        m->ops->free_buf(m->ops->backend, m->bufs[i]);
-    for (int i = 0; i < m->n_host; i++)
-        free(m->host[i]);
+    pn_ace_owner_free(&m->own);
     const pn_dit_ops *ops = m->ops;
     memset(m, 0, sizeof(*m));
     m->ops = ops;
+    m->own.ops = ops;
 }
