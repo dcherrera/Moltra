@@ -2950,6 +2950,13 @@ TTS_CORE_TESTS = tests/test_audio_fft tests/test_audio_stft tests/test_audio_mel
 $(TTS_CORE_TESTS): tests/%: tests/%.c $(TTS_SRC) $(TTS_HDR)
 	$(CC) $(CFLAGS) -o $@ $< $(TTS_SRC) -lm
 
+# The ACE-Step Oobleck VAE decoder on a tiny synthetic GGUF vs a double-precision reference
+# (red proof: tests/host/acestep_vae_red.sh)
+tests/test_acestep_vae: tests/test_acestep_vae.c tests/acestep_vae_ref.inc src/models/acestep_vae.c src/models/acestep_vae.h \
+		$(TTS_SRC) $(TTS_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_acestep_vae.c src/models/acestep_vae.c src/formats/gguf.c src/formats/gguf_kv_write.c \
+		$(FOUNDRY)/tt/convert/ft_gguf_write.c $(TTS_SRC) -lm $(LDFLAGS) $(LDFLAGS_BLAS)
+
 # Regenerate src/audio/mp3_tables.c from an independent decoder (MINIMP3=dir holding minimp3.h,
 # github.com/lieff/minimp3, CC0; not vendored).
 mp3-tables:
