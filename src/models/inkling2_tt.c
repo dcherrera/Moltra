@@ -70,7 +70,7 @@ struct pn_ik_tt {
     pn_tt_weight w_gate[PN_IK_MAX_LAYERS], w_o[PN_IK_MAX_LAYERS];
     pn_tt_activation qa, q_view, aux_view, att_out, gin, gate, scratch, gated, wo_out;
     int gate_fuse;            /* sigmoid(gate) x attention in ikattn's last step (PN_IK_TT_GATE_FUSE=0: two eltwise) */
-    float *aux_host;
+    float *aux_host, *aux_logical, *q_host; /* the plain attention's uploads, hi / lo (ft_tt_op_ikattn.h) */
     uint64_t attn_calls;
     double attn_s;
     /* pn_ik_tt_projections: the controllers, attention norms, projections and the FFN controller on the card */
@@ -615,8 +615,9 @@ static int ik_tt_attn_check(pn_ik_tt *t, int il, int slot, int pos) {
     return 0;
 }
 
-/* pn_ik_tt_attention: q and the aux operand (sinks, relative queries) up, K / V rows into the slot's cache, W_gate in0,
- * the biased + sinked attention with sigmoid(gate) fused into its last step, W_o: only W_o's row comes back. */
+/* pn_ik_tt_attention: q (x 1/sqrt(head_dim) in fp32) and the aux operand (sinks, relative queries) up as hi / lo, K / V
+ * rows into the slot's cache, W_gate in0, the biased + sinked attention with sigmoid(gate) fused into its last step,
+ * W_o: only W_o's row comes back. */
 static int ik_tt_attn(void *user, const void *seq, int il, int slot, int pos, const float *in0, const float *q,
                       const float *r, const float *sink, const float *k, const float *v, float *wo) {
     pn_ik_tt *t = user;
@@ -633,10 +634,23 @@ static int ik_tt_attn(void *user, const void *seq, int il, int slot, int pos, co
         }
         t->attn_seq = seq;
     }
-    memset(t->aux_host, 0, (size_t)t->aux_view.tile_count * IK_TT_TILE * sizeof(float));
-    memcpy(t->aux_host, sink, (size_t)hp->n_head * sizeof(float));
-    memcpy(t->aux_host + IK_TT_TILE, r, (size_t)NR * sizeof(float));
-    if ((step = "q up", pn_tt_activation_upload(t->device, &t->q_view, q, (uint32_t)QD)) != 0 ||
+    {
+        const int hd = hp->head_dim, AT = (int)t->aux_view.tile_count / 2;
+        const float scale = 1.0f / sqrtf((float)hd);
+
+        for (int h = 0; h < hp->n_head; h++)
+            for (int e = 0; e < hd; e++)
+                pn_tt_ikattn_hilo(q[h * hd + e] * scale, &t->q_host[(size_t)h * 2 * hd + e],
+                           &t->q_host[(size_t)h * 2 * hd + hd + e]);
+        memset(t->aux_logical, 0, (size_t)AT * IK_TT_TILE * sizeof(float));
+        memcpy(t->aux_logical, sink, (size_t)hp->n_head * sizeof(float));
+        memcpy(t->aux_logical + IK_TT_TILE, r, (size_t)NR * sizeof(float));
+        for (int i = 0; i < AT; i++) /* logical tile i: tile 2i its hi, 2i + 1 its lo */
+            for (int c = 0; c < IK_TT_TILE; c++)
+                pn_tt_ikattn_hilo(t->aux_logical[i * IK_TT_TILE + c], &t->aux_host[(2 * i) * IK_TT_TILE + c],
+                           &t->aux_host[(2 * i + 1) * IK_TT_TILE + c]);
+    }
+    if ((step = "q up", pn_tt_activation_upload(t->device, &t->q_view, t->q_host, (uint32_t)(2 * QD))) != 0 ||
         (step = "aux up", pn_tt_activation_upload(t->device, &t->aux_view, t->aux_host,
                                                   t->aux_view.tile_count * IK_TT_TILE)) != 0 ||
         (step = "kv append", pn_tt_ikattn_append(t->attn, (uint32_t)slot, (uint32_t)pos, k, v)) != 0 ||
@@ -694,14 +708,16 @@ int pn_ik_tt_attention(pn_ik_tt *t, int ctx, int pre) {
         if (pn_tt_device_find_weight(t->device, n, &t->w_o[il]) != 0)
             return fprintf(stderr, "inkling2_tt: %s is not on the card\n", n), -1;
     }
-    t->aux_host = calloc((size_t)AT * IK_TT_TILE, sizeof(float));
-    if (!t->aux_host || pn_tt_activation_alloc(t->device, QT + AT, &t->qa) != 0 ||
+    t->aux_host = calloc((size_t)2u * AT * IK_TT_TILE, sizeof(float));
+    t->aux_logical = calloc((size_t)AT * IK_TT_TILE, sizeof(float));
+    t->q_host = calloc((size_t)2u * QT * IK_TT_TILE, sizeof(float));
+    if (!t->aux_host || !t->aux_logical || !t->q_host || pn_tt_activation_alloc(t->device, 2u * (QT + AT), &t->qa) != 0 ||
         pn_tt_activation_alloc(t->device, QT, &t->att_out) != 0 || pn_tt_activation_alloc(t->device, ET, &t->gin) != 0 ||
         pn_tt_activation_alloc(t->device, QT, &t->gate) != 0 || pn_tt_activation_alloc(t->device, QT, &t->scratch) != 0 ||
         pn_tt_activation_alloc(t->device, QT, &t->gated) != 0 || pn_tt_activation_alloc(t->device, ET, &t->wo_out) != 0)
         return -1;
-    t->q_view = ik_tt_view(&t->qa, 0u, QT);
-    t->aux_view = ik_tt_view(&t->qa, QT, AT);
+    t->q_view = ik_tt_view(&t->qa, 0u, 2u * QT);       /* a head: its hi tiles, then its lo */
+    t->aux_view = ik_tt_view(&t->qa, 2u * QT, 2u * AT); /* hi / lo pairs */
     t->attn = pn_tt_ikattn_arm(t->device, (uint32_t)hp->n_head, (uint32_t)hp->n_head_kv, (uint32_t)hp->head_dim,
                                (uint32_t)ctx, (uint32_t)hp->n_slot, layers, (uint32_t)hp->n_layer, pre);
     if (!t->attn)
@@ -998,6 +1014,8 @@ void pn_ik_tt_close(pn_ik_tt *t) {
     free(t->dense_out);
     free(t->head_row);
     free(t->aux_host);
+    free(t->aux_logical);
+    free(t->q_host);
     free(t);
 }
 
