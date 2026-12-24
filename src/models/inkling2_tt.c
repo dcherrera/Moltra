@@ -20,7 +20,9 @@
 #include "../accel/tt/pn_tt_device.h"
 #include "../accel/tt/pn_tt_ikattn.h"
 #include "../accel/tt/pn_tt_ikres.h"
+#include "../accel/tt/pn_tt_late_mirrors.h"
 #include "../accel/tt/pn_tt_moe.h"
+#include "../accel/tt/pn_tt_replica_map.h"
 
 #define IK_TT_TILE 32
 #define IK_TT_TILE_BYTES 2048u
@@ -1064,6 +1066,26 @@ static int ik_tt_bind_all_dense(pn_ik_tt *t) {
 /* The on-card families this run asks for: PN_IK_TT_SCALE the elementwise one (the one width k x expert tiles,
  * the down input's scale multiply), PN_IK_TT_HEAD the top-N over the `vocab_tiles` logit row; the others stay
  * off. Asked for and not armed is a refusal. */
+/* PN_IK_TT_MOE_MIRRORS=N (default 1, off): the down's A (`scaled`, the scale multiply's output) in N banks,
+ * mirrored late with 16 MiB kept free a bank; the elementwise members' writer fans each tile out
+ * (pn_tt_replica_map.h) and member m reads copy m % N, so the 48 members stop reading one bank. */
+static int ik_tt_moe_mirrors(pn_ik_tt *t) {
+    const char *env = getenv("PN_IK_TT_MOE_MIRRORS");
+    const uint32_t wanted = env && *env ? (uint32_t)strtoul(env, NULL, 10) : 1u;
+    const pn_tt_activation *strips[1] = {&t->scaled};
+    int copies;
+
+    if (wanted < 2u)
+        return 0;
+    copies = pn_tt_activation_mirror_late(t->device, &t->scaled, wanted, 16ull * 1024ull * 1024ull);
+    if (copies < 0 || pn_tt_publish_replica_map(t->device, strips, 1u, &t->scaled) != 0) {
+        fprintf(stderr, "inkling2_tt: PN_IK_TT_MOE_MIRRORS=%u: the down's A was not mirrored\n", wanted);
+        return -1;
+    }
+    fprintf(stderr, "inkling2_tt: the down's A mirrored in %d banks (%u asked)\n", copies, wanted);
+    return 0;
+}
+
 static int ik_tt_arm_oncard(pn_ik_tt *t, uint32_t scale_tiles, uint32_t gate_tiles, uint32_t hidden_tiles,
                             uint32_t vocab_tiles) {
     const uint32_t counts[3] = {scale_tiles, gate_tiles, hidden_tiles};
@@ -1220,6 +1242,8 @@ pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags) {
         pn_tt_activation_alloc(t->device, shape.k * E_tiles, &t->act) != 0 ||
         pn_tt_activation_alloc(t->device, shape.k * E_tiles, &t->scaled) != 0 ||
         pn_tt_activation_alloc(t->device, H_tiles, &t->out) != 0)
+        goto fail;
+    if (t->card_scale && ik_tt_moe_mirrors(t) != 0)
         goto fail;
     m->moe_fn = ik_tt_moe;
     m->moe_user = t;
