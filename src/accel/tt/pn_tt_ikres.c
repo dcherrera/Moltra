@@ -113,7 +113,7 @@ pn_tt_ikres *pn_tt_ikres_arm(pn_tt_device *device, uint32_t strip_tiles, uint32_
     r->strip_tiles = strip_tiles;
     r->vector_tiles = ft_tt_op_ikres_vector_tiles(strip_tiles);
     r->vectors = vectors;
-    r->host_values = (size_t)3u * strip_tiles * FT_TT_OP_IKRES_TILE_VALUES; /* gamma, the largest */
+    r->host_values = (size_t)3u * strip_tiles * FT_TT_OP_IKRES_TILE_VALUES; /* >= the taps, queries, gamma */
     if ((size_t)ft_tt_op_ikres_const_tiles() * FT_TT_OP_IKRES_TILE_VALUES > r->host_values)
         r->host_values = (size_t)ft_tt_op_ikres_const_tiles() * FT_TT_OP_IKRES_TILE_VALUES;
     r->host = calloc(r->host_values, sizeof(uint16_t));
@@ -194,7 +194,7 @@ int pn_tt_ikres_queries(pn_tt_ikres *r, const float *q, uint32_t nq, pn_tt_ikres
     if (nq == 0u || nq > FT_TT_OP_IKRES_MAX_QUERIES)
         return -1;
     ft_tt_op_ikres_build_queries(q, nq, r->strip_tiles, r->host);
-    return ikr_place(r, r->host, 2u * r->strip_tiles, out);
+    return ikr_place(r, r->host, 3u * nq * ft_tt_op_ikres_dense_tiles(r->strip_tiles), out);
 }
 
 int pn_tt_ikres_gamma(pn_tt_ikres *r, const float *gamma, pn_tt_ikres_buffer *out) {
