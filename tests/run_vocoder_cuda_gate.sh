@@ -16,7 +16,7 @@
 # Writes <out>/DONE (BUILT for "build", no GPU) or <out>/FAILED; <out>/summary.txt,
 # <out>/metrics.txt.
 set -uo pipefail
-OUT=$(mkdir -p "${1:?out dir}" && cd "$1" && pwd)
+OUT=$(mkdir -p "${1:?out dir}" && cd "$1" && pwd) && [ -w "$OUT" ] || { echo "cannot write $1" >&2; exit 2; }
 shift
 MODE=run
 [ "${!#:-}" = build ] && { MODE=build; set -- "${@:1:$(($# - 1))}"; }
