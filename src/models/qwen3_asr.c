@@ -26,6 +26,7 @@
 #include "../audio/wav.h"
 #include "../core/bpe_pretokenize.h"
 #include "../core/engine.h"
+#include "../core/pn_log.h"
 #include "llama.h"
 #include "qwen3_asr_load.h"
 #include "qwen3_asr_parse.h"
@@ -298,7 +299,7 @@ int pn_asr_transcribe(pn_model *model, pn_state *state, const float *pcm, size_t
     memset(out, 0, sizeof(*out));
     const pn_qwen3_asr_model *a = model ? model->asr : NULL;
     if (!a || !state || !pcm || n == 0 || sample_rate <= 0) {
-        fprintf(stderr, "pn_asr_transcribe: %s\n", a ? "no audio" : "not a speech-recognition model");
+        pn_logf("pn_asr_transcribe: %s", a ? "no audio" : "not a speech-recognition model");
         return -1;
     }
     size_t m = 0, starts[256], min_n = (size_t)(MIN_SECONDS * a->hp.sample_rate);

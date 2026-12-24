@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 #include "gguf.h"
+#include "../core/pn_log.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,7 +23,7 @@ typedef struct {
 
 #define CHECK_BOUNDS(c, n) do { \
     if ((c)->cur + (n) > (c)->end) { \
-        fprintf(stderr, "gguf: unexpected end of file at offset %zu (need %zu bytes)\n", \
+        pn_logf("gguf: unexpected end of file at offset %zu (need %zu bytes)\n", \
                 (size_t)((c)->cur - (c)->base), (size_t)(n)); \
         goto fail; \
     } \
@@ -137,7 +138,7 @@ pn_gguf_file* pn_gguf_open(const char *path) {
 
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
-        fprintf(stderr, "gguf: cannot open %s\n", path);
+        pn_logf("gguf: cannot open %s\n", path);
         return NULL;
     }
 
@@ -150,7 +151,7 @@ pn_gguf_file* pn_gguf_open(const char *path) {
 
     void *mmap_base = mmap(NULL, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (mmap_base == MAP_FAILED) {
-        fprintf(stderr, "gguf: mmap failed for %s\n", path);
+        pn_logf("gguf: mmap failed for %s\n", path);
         close(fd);
         return NULL;
     }
@@ -167,7 +168,7 @@ pn_gguf_file* pn_gguf_open_mapped(void *mmap_base, size_t file_size, int fd, con
     /* 1. Magic "GGUF" */
     CHECK_BOUNDS(&c, 4);
     if (memcmp(c.cur, "GGUF", 4) != 0) {
-        fprintf(stderr, "gguf: bad magic in %s\n", path);
+        pn_logf("gguf: bad magic in %s\n", path);
         goto fail;
     }
     c.cur += 4;
@@ -176,7 +177,7 @@ pn_gguf_file* pn_gguf_open_mapped(void *mmap_base, size_t file_size, int fd, con
     CHECK_BOUNDS(&c, 4);
     uint32_t version = read_u32(&c);
     if (version < 2 || version > 3) {
-        fprintf(stderr, "gguf: unsupported version %u in %s\n", version, path);
+        pn_logf("gguf: unsupported version %u in %s\n", version, path);
         goto fail;
     }
 
@@ -241,7 +242,7 @@ pn_gguf_file* pn_gguf_open_mapped(void *mmap_base, size_t file_size, int fd, con
                 break;
             }
             default:
-                fprintf(stderr, "gguf: unknown metadata type %d for key '%s'\n",
+                pn_logf("gguf: unknown metadata type %d for key '%s'\n",
                         file->kv[i].type, key);
                 goto fail_file;
         }
@@ -262,7 +263,7 @@ pn_gguf_file* pn_gguf_open_mapped(void *mmap_base, size_t file_size, int fd, con
         CHECK_BOUNDS(&c, 4);
         file->tensors[i].n_dims = read_u32(&c);
         if (file->tensors[i].n_dims > 4) {
-            fprintf(stderr, "gguf: tensor '%s' has %u dims (max 4)\n",
+            pn_logf("gguf: tensor '%s' has %u dims (max 4)\n",
                     name, file->tensors[i].n_dims);
             goto fail_file;
         }
@@ -296,7 +297,7 @@ pn_gguf_file* pn_gguf_open_mapped(void *mmap_base, size_t file_size, int fd, con
     file->data = (uint8_t *)mmap_base + data_offset;
     file->data_size = file_size - data_offset;
 
-    fprintf(stderr, "gguf: opened %s (v%u, %llu tensors, %llu metadata)\n",
+    pn_logf("gguf: opened %s (v%u, %llu tensors, %llu metadata)\n",
            path, version, (unsigned long long)n_tensors, (unsigned long long)n_kv);
 
     return file;
