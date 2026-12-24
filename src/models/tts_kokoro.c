@@ -105,7 +105,7 @@ static void kk_close(void *self)
     free(k);
 }
 
-pn_tts_backend *pn_tts_kokoro_backend(const char *path, char *err, size_t cap)
+pn_tts_backend *pn_tts_kokoro_backend(const char *path, const struct pn_voc_ops *ops, char *err, size_t cap)
 {
     kk_tts *k = calloc(1, sizeof(*k));
     pn_tts_backend *b = calloc(1, sizeof(*b));
@@ -116,7 +116,7 @@ pn_tts_backend *pn_tts_kokoro_backend(const char *path, char *err, size_t cap)
         snprintf(err, cap, "out of memory");
         goto fail;
     }
-    if (!(k->m = pn_kokoro_load(path, pn_voc_ops_cpu(), err, cap)))
+    if (!(k->m = pn_kokoro_load(path, ops ? ops : pn_voc_ops_cpu(), err, cap)))
         goto fail;
     nv = pn_kokoro_voice_count(k->m);
     if (!(k->names = malloc(sizeof(char *) * (size_t)(nv > 0 ? nv : 1)))) {

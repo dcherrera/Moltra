@@ -38,6 +38,7 @@
 
 /* ---- the model half the driver calls ------------------------------------------------------ */
 
+struct pn_voc_ops;
 typedef struct pn_tts_backend pn_tts_backend;
 struct pn_tts_backend {
     void *self;
@@ -81,6 +82,8 @@ typedef struct pn_tts pn_tts;
 
 /** Load a speech model file (kokoro GGUF or its .ingot) on the CPU. NULL with a reason. */
 pn_tts *pn_tts_open(const char *path, char *err, size_t cap);
+/** The same on another op table (NULL = the CPU one), e.g. a device backend's. */
+pn_tts *pn_tts_open_ops(const char *path, const struct pn_voc_ops *ops, char *err, size_t cap);
 void pn_tts_close(pn_tts *t);
 const pn_tts_backend *pn_tts_backend_of(pn_tts *t);
 int pn_tts_run(pn_tts *t, const char *text, const pn_tts_opts *o, pn_tts_chunk_fn on_chunk, void *user,
@@ -88,7 +91,7 @@ int pn_tts_run(pn_tts *t, const char *text, const pn_tts_opts *o, pn_tts_chunk_f
 /** Preset voice ids (borrowed strings, valid while t is open). */
 int pn_tts_presets(const pn_tts *t, const char ***ids, size_t *n);
 
-/** Kokoro backend over a loaded model file (tts_kokoro.c). NULL with a reason. */
-pn_tts_backend *pn_tts_kokoro_backend(const char *path, char *err, size_t cap);
+/** Kokoro backend over a loaded model file on ops (NULL = CPU; tts_kokoro.c). NULL with a reason. */
+pn_tts_backend *pn_tts_kokoro_backend(const char *path, const struct pn_voc_ops *ops, char *err, size_t cap);
 
 #endif /* PN_MODELS_TTS_H */

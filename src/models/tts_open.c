@@ -22,11 +22,16 @@ struct pn_tts {
 
 pn_tts *pn_tts_open(const char *path, char *err, size_t cap)
 {
+    return pn_tts_open_ops(path, NULL, err, cap);
+}
+
+pn_tts *pn_tts_open_ops(const char *path, const struct pn_voc_ops *ops, char *err, size_t cap)
+{
     pn_tts *t = calloc(1, sizeof(*t));
 
     if (!t)
         return snprintf(err, cap, "out of memory"), NULL;
-    if (!(t->b = pn_tts_kokoro_backend(path, err, cap))) {
+    if (!(t->b = pn_tts_kokoro_backend(path, ops, err, cap))) {
         free(t);
         return NULL;
     }
