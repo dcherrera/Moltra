@@ -20,6 +20,7 @@
 
 #include "../core/engine.h"
 #include "../formats/gguf.h"
+#include "llama_view.h"
 #include "acestep_lm_fsm.h"
 #include "acestep_lm_prompt.h"
 
@@ -50,8 +51,9 @@ typedef struct pn_ace_lm {
     int vocab, hidden, max_seq;
 } pn_ace_lm;
 
-/** Load from the LM GGUF (arch qwen3); `f` must stay open while the LM is used. max_seq sizes each row's KV. */
-int pn_ace_lm_load(pn_ace_lm *lm, pn_gguf_file *f, int max_seq);
+/** Load from the LM GGUF (arch qwen3); `f` must stay open while the LM is used. max_seq sizes each row's KV; fmt
+ *  as the text encoder's (F32 or BF16 matrices). */
+int pn_ace_lm_load(pn_ace_lm *lm, pn_gguf_file *f, int max_seq, pn_llama_view_format fmt);
 void pn_ace_lm_free(pn_ace_lm *lm);
 
 /** out[i] = head row rows[i] . h (h = the final-normed hidden). */

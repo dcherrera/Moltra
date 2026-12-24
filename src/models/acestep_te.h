@@ -18,6 +18,7 @@
 
 #include "../core/engine.h"
 #include "../formats/gguf.h"
+#include "llama_view.h"
 #include "tokenizer/tokenizer.h"
 
 #ifdef __cplusplus
@@ -32,8 +33,9 @@ typedef struct {
     int hidden, max_tokens, end_id;
 } pn_ace_te;
 
-/** Load from an opened text-encoder GGUF (may be closed after). max_tokens caps a prompt (the KV ring). 0 or -1. */
-int pn_ace_te_load(pn_ace_te *te, pn_gguf_file *f, int max_tokens);
+/** Load from an opened text-encoder GGUF (may be closed after). max_tokens caps a prompt (the KV ring); fmt: the
+ *  matrices F32 (the oracle) or BF16 as stored (half the memory, the same products). 0 or -1. */
+int pn_ace_te_load(pn_ace_te *te, pn_gguf_file *f, int max_tokens, pn_llama_view_format fmt);
 void pn_ace_te_free(pn_ace_te *te);
 
 /** Token ids of `text` (malloc'd into *ids, count *n), at most `max` ids, the end id last. 0 or -1. */

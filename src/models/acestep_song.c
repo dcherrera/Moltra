@@ -36,19 +36,19 @@ static char *part(const char *dir, const char *name)
     return NULL;
 }
 
-int pn_acestep_model_open(pn_acestep_model *m, const char *dir, int with_lm, int threads)
+int pn_acestep_model_open(pn_acestep_model *m, const char *dir, int with_lm, int threads, pn_llama_view_format fmt)
 {
     memset(m, 0, sizeof(*m));
     char *dit = part(dir, PN_ACE_DIT_FILE), *te = part(dir, PN_ACE_TE_FILE), *vae = part(dir, PN_ACE_VAE_FILE);
     char *lm = with_lm ? part(dir, PN_ACE_LM_FILE) : NULL;
-    int rc = !dit || !te || !vae || (with_lm && !lm) || pn_acestep_open(&m->core, dit, te, threads) != 0;
+    int rc = !dit || !te || !vae || (with_lm && !lm) || pn_acestep_open(&m->core, dit, te, threads, fmt) != 0;
     if (!rc && pn_acestep_open_vae(&m->core, vae, threads) != 0) {
         pn_acestep_close(&m->core);
         rc = 1;
     }
     if (!rc && lm) {
         m->lm_f = pn_ace_open_gguf(lm, threads);
-        if (!m->lm_f || pn_ace_lm_load(&m->lm, m->lm_f, PN_ACE_LM_MAX_SEQ) != 0) {
+        if (!m->lm_f || pn_ace_lm_load(&m->lm, m->lm_f, PN_ACE_LM_MAX_SEQ, fmt) != 0) {
             if (m->lm_f)
                 pn_gguf_close(m->lm_f);
             m->lm_f = NULL;

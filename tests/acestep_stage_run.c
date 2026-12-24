@@ -165,7 +165,7 @@ int main(int argc, char **argv)
 
     pn_acestep a;
     int rc = 1;
-    if (pn_acestep_open(&a, argv[1], argv[2], threads) == 0 && (!vae || pn_acestep_open_vae(&a, vae, threads) == 0)) {
+    if (pn_acestep_open(&a, argv[1], argv[2], threads, PN_LLAMA_VIEW_F32) == 0 && (!vae || pn_acestep_open_vae(&a, vae, threads) == 0)) {
         const int T = pn_acestep_frames(&a, &r);
         float *x0 = T > 0 ? malloc(sizeof(float) * (size_t)T * a.dit.out_ch) : NULL;
         rc = x0 && pn_acestep_latents(&a, &r, x0, NULL, NULL, write_stage, NULL) == PN_DIFF_OK ? 0 : 1;
