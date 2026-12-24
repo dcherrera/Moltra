@@ -519,6 +519,7 @@ bool pn_tt_replica_map_fused_covers(const pn_tt_device *device, const pn_tt_acti
 static const pn_tt_activation *g_saved_strips[REPLICA_MAP_SAVED_MAX];
 static uint32_t g_saved_count;
 static const pn_tt_activation *g_saved_split;
+static bool g_saved_published; /* a pn_tt_publish_replica_map() ran: a re-armed writer gets it again */
 
 int pn_tt_replica_map_publish_role(pn_tt_device *device)
 {
@@ -571,6 +572,7 @@ int pn_tt_publish_replica_map(pn_tt_device *device, const pn_tt_activation *cons
     for (index = 0u; index < g_saved_count; index++)
         g_saved_strips[index] = strips[index];
     g_saved_split = split_output;
+    g_saved_published = true;
     if (pn_tt_replica_map_publish_role(device) != 0)
         return -1;
     if ((g_range_only_count || g_decode_range_count) && device->gate.residency.running &&
@@ -601,6 +603,13 @@ int pn_tt_publish_replica_map(pn_tt_device *device, const pn_tt_activation *cons
      * registered fused strips by slot), so republishing it costs one write a member and keeps
      * every path that republishes the map also re-planting it. */
     return pn_tt_replica_map_publish_fused(device);
+}
+
+int pn_tt_replica_map_republish(pn_tt_device *device)
+{
+    if (!g_saved_published)
+        return 0;
+    return pn_tt_publish_replica_map(device, g_saved_strips, g_saved_count, g_saved_split);
 }
 
 int pn_tt_publish_replica_map_to(pn_tt_device *device, const pn_tt_residency *residency, const char *label)

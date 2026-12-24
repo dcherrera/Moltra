@@ -48,6 +48,8 @@ struct pn_tt_ikattn {
     int pre;
     ft_tt_kv_cache_layout layout;
     pn_tt_residency member[IKATTN_MAX_GROUPS];
+    uint32_t core[IKATTN_MAX_GROUPS]; /* member g's core, for its re-arm */
+    uint64_t rearms;                  /* members re-armed after an idle retire (a serve between requests) */
     ikattn_layer layer[IKATTN_MAX_LAYERS];
     ikattn_slot *slot;
     uint16_t *row; /* one K or V row as bf16 */
@@ -102,37 +104,56 @@ static int ikattn_place_layer(pn_tt_ikattn *a, uint32_t il, const pn_tt_ikattn_l
     return rc;
 }
 
-static int ikattn_arm_members(pn_tt_ikattn *a) {
-    const char *env = getenv(IKATTN_CORES_ENV);
-    uint32_t cores[IKATTN_MAX_GROUPS];
+/* Member g on its core: the program, the circular buffers, started. */
+static int ikattn_arm_member(pn_tt_ikattn *a, uint32_t g) {
     ft_tt_op_ikattn_residency residency;
     ft_tt_launch_cb_entry placed[FT_TT_OP_IKATTN_CB_COUNT];
-    int n = pn_tt_core_list_parse(env && *env ? env : IKATTN_CORES_DEFAULT, cores, IKATTN_MAX_GROUPS, 139u);
+    pn_tt_residency *m = &a->member[g];
+
+    residency.q_rows = a->q_rows;
+    residency.dim_tiles = a->dim_tiles;
+    residency.block_tiles = a->block_tiles;
+    residency.tile_bytes = PN_TT_TILE_BF16;
+    if (!pn_tt_prepare_family_on_core(a->device, m, a->pre ? IKATTN_PRE_PROGRAM : IKATTN_PROGRAM, "ikattn",
+                                      IKATTN_CORES_ENV, a->core[g], PN_TT_ONCARD_TRIAD_MASK))
+        return -1;
+    if (ft_tt_op_ikattn_place_cbs(&residency, placed, m->cb_buffer, sizeof(m->cb_buffer), &m->cb_mask) != FT_TT_OK) {
+        fprintf(stderr, "pn_tt: the ikattn circular buffers do not fit at block_tiles %u (%zu B)\n", a->block_tiles,
+                ft_tt_op_ikattn_l1_bytes(&residency));
+        pn_tt_residency_release(m);
+        return -1;
+    }
+    return pn_tt_start_family(m) ? 0 : -1;
+}
+
+static int ikattn_arm_members(pn_tt_ikattn *a) {
+    const char *env = getenv(IKATTN_CORES_ENV);
+    int n = pn_tt_core_list_parse(env && *env ? env : IKATTN_CORES_DEFAULT, a->core, IKATTN_MAX_GROUPS, 139u);
 
     if (n < (int)a->kv_heads) {
         fprintf(stderr, "pn_tt: ikattn needs %u cores, %s names %d\n", a->kv_heads, IKATTN_CORES_ENV, n);
         return -1;
     }
-    residency.q_rows = a->q_rows;
-    residency.dim_tiles = a->dim_tiles;
-    residency.block_tiles = a->block_tiles;
-    residency.tile_bytes = PN_TT_TILE_BF16;
+    for (uint32_t g = 0; g < a->kv_heads; g++)
+        if (ikattn_arm_member(a, g) != 0)
+            return -1;
+    return 0;
+}
+
+/* Before a run: a member that idle-retired (or is not running) is released and armed again on its core, so a serve
+ * that sat between requests past the idle limit keeps its attention (the MoE members' rule, pn_tt_moe moe_rearm). */
+static int ikattn_ready(pn_tt_ikattn *a) {
     for (uint32_t g = 0; g < a->kv_heads; g++) {
         pn_tt_residency *m = &a->member[g];
 
-        if (!pn_tt_prepare_family_on_core(a->device, m, a->pre ? IKATTN_PRE_PROGRAM : IKATTN_PROGRAM, "ikattn",
-                                          IKATTN_CORES_ENV, cores[g],
-                                          PN_TT_ONCARD_TRIAD_MASK))
-            return -1;
-        if (ft_tt_op_ikattn_place_cbs(&residency, placed, m->cb_buffer, sizeof(m->cb_buffer), &m->cb_mask) !=
-            FT_TT_OK) {
-            fprintf(stderr, "pn_tt: the ikattn circular buffers do not fit at block_tiles %u (%zu B)\n",
-                    a->block_tiles, ft_tt_op_ikattn_l1_bytes(&residency));
-            pn_tt_residency_release(m);
+        if (pn_tt_residency_enqueue_ready(m))
+            continue;
+        pn_tt_residency_release(m);
+        if (ikattn_arm_member(a, g) != 0) {
+            fprintf(stderr, "pn_tt: ikattn: member %u (core %u) did not re-arm\n", g, a->core[g]);
             return -1;
         }
-        if (!pn_tt_start_family(m))
-            return -1;
+        a->rearms++;
     }
     return 0;
 }
@@ -267,7 +288,7 @@ int pn_tt_ikattn_run(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t po
         !output || aux->bank != query->bank || query->tile_count < 2u * a->kv_heads * group_tiles ||
         output->tile_count < a->kv_heads * group_tiles)
         return -1;
-    if (pn_tt_matvec_flush(a->device) != 0)
+    if (pn_tt_matvec_flush(a->device) != 0 || ikattn_ready(a) != 0)
         return -1;
     L = &a->layer[layer];
     if (L->window && pos + 1u > L->window)
@@ -334,7 +355,7 @@ int pn_tt_ikattn_run_pre(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_
     if (!a || !a->pre || slot >= a->slots || layer >= a->layers || pos >= a->layout.capacity_positions || !raw ||
         !layout || !output || output->tile_count < a->kv_heads * group_tiles)
         return -1;
-    if (pn_tt_matvec_flush(a->device) != 0)
+    if (pn_tt_matvec_flush(a->device) != 0 || ikattn_ready(a) != 0)
         return -1;
     L = &a->layer[layer];
     if (L->window && pos + 1u > L->window)
