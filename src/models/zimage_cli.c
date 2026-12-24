@@ -127,8 +127,13 @@ static int write_png(const char *path, const uint8_t *rgb, int w, int h) {
     return ok ? 0 : -1;
 }
 
-/* A PNG of exactly w x h: packed RGB and, when it has one, the alpha plane. 0 or -1. */
-static int load_png(const char *path, int w, int h, uint8_t **rgb, uint8_t **alpha) {
+/*
+ * A PNG at w x h, resized when it is not (Pillow Lanczos, as diffusers' VaeImageProcessor does); *w = 0 on
+ * entry takes the file's own size floored to a multiple of 16 (diffusers' default). With `mask`: the luma
+ * (alpha 0 reads as white = repaint) resized as one channel, then binarised at 0.5 as diffusers' mask
+ * processor does, w * h bytes of 0 / 1; else packed RGB. NULL on failure.
+ */
+static uint8_t *load_png(const char *path, int *w, int *h, int mask) {
     FILE *f = fopen(path, "rb");
     unsigned char *bytes = NULL;
     long n = -1;
@@ -137,25 +142,40 @@ static int load_png(const char *path, int w, int h, uint8_t **rgb, uint8_t **alp
         n = -1;
     if (f)
         fclose(f);
+    uint8_t *rgb = NULL, *alpha = NULL, *src = NULL, *out = NULL;
     int pw = 0, ph = 0;
-    int rc = n > 0 && bytes ? pn_png_decode(bytes, (size_t)n, rgb, &pw, &ph, alpha) : -1;
-    free(bytes);
-    if (rc == 0 && (pw != w || ph != h)) {
-        fprintf(stderr, "zimage: %s is %dx%d, the request is %dx%d\n", path, pw, ph, w, h);
-        free(*rgb), *rgb = NULL;
-        if (alpha)
-            free(*alpha), *alpha = NULL;
-        rc = -1;
-    } else if (rc != 0) {
+    if (!(n > 0 && bytes && pn_png_decode(bytes, (size_t)n, &rgb, &pw, &ph, mask ? &alpha : NULL) == 0)) {
         fprintf(stderr, "zimage: cannot read %s as PNG\n", path);
+        free(bytes);
+        return NULL;
     }
-    return rc;
+    free(bytes);
+    if (*w == 0)
+        *w = pw - pw % 16, *h = ph - ph % 16;
+    const int ch = mask ? 1 : 3;
+    const size_t np = (size_t)pw * ph;
+    if (*w < 16 || *h < 16)
+        fprintf(stderr, "zimage: %s is %dx%d, smaller than 16x16\n", path, pw, ph);
+    else if ((out = malloc((size_t)*w * *h * ch)) && mask && (src = malloc(np))) {
+        pn_rgb_to_luma(rgb, pw, ph, src);
+        for (size_t i = 0; alpha && i < np; i++)
+            src[i] = alpha[i] == 0 ? 255 : src[i];
+    }
+    if (out && ((mask && !src) || pn_u8_resize_lanczos(mask ? src : rgb, pw, ph, ch, out, *w, *h) != 0))
+        free(out), out = NULL;
+    for (size_t i = 0; out && mask && i < (size_t)*w * *h; i++)
+        out[i] = out[i] >= 128;
+    if (out && (pw != *w || ph != *h))
+        fprintf(stderr, "zimage: %s %dx%d resized to %dx%d\n", path, pw, ph, *w, *h);
+    free(rgb), free(alpha), free(src);
+    return out;
 }
 
 static void usage(void) {
     fprintf(stderr, "usage: moltra image --model Z.gguf --prompt TEXT [--size WxH] [--seed N] [-o out.png]\n"
                     "                    [--profile oracle|q8] [--te f32|q8] [--threads N] [--dump DIR] [--cap te.npy] [--noise noise.npy]\n"
-                    "                    [--init base.png [--strength S] [--mask repaint.png]]\n");
+                    "                    [--init base.png [--strength S] [--mask repaint.png]]\n"
+                    "  --init / --mask are resized to --size (Lanczos); without --size, the init image's size floored to 16\n");
 }
 
 int pn_zimage_cli_main(int argc, char **argv) {
@@ -163,7 +183,7 @@ int pn_zimage_cli_main(int argc, char **argv) {
     const char *init_in = NULL, *mask_in = NULL;
     int q8 = 0;
     float strength = -1.0f;
-    int w = 512, h = 512, threads = 0;
+    int w = 512, h = 512, threads = 0, size_set = 0;
     unsigned long long seed = 42;
     zim_te_format tef = ZIM_TE_F32;
     for (int i = 1; i < argc; i += 2) {
@@ -171,7 +191,7 @@ int pn_zimage_cli_main(int argc, char **argv) {
         int used = 1;
         if (strcmp(a, "--model") == 0 && v) model = v;
         else if (strcmp(a, "--prompt") == 0 && v) prompt = v;
-        else if (strcmp(a, "--size") == 0 && v && sscanf(v, "%dx%d", &w, &h) == 2) {}
+        else if (strcmp(a, "--size") == 0 && v && sscanf(v, "%dx%d", &w, &h) == 2) size_set = 1;
         else if (strcmp(a, "--seed") == 0 && v) seed = strtoull(v, NULL, 10);
         else if (strcmp(a, "-o") == 0 && v) out = v;
         else if (strcmp(a, "--te") == 0 && v && (strcmp(v, "f32") == 0 || strcmp(v, "q8") == 0))
@@ -196,6 +216,18 @@ int pn_zimage_cli_main(int argc, char **argv) {
         usage();
         return 2;
     }
+    /* image-to-image / inpaint inputs first: the init image may set the size */
+    uint8_t *init_rgb = NULL, *mask_full = NULL;
+    if (init_in) {
+        if (!size_set)
+            w = h = 0;
+        if (!(init_rgb = load_png(init_in, &w, &h, 0)))
+            return 1;
+        if (mask_in && !(mask_full = load_png(mask_in, &w, &h, 1))) {
+            free(init_rgb);
+            return 1;
+        }
+    }
     if (dump)
         mkdir(dump, 0755);
     double t0 = now_s();
@@ -203,14 +235,15 @@ int pn_zimage_cli_main(int argc, char **argv) {
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);   /* threads started from here inherit it */
 #endif
     zim_model *m = q8 ? zim_open_q8(model) : zim_open(model, tef);
-    if (!m)
+    if (!m) {
+        free(init_rgb), free(mask_full);
         return 1;
+    }
     pn_dit_ops_cpu(threads);
     fprintf(stderr, "zimage: loaded in %.1f s\n", now_s() - t0);
     float *cap = NULL, *noise = NULL, *lat = NULL;
     uint8_t *rgb = NULL;
     float *init_lat = NULL, *mask_lat = NULL;
-    uint8_t *init_rgb = NULL, *mask_full = NULL;
     double enc_s = 0;
     int n_cap = 0, rc = 1;
     char p[1200];
@@ -247,7 +280,7 @@ int pn_zimage_cli_main(int argc, char **argv) {
         float *planar = malloc((size_t)3 * w * h * sizeof(float));
         init_lat = malloc(ln * sizeof(float));
         t0 = now_s();
-        int ok = planar && init_lat && load_png(init_in, w, h, &init_rgb, NULL) == 0;
+        int ok = planar && init_lat;
         if (ok)
             pn_rgb_to_planar(init_rgb, w, h, planar);
         ok = ok && zim_vae_encode(m, planar, h, w, init_lat) == 0;
@@ -258,15 +291,9 @@ int pn_zimage_cli_main(int argc, char **argv) {
             goto done;
         }
     }
-    if (mask_in) {
-        uint8_t *mrgb = NULL, *malpha = NULL;
-        mask_full = malloc((size_t)w * h);
-        mask_lat = malloc((size_t)lh * lw * sizeof(float));
-        if (!mask_full || !mask_lat || load_png(mask_in, w, h, &mrgb, &malpha) != 0)
+    if (mask_full) {
+        if (!(mask_lat = malloc((size_t)lh * lw * sizeof(float))))
             goto done;
-        for (size_t i = 0; i < (size_t)w * h; i++)
-            mask_full[i] = (malpha && malpha[i] == 0) || mrgb[3 * i] >= 128;
-        free(mrgb), free(malpha);
         zim_mask_to_latent(mask_full, w, h, mask_lat);
     }
     lat = malloc(ln * sizeof(float));

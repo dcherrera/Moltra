@@ -24,6 +24,8 @@
 #include "../src/models/llama.h"
 #include "../src/models/zimage.h"
 #include "../src/formats/gguf_ingot.h"
+#include "../src/image/png.h"
+#include "../src/image/rgb.h"
 #include "ingot/container/ingot_writer.h"
 #include "zimage_tiny.h"
 
@@ -696,6 +698,70 @@ static void test_engine_arch_hook(void) {
     pn_model_free(pm);
 }
 
+/* ---- `moltra image` with an init image not at the output size ---- */
+
+static int put_png(const char *path, const uint8_t *rgb, int w, int h) {
+    unsigned char *png = NULL;
+    size_t n = 0;
+    FILE *f = pn_png_encode(rgb, w, h, &png, &n) == 0 ? fopen(path, "wb") : NULL;
+    int ok = f && fwrite(png, 1, n, f) == n;
+    if (f)
+        ok = fclose(f) == 0 && ok;
+    free(png);
+    return ok ? 0 : -1;
+}
+
+static uint8_t *get_png(const char *path, int *w, int *h) {
+    static unsigned char buf[1 << 16];
+    FILE *f = fopen(path, "rb");
+    size_t n = f ? fread(buf, 1, sizeof(buf), f) : 0;
+    if (f)
+        fclose(f);
+    uint8_t *rgb = NULL;
+    return n && pn_png_decode(buf, n, &rgb, w, h, NULL) == 0 ? rgb : NULL;
+}
+
+/* No --size: the 40 x 37 init sets 32 x 32 (floored to 16), resized with Lanczos; the mask (left half
+ * white) too. Pixels well right of the mask edge come back as the resized init, byte for byte. */
+static void test_cli_init_resize(void) {
+    enum { SW = 40, SH = 37, W = 32, H = 32 };
+    static uint8_t init[SW * SH * 3], mask[SW * SH * 3], want[W * H * 3];
+    for (int i = 0; i < SW * SH; i++)
+        for (int c = 0; c < 3; c++) {
+            init[3 * i + c] = (uint8_t)((i * 37 + c * 91) ^ (i >> 3));
+            mask[3 * i + c] = (i % SW) < SW / 2 ? 255 : 0;
+        }
+    ASSERT_INT_EQ(0, put_png(DIR "/init.png", init, SW, SH));
+    ASSERT_INT_EQ(0, put_png(DIR "/mask.png", mask, SW, SH));
+    char *argv[] = { "image", "--model", ZPATH, "--prompt", "a red fox", "--seed", "7", "--init", DIR "/init.png",
+                     "--mask", DIR "/mask.png", "--strength", "0.6", "-o", DIR "/cli.png" };
+    ASSERT_INT_EQ(0, pn_zimage_cli_main((int)(sizeof(argv) / sizeof(argv[0])), argv));
+    int w = 0, h = 0;
+    uint8_t *got = get_png(DIR "/cli.png", &w, &h);
+    ASSERT_NOT_NULL(got);
+    ASSERT_TRUE(w == W && h == H);
+    ASSERT_INT_EQ(0, pn_u8_resize_lanczos(init, SW, SH, 3, want, W, H));
+    int kept = 1, repainted = 0;
+    for (int y = 0; got && y < H; y++)
+        for (int x = 0; x < W; x++) {
+            const int same = memcmp(got + 3 * (y * W + x), want + 3 * (y * W + x), 3) == 0;
+            if (x >= 20)
+                kept &= same;
+            else if (x < 8)
+                repainted |= !same;
+        }
+    ASSERT_TRUE(kept);
+    ASSERT_TRUE(repainted);
+    free(got);
+    /* --size wins over the init's own size */
+    char *argv2[] = { "image", "--model", ZPATH, "--prompt", "a red fox", "--size", "48x16", "--init",
+                      DIR "/init.png", "-o", DIR "/cli2.png" };
+    ASSERT_INT_EQ(0, pn_zimage_cli_main((int)(sizeof(argv2) / sizeof(argv2[0])), argv2));
+    got = get_png(DIR "/cli2.png", &w, &h);
+    ASSERT_TRUE(got && w == 48 && h == 16);
+    free(got);
+}
+
 int main(void) {
     printf("Z-Image model tests (tiny synthetic GGUF)\n");
     mkdir("build", 0755);
@@ -718,6 +784,7 @@ int main(void) {
     RUN_TEST(ingot_loads_like_gguf);
     RUN_TEST(missing_tensor_refused);
     RUN_TEST(engine_arch_hook);
+    RUN_TEST(cli_init_resize);
     tz_free(&TZ);
     TEST_REPORT();
     return __ft_failed > 0 ? 1 : 0;
