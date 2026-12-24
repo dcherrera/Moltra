@@ -66,6 +66,10 @@ typedef struct {
  *  audio). Returns 0, or -1 with a reason. */
 int pn_kokoro_synth(pn_kokoro *m, const int *ids, int n, const float *style_row, float speed,
                     uint64_t noise_seed, pn_kokoro_out *out, char *err, size_t err_cap);
+/** The duration path only (no decoder): out->durations, durations_raw and samples
+ *  (= 600 x total frames); out->pcm stays NULL. Returns 0, or -1 with a reason. */
+int pn_kokoro_durations(pn_kokoro *m, const int *ids, int n, const float *style_row, float speed,
+                        pn_kokoro_out *out, char *err, size_t err_cap);
 void pn_kokoro_out_free(pn_kokoro_out *out);
 
 #endif /* PN_MODELS_KOKORO_H */

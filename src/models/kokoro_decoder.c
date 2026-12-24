@@ -353,6 +353,42 @@ done:
     return rc;
 }
 
+int pn_kokoro_durations(pn_kokoro *m, const int *ids, int n, const float *style_row, float speed, pn_kokoro_out *out,
+                        char *err, size_t err_cap)
+{
+    kk_scratch *s = calloc(1, sizeof(kk_scratch));
+    int t = n + 2, *padded = malloc(sizeof(int) * (size_t)(n + 2)), rc = -1;
+    kk_text_out text = { 0 };
+
+    memset(out, 0, sizeof(*out));
+    if (!s || !padded || n < 1 || n > PN_KOKORO_MAX_IDS - 2 || speed <= 0.0f) {
+        snprintf(err, err_cap, n < 1 || n > PN_KOKORO_MAX_IDS - 2 ? "chunk must have 1..510 phonemes" :
+                               speed <= 0.0f ? "speed must be > 0" : "out of memory");
+    } else {
+        s->ops = m->ops;
+        padded[0] = padded[t - 1] = 0;
+        memcpy(padded + 1, ids, sizeof(int) * (size_t)n);
+        if (kk_text_forward(m, s, padded, t, style_row, speed, &text) == 0) {
+            out->samples = (size_t)text.frames * PN_KOKORO_SAMPLES_PER_FRAME;
+            out->durations = text.dur;
+            out->durations_raw = text.dur_raw;
+            out->n_durations = t;
+            text.dur = NULL;
+            text.dur_raw = NULL;
+            rc = 0;
+        } else {
+            snprintf(err, err_cap, "kokoro forward failed (out of memory or a missing tensor)");
+        }
+    }
+    free(text.dur);
+    free(text.dur_raw);
+    if (s)
+        kk_scratch_free(s);
+    free(s);
+    free(padded);
+    return rc;
+}
+
 void pn_kokoro_out_free(pn_kokoro_out *out)
 {
     free(out->pcm);
