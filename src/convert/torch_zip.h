@@ -7,14 +7,13 @@
  *         globals are accepted: torch._utils._rebuild_tensor_v2 / _rebuild_parameter,
  *         collections.OrderedDict and the torch *Storage types; any other global (os.system,
  *         builtins.eval, ...) refuses the file with its name in the error.
+ * @status None
+ * @issues - ZIP64 archives (> 4 GiB) are refused.
+ * @todo   None
  *
  * Nested dicts are flattened with "." ("predictor.lstm.weight_ih_l0"). Tensor data point into
  * the memory-mapped file (zero copy); non-tensor leaves (ints, floats, None, strings) are kept
  * as scalars so callers can read small config values. Legacy (pre-zip) files are refused.
- *
- * @status None
- * @issues - ZIP64 archives (> 4 GiB) are refused.
- * @todo   None
  */
 #ifndef PN_CONVERT_TORCH_ZIP_H
 #define PN_CONVERT_TORCH_ZIP_H

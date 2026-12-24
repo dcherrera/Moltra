@@ -8,14 +8,13 @@
  *         plus the phoneme vocabulary, the misaki lexicons as sorted word / pronunciation
  *         arrays (grow_dictionary case variants added), and provenance: repo, revision and the
  *         sha256 of every source file.
- *
- * Lexicon values that are POS tables ({"DEFAULT": "...", "NOUN": null}) are stored as
- * "DEFAULT=...|NOUN=" (null -> empty).
- *
  * @status None
  * @issues - grow_dictionary capitalisation handles ASCII first letters only (misaki uses
  *           Python's Unicode capitalize); the census counts what that leaves out.
  * @todo   None
+ *
+ * Lexicon values that are POS tables ({"DEFAULT": "...", "NOUN": null}) are stored as
+ * "DEFAULT=...|NOUN=" (null -> empty).
  */
 #include "kokoro_convert.h"
 
