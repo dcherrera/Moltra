@@ -49,6 +49,7 @@
 #include "batch_sched.h"
 #include "batch_sched_slots.h"
 #include "model_session.h"
+#include "openai_music.h"
 #include "replica_affinity.h"
 #include "serve_backend_guard.h"
 
@@ -1146,6 +1147,7 @@ int mr_snapshot(mr_registry *reg, mr_info *out, int max)
         pn_model_attn_residency_read(e->model, &out[n].attn);
         out[n].minicpm_tool_dialect = mr_model_is_minicpm(e->model);
         out[n].reasoning_efforts = e->model && e->model->chat_style == PN_CHAT_QWEN4;
+        out[n].music = oai_music_model_makes_music(e->model) != 0;
         out[n].refs = e->refs;
         out[n].watch_refs = e->watch_refs;
         out[n].replica = e->replica;

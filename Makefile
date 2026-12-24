@@ -591,6 +591,9 @@ LOCAL_SRC = $(wildcard src/local/*.c)
 # Monocypher 4.0.3 (lib/monocypher/README.md): Ed25519 + BLAKE2b for the catalog
 # signature. Vendored, CC0-1.0 OR BSD-2-Clause.
 MONOCYPHER_SRC = lib/monocypher/monocypher.c lib/monocypher/monocypher-ed25519.c
+# POST /v1/audio/generations (songs): request / response bodies, the route.
+ACESTEP_SERVE_SRC = src/serve/music_request.c src/serve/openai_music.c
+SERVE_SRC += $(ACESTEP_SERVE_SRC)
 SERVE_SRC += $(LOCAL_SRC) $(MONOCYPHER_SRC) $(INGOT_LIB)
 # make LOCAL_TEST_CATALOG_KEY=1: also trust tests/local/fixtures/test_catalog.pub.
 # TEST ONLY — for the on-hardware e2e scripts; never for a shipped build.
@@ -1212,6 +1215,11 @@ tests/test_gateway_mode: tests/test_gateway_mode.c $(GATEWAY_TEST_SRC) $(ALL_HDR
 tests/test_embeddings_request: tests/test_embeddings_request.c src/serve/embeddings_request.c \
 		src/serve/json_reader.c src/serve/json_writer.c src/serve/base64.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_embeddings_request.c src/serve/embeddings_request.c \
+		src/serve/json_reader.c src/serve/json_writer.c src/serve/base64.c -lm $(LDFLAGS)
+
+tests/test_music_request: tests/test_music_request.c src/serve/music_request.c \
+		src/serve/json_reader.c src/serve/json_writer.c src/serve/base64.c $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_music_request.c src/serve/music_request.c \
 		src/serve/json_reader.c src/serve/json_writer.c src/serve/base64.c -lm $(LDFLAGS)
 
 tests/test_base64: tests/test_base64.c src/serve/base64.c $(ALL_HDR)
@@ -2338,6 +2346,11 @@ tests/test_unload_closes_watch: tests/test_unload_closes_watch.c src/serve/model
 # reimplementation of them. No GPU, no model file, no network.
 tests/test_serve_nonstream_disconnect: tests/test_serve_nonstream_disconnect.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_serve_nonstream_disconnect.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# POST /v1/audio/generations through the real handler with a fake music backend (no model).
+tests/test_openai_music: tests/test_openai_music.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_openai_music.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 tests/test_host_admit_serve: tests/test_host_admit_serve.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
