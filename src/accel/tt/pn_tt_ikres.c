@@ -199,7 +199,7 @@ int pn_tt_ikres_queries(pn_tt_ikres *r, const float *q, uint32_t nq, pn_tt_ikres
 
 int pn_tt_ikres_gamma(pn_tt_ikres *r, const float *gamma, pn_tt_ikres_buffer *out) {
     ft_tt_op_ikres_build_gamma(gamma, r->strip_tiles, r->host);
-    return ikr_place(r, r->host, 3u * r->strip_tiles, out);
+    return ikr_place(r, r->host, 3u * ft_tt_op_ikres_dense_tiles(r->strip_tiles), out);
 }
 
 int pn_tt_ikres_history(pn_tt_ikres *r, pn_tt_ikres_buffer *out) {
