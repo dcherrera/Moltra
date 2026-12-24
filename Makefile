@@ -2904,17 +2904,26 @@ tests/gen_golden_qwen35: tests/gen_golden_qwen35.c $(PN_SRC) $(FOUNDRY_SRC) $(AL
 golden: tests/gen_golden_qwen35
 	./tests/gen_golden_qwen35
 
-# Converter CLI (pantheon-convert: the old name, a symlink)
+# Converter CLI (pantheon-convert: the old name, a symlink). `moltra-convert rife` is the RIFE 4.25
+# torch checkpoint -> GGUF converter (src/convert/rife_convert.c).
 # Narration converters: torch .pt reader, GGUF writer, JSON reader, sha256.
 TTS_CONVERT_SRC = cli/convert_tts.c src/convert/kokoro_convert.c src/convert/torch_zip.c \
 	src/convert/torch_pickle.c src/formats/gguf_kv_write.c src/serve/json_reader.c \
 	src/serve/json_writer.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(FOUNDRY)/tt/convert/ft_sha256.c
-moltra-convert: cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c $(TTS_CONVERT_SRC)
+RIFE_CONVERT_OWN = src/convert/rife_convert.c src/models/rife_arch.c src/formats/gguf_stream_write.c \
+	src/formats/gguf.c src/formats/gguf_dequant.c $(TILED_SRC) $(HOST_ADMIT_SRC) src/core/pn_log.c
+RIFE_CONVERT_SRC = $(RIFE_CONVERT_OWN) src/formats/gguf_kv_write.c $(FOUNDRY)/pth/pth.c \
+	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
+moltra-convert: cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c $(TTS_CONVERT_SRC) \
+		$(RIFE_CONVERT_OWN) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c \
-		$(TTS_CONVERT_SRC) -lm
+		$(TTS_CONVERT_SRC) $(RIFE_CONVERT_OWN) -lm
 	@rm -f pantheon-convert
 	@ln -s moltra-convert pantheon-convert
 
+# The RIFE converter on synthetic torch checkpoints the test writes under build/scratch/
+tests/test_rife_convert: tests/test_rife_convert.c $(RIFE_CONVERT_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_rife_convert.c $(RIFE_CONVERT_SRC) -lm
 pantheon-convert: moltra-convert
 
 # Clean. Test/bench/debug binaries go by pattern (sources are .c/.h), the same rule as
