@@ -501,6 +501,65 @@ static void check_folds(void)
           "batch norm fold (gamma / sqrt(var + eps) = 1)");
 }
 
+/* ---- sequence ops (Qwen3-TTS codec transformer) --------------------------------------------- */
+
+static void check_seq_ops(void)
+{
+    enum { R = 3, D = 64, RH = 5, H = 2, HD = 8 };
+    pn_vbuf x = buf_rand(R * D, 41), w = buf_rand(D, 42), y = buf_zero(R * D);
+    double want[R * D];
+
+    OPS->act(PN_VOC_ACT_SILU, 0.0f, 4, &x, &y);
+    CHECK(fabs(y.ptr[2] - x.ptr[2] / (1.0 + exp(-x.ptr[2]))) < 1e-6, "silu");
+    float c[3] = { -2.0f, 0.3f, 2.0f };
+    pn_vbuf cb = { c, 3 };
+    OPS->act(PN_VOC_ACT_CLAMP, 1.0f, 3, &cb, &cb);
+    CHECK(c[0] == -1.0f && c[1] == 0.3f && c[2] == 1.0f, "clamp +-1");
+
+    for (int r = 0; r < R; r++) {
+        double ss = 0.0;
+        for (int i = 0; i < D; i++)
+            ss += (double)x.ptr[r * D + i] * x.ptr[r * D + i];
+        for (int i = 0; i < D; i++)
+            want[r * D + i] = w.ptr[i] * x.ptr[r * D + i] / sqrt(ss / D + 1e-5);
+    }
+    OPS->rms_norm(R, D, 1e-5f, &x, &w, &y);
+    double err = rel_err(y.ptr, want, R * D);
+    CHECK(err < 1e-6, "rms norm rel err %.3g", err);
+
+    pn_vbuf q = buf_rand(RH * H * HD, 43);
+    double rq[RH * H * HD];
+    for (int r = 0; r < RH; r++)
+        for (int h = 0; h < H; h++)
+            for (int i = 0; i < HD / 2; i++) {
+                const float *v = q.ptr + (r * H + h) * HD;
+                double a = (3 + r) * pow(10000.0, -2.0 * i / HD), x1 = v[i], x2 = v[i + HD / 2];
+                rq[(r * H + h) * HD + i] = x1 * cos(a) - x2 * sin(a);
+                rq[(r * H + h) * HD + i + HD / 2] = x2 * cos(a) + x1 * sin(a);
+            }
+    OPS->rope_neox(RH, H, HD, 3, 10000.0f, &q);
+    err = rel_err(q.ptr, rq, RH * H * HD);
+    CHECK(err < 1e-5, "rope neox (pos 3..7, 2 heads) rel err %.3g", err);
+    pn_vbuf q0 = buf_rand(H * HD, 44);
+    float keep = q0.ptr[5];
+    OPS->rope_neox(1, H, HD, 0, 1e6f, &q0);
+    CHECK(q0.ptr[5] == keep, "rope at position 0 is the identity");
+
+    pn_vbuf tab = buf_rand(4 * D, 45), g = buf_zero(2 * D);
+    int ids[2] = { 3, 1 };
+    OPS->gather_rows(2, D, &tab, ids, 0, &g);
+    CHECK(g.ptr[0] == tab.ptr[3 * D] && g.ptr[D + 7] == tab.ptr[D + 7], "gather rows");
+    OPS->gather_rows(2, D, &tab, ids, 1, &g);
+    CHECK(g.ptr[D + 7] == 2.0f * tab.ptr[D + 7], "gather rows, accumulate");
+    OPS->release(&x);
+    OPS->release(&w);
+    OPS->release(&y);
+    OPS->release(&q);
+    OPS->release(&q0);
+    OPS->release(&tab);
+    OPS->release(&g);
+}
+
 int main(void)
 {
     OPS = pn_voc_ops_cpu();
@@ -532,5 +591,6 @@ int main(void)
     check_sinegen(PN_VOC_SINEGEN_HIFT);
     check_istft_head();
     check_folds();
+    check_seq_ops();
     return check_report("test_vocoder_ops");
 }
