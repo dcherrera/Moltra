@@ -5,13 +5,15 @@
  * @brief  The CUDA vocoder table against the CPU table, op by op, at Kokoro-82M shapes (needs one
  *         CUDA die; USE_CUDA=1 build). Same inputs through both tables; the die's output must be
  *         within a relative bound of the CPU's (max |d| / max |cpu|): 2e-6 for exact-order ops
- *         and layout (0 for copies), 1e-5 for the reductions (norms, attention, cuBLAS linear,
+ *         and layout (0 for copies), 1e-5 for the reductions (convolutions on both paths, direct
+ *         and GEMM; norms, attention, cuBLAS linear,
  *         STFT), 1e-4 for the harmonic source (phase in float vs double). Also: alloc is
  *         zeroed, views (ptr + n) address the same allocation, an op the die lacks sets the
  *         error, and the error clears once taken.
  *
  *         Red proof: build vocoder_ops_cuda*.c with -DVC_RED=1 (LSTM reverse flag dropped),
- *         2 (concat order swapped) or 3 (STFT magnitude and phase swapped); each must fail.
+ *         2 (concat order swapped), 3 (STFT magnitude and phase swapped), 4 (a reused buffer not
+ *         zeroed) or 5 (the GEMM conv's im2col padding one off); each must fail.
  *
  * @status None
  * @issues None
@@ -120,10 +122,27 @@ static void check_memory(void)
     CHECK(pn_voc_cuda_take_error(err, sizeof(err)) == 1, "the refusal set the error");
     CHECK(pn_voc_cuda_take_error(err, sizeof(err)) == 0, "the error clears once taken");
     drop(&z);
+    /* a released buffer comes back from the cache: still zeroed for its next user */
+    pn_vbuf r;
+    float ones[1000];
+    for (int i = 0; i < 1000; i++)
+        ones[i] = 1.0f;
+    G->alloc(&r, 1000);
+    G->upload(&r, ones, 1000);
+    G->release(&r);
+    G->alloc(&r, 1000);
+    G->download(h, &r, 1000);
+    all0 = 1;
+    for (int i = 0; i < 1000; i++)
+        all0 &= h[i] == 0.0f;
+    CHECK(all0, "a reused buffer is zeroed");
+    G->release(&r);
 }
 
-static void check_conv(void)
+static void check_conv_mode(const char *mode)
 {
+    setenv("PN_VOC_CUDA_CONV", mode, 1);
+    printf("  conv path: %s\n", mode);
     struct { int cin, cout, t, k, s, d, g, pad; } cs[] = {
         { 512, 512, 200, 5, 1, 1, 1, 2 },     /* text encoder CNN */
         { 256, 256, 2000, 11, 1, 3, 1, 15 },  /* generator resblock, dilation 3 */
@@ -138,7 +157,7 @@ static void check_conv(void)
         pair w = mk((size_t)cs[i].cout * (cs[i].cin / cs[i].g) * cs[i].k, 21 + i, 0.05f, 0.0f);
         pair b = mk((size_t)cs[i].cout, 31 + i, 0.1f, 0.0f), y = zeros((size_t)cs[i].cout * p.t_out);
         BOTH(C->conv1d(&p, &x.c, &w.c, &b.c, &y.c), G->conv1d(&p, &x.g, &w.g, &b.g, &y.g));
-        CK(y, y.n, 2e-6, "conv1d");
+        CK(y, y.n, 1e-5, "conv1d");   /* the GEMM path sums in cuBLAS's order */
         drop(&x); drop(&w); drop(&b); drop(&y);
     }
     /* generator upsamplers: 512 -> 256 k20 s10, 256 -> 128 k12 s6 (padding (k - s) / 2) */
@@ -149,9 +168,16 @@ static void check_conv(void)
         pair x = mk((size_t)ci[i] * t[i], 41 + i, 1.0f, 0.0f), w = mk((size_t)ci[i] * co[i] * k[i], 51 + i, 0.05f, 0.0f);
         pair b = mk((size_t)co[i], 61 + i, 0.1f, 0.0f), y = zeros((size_t)co[i] * p.t_out);
         BOTH(C->conv_transpose1d(&p, &x.c, &w.c, &b.c, &y.c), G->conv_transpose1d(&p, &x.g, &w.g, &b.g, &y.g));
-        CK(y, y.n, 2e-6, "conv_transpose1d");
+        CK(y, y.n, 1e-5, "conv_transpose1d");
         drop(&x); drop(&w); drop(&b); drop(&y);
     }
+}
+
+static void check_conv(void)
+{
+    check_conv_mode("direct");
+    check_conv_mode("gemm");
+    unsetenv("PN_VOC_CUDA_CONV");
 }
 
 static void check_linear_act(void)

@@ -505,7 +505,7 @@ QWEN3TTS_SRC = src/models/qwen3tts_codec.c src/models/qwen3tts_voice.c src/model
 QWEN3TTS_TEST_SRC = $(QWEN3TTS_SRC) src/core/sampling_modifiers.c
 TTS_HDR = $(wildcard src/audio/*.h src/text/*.h) src/models/vocoder_ops.h tests/audio_check.h
 # The vocoder table on a CUDA die (stubs without USE_CUDA); links fc_cuda through FOUNDRY_SRC.
-VOC_CUDA_SRC = src/models/vocoder_ops_cuda.c src/models/vocoder_ops_cuda_dsp.c
+VOC_CUDA_SRC = src/models/vocoder_ops_cuda.c src/models/vocoder_ops_cuda_dsp.c src/models/vocoder_ops_cuda_conv.c
 PN_SRC += $(TTS_SRC) $(KOKORO_SRC) $(QWEN3TTS_SRC) $(G2P_SRC)
 PN_SRC += $(VOC_CUDA_SRC)
 

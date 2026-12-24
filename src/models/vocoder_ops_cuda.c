@@ -44,6 +44,10 @@ void pn_voc_cuda_sync(void) {}
 
 #define VC_BASE ((uintptr_t)0x4000000000000000ull)   /* non-canonical: a host read faults */
 #define VC_ALIGN 256u
+#ifndef VC_RED
+#define VC_RED 0   /* red mutations for tests/test_vocoder_ops_cuda.c */
+#endif
+#define VC_CACHE_MAX ((size_t)2 << 30)   /* freed device bytes kept for reuse */
 #define VC_PI 3.14159265358979323846
 
 vc_state vc_g;
@@ -178,26 +182,109 @@ fc_buffer *vc_hann(int n)
 
 /* ---- memory ---- */
 
+/* Size class: 4 KiB minimum, then 8 steps per power of two (at most 12.5 % slack). */
+static size_t vc_class(size_t bytes)
+{
+    if (bytes <= 4096)
+        return 4096;
+    size_t p = 4096;
+    while (p * 2 <= bytes)
+        p *= 2;
+    size_t step = p / 8;
+    return (bytes + step - 1) / step * step;
+}
+
+/* A device buffer of class cls: from the cache, else a new one (the cache freed and retried when
+ * the die is full). */
+static fc_buffer *vc_get(size_t cls)
+{
+    for (size_t i = vc_g.n_cache; i-- > 0;)
+        if (vc_g.cache[i].cls == cls) {
+            fc_buffer *b = vc_g.cache[i].buf;
+            vc_g.cache[i] = vc_g.cache[--vc_g.n_cache];
+            vc_g.cache_bytes -= cls;
+            return b;
+        }
+    fc_buffer *b = fc_buffer_alloc_ctx(vc_g.fc, cls);
+    if (!b && vc_g.n_cache) {
+        for (size_t i = 0; i < vc_g.n_cache; i++)
+            fc_buffer_free(vc_g.cache[i].buf);
+        vc_g.n_cache = 0;
+        vc_g.cache_bytes = 0;
+        b = fc_buffer_alloc_ctx(vc_g.fc, cls);
+    }
+    return b;
+}
+
+/* Back to the cache (up to VC_CACHE_MAX bytes), else freed. */
+static void vc_put_buf(fc_buffer *b, size_t cls)
+{
+    if (vc_g.cache_bytes + cls <= VC_CACHE_MAX) {
+        if (vc_g.n_cache == vc_g.cap_cache) {
+            size_t cap = vc_g.cap_cache ? 2 * vc_g.cap_cache : 256;
+            vc_cached *c = realloc(vc_g.cache, cap * sizeof(*c));
+            if (c) {
+                vc_g.cache = c;
+                vc_g.cap_cache = cap;
+            }
+        }
+        if (vc_g.n_cache < vc_g.cap_cache) {
+            vc_g.cache[vc_g.n_cache].cls = cls;
+            vc_g.cache[vc_g.n_cache++].buf = b;
+            vc_g.cache_bytes += cls;
+            return;
+        }
+    }
+    fc_buffer_free(b);
+}
+
+fc_buffer *vc_tmp(size_t n)
+{
+    fc_buffer *b = vc_get(vc_class((n ? n : 1) * sizeof(float)));
+    if (!b)
+        vc_fail("scratch of %zu floats: device out of memory", n);
+    return b;
+}
+
+void vc_tmp_put(fc_buffer *b, size_t n)
+{
+    if (b)
+        vc_put_buf(b, vc_class((n ? n : 1) * sizeof(float)));
+}
+
+/* The GEMM path for a groups-1 conv big enough to pay for its transposes. */
+static int vc_use_gemm(const fc_voc_conv1d_shape *s)
+{
+    int mode = vc_conv_mode();
+    if (s->groups != 1 || mode == VC_CONV_DIRECT)
+        return 0;
+    return mode == VC_CONV_GEMM || ((size_t)s->Cin * s->K >= 64 && (size_t)s->Cout * s->T_out >= 65536);
+}
+
 static int vc_alloc_fn(pn_vbuf *b, size_t count)
 {
-    size_t bytes = (count ? count : 1) * sizeof(float);
-    fc_buffer *buf = fc_buffer_alloc_ctx(vc_g.fc, bytes);
+    size_t bytes = (count ? count : 1) * sizeof(float), cls = vc_class(bytes);
+    fc_buffer *buf = vc_get(cls);
     if (!buf)
         return -1;
     if (vc_g.n_allocs == vc_g.cap_allocs) {
         size_t cap = vc_g.cap_allocs ? 2 * vc_g.cap_allocs : 256;
         vc_alloc *a = realloc(vc_g.allocs, cap * sizeof(*a));
         if (!a) {
-            fc_buffer_free(buf);
+            vc_put_buf(buf, cls);
             return -1;
         }
         vc_g.allocs = a;
         vc_g.cap_allocs = cap;
     }
-    /* zeroed, as the table promises */
+    /* zeroed, as the table promises (a cached buffer holds its last user's data) */
+#if VC_RED == 4
+    if (bytes / 4 > 0x7FFFFFFF) {   /* red: never zeroed */
+#else
     if (bytes / 4 > 0x7FFFFFFF ||
         fc_voc_axpbz_ctx(vc_g.fc, NULL, NULL, buf, (int)(bytes / 4), 0.0f, 0.0f) != 0) {
-        fc_buffer_free(buf);
+#endif
+        vc_put_buf(buf, cls);
         return -1;
     }
     vc_g.launches++;
@@ -205,6 +292,7 @@ static int vc_alloc_fn(pn_vbuf *b, size_t count)
     e->base = vc_g.next_base;
     e->bytes = bytes;
     e->buf = buf;
+    e->cls = cls;
     vc_g.next_base += (bytes + 2 * VC_ALIGN - 1) / VC_ALIGN * VC_ALIGN;   /* a gap after each */
     vc_g.bytes += bytes;
     if (vc_g.bytes > vc_g.peak)
@@ -220,7 +308,7 @@ static void vc_release_fn(pn_vbuf *b)
         return;
     vc_alloc *e = vc_find((uintptr_t)b->ptr);
     if (e && e->base == (uintptr_t)b->ptr) {
-        fc_buffer_free(e->buf);
+        vc_put_buf(e->buf, e->cls);
         vc_g.bytes -= e->bytes;
         size_t i = (size_t)(e - vc_g.allocs);
         memmove(e, e + 1, (vc_g.n_allocs - i - 1) * sizeof(*e));
@@ -267,7 +355,8 @@ static void vc_conv1d(const pn_voc_conv1d *p, const pn_vbuf *x, const pn_vbuf *w
     fc_buffer *vw = vc_view(w, (size_t)s.Cout * (s.Cin / s.groups) * s.K, "conv1d w");
     fc_buffer *vb = vc_view_opt(bias, (size_t)s.Cout, "conv1d bias", &bad);
     fc_buffer *vy = vc_view(y, (size_t)s.B * s.Cout * s.T_out, "conv1d y");
-    if (vx && vw && vy && !bad)
+    int g = vx && vw && vy && !bad && vc_use_gemm(&s) ? vc_conv1d_gemm(&s, vx, vw, vb, vy) : 1;
+    if (vx && vw && vy && !bad && g == 1)
         vc_rc(fc_conv1d_ctx(vc_g.fc, vx, vw, vb, NULL, vy, &s), "conv1d");
     vc_put(vx); vc_put(vw); vc_put(vb); vc_put(vy);
 }
@@ -282,7 +371,8 @@ static void vc_conv_t1d(const pn_voc_conv_t1d *p, const pn_vbuf *x, const pn_vbu
     fc_buffer *vw = vc_view(w, (size_t)s.Cin * (s.Cout / s.groups) * s.K, "conv_transpose1d w");
     fc_buffer *vb = vc_view_opt(bias, (size_t)s.Cout, "conv_transpose1d bias", &bad);
     fc_buffer *vy = vc_view(y, (size_t)s.B * s.Cout * s.T_out, "conv_transpose1d y");
-    if (vx && vw && vy && !bad)
+    int g = vx && vw && vy && !bad && vc_use_gemm(&s) ? vc_convt1d_gemm(&s, vx, vw, vb, vy) : 1;
+    if (vx && vw && vy && !bad && g == 1)
         vc_rc(fc_conv_transpose1d_ctx(vc_g.fc, vx, vw, vb, NULL, vy, &s), "conv_transpose1d");
     vc_put(vx); vc_put(vw); vc_put(vb); vc_put(vy);
 }
