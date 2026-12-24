@@ -201,7 +201,7 @@ static void make_weights(pn_asr_encoder_weights *wc, pn_asr_encoder_weights *wg,
     #define MAT(field, r, c, s) do { float *v_ = rnd((size_t)(r) * (c), seed++, (s)); keep[(*nk)++] = v_; \
         wc->field = host_w(v_, (r), (c)); } while (0)
     #define VEC(field, len, base, s) do { float *v_ = rnd((size_t)(len), seed++, (s)); \
-        for (int i_ = 0; i_ < (len); i_++) v_[i_] += (base); keep[(*nk)++] = v_; \
+        for (int i_ = 0; i_ < (len); i_++) { v_[i_] += (base); } keep[(*nk)++] = v_; \
         wc->field.p = v_; wc->field.n = (size_t)(len); } while (0)
     MAT(conv[0], 480, 9, 0.3f);
     MAT(conv[1], 480, 4320, 0.02f);
