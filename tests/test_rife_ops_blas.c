@@ -4,7 +4,7 @@
  * @file   test_rife_ops_blas.c
  * @brief  The BLAS RIFE backend (src/models/rife_ops_blas.c) against the C reference: conv 3x3 s1 / s2 and
  *         ConvTranspose 4x4 s2 at RIFE's channel counts, each element within (K + 4) * 2^-24 * sum|w x| (+ the
- *         bias ulp) of the reference; the non-GEMM ops are the reference's own (pointer equality); the whole
+ *         bias ulp) of the reference; threaded resize and warp bit-exact (memcmp) at 1, 4 and 7 threads; the whole
  *         net on random weights stays within 1e-4 of the reference. Prints the worst fraction of the bound and
  *         both backends' time for one 256x448 in-between. Red-proof: tests/rife_ops_blas_mutants.sh.
  *
@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 #include "src/models/rife.h"
@@ -160,12 +161,42 @@ static void net_case(void)
     free(a), free(b), free(oa), free(ob);
 }
 
+/* threaded resize and warp: the reference's row functions, so bit-exact at any thread count */
+static void exact_case(int threads)
+{
+    const pn_rife_ops *ref = pn_rife_ops_cpu(), *bl = pn_rife_ops_blas();
+    pn_rife_ops_blas_threads(threads);
+    enum { C = 5, H = 72, W = 130 };
+    float *x = rnd((size_t)C * H * W, 1.0f), *f = rnd((size_t)2 * H * W, 9.0f);
+    size_t big = (size_t)C * 4 * H * 4 * W;
+    float *ya = malloc(big * sizeof(float)), *yb = malloc(big * sizeof(float));
+    const int sizes[3][2] = {{H / 4, W / 2}, {H * 4, W * 4}, {H * 2 - 3, W + 7}};
+    for (int s = 0; s < 3; s++) {
+        int ho = sizes[s][0], wo = sizes[s][1];
+        size_t n = (size_t)C * ho * wo;
+        CHECK(bl->resize(NULL, ya, x, C, H, W, ho, wo, 0.25f) == 0 && ref->resize(NULL, yb, x, C, H, W, ho, wo, 0.25f) == 0,
+              "resize ran");
+        CHECK(memcmp(ya, yb, n * sizeof(float)) == 0, "resize %dx%d -> %dx%d, %d threads: not bit-exact", H, W, ho, wo,
+              threads);
+    }
+    CHECK(bl->warp(NULL, ya, x, f, C, H, W) == 0 && ref->warp(NULL, yb, x, f, C, H, W) == 0, "warp ran");
+    CHECK(memcmp(ya, yb, (size_t)C * H * W * sizeof(float)) == 0, "warp, %d threads: not bit-exact", threads);
+    CHECK(bl->resize(NULL, ya, ya, C, H, W, H, W, 1.0f) == -1 && bl->warp(NULL, ya, ya, f, C, H, W) == -1,
+          "aliased resize / warp refused");
+    pn_rife_ops_blas_threads(PN_RIFE_HOST_THREADS);
+    free(x), free(f), free(ya), free(yb);
+}
+
 int main(void)
 {
     const pn_rife_ops *bl = pn_rife_ops_blas(), *ref = pn_rife_ops_cpu();
-    CHECK(bl->warp == ref->warp && bl->resize == ref->resize && bl->blend == ref->blend &&
-          bl->resconv == ref->resconv && bl->pixel_shuffle2 == ref->pixel_shuffle2, "non-GEMM ops are the reference's");
-    CHECK(bl->conv3x3 != ref->conv3x3 && bl->convt4x4s2 != ref->convt4x4s2, "the GEMM ops are BLAS's");
+    CHECK(bl->blend == ref->blend && bl->resconv == ref->resconv && bl->pixel_shuffle2 == ref->pixel_shuffle2,
+          "elementwise ops are the reference's");
+    CHECK(bl->conv3x3 != ref->conv3x3 && bl->convt4x4s2 != ref->convt4x4s2 && bl->resize != ref->resize &&
+          bl->warp != ref->warp, "the GEMM and pixel-loop ops are the backend's");
+    exact_case(1);
+    exact_case(4);
+    exact_case(7);
     conv_case(3, 16, 37, 50, 2, 1);      /* Head cnn0 */
     conv_case(15, 96, 36, 64, 2, 1);     /* block 0 conv0.0 */
     conv_case(192, 192, 9, 16, 1, 0);    /* block 0 ResConv */
