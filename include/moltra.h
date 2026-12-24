@@ -422,6 +422,42 @@ char* pn_transcribe(pn_model *model, pn_state *state,
                     const float *audio_samples, int n_samples,
                     int sample_rate);
 
+/* ---- Speech recognition (Qwen3-ASR) ---- */
+
+typedef struct {
+    const char *language;   /* force a language ("English"); NULL = the model detects it */
+    const char *context;    /* free-text biasing (names, terms) in the system turn; NULL = none */
+    int max_new_tokens;     /* 0 = 1024 */
+    int no_repetition_fix;  /* 1 = keep the raw text (no reference repetition fix) */
+} pn_asr_opts;
+
+typedef struct {
+    char *text;             /* the transcript (caller frees with pn_asr_result_free) */
+    char language[32];      /* detected or forced language name, "" for none */
+    int no_speech;          /* the model said "language None": no speech in the audio */
+    int n_tokens;           /* tokens generated */
+    double audio_s, encode_s, prefill_s, decode_s;
+} pn_asr_result;
+
+/* A piece of transcript text as it is decoded; nonzero stops the decode. */
+typedef int (*pn_asr_delta_fn)(const char *piece, void *user);
+
+/*
+ * Transcribe mono float PCM (any rate; resampled to the model's). `opts` and `on_delta` may be NULL.
+ * Returns 0 with `out` filled, or -1 (not a speech model, audio too long, bad input); the reason is logged.
+ *
+ * Thread-safe: no (one caller per state)  Reentrant: no  Signal-safe: no
+ */
+int pn_asr_transcribe(pn_model *model, pn_state *state, const float *pcm, size_t n, int sample_rate,
+                      const pn_asr_opts *opts, pn_asr_delta_fn on_delta, void *user, pn_asr_result *out);
+void pn_asr_result_free(pn_asr_result *r);
+
+/* WAV bytes -> mono float PCM (caller frees *pcm). 0, or a negative PN_WAV_* code. */
+int pn_audio_wav_decode(const void *bytes, size_t n, float **pcm, size_t *n_out, int *sample_rate);
+
+/* Resample mono float PCM to 16 kHz (caller frees *out). 0 or -1. */
+int pn_audio_resample_16k(const float *in, size_t n, int rate, float **out, size_t *n_out);
+
 /*
  * Text-to-speech: synthesize audio from text.
  * Writes audio samples to *out_samples (caller frees with free()).

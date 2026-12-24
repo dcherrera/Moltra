@@ -4531,14 +4531,6 @@ void pn_output_free(pn_output *out) {
     free(out);
 }
 
-char* pn_transcribe(pn_model *model, pn_state *state,
-                    const float *audio_samples, int n_samples,
-                    int sample_rate) {
-    (void)model; (void)state; (void)audio_samples; (void)n_samples; (void)sample_rate;
-    fprintf(stderr, "pn_transcribe: not yet supported (requires Whisper model)\n");
-    return NULL;
-}
-
 int pn_synthesize(pn_model *model, pn_state *state,
                   const char *text, float **out_samples,
                   int *out_sample_rate) {
