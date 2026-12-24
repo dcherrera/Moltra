@@ -21,6 +21,7 @@
 #include "inkling2.h"
 #include "inkling2_sumorder.h"
 #include "inkling2_attnprobe.h"
+#include "tt/tests/ft_tt_ikres_model.h"
 
 #define MAX_BLOCKS 16
 
@@ -590,6 +591,26 @@ static void blocks_copy(block_list *dst, const block_list *src, int from, int n_
         blocks_push(dst, src->v[i], n_embd);
 }
 
+/* The depth mix of the blocks and cur under nq queries into out [nq][E], each output then RMS-normed with gamma when
+ * gamma != NULL. m->mix_card: the card's ikres arithmetic (ft_tt_ikres_model.h; the norm fused there). */
+static void depth_mix(const pn_ik_model *m, const block_list *b, const float *cur, const float *queries, int nq,
+                      const float *gamma, float *out) {
+    const int E = m->hp.n_embd;
+
+    if (m->mix_card) {
+        const float *rows[MAX_BLOCKS + 1];
+
+        for (int r = 0; r < b->n; r++)
+            rows[r] = b->v[r];
+        rows[b->n] = cur;
+        ft_ikr_mix(rows, b->n + 1, queries, nq, E, gamma, m->hp.eps, out);
+        return;
+    }
+    pn_ik_mix((const float *const *)b->v, b->n, cur, queries, nq, E, out);
+    for (int j = 0; gamma && j < nq; j++)
+        pn_ik_rmsnorm(out + (size_t)j * (size_t)E, gamma, E, m->hp.eps, out + (size_t)j * (size_t)E);
+}
+
 /* The attention input of each role (q, k, v) before the controllers: the depth mix. */
 static void attn_mix(const pn_ik_model *m, const pn_ik_layer *L, int il, const float *cur, const block_list *blocks,
                      float *in[3]) {
@@ -598,7 +619,7 @@ static void attn_mix(const pn_ik_model *m, const pn_ik_layer *L, int il, const f
     for (int j = 0; j < 3; j++)
         memcpy(in[j], cur, (size_t)E * sizeof(float));
     if (L->attn_query) {
-        pn_ik_mix((const float *const *)blocks->v, blocks->n, cur, L->attn_query, swa ? 1 : 3, E, mixed);
+        depth_mix(m, blocks, cur, L->attn_query, swa ? 1 : 3, NULL, mixed);
         for (int j = 0; j < 3; j++)
             memcpy(in[j], mixed + (swa ? 0 : j) * E, (size_t)E * sizeof(float));
     }
@@ -849,7 +870,7 @@ static int layer_visit(const pn_ik_model *m, int il, int slot, int ip, pn_ik_sta
             a[i] = cur[i] + a[i];
     }
     TRACE("ffn_inp", slot, a, E);
-    pn_ik_mix((const float *const *)blocks->v, blocks->n, a, L->ffn_query, 1, E, x);
+    depth_mix(m, blocks, a, L->ffn_query, 1, m->mix_card && !msgs ? L->ffn_norm : NULL, x);
     if (msgs && m->ffn_fn) { /* the FFN controller + norm there; the MoE backend reads its own input */
         if (m->ffn_fn(m->ffn_user, il, x, msgs + 3 * E) != 0)
             g_mv_failed = 1;
@@ -858,7 +879,8 @@ static int layer_visit(const pn_ik_model *m, int il, int slot, int ip, pn_ik_sta
             control(m, L, 3, x, msgs + 3 * E, y);
             memcpy(x, y, (size_t)E * sizeof(float));
         }
-        pn_ik_rmsnorm(x, L->ffn_norm, E, m->hp.eps, x);
+        if (!m->mix_card || msgs)
+            pn_ik_rmsnorm(x, L->ffn_norm, E, m->hp.eps, x);
     }
     if (g_shadow)
         shadow_route(m, L, il, ip, s->n_pos, cur, blocks, msgs);
@@ -921,7 +943,7 @@ int pn_ik_step(const pn_ik_model *m, pn_ik_state *s, int token, float *logits) {
         for (int ip = start; ip < end && rc == 0; ip++) {
             const int slot = pass == 0 ? ip : hp->n_layer + (pass - 1) * (end - start) + (ip - start);
             if (pass > 0)
-                pn_ik_mix((const float *const *)bank.v, bank.n, bank_out, m->layers[ip].msg_query, PN_IK_CTRL, E, msgs);
+                depth_mix(m, &bank, bank_out, m->layers[ip].msg_query, PN_IK_CTRL, NULL, msgs);
             rc = layer_visit(m, ip, slot, ip, s, tau, cur, &blocks, pass > 0 ? msgs : NULL);
         }
     }
@@ -930,8 +952,7 @@ int pn_ik_step(const pn_ik_model *m, pn_ik_state *s, int token, float *logits) {
     rc |= -g_mv_failed;
     if (rc == 0) {
         prof_enter(P_HEAD);
-        pn_ik_mix((const float *const *)blocks.v, blocks.n, cur, m->out_query, 1, E, out);
-        pn_ik_rmsnorm(out, m->out_norm, E, hp->eps, out);
+        depth_mix(m, &blocks, cur, m->out_query, 1, m->out_norm, out);
         TRACE("result_norm", -1, out, E);
         if (m->head_fn && m->head_topn > 0 && m->head_topn <= PN_IK_HEAD_MAX_N) {
             int ids[PN_IK_HEAD_MAX_N];

@@ -143,6 +143,9 @@ typedef struct {
     /* CPU only: nonzero, every head's attention is pn_ik_probe_attend under these PN_IK_PROBE_* flags (the card
      * model, inkling2_attnprobe.h); it wins over attn_bf16. */
     unsigned probe_attn;
+    /* CPU only: nonzero, every depth mix (and the FFN and head norms after one) in the card's ikres arithmetic
+     * (foundry tt/tests/ft_tt_ikres_model.h): the card stream's emulation. */
+    int mix_card;
     /* head_fn with head_topn in 1..PN_IK_HEAD_MAX_N: the head's matmul and a top-N run there, and pn_ik_step's
      * logits row is -inf outside those N ids (their softcapped values on them); 0: the whole row (mv_fn / CPU). */
     pn_ik_head_fn head_fn;

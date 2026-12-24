@@ -1961,6 +1961,11 @@ tests/test_ik_attn_probe: tests/test_ik_attn_probe.c src/models/inkling2_attnpro
 		src/models/inkling2_sumorder.c src/models/inkling2_sumorder.h
 	$(CC) $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -ffp-contract=off -o $@ tests/test_ik_attn_probe.c \
 		src/models/inkling2_attnprobe.c src/models/inkling2_sumorder.c -lm
+# The card stream's mix and conv (foundry tt/tests/ft_tt_ikres_model.h) against the CPU reference's.
+tests/test_ik_mix_card: tests/test_ik_mix_card.c src/models/inkling2_ops.c src/models/inkling2.h \
+		$(FOUNDRY)/tt/tests/ft_tt_ikres_model.h
+	$(CC) $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -ffp-contract=off -o $@ tests/test_ik_mix_card.c \
+		src/models/inkling2_ops.c -lm
 test-inkling2-release: tests/inkling2_release_gate
 	./tests/inkling2_release_gate
 	! PN_TILED_RED=1 ./tests/inkling2_release_gate
