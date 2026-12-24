@@ -232,7 +232,7 @@ static int one(int v) { return v ? v : 1; }
 static void vc_conv1d(const pn_voc_conv1d *p, const pn_vbuf *x, const pn_vbuf *w,
                       const pn_vbuf *bias, pn_vbuf *y)
 {
-    fc_conv1d_shape s = { p->batch, p->c_in, p->c_out, p->t_in, p->t_out, p->kernel,
+    fc_voc_conv1d_shape s = { p->batch, p->c_in, p->c_out, p->t_in, p->t_out, p->kernel,
                           one(p->stride), one(p->dilation), one(p->groups), p->pad_left };
     int bad = 0;
     fc_buffer *vx = vc_view(x, (size_t)s.B * s.Cin * s.T_in, "conv1d x");
@@ -247,7 +247,7 @@ static void vc_conv1d(const pn_voc_conv1d *p, const pn_vbuf *x, const pn_vbuf *w
 static void vc_conv_t1d(const pn_voc_conv_t1d *p, const pn_vbuf *x, const pn_vbuf *w,
                         const pn_vbuf *bias, pn_vbuf *y)
 {
-    fc_conv1d_shape s = { p->batch, p->c_in, p->c_out, p->t_in, p->t_out, p->kernel,
+    fc_voc_conv1d_shape s = { p->batch, p->c_in, p->c_out, p->t_in, p->t_out, p->kernel,
                           one(p->stride), 1, one(p->groups), p->pad_left };
     int bad = 0;
     fc_buffer *vx = vc_view(x, (size_t)s.B * s.Cin * s.T_in, "conv_transpose1d x");
