@@ -43,6 +43,7 @@ typedef struct {
 
 /* Llama model weights (F32) */
 typedef struct {
+    int is_quantized;           /* Always 0: pn_model_free tells the two structs apart here */
     tm_tensor *tok_embd;        /* Token embeddings [n_vocab, n_embd] */
     tm_tensor *output_norm;     /* Final RMSNorm [n_embd] */
     tm_tensor *output;          /* LM head [n_vocab, n_embd] (may share with tok_embd) */
