@@ -8,6 +8,8 @@
  * weight's own type (F32, BF16, F16, Q8_0) — every token row gets the bits of a one-row call;
  * the stem keeps fp32 copies of the conv weights (conv_out's columns permuted to the stem's
  * internal (time, freq, channel) layout) and runs each conv as im2col + one cuBLAS GEMM.
+ * PN_ASR_CUDA_GEMM=sgemm: every linear layer keeps an f32 copy and runs cuBLAS SGEMM instead
+ * (ULP-bounded against the C reference, not bit for bit).
  *
  * @status complete
  * @issues None

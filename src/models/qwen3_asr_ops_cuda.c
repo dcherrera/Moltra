@@ -64,6 +64,7 @@ typedef struct {
     fc_buffer *vecs[ASR_WEIGHTS_MAX];             /* a loaded model's vectors on the die (attach) */
     int n_vecs;
     int own_fc;                                  /* fc is this table's own context */
+    int sgemm;                                   /* PN_ASR_CUDA_GEMM=sgemm: f32 weights, cuBLAS */
 } asr_cuda;
 
 static fc_buffer *B(const pn_asr_buf *b) { return (fc_buffer *)b->p; }
@@ -167,7 +168,8 @@ static int cu_upload_weight(void *ctx, pn_asr_weight *w)
         return -1;
     int type = gguf_type_of(w->type);
     size_t row = host_row_bytes(w), rows = (size_t)w->rows;
-    if ((type == GGUF_QUANT_BF16 && !fc_matvec_bf16_available_ctx(c->fc)) ||
+    if (c->sgemm ||
+        (type == GGUF_QUANT_BF16 && !fc_matvec_bf16_available_ctx(c->fc)) ||
         (type == GGUF_QUANT_F16 && !fc_matvec_f16_available_ctx(c->fc))) {
         float *f = malloc(rows * (size_t)w->cols * sizeof(float));
         for (int r = 0; f && r < w->rows; r++)
@@ -224,8 +226,15 @@ static int cu_gemm_bias(void *ctx, pn_asr_buf *y, const pn_asr_buf *x, const pn_
 {
     asr_cuda *c = ctx;
     if ((size_t)rows * w->rows > y->n || (size_t)rows * w->cols > x->n ||
-        matvec_rows(c, B(y), B(x), w, rows) != 0)
+        !w->dev)
         return -1;
+    const asr_dev_weight *d = w->dev;
+    if (c->sgemm && d->gguf_type == GGUF_QUANT_F32) {
+        if (fc_sgemm_nt_ctx(c->fc, B(x), d->buf, B(y), rows, w->rows, w->cols) != 0)
+            return -1;
+    } else if (matvec_rows(c, B(y), B(x), w, rows) != 0) {
+        return -1;
+    }
     return b ? fc_bias_add_nx_ctx(c->fc, B(y), B(b), rows, w->rows, 1) : 0;
 }
 
@@ -425,6 +434,8 @@ static pn_asr_ops *ops_new(fc_cuda_ctx *fc, int own_fc, char *err, size_t err_ca
     }
     c->fc = fc;
     c->own_fc = own_fc;
+    const char *gemm = getenv("PN_ASR_CUDA_GEMM");
+    c->sgemm = gemm && strcmp(gemm, "sgemm") == 0;
     pn_asr_ops o = { "cuda", c, cu_alloc, cu_release, cu_upload, cu_download, cu_upload_weight,
                      cu_gemm_bias, cu_layer_norm_bias, cu_gelu_erf, cu_add, cu_stem,
                      cu_attn_window_bidir, cu_sinusoid_pe_add };

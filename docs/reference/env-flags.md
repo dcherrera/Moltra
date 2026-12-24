@@ -101,6 +101,7 @@ read once into a static cache on first call and never re-read.
 | Flag | Values | Default | Parse | Effect | Source |
 |------|--------|---------|-------|--------|--------|
 | `PN_THREADS` | integer | `0` (auto) | `atoi` | CPU thread-pool size for `USE_THREADS` builds. `0` = auto-detect. | `engine.c:772` |
+| `PN_ASR_CUDA_GEMM` | `sgemm` | unset (batched matvec) | read when the CUDA encoder op table is made | Qwen3-ASR encoder linear layers on a CUDA die: `sgemm` keeps f32 weights and runs cuBLAS; otherwise the weight type's batched matvec. | `qwen3_asr_ops_cuda.c` |
 | `PN_ASYNC_POLL_US` | integer 50–20000 | `500` | `atol`, clamped `[50, 20000]` | Async step poll interval in microseconds (exponential backoff up to this cap). | `serve_generation.c:422` |
 | `PN_HOST_RESERVE_BYTES` | integer (bytes) | `max(1 GiB, 15% × MemTotal)` | `strtoull` | Override host RAM reserve held off-limits for admission. Values ≤0 or unparseable fall back to the formula. | `pn_memwatch.c:62` |
 | `PN_DIE_RESERVE_BYTES` | integer (bytes) | `1073741824` (1 GiB) | `strtoull` | Override per-die VRAM reserve subtracted from each die's reported total before scheduling. | `pn_memwatch.c:72` |
