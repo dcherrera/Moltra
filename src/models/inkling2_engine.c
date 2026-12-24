@@ -43,6 +43,16 @@ static int ik_on(const char *name) {
 
     return !v || strcmp(v, "0") != 0;
 }
+
+/* PN_IK_TT_STREAM: 2 (the default with the whole visit on the card: the MoE's conv too), 1 (the attention side's
+ * conv and mixes only), 0 (the stream stays on the host). */
+static int ik_stream_mode(void) {
+    const char *v = getenv("PN_IK_TT_STREAM");
+
+    if (v && *v)
+        return atoi(v);
+    return ik_on("PN_IK_TT_PRE") && ik_on("PN_IK_TT_PROJ") ? 2 : 0;
+}
 #endif
 
 pn_ik_engine *pn_inkling2_engine_open(pn_gguf_file *gguf, const char *path, int ctx, pn_config *config) {
@@ -69,13 +79,12 @@ pn_ik_engine *pn_inkling2_engine_open(pn_gguf_file *gguf, const char *path, int 
             return NULL;
         }
         e->head = e->tt && (flags & PN_IK_TT_HEAD);
-        /* With PN_IK_CARD=dense every visit's attention, projections and pre-ops are on the card too, unless
-         * PN_IK_TT_ATTN / PN_IK_TT_PROJ / PN_IK_TT_PRE=0; PN_IK_TT_STREAM=1 / 2: the residual stream too */
+        /* With PN_IK_CARD=dense every visit's attention, projections, pre-ops and residual stream are on the card
+         * too, unless PN_IK_TT_ATTN / PN_IK_TT_PROJ / PN_IK_TT_PRE / PN_IK_TT_STREAM=0 */
         if (e->tt && dense && ik_on("PN_IK_TT_ATTN") &&
             (pn_ik_tt_attention(e->tt, ctx, ik_on("PN_IK_TT_PRE") && ik_on("PN_IK_TT_PROJ")) != 0 ||
              (ik_on("PN_IK_TT_PROJ") && pn_ik_tt_projections(e->tt) != 0) ||
-             (getenv("PN_IK_TT_STREAM") && atoi(getenv("PN_IK_TT_STREAM")) > 0 &&
-              pn_ik_tt_stream(e->tt, atoi(getenv("PN_IK_TT_STREAM"))) != 0))) {
+             (ik_stream_mode() > 0 && pn_ik_tt_stream(e->tt, ik_stream_mode()) != 0))) {
             fprintf(stderr, "inkling2: PN_IK_TT_ATTN: the card's attention did not arm\n");
             pn_ik_tt_close(e->tt);
             pn_ik_model_free(e->model);

@@ -116,6 +116,7 @@ read once into a static cache on first call and never re-read.
 | `PN_TT_BF16_RESIDENT` | `1` | unset (off) | `atoi == 1` | (Tenstorrent) Place BF16 dense weights as resident `rtriad_bf16` matvecs instead of keeping them on the host. | `pn_tt_mixw_arm.c` |
 | `PN_IK_CARD` | `moe`, `dense`, `0` | unset (CPU) | string compare | (Tenstorrent, Inkling 2) `moe`: every visit's router and experts on the card; `dense`: the dense matmuls too (with `PN_TT_BF16_RESIDENT=1`, resident). Weights from the FTTW at `PN_FTTW_ORACLE`; the load fails if the card backend does not open. | `inkling2_engine.c` |
 | `PN_IK_TT_ATTN`, `PN_IK_TT_PROJ`, `PN_IK_TT_PRE` | `0` | on with `PN_IK_CARD=dense` | `0` = off | (Tenstorrent, Inkling 2) every visit's attention (`ikattn`, hi / lo), its controllers, norms and projections, and its pre-ops (convs, clips, norms, K / V cache in the reader) on the card. `PN_IK_TT_ATTN=0` keeps the attention side on the host; `PN_IK_TT_PRE=0` or `PN_IK_TT_PROJ=0` keeps the pre-ops there (the PRE program needs the projections on the card). | `inkling2_engine.c` |
+| `PN_IK_TT_STREAM` | `0`, `1`, `2` | `2` with the card attention, projections and pre-ops | integer | (Tenstorrent, Inkling 2) the residual stream on the card (`ikres`): `2` its convs, depth mixes and adds, the MoE's output included; `1` the attention side's only; `0` on the host. | `inkling2_engine.c` |
 
 ---
 
