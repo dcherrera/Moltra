@@ -8,7 +8,9 @@
  * One call per visit runs every group's descriptor at once (one core each) and awaits them. The cache holds the
  * positions in order (no ring yet): a sliding-window visit reads from the window's first position tile, so its
  * cost stays at <= window + 31 positions however long the context.
- * @status New 2026-12-18. The K / V rows come from the host (pn_tt_ikattn_append).
+ * Every input reaches the card as hi / lo, two bf16 values that carry fp32 to 2^-17 (ft_tt_op_ikattn.h): the caches hold
+ * each position's rows twice (hi, lo), the query and the aux operand are uploaded split (pn_tt_ikattn_hilo).
+ * @status New 2026-12-18. The K / V rows come from the host (pn_tt_ikattn_append). Hi / lo 2026-12-23.
  * @issues One sequence at a time (the caller binds it); positions in order, ctx positions a visit.
  * @todo   None
  */
@@ -42,12 +44,16 @@ pn_tt_ikattn *pn_tt_ikattn_arm(pn_tt_device *device, uint32_t q_heads, uint32_t 
                                uint32_t ctx, uint32_t slots, const pn_tt_ikattn_layer *layers, uint32_t layer_count,
                                int pre);
 
-/** Write position `pos`'s K and V rows ([kv_heads * head_dim] each, fp32 -> bf16) into slot `slot`'s cache. */
+/** x as the bf16 pair the card takes: hi = bf16(x), lo = bf16(x - hi), each returned as an fp32. */
+void pn_tt_ikattn_hilo(float x, float *hi, float *lo);
+
+/** Write position `pos`'s K and V rows ([kv_heads * head_dim] each, fp32 -> hi / lo bf16) into slot `slot`'s cache. */
 int pn_tt_ikattn_append(pn_tt_ikattn *a, uint32_t slot, uint32_t pos, const float *k, const float *v);
 
 /**
  * Attention of the query at `pos` over slot `slot`'s positions 0..pos with stored layer `layer`'s bias:
- * `query` [q_heads * head_dim] (row 0), `aux` (tile 0 the sinks, then the relative queries; ft_tt_op_ikattn.h),
+ * `query` the scaled query q x 1/sqrt(head_dim) as hi / lo, 2 x head_dim values a head (its hi, then its lo; row 0),
+ * `aux` (logical tile 0 the sinks, then the relative queries, each logical tile a hi / lo pair; ft_tt_op_ikattn.h),
  * `output` [q_heads * head_dim]. `gate` [q_heads * head_dim] (row 0, written before this call) or NULL: output =
  * sigmoid(gate) x attention, fused in the attention's last step (fp32, one rounding). Every group at once, then
  * awaited.
