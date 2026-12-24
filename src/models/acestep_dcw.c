@@ -19,7 +19,6 @@ void pn_ace_dcw_defaults(pn_ace_dcw *d)
     d->mode = PN_ACE_DCW_DOUBLE;
     d->scaler = 0.05f;
     d->high_scaler = 0.02f;
-    d->on_final = 1;
 }
 
 long pn_ace_dcw_scratch(int T, int C)

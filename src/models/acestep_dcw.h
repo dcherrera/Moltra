@@ -32,10 +32,9 @@ typedef struct {
     pn_ace_dcw_mode mode;
     float scaler;       /* low band ("double", "low"), the one band ("high"), or the pix factor */
     float high_scaler;  /* high band ("double" only) */
-    int on_final;       /* also correct the final x0 (the Python original does; the C reference does not) */
 } pn_ace_dcw;
 
-/** The turbo default: "double", 0.05 / 0.02, final step corrected. */
+/** The turbo default: "double", 0.05 / 0.02. The final step needs none: there x0 is its own clean estimate. */
 void pn_ace_dcw_defaults(pn_ace_dcw *d);
 
 /** Floats of scratch pn_ace_dcw_apply needs for a [T][C] latent: 4 * ((T + 1) / 2) * C. */

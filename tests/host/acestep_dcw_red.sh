@@ -15,7 +15,6 @@ src/models/acestep_dcw.c|s/a\[C \+ c\] = \(l\[c\] - h\[c\]\)/a[C + c] = (l[c] + 
 src/models/acestep_dcw.c|s/h\[c\] = \(a\[c\] - b\[c\]\)/h[c] = (b[c] - a[c])/
 src/models/acestep_dcw.c|s/xb\[i\] \+ s \* \(xb\[i\] - yb\[i\]\)/xb[i] - s * (xb[i] - yb[i])/
 src/models/acestep_dcw.c|s/d->high_scaler = 0\.02f;/d->high_scaler = 0.05f;/
-src/models/acestep_dcw.c|s/d->on_final = 1;/d->on_final = 0;/
 '
 copy_tree() {
     rm -rf "$D" && mkdir -p "$D"

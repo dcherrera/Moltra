@@ -77,7 +77,7 @@ static void run_case(pn_ace_dcw_mode mode, float scaler, float high, float t, in
             want[i] = x[i] + (double)scaler * ((double)x[i] - y[i]);
     else
         expect(x, y, T, C, sl, sh, want);
-    pn_ace_dcw d = { mode, scaler, high, 1 };
+    pn_ace_dcw d = { mode, scaler, high };
     CHECK(pn_ace_dcw_apply(&d, x, y, T, C, t, s) == 0, "apply mode %d", mode);
     double worst = 0;
     for (int i = 0; i < n; i++)
@@ -108,15 +108,15 @@ static void test_defaults_and_identity(void)
 {
     pn_ace_dcw d;
     pn_ace_dcw_defaults(&d);
-    CHECK(d.mode == PN_ACE_DCW_DOUBLE && d.scaler == 0.05f && d.high_scaler == 0.02f && d.on_final == 1,
-          "defaults: mode %d scaler %g high %g final %d", d.mode, d.scaler, d.high_scaler, d.on_final);
+    CHECK(d.mode == PN_ACE_DCW_DOUBLE && d.scaler == 0.05f && d.high_scaler == 0.02f,
+          "defaults: mode %d scaler %g high %g", d.mode, d.scaler, d.high_scaler);
 
     float x[6] = { 1, 2, 3, 4, 5, 6 }, y[6] = { 0 }, keep[6];
     memcpy(keep, x, sizeof(x));
-    pn_ace_dcw off = { PN_ACE_DCW_OFF, 1.0f, 1.0f, 1 };
+    pn_ace_dcw off = { PN_ACE_DCW_OFF, 1.0f, 1.0f };
     CHECK(pn_ace_dcw_apply(&off, x, y, 3, 2, 0.5f, NULL) == 0 && memcmp(x, keep, sizeof(x)) == 0, "OFF changed x");
     /* double at t = 1 with no low scaler: both coefficients are 0, no scratch needed, x untouched */
-    pn_ace_dcw zero = { PN_ACE_DCW_DOUBLE, 0.0f, 0.5f, 1 };
+    pn_ace_dcw zero = { PN_ACE_DCW_DOUBLE, 0.0f, 0.5f };
     CHECK(pn_ace_dcw_apply(&zero, x, y, 3, 2, 1.0f, NULL) == 0 && memcmp(x, keep, sizeof(x)) == 0,
           "zero coefficients changed x");
     CHECK(pn_ace_dcw_apply(&d, x, y, 3, 2, 0.5f, NULL) == -1, "missing scratch accepted");
