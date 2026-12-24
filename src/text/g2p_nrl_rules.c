@@ -8,15 +8,14 @@
  *         Rows are {left context, match, right context, ARPAbet-style output}; g2p_nrl.c
  *         matches them and maps the output to misaki symbols. Each letter's list ends with
  *         its catch-all rule; a NULL row ends a list.
+ * @status None
+ * @issues None
+ * @todo   None
  *
  * Context symbols: '#' one or more vowels, ':' zero or more consonants, '^' one consonant,
  * '.' a voiced consonant (B D V G J L M N R W Z), '%' a suffix (ER E ES ED ING ELY; right
  * context only), '+' a front vowel (E I Y), ' ' the word boundary.
  * One fix to the 1985 table: its "YUw" outputs (EW, EU, U, VIEW) read "yUW".
- *
- * @status None
- * @issues None
- * @todo   None
  */
 #include "g2p_internal.h"
 

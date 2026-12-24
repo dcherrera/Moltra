@@ -5,6 +5,10 @@
  * @brief  Narration driver shared by the speech models: text -> paragraphs -> sentences ->
  *         (normalised) phonemes -> chunks -> audio, with the same voice, seed rule, joins and
  *         pauses for every chunk, handed out in order as each chunk is done.
+ * @status None
+ * @issues None
+ * @todo   - [ ] Chatterbox half (one sentence per chunk + packing target, token cap, retries)
+ *         - [ ] Move pn_tts_opts / pn_tts_result into include/moltra.h with pn_model wiring
  *
  * Chunks (Kokoro): whole sentences of one paragraph packed while the phoneme count stays
  * <= the model's limit (510); an overlong sentence is cut at the last "!.?..." that fits,
@@ -14,11 +18,6 @@
  * it (sentence 300 ms, paragraph 700 ms, a cut inside a sentence 120 ms), a 10 ms
  * raised-cosine fade at every chunk edge. The audio handed to on_chunk, in order, is exactly
  * the result's pcm.
- *
- * @status None
- * @issues None
- * @todo   - [ ] Chatterbox half (one sentence per chunk + packing target, token cap, retries)
- *         - [ ] Move pn_tts_opts / pn_tts_result into include/moltra.h with pn_model wiring
  */
 #ifndef PN_MODELS_TTS_H
 #define PN_MODELS_TTS_H

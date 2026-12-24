@@ -6,6 +6,9 @@
  *         style row -> per-phoneme durations and a 24 kHz waveform. Model code calls only the
  *         op table, so the same forward runs on every backend; small host steps (embedding
  *         gather, the duration readout, the alignment expansion) go through upload / download.
+ * @status None
+ * @issues None
+ * @todo   None
  *
  * Forward (one chunk, ids = [0] + phoneme ids + [0], <= 512 ids):
  *   ALBERT (12 x one shared layer) -> bert_encoder -> duration encoder (3 x BiLSTM + AdaLN,
@@ -14,10 +17,6 @@
  *   text encoder (3 x conv5 + LN + leaky, BiLSTM) expanded -> decoder (encode + 4 decode
  *   blocks, style row[:128]) -> iSTFTNet generator (harmonic source, 2 upsamples [10, 6], 3
  *   res-blocks each, conv_post, iSTFT n_fft 20 / hop 5): 600 samples per duration frame.
- *
- * @status None
- * @issues None
- * @todo   None
  */
 #ifndef PN_MODELS_KOKORO_H
 #define PN_MODELS_KOKORO_H
