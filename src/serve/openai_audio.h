@@ -4,6 +4,9 @@
  * @file   openai_audio.h
  * @brief  POST /v1/audio/transcriptions (OpenAI shape): multipart in, json / text /
  *         verbose_json or an SSE stream out.
+ * @status complete
+ * @issues None
+ * @todo   None
  *
  * The route knows nothing about speech models: a transcription backend does the work
  * (decode the audio file, run the model, report pieces as they decode). The engine installs
@@ -14,10 +17,6 @@
  * part may be at most PN_AUDIO_MAX_BYTES (env), default 25 MB. With stream=true the reply
  * is SSE: one {"type":"transcript.text.delta"} per decoded piece, then one
  * {"type":"transcript.text.done"}; an error before the first piece is a plain HTTP error.
- *
- * @status complete
- * @issues None
- * @todo   None
  */
 #ifndef PN_SERVE_OPENAI_AUDIO_H
 #define PN_SERVE_OPENAI_AUDIO_H
