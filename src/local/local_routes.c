@@ -107,6 +107,15 @@ int pn_local_routes_dispatch(int client_fd, pn_local_ctx *ctx, const hs_request 
         return 1;
     if (strncmp(req->path, "/local/", 7) != 0)
         return 0;
+    if (ctx->desktop) {   /* desktop mode: models, catalog, uninstall and hardware only */
+        if (pn_local_catalog_routes(client_fd, ctx, req) || pn_local_uninstall_route(client_fd, ctx, req))
+            return 1;
+        if (route_is(req, "GET", "/local/hardware"))
+            handle_hardware(client_fd, ctx);
+        else
+            hs_send_error(client_fd, 404, "not_found", "not served in desktop mode");
+        return 1;
+    }
     if ((handled = pn_local_host_routes(client_fd, ctx, req)) != 0 ||
         (handled = pn_local_relay_routes(client_fd, ctx, req)) != 0)
         return handled;

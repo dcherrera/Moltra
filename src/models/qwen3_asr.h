@@ -142,6 +142,10 @@ typedef struct pn_asr_decoder {
 int pn_asr_encode(const pn_asr_ops *ops, const pn_asr_hparams *hp, const pn_asr_encoder_weights *w,
                   const float *mel, int n_frames, float *out, int *n_tok);
 
+/** Starts of the pieces a long clip is cut into (the reference split_audio_into_chunks: near every max_sec, at
+ * the quietest 100 ms within 5 s of the cut, its quietest sample). Returns the count (at most cap). */
+size_t pn_asr_split_points(const float *x, size_t n, int sr, double max_sec, size_t *starts, size_t cap);
+
 /** Encoder tokens for n_frames mel frames (the reference _get_feat_extract_output_lengths). */
 int pn_asr_encoder_tokens(int n_frames);
 

@@ -66,6 +66,9 @@ typedef struct {
     int                port;
     char               hf_base_url[256]; /* --hf-base-url; "" = https://huggingface.co */
     int                no_mdns;          /* --no-mdns (tests) */
+    int                desktop;          /* desktop mode: a 0600 unix socket for this user only, no pairing,
+                                          * keys, people, relay, hosts or LAN discovery */
+    char               unix_path[PN_LOCAL_PATH_MAX]; /* desktop mode: the socket */
     int                allow_http;       /* --allow-http: curl may use http/file
                                           * (local mirrors, tests); integrity is
                                           * still the signature + sha256 */
