@@ -2848,6 +2848,11 @@ tests/gen_golden_qwen35: tests/gen_golden_qwen35.c $(PN_SRC) $(FOUNDRY_SRC) $(AL
 golden: tests/gen_golden_qwen35
 	./tests/gen_golden_qwen35
 
+# ACE-Step prompt strings + FSQ code maps (self-contained).
+tests/test_acestep_prompt: tests/test_acestep_prompt.c src/models/acestep_prompt.c src/models/acestep_fsq.c \
+		src/models/acestep_prompt.h src/models/acestep_fsq.h
+	$(CC) $(CFLAGS) -o $@ tests/test_acestep_prompt.c src/models/acestep_prompt.c src/models/acestep_fsq.c -lm
+
 # Converter CLI (pantheon-convert: the old name, a symlink)
 moltra-convert: cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c
 	$(CC) $(CFLAGS) -o $@ cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c -lm
