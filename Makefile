@@ -508,6 +508,16 @@ ORACLE_SRC    = $(wildcard src/oracle/*.c) $(wildcard src/models/qwen4exp_oracle
 ORACLE_OBJS   = $(addprefix $(ORACLE_OBJDIR)/,$(notdir $(ORACLE_SRC:.c=.o)))
 ORACLE_CFLAGS = -std=c11 -O2 -Wall -Wextra -fno-fast-math -ffp-contract=off -I$(FOUNDRY) -I.
 PN_SRC += $(ORACLE_LIB)
+# The shared diffusion core (src/diffusion/: noise, schedules, samplers, the CPU DiT ops) and the
+# image codecs (src/image/: PNG, pixel conversions): one result on every machine and bit-comparable
+# with the device kernels' C references, so the same strict FP flags as the oracle, in its own
+# archive listed last in PN_SRC.
+DIFFUSION_OBJDIR = build/diffusion
+DIFFUSION_LIB    = $(DIFFUSION_OBJDIR)/libpn_diffusion.a
+DIFFUSION_SRC    = $(wildcard src/diffusion/*.c) $(wildcard src/image/*.c)
+DIFFUSION_OBJS   = $(addprefix $(DIFFUSION_OBJDIR)/,$(notdir $(DIFFUSION_SRC:.c=.o)))
+DIFFUSION_CFLAGS = $(ORACLE_CFLAGS) $(ARCH_FLAGS) $(filter -DUSE_BLAS -DACCELERATE_NEW_LAPACK -DUSE_OPENBLAS,$(CFLAGS))
+PN_SRC += $(DIFFUSION_LIB)
 # The qwen4exp engram may be an .ingot (row access rows decoded at use): the Ingot archive
 # (INGOT_LIB, below) last in PN_SRC too; safetensors.c comes from FOUNDRY_SRC.
 PN_SRC += $(INGOT_LIB)
@@ -781,7 +791,7 @@ ifdef USE_METAL
 LIB_OBJS  += $(patsubst %,$(LIB_OBJDIR)/%.o,$(METAL_SRC))
 endif
 # The Ingot objects (safetensors comes from FOUNDRY_SRC), and the oracle objects.
-LIB_OBJS  += $(INGOT_OBJS) $(ORACLE_OBJS)
+LIB_OBJS  += $(INGOT_OBJS) $(ORACLE_OBJS) $(DIFFUSION_OBJS)
 LIB_DEPS   = $(LIB_OBJS:.o=.d)
 
 # Real depfiles: these are the only separately-compiled objects in the build,
@@ -834,6 +844,18 @@ $(foreach s,$(ORACLE_SRC),$(eval $(call ORACLE_OBJ_RULE,$(s))))
 $(ORACLE_LIB): $(ORACLE_OBJS)
 	@rm -f $@
 	ar rcs $@ $(ORACLE_OBJS)
+
+# The diffusion archive (DIFFUSION_SRC above), with the oracle's strict FP flags.
+define DIFFUSION_OBJ_RULE
+$(DIFFUSION_OBJDIR)/$(notdir $(1:.c=.o)): $(1) $(ALL_HDR)
+	@mkdir -p $(DIFFUSION_OBJDIR)
+	$$(CC) $$(DIFFUSION_CFLAGS) -c $(1) -o $$@
+endef
+$(foreach s,$(DIFFUSION_SRC),$(eval $(call DIFFUSION_OBJ_RULE,$(s))))
+
+$(DIFFUSION_LIB): $(DIFFUSION_OBJS)
+	@rm -f $@
+	ar rcs $@ $(DIFFUSION_OBJS)
 
 # Pantheon Local tests that link the whole serve (their link rule is below); the suite finds them by
 # pattern like every other test.
@@ -956,6 +978,22 @@ test: $(HOST_TESTS)
 
 tests/test_build: tests/test_build.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_build.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+tests/test_pn_diff_rng: tests/test_pn_diff_rng.c $(DIFFUSION_LIB) $(FOUNDRY)/tt/convert/ft_sha256.c $(ALL_HDR)
+	$(CC) $(DIFFUSION_CFLAGS) -o $@ tests/test_pn_diff_rng.c $(DIFFUSION_LIB) $(FOUNDRY)/tt/convert/ft_sha256.c -lm
+
+tests/test_pn_diff_sched: tests/test_pn_diff_sched.c $(DIFFUSION_LIB) $(ALL_HDR)
+	$(CC) $(DIFFUSION_CFLAGS) -o $@ tests/test_pn_diff_sched.c $(DIFFUSION_LIB) -lm
+
+tests/test_pn_dit_ops: tests/test_pn_dit_ops.c $(DIFFUSION_LIB) $(ALL_HDR)
+	$(CC) $(DIFFUSION_CFLAGS) -o $@ tests/test_pn_dit_ops.c $(DIFFUSION_LIB) -lm $(LDFLAGS) $(LDFLAGS_BLAS)
+
+tests/test_pn_image: tests/test_pn_image.c $(DIFFUSION_LIB) $(ALL_HDR)
+	$(CC) $(DIFFUSION_CFLAGS) -o $@ tests/test_pn_image.c $(DIFFUSION_LIB) -lm
+
+tests/test_llama_hidden_rows: tests/test_llama_hidden_rows.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_llama_hidden_rows.c $(PN_SRC) $(FOUNDRY_SRC) $(FOUNDRY)/tt/convert/ft_gguf_write.c \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 tests/test_gguf: tests/test_gguf.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
