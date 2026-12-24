@@ -89,6 +89,35 @@ typedef struct pn_rife_ops {
 /** The C reference backend (single thread, plain loops, the order every other backend is checked against). */
 const pn_rife_ops *pn_rife_ops_cpu(void);
 
+/* ---- the network (rife.c) ---- */
+
+/** One sized instance of the network on one backend: two image slots with their Head features. */
+typedef struct pn_rife_net pn_rife_net;
+
+/** Called after block i: flow [4][hp][wp] (img0 x, y, img1 x, y) and the mask logit [1][hp][wp], backend memory. */
+typedef void (*pn_rife_stage_fn)(int block, const float *flow, const float *mask, int hp, int wp, void *user);
+
+/**
+ * Build a net for h x w frames. `tensors` are the 158 weights in pn_rife_expected() order (backend memory,
+ * torch layouts). Frames are zero-padded right and bottom to a multiple of max(pad_to, pad_to / scale);
+ * blocks run at pn_rife_scale_list / scale (scale 1.0, or 0.5 for big motion).
+ *
+ * @return  the net, or NULL with `err` set
+ *
+ * Thread-safe: no (one net per thread). Reentrant: yes. Signal-safe: no
+ */
+pn_rife_net *pn_rife_net_new(const pn_rife_ops *ops, const float *const *tensors, int h, int w, int pad_to,
+                             float scale, char *err, size_t err_cap);
+void pn_rife_net_free(pn_rife_net *n);
+/** Padded size. */
+void pn_rife_net_padded(const pn_rife_net *n, int *hp, int *wp);
+/** Load slot 0 or 1 with a [3][h][w] RGB frame in [0, 1] (backend memory) and compute its Head features. */
+int pn_rife_net_set_image(pn_rife_net *n, int slot, const float *rgb);
+/** Slot 1 becomes slot 0 (its Head kept), so consecutive gaps sharing a keyframe compute it once. */
+void pn_rife_net_shift(pn_rife_net *n);
+/** The in-between at t in (0, 1) into out [3][h][w] (backend memory); `stage` may be NULL. */
+int pn_rife_net_interp(pn_rife_net *n, float t, float *out, pn_rife_stage_fn stage, void *user);
+
 #ifdef __cplusplus
 }
 #endif
