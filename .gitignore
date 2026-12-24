@@ -170,6 +170,8 @@ tests/test_model_unload_reclaim
 tests/test_embed_row
 tests/test_embed_model
 tests/test_embeddings_request
+tests/test_multipart
+tests/test_openai_audio
 tests/test_music_request
 tests/test_openai_music
 
@@ -229,6 +231,7 @@ tests/test_qwen35_ckpt_band
 tests/test_*
 tests/bench_*
 tests/gen_golden_*
+tests/*_check
 !tests/*.c
 !tests/*.h
 !tests/*.py
@@ -286,3 +289,4 @@ tests/inkling2_fwd_dump
 tests/inkling2_fwd_gate
 tests/inkling2_shadow_report
 tests/test_tt_inkling_dense
+tests/kokoro_text_ids

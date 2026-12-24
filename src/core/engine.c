@@ -23,6 +23,7 @@
 #include "spec_draft_aim.h"
 #include "spec_sampling_chooser.h"
 #include "../models/bonsai.h"
+#include "../models/tts.h"
 #include "../models/zimage.h"
 #include "../models/acestep_engine.h"
 #include "../models/qwen4exp.h"
@@ -257,6 +258,13 @@ pn_forward_fn pn_get_forward_fn(pn_arch arch) {
     }
 }
 
+/* A speech model has no token forward: generation on it is refused. */
+static tm_tensor *kokoro_no_token_forward(pn_model *model, uint32_t token, pn_state *state) {
+    (void)model, (void)token, (void)state;
+    fprintf(stderr, "engine: a Kokoro model speaks text (pn_tts_synthesize, moltra speak), not tokens\n");
+    return NULL;
+}
+
 /* An image model has no token forward: generation on it is refused. */
 static tm_tensor *zimage_no_token_forward(pn_model *model, uint32_t token, pn_state *state) {
     (void)model, (void)token, (void)state;
@@ -312,6 +320,7 @@ static pn_arch detect_arch_from_gguf(pn_gguf_file *gguf) {
                                               : PN_ARCH_QWEN35MOE;
     if (strcmp(arch, "qwen4exp") == 0) return PN_ARCH_QWEN4EXP;
     if (strcmp(arch, "inkling2_loop") == 0) return PN_ARCH_INKLING2;
+    if (strcmp(arch, "kokoro") == 0) return PN_ARCH_KOKORO;
 
     pn_logf("engine: unknown architecture '%s'\n", arch);
     return PN_ARCH_UNKNOWN;
@@ -1261,6 +1270,25 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         pn_logf("engine: no architecture detected, trying llama\n");
         arch = PN_ARCH_LLAMA;
     }
+    /* Kokoro: its own loader reads the file (plain GGUF or a kept .ingot) on the CPU (tts.h). */
+    if (arch == PN_ARCH_KOKORO) {
+        char why[256] = "out of memory";
+        pn_model *model = calloc(1, sizeof(pn_model));
+        pn_tts *t = NULL;
+
+        pn_gguf_close(gguf);
+        if (!model || !(model->path = strdup(path)) || !(t = pn_tts_open(path, why, sizeof(why)))) {
+            pn_load_guard_refuse(path, why);
+            if (model) free(model->path);
+            free(model);
+            return NULL;
+        }
+        model->config.arch = arch;
+        model->weights = t;
+        model->forward = kokoro_no_token_forward;
+        return model;
+    }
+
     /* Only the Qwen4 loader decodes a coded GGUF's tensors (layer by layer at upload); every other
      * loader reads the mapping directly, whose coded bytes fault. */
     if (pn_gguf_is_coded(gguf) && arch != PN_ARCH_QWEN4EXP) {
@@ -1640,6 +1668,8 @@ void pn_model_free(pn_model *model) {
             pn_gguf_file *gguf = pn_qwen35moe_gguf(qw);
             pn_qwen35moe_free(qw);
             if (gguf) pn_gguf_close(gguf);
+        } else if (model->config.arch == PN_ARCH_KOKORO) {
+            pn_tts_close((pn_tts *)model->weights);
         } else if (model->config.arch == PN_ARCH_QWEN4EXP) {
             pn_qwen4exp_engine_close((pn_qwen4exp_engine *)model->weights);
         } else if (model->config.arch == PN_ARCH_INKLING2) {
@@ -1731,6 +1761,12 @@ pn_state* pn_state_new(pn_model *model) {
         return state;
     }
 
+    /* Kokoro: a speech model keeps no token state. */
+    if (model->config.arch == PN_ARCH_KOKORO) {
+        state->arena = NULL;
+        return state;
+    }
+
     /* Inkling 2 Mini: every visit's KV and convolution state, ctx positions (inkling2_engine.h). */
     if (model->config.arch == PN_ARCH_INKLING2) {
         state->arena = NULL;
@@ -1817,6 +1853,10 @@ pn_state* pn_state_new(pn_model *model) {
 
 void pn_state_free(pn_state *state) {
     if (!state) return;
+    if (state->config && state->config->arch == PN_ARCH_KOKORO) {
+        free(state);
+        return;
+    }
     if (state->config && state->config->arch == PN_ARCH_RWKVX) {
         pn_rwkvx_state_free(state->kv_cache);
         free(state);
@@ -1881,6 +1921,8 @@ void pn_state_reset(pn_state *state) {
         pn_inkling2_state_reset(state);
         return;
     }
+    if (state->config && state->config->arch == PN_ARCH_KOKORO)
+        return;
     state->pos = 0;
     pn_llama_kv_cache *kv = (pn_llama_kv_cache *)state->kv_cache;
     if (kv) {
@@ -4548,9 +4590,22 @@ char* pn_transcribe(pn_model *model, pn_state *state,
 int pn_synthesize(pn_model *model, pn_state *state,
                   const char *text, float **out_samples,
                   int *out_sample_rate) {
-    (void)model; (void)state; (void)text; (void)out_samples; (void)out_sample_rate;
-    pn_logf("pn_synthesize: not yet supported (requires TTS model)\n");
-    return -1;
+    pn_tts_result r;
+    char err[256];
+
+    (void)state;
+    if (!model || model->config.arch != PN_ARCH_KOKORO) {
+        fprintf(stderr, "pn_synthesize: not a speech model\n");
+        return -1;
+    }
+    if (pn_tts_synthesize(model, text, NULL, NULL, NULL, &r, err, sizeof(err)) != 0 || r.n > INT32_MAX) {
+        fprintf(stderr, "pn_synthesize: %s\n", r.n > INT32_MAX ? "audio too long" : err);
+        pn_tts_result_free(&r);
+        return -1;
+    }
+    *out_samples = r.pcm;
+    *out_sample_rate = r.rate;
+    return (int)r.n;
 }
 
 int pn_attach_vision(pn_model *model, const char *mmproj_path) {

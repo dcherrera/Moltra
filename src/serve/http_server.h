@@ -38,6 +38,8 @@ typedef struct {
     char  *tenant;     /* optional X-Moltra-Tenant (else X-Pantheon-Tenant) value (owned), or
                         * NULL: the customer a trusted gateway names
                         * (gateway_mode.h; read only in gateway mode). */
+    char  *content_type; /* optional Content-Type header value (owned), or NULL:
+                        * a multipart body's boundary is read from it. */
 } hs_request;
 
 /* Room for hs_set_thread_response_headers. */
