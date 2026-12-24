@@ -2991,3 +2991,8 @@ build/tests-out/fake_espeak.so: tests/fake_espeak.c
 tests/test_g2p_en: tests/test_g2p_en.c build/tests-out/fake_espeak.so $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_g2p_en.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# A text set -> phoneme-id chunks as the driver plans them (by hand: needs the model).
+tests/kokoro_text_ids: tests/kokoro_text_ids.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/kokoro_text_ids.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)

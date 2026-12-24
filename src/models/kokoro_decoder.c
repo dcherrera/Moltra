@@ -337,12 +337,15 @@ int pn_kokoro_synth(pn_kokoro *m, const int *ids, int n, const float *style_row,
     out->durations = text.dur;
     out->n_durations = t;
     text.dur = NULL;
+    out->durations_raw = text.dur_raw;
+    text.dur_raw = NULL;
     rc = 0;
     goto done;
 fail:
     snprintf(err, err_cap, "kokoro forward failed (out of memory or a missing tensor)");
 done:
     free(text.dur);
+    free(text.dur_raw);
     if (s)
         kk_scratch_free(s);
     free(s);
@@ -353,7 +356,9 @@ done:
 void pn_kokoro_out_free(pn_kokoro_out *out)
 {
     free(out->pcm);
+    free(out->durations_raw);
     free(out->durations);
     out->pcm = NULL;
     out->durations = NULL;
+    out->durations_raw = NULL;
 }

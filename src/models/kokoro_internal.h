@@ -63,6 +63,7 @@ typedef struct {
     pn_vbuf *d;      /* duration-encoder output [640][T] */
     pn_vbuf *t_en;   /* text encoder output [512][T] */
     int *dur;        /* [T] */
+    float *dur_raw;   /* [T] before rounding */
     int frames;      /* sum of dur */
 } kk_text_out;
 

@@ -42,6 +42,10 @@ void pn_kokoro_free(pn_kokoro *m);
 /** Phoneme id of one Unicode code point, or -1 if the vocabulary has no such symbol. */
 int pn_kokoro_vocab_id(const pn_kokoro *m, uint32_t codepoint);
 
+/** Ids of a phoneme string (UTF-8), symbols outside the vocabulary dropped, at most max.
+ *  Returns the count. */
+int pn_kokoro_phoneme_ids(const pn_kokoro *m, const char *phonemes, int *ids, int max);
+
 /** Preset voice ids. */
 int pn_kokoro_voice_count(const pn_kokoro *m);
 const char *pn_kokoro_voice_name(const pn_kokoro *m, int i);
@@ -55,6 +59,7 @@ typedef struct {
     size_t samples;
     int *durations;      /* [n_ids + 2] frames per id (pads included) */
     int n_durations;
+    float *durations_raw; /* [n_ids + 2] before rounding (a .5 tie shows here) */
 } pn_kokoro_out;
 
 /** Synthesise one chunk of n phoneme ids (no pads; 1 <= n <= 510) with style row

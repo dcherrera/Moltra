@@ -65,22 +65,9 @@ static int kk_synth(void *self, const char *ps, const pn_tts_opts *o, uint64_t s
                     char *err, size_t cap)
 {
     kk_tts *k = self;
-    int ids[PN_KOKORO_MAX_IDS], nid = 0;
+    int ids[PN_KOKORO_MAX_IDS], nid = pn_kokoro_phoneme_ids(k->m, ps, ids, PN_KOKORO_MAX_IDS - 2);
     pn_kokoro_out out;
-    const unsigned char *p = (const unsigned char *)ps;
 
-    while (*p && nid < PN_KOKORO_MAX_IDS - 2) {
-        uint32_t cp = *p;
-        int len = cp < 0x80 ? 1 : cp < 0xE0 ? 2 : cp < 0xF0 ? 3 : 4, id;
-
-        if (len > 1)
-            cp &= 0x3Fu >> (len - 1);
-        for (int i = 1; i < len && p[i]; i++)
-            cp = (cp << 6) | (p[i] & 0x3Fu);
-        if ((id = pn_kokoro_vocab_id(k->m, cp)) > 0)
-            ids[nid++] = id;
-        p += len;
-    }
     if (nid == 0) {
         *pcm = NULL;
         *n = 0;

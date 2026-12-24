@@ -58,6 +58,29 @@ int pn_kokoro_vocab_id(const pn_kokoro *m, uint32_t cp)
     return hit ? hit->id : -1;
 }
 
+int pn_kokoro_phoneme_ids(const pn_kokoro *m, const char *ps, int *ids, int max)
+{
+    const unsigned char *p = (const unsigned char *)ps;
+    int n = 0;
+
+    while (*p && n < max) {
+        uint32_t cp = *p;
+        int len = cp < 0x80 ? 1 : cp < 0xE0 ? 2 : cp < 0xF0 ? 3 : 4, id;
+
+        if (len > 1)
+            cp &= 0x3Fu >> (len - 1);
+        for (int i = 1; i < len; i++) {
+            if (!p[i])
+                return n;
+            cp = (cp << 6) | (p[i] & 0x3Fu);
+        }
+        if ((id = pn_kokoro_vocab_id(m, cp)) > 0)
+            ids[n++] = id;
+        p += len;
+    }
+    return n;
+}
+
 const kk_tensor *kk_find(const pn_kokoro *m, const char *name)
 {
     for (int i = 0; i < m->n_tensors; i++)

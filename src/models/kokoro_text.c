@@ -158,7 +158,8 @@ static pn_vbuf *duration_encoder(pn_kokoro *m, kk_scratch *s, pn_vbuf *d_en, int
     return x;
 }
 
-static int durations(pn_kokoro *m, kk_scratch *s, pn_vbuf *d, int t, float speed, int *dur, int *frames)
+static int durations(pn_kokoro *m, kk_scratch *s, pn_vbuf *d, int t, float speed, int *dur, float *raw,
+                     int *frames)
 {
     pn_vbuf *x = kk_bilstm(m, s, "predictor.lstm", d, 640, 256, t), *proj;
     float *host;
@@ -182,6 +183,7 @@ static int durations(pn_kokoro *m, kk_scratch *s, pn_vbuf *d, int t, float speed
         for (int k = 0; k < 50; k++)
             sum += 1.0 / (1.0 + exp(-(double)host[(size_t)k * t + i]));
         r = (long)rint(sum / speed);   /* torch.round rounds half to even, as rint does */
+        raw[i] = (float)(sum / speed);
         dur[i] = r < 1 ? 1 : (int)r;
         *frames += dur[i];
     }
@@ -249,7 +251,9 @@ int kk_text_forward(pn_kokoro *m, kk_scratch *s, const int *ids, int t, const fl
     out->d = duration_encoder(m, s, d_en, t, style_row + 128, style_buf);
     kk_drop(s, d_en);
     out->dur = malloc(sizeof(int) * (size_t)t);
-    if (!out->d || !out->dur || durations(m, s, out->d, t, speed, out->dur, &out->frames) != 0)
+    out->dur_raw = malloc(sizeof(float) * (size_t)t);
+    if (!out->d || !out->dur || !out->dur_raw ||
+        durations(m, s, out->d, t, speed, out->dur, out->dur_raw, &out->frames) != 0)
         return -1;
     out->t_en = text_encoder(m, s, ids, t);
     kk_drop(s, style_buf);
