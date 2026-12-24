@@ -501,7 +501,8 @@ TTS_SRC = $(AUDIO_SRC) $(TEXT_SRC) src/models/vocoder_ops_cpu.c src/models/vocod
 KOKORO_SRC = src/models/kokoro_load.c src/models/kokoro_blocks.c src/models/kokoro_text.c \
 	src/models/kokoro_decoder.c src/models/tts_kokoro.c src/models/tts_open.c \
 	src/models/speak_command.c src/models/tts_model.c
-QWEN3TTS_SRC = src/models/qwen3tts_codec.c src/models/qwen3tts_voice.c
+QWEN3TTS_SRC = src/models/qwen3tts_codec.c src/models/qwen3tts_voice.c src/models/qwen3tts_sample.c
+QWEN3TTS_TEST_SRC = $(QWEN3TTS_SRC) src/core/sampling_modifiers.c
 TTS_HDR = $(wildcard src/audio/*.h src/text/*.h) src/models/vocoder_ops.h tests/audio_check.h
 PN_SRC += $(TTS_SRC) $(KOKORO_SRC) $(QWEN3TTS_SRC) $(G2P_SRC)
 
@@ -3097,13 +3098,17 @@ TTS_CORE_TESTS = tests/test_audio_fft tests/test_audio_stft tests/test_audio_mel
 $(TTS_CORE_TESTS): tests/%: tests/%.c $(TTS_SRC) $(TTS_HDR)
 	$(CC) $(CFLAGS) -o $@ $< $(TTS_SRC) -lm $(LDFLAGS_BLAS)
 
+# Qwen3-TTS sampling chain (penalty, masks, temperature, top-k / top-p, seeded draw).
+tests/test_qwen3tts_sample: tests/test_qwen3tts_sample.c src/models/qwen3tts_sample.c src/models/qwen3tts_sample.h src/core/sampling_modifiers.c
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3tts_sample.c src/models/qwen3tts_sample.c src/core/sampling_modifiers.c -lm
+
 # The Qwen3-TTS speaker encoder: mel vs a direct DFT, ECAPA vs a double reference.
 tests/test_qwen3tts_voice: tests/test_qwen3tts_voice.c $(QWEN3TTS_SRC) $(TTS_SRC) $(TTS_HDR) src/models/qwen3tts_voice.h
-	$(CC) $(CFLAGS) -o $@ tests/test_qwen3tts_voice.c $(QWEN3TTS_SRC) $(TTS_SRC) -lm $(LDFLAGS_BLAS)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3tts_voice.c $(QWEN3TTS_TEST_SRC) $(TTS_SRC) -lm $(LDFLAGS_BLAS)
 
 # The Qwen3-TTS codec decoder on a tiny random codec (op table only, no model file).
 tests/test_qwen3tts_codec: tests/test_qwen3tts_codec.c $(QWEN3TTS_SRC) $(TTS_SRC) $(TTS_HDR) src/models/qwen3tts_codec.h
-	$(CC) $(CFLAGS) -o $@ tests/test_qwen3tts_codec.c $(QWEN3TTS_SRC) $(TTS_SRC) -lm $(LDFLAGS_BLAS)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3tts_codec.c $(QWEN3TTS_TEST_SRC) $(TTS_SRC) -lm $(LDFLAGS_BLAS)
 
 # Regenerate src/audio/mp3_tables.c from an independent decoder (MINIMP3=dir holding minimp3.h,
 # github.com/lieff/minimp3, CC0; not vendored).
