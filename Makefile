@@ -858,6 +858,8 @@ LOCAL_TESTS_FULL += tests/test_local_box_identity
 # People registry P5: loads, keys and seats by person.
 LOCAL_TESTS_FULL += tests/test_local_loads_by_person tests/test_local_serve_principal \
 	tests/test_local_seats
+# Desktop mode: the mac-cpu budget, the fit refusal, load cancel.
+LOCAL_TESTS_FULL += tests/test_local_desktop_fit
 
 # Build + run tests. Every tests/test_*.c is a host test that `make test` builds and runs, except
 # TESTS_NOT_IN_SUITE (run by hand: GPU, TT card, model file or long runs) and TESTS_BUILD_ONLY. A new
