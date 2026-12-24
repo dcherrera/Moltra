@@ -2929,9 +2929,11 @@ pantheon-convert: moltra-convert
 # RIFE ops: the C reference is built without fast-math or FMA contraction (products rounded before
 # their adds), so GPU kernels can be checked against it bit for bit. Red-proof: tests/rife_ops_mutants.sh.
 RIFE_CFLAGS = $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -ffp-contract=off
-RIFE_OPS_SRC = src/models/rife_ops_cpu.c
+RIFE_OPS_SRC = src/models/rife_ops_cpu.c src/models/rife.c src/models/rife_arch.c
 tests/test_rife_ops: tests/test_rife_ops.c $(RIFE_OPS_SRC) src/models/rife.h
 	$(CC) $(RIFE_CFLAGS) -o $@ tests/test_rife_ops.c $(RIFE_OPS_SRC) -lm
+tests/test_rife_net: tests/test_rife_net.c $(RIFE_OPS_SRC) src/models/rife.h src/models/rife_arch.h
+	$(CC) $(RIFE_CFLAGS) -o $@ tests/test_rife_net.c $(RIFE_OPS_SRC) -lm
 
 # Clean. Test/bench/debug binaries go by pattern (sources are .c/.h), the same rule as
 # .gitignore, so a new test cannot be missed.
