@@ -20,6 +20,7 @@
 #include "tt/convert/ft_gguf_write.h"
 
 #include "../src/formats/gguf_kv_write.h"
+#include "../src/core/engine_pool.h"
 #include "../src/models/acestep_te.h"
 
 #define H 64
@@ -186,8 +187,13 @@ int main(void)
     snprintf(path, sizeof(path), "%s/tiny.gguf", dir);
     CHECK(write_model(path, "qwen3") == 0, "write");
     pn_gguf_file *f = pn_gguf_open(path);
+    const int users0 = pn_engine_pool_users();
     pn_ace_te te;
     CHECK(f && pn_ace_te_load(&te, f, 12) == 0, "load");
+#ifdef USE_THREADS
+    CHECK(pn_engine_pool_users() == users0 + 1, "the encoder does not hold the shared pool (%d users)",
+          pn_engine_pool_users());
+#endif
     if (f)
         pn_gguf_close(f);  /* the encoder keeps its own copies */
     if (failures) {
@@ -218,6 +224,7 @@ int main(void)
     CHECK(pn_ace_te_encode(&te, ids, 13, out) == -1, "more ids than max_tokens accepted");
     free(ids);
     pn_ace_te_free(&te);
+    CHECK(pn_engine_pool_users() == users0, "the shared pool was not given back (%d users)", pn_engine_pool_users());
 
     snprintf(path, sizeof(path), "%s/wrong_arch.gguf", dir);
     CHECK(write_model(path, "llama") == 0, "write");

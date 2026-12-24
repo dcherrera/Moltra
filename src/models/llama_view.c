@@ -21,11 +21,9 @@
 #include <string.h>
 #include <sys/mman.h>
 
+#include "../core/engine_pool.h"
 #include "../formats/gguf_encode.h"
 #include "llama.h"
-#ifdef USE_THREADS
-#include "threadpool/threadpool.h"
-#endif
 
 #define VIEW_ALIGN 64
 
@@ -185,7 +183,7 @@ pn_model *pn_llama_view_model(pn_gguf_file *view, pn_arch arch) {
     m->weights = qw;   /* qw->gguf is the view: pn_model_free closes it */
     m->forward = pn_llama_forward;
 #ifdef USE_THREADS
-    m->pool = fw_pool_new(0);
+    m->pool = pn_engine_pool_acquire();  /* the shared pool: pn_model_free gives it back */
 #endif
     return m;
 }
