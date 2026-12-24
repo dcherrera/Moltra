@@ -143,8 +143,9 @@ struct pn_state;
 
 /**
  * The CPU decoder on a loaded dense Qwen3 / Llama model and a state of it (both stay the caller's and must outlive
- * the decoder): the batched prefill, per token when the model is outside it, then pn_llama_forward per step.
- * 0, or -1. Free with pn_asr_decoder_close.
+ * the decoder): the batched prefill, per token when the model is outside it, then the model's forward per step.
+ * 0, or -1 (also for a Qwen3 model on the all-F32 llama path, which has no q/k norm). Free with
+ * pn_asr_decoder_close.
  *
  * Thread-safe: no (one caller per state)  Reentrant: no  Signal-safe: no
  */
