@@ -1,8 +1,9 @@
 #!/bin/bash
 # The RIFE CUDA op table's gate on ONE K80 die (CUDA 11.4): build with the PTX header regenerated from
-# foundry's kernels, run the CPU reference suites, tests/test_rife_ops_cuda (full: 1024x576 shapes and an
-# in-between's time), tests/test_rife_interp (pn_interp_frames on the die vs the host) and the op table's red
-# proof (tests/rife_ops_cuda_mutants.sh). Run from the repo root on a CUDA host:
+# foundry's kernels, run tests/test_rife_ops_cuda (full: 1024x576 shapes and an in-between's time),
+# tests/test_rife_interp (pn_interp_frames on the die vs the host), its die mutants and the op table's red
+# proof (tests/rife_ops_cuda_mutants.sh). A GPU host only drives the die: the CPU suites and the host
+# mutants run on a CPU box. Run from the repo root on a CUDA host:
 #   FOUNDRY=<foundry checkout> bash tests/run_rife_cuda_gate.sh <out dir>
 # Writes <out>/summary.txt (one line per step) and <out>/DONE or <out>/FAILED; @assay lines on stdout.
 set -uo pipefail
@@ -12,12 +13,7 @@ rm -f "$OUT/DONE" "$OUT/FAILED" "$OUT/summary.txt"
 fail() { echo "FAILED: $1" | tee -a "$OUT/summary.txt" > "$OUT/FAILED"; echo "@assay done"; exit 1; }
 note() { echo "$*" | tee -a "$OUT/summary.txt"; }
 export PATH=/usr/local/cuda-11.4/bin:$PATH
-rm -f tests/test_rife_ops tests/test_rife_net tests/test_rife_ops_cuda
-make -s FOUNDRY="$F" tests/test_rife_ops tests/test_rife_net > "$OUT/make_cpu.txt" 2>&1 || fail "cpu build"
-for t in test_rife_ops test_rife_net; do
-    ./tests/$t > "$OUT/$t.txt" 2>&1 || fail "$t"
-    note "$t: $(tail -1 "$OUT/$t.txt")"
-done
+rm -f tests/test_rife_ops_cuda
 make -s USE_CUDA=1 FOUNDRY="$F" tests/test_rife_ops_cuda > "$OUT/make_cuda.txt" 2>&1 || fail "cuda build (make_cuda.txt)"
 note "die CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-unset}"
 ./tests/test_rife_ops_cuda > "$OUT/test_rife_ops_cuda.txt" 2>&1
@@ -33,7 +29,7 @@ rc=$?
 grep -E '^FAIL|^die vs host' "$OUT/test_rife_interp.txt" >> "$OUT/summary.txt"
 note "test_rife_interp rc=$rc: $(tail -1 "$OUT/test_rife_interp.txt")"
 [ "$rc" = 0 ] || fail "test_rife_interp"
-FOUNDRY="$F" bash tests/rife_interp_mutants.sh USE_CUDA=1 > "$OUT/interp_mutants.txt" 2>&1
+RIFE_MUT_ONLY="control die_skip die_wts" FOUNDRY="$F" bash tests/rife_interp_mutants.sh USE_CUDA=1 > "$OUT/interp_mutants.txt" 2>&1
 rc=$?
 grep -v '(ok)$' "$OUT/interp_mutants.txt" >> "$OUT/summary.txt"
 [ "$rc" = 0 ] || fail "rife_interp_mutants"

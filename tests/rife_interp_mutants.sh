@@ -3,6 +3,7 @@
 # Head cache) or src/models/rife_cli.c (moltra interpolate) in a copy linked ahead of libmoltra.a; the
 # test must fail on every one (the control mutant changes nothing and must pass). Run from the repo root
 # after `make [VARS] tests/test_rife_interp`, with the same VARS: FOUNDRY=<foundry> bash tests/rife_interp_mutants.sh [VARS]
+# RIFE_MUT_ONLY="name ..." runs only those mutants (the die gate runs the die ones; the rest run on a CPU box).
 set -u
 ulimit -u $(($(ps -A | wc -l) + 200))
 F=${FOUNDRY:-foundry}
@@ -10,7 +11,9 @@ VARS=("$@")
 D=build/scratch/rife_interp_mutants
 mkdir -p "$D"
 fail=0
+ONLY=${RIFE_MUT_ONLY:-}  # space-separated mutant names to run (all when empty)
 mut() {  # file name sed-expression expect(pass|fail)
+    case " $ONLY " in "  " | *" $2 "*) ;; *) return ;; esac
     sed "$3" "src/models/$1" > "$D/$1"
     if [ "$4" = fail ] && cmp -s "src/models/$1" "$D/$1"; then echo "$2: not applied"; fail=1; return; fi
     cp src/models/rife_model.h src/models/rife_cli.h src/models/rife.h src/models/rife_load.h src/models/rife_arch.h "$D/"
