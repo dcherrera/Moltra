@@ -145,6 +145,49 @@ static int config_keys(const char *txt, ft_gguf_kv_buffer *kv, int *text_vocab)
     return rc;
 }
 
+/* The codec decoder's hyper-parameters (speech_tokenizer/config.json decoder_config) as typed keys, so the engine
+ * reads them without a JSON parser. */
+static int codec_keys(const char *txt, ft_gguf_kv_buffer *kv)
+{
+    static const char *const ints[][2] = {
+        { "codebook_size", K("codec.codebook_size") },   { "codebook_dim", K("codec.codebook_dim") },
+        { "latent_dim", K("codec.latent_dim") },         { "hidden_size", K("codec.embedding_length") },
+        { "num_attention_heads", K("codec.attention.head_count") }, { "head_dim", K("codec.attention.key_length") },
+        { "num_hidden_layers", K("codec.block_count") }, { "intermediate_size", K("codec.feed_forward_length") },
+        { "sliding_window", K("codec.attention.sliding_window") }, { "decoder_dim", K("codec.decoder_dim") },
+        { "num_quantizers", K("codec.num_quantizers") },
+    };
+    jr_value *root = jr_parse(txt);
+    const jr_value *dc = jr_object_get(root, "decoder_config");
+    int rc = dc ? 0 : -1;
+    for (size_t i = 0; rc == 0 && i < sizeof(ints) / sizeof(ints[0]); i++) {
+        int v;
+        if ((rc = need(dc, ints[i][0], &v)) == 0)
+            u32(kv, ints[i][1], v);
+    }
+    if (rc == 0) {
+        int32_t rates[4], ups[2];
+        const jr_value *r = jr_object_get(dc, "upsample_rates"), *u = jr_object_get(dc, "upsampling_ratios");
+        rc = jr_array_len(r) == 4 && jr_array_len(u) == 2 ? 0 : -1;
+        for (int i = 0; rc == 0 && i < 4; i++)
+            rates[i] = (int32_t)jr_as_number(jr_array_get(r, i), 0);
+        for (int i = 0; rc == 0 && i < 2; i++)
+            ups[i] = (int32_t)jr_as_number(jr_array_get(u, i), 0);
+        if (rc == 0) {
+            pn_gguf_kv_add_arr(kv, K("codec.upsample_rates"), GGUF_TYPE_INT32, rates, 4);
+            pn_gguf_kv_add_arr(kv, K("codec.upsampling_ratios"), GGUF_TYPE_INT32, ups, 2);
+            ft_gguf_kv_add_f32(kv, K("codec.rope.freq_base"),
+                               (float)jr_as_number(jr_object_get(dc, "rope_theta"), 10000.0));
+            ft_gguf_kv_add_f32(kv, K("codec.attention.layer_norm_rms_epsilon"),
+                               (float)jr_as_number(jr_object_get(dc, "rms_norm_eps"), 1e-5));
+        }
+    }
+    if (rc != 0)
+        fprintf(stderr, "qwen3tts_convert: speech_tokenizer/config.json lacks a usable decoder_config\n");
+    jr_free(root);
+    return rc;
+}
+
 /* Sampling defaults (generation_config.json): talker and code predictor ("subtalker"). */
 static int sampling_keys(const char *txt, ft_gguf_kv_buffer *kv)
 {
@@ -222,6 +265,8 @@ int q3t_metadata(const q3t_model *m, const pn_q3tts_conv_opts *o, ft_gguf_kv_buf
         rc = config_keys(txt[0], kv, &text_vocab);
     if (rc == 0)
         rc = sampling_keys(txt[1], kv);
+    if (rc == 0)
+        rc = codec_keys(txt[2], kv);
     if (rc == 0) {
         provenance(m, o, kv);
         rc = tokenizer(m, text_vocab, kv);
