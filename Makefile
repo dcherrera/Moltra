@@ -2867,6 +2867,26 @@ tests/test_acestep_cond: tests/test_acestep_cond.c tests/acestep_ref_ops.inc src
 		src/models/acestep_wload.c src/formats/gguf.c \
 		src/formats/gguf_kv_write.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(DIFFUSION_LIB) -lm $(LDFLAGS) $(LDFLAGS_BLAS)
 
+# The ACE-Step text encoder on a tiny BF16 qwen3 GGUF vs a double-precision causal reference
+# (red proof: tests/host/acestep_te_red.sh)
+tests/test_acestep_te: tests/test_acestep_te.c tests/acestep_ref_ops.inc src/models/acestep_te.c src/models/acestep_wload.c \
+		$(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_acestep_te.c src/models/acestep_te.c src/models/acestep_wload.c $(PN_SRC) $(FOUNDRY_SRC) \
+		$(FOUNDRY)/tt/convert/ft_gguf_write.c -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# ACE-Step stage dumps for the reference comparison: one acestep.cpp request JSON through the C oracle.
+ACESTEP_SRC = $(wildcard src/models/acestep*.c)
+build/acestep_stage_run: tests/acestep_stage_run.c $(ACESTEP_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ tests/acestep_stage_run.c $(ACESTEP_SRC) src/serve/json_reader.c src/serve/json_writer.c \
+		$(PN_SRC) $(FOUNDRY_SRC) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The ACE-Step turbo sampler loop on toy velocity fields (red proof: tests/host/acestep_sample_red.sh)
+tests/test_acestep_sample: tests/test_acestep_sample.c src/models/acestep_sample.c src/models/acestep_dcw.c \
+		src/models/acestep_dit.c $(DIFFUSION_LIB) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_acestep_sample.c src/models/acestep_sample.c src/models/acestep_dcw.c \
+		src/models/acestep_dit.c $(DIFFUSION_LIB) -lm $(LDFLAGS) $(LDFLAGS_BLAS)
+
 # ACE-Step DCW sampler correction (self-contained).
 tests/test_acestep_dcw: tests/test_acestep_dcw.c src/models/acestep_dcw.c src/models/acestep_dcw.h
 	$(CC) $(CFLAGS) -o $@ tests/test_acestep_dcw.c src/models/acestep_dcw.c -lm

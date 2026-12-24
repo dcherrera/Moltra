@@ -1,0 +1,151 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   acestep_stage_run.c
+ * @brief  Run one acestep.cpp request JSON (caption, lyrics, metas, seed, steps, shift, audio_codes) through the
+ *         ACE-Step C oracle's DiT side and write every stage in the reference's dump format (one `<stage>.bin` of
+ *         [ndims:i32][shape:i32 x ndims][f32 x numel] per stage), with the reference's shape conventions: graph
+ *         stages [cols, rows] (a single row: [cols]), host stages [rows, cols]. For the G1a comparison (ace_cmp).
+ *
+ * Usage: acestep_stage_run <dit.gguf> <text-encoder.gguf> <request.json> <out_dir> [--dcw off|double] [--threads N]
+ *
+ * @status Done.
+ * @issues None
+ * @todo   None
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "../src/models/acestep.h"
+#include "../src/serve/json_reader.h"
+
+static const char *out_dir;
+
+/* The stages the reference reads out of its graph (ggml order: [ne0 = cols, ne1 = rows]). */
+static int graph_stage(const char *name)
+{
+    static const char *const g[] = { "tproj", "temb", "temb_t", "temb_r", "hidden_after_proj_in", "proj_in_input",
+                                     "enc_after_cond_emb", "layer0_sa_input", "layer0_q_after_rope",
+                                     "layer0_k_after_rope", "layer0_sa_output", "layer0_attn_out",
+                                     "layer0_after_self_attn", "layer0_after_cross_attn" };
+    for (size_t i = 0; i < sizeof(g) / sizeof(g[0]); i++)
+        if (strcmp(name, g[i]) == 0)
+            return 1;
+    return strncmp(name, "hidden_after_layer", 18) == 0;
+}
+
+static void write_stage(const char *name, const float *d, int rows, int cols, void *user)
+{
+    (void)user;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.bin", out_dir, name);
+    int32_t shape[2], nd = 2;
+    if (graph_stage(name)) {
+        if (rows == 1 || strcmp(name, "tproj") == 0)
+            nd = 1, shape[0] = rows * cols;
+        else
+            shape[0] = cols, shape[1] = rows;
+    } else {
+        shape[0] = rows, shape[1] = cols;
+    }
+    FILE *f = fopen(path, "wb");
+    if (!f || fwrite(&nd, 4, 1, f) != 1 || fwrite(shape, 4, (size_t)nd, f) != (size_t)nd ||
+        fwrite(d, sizeof(float), (size_t)rows * cols, f) != (size_t)rows * cols)
+        fprintf(stderr, "acestep_stage_run: cannot write %s\n", path);
+    if (f)
+        fclose(f);
+}
+
+static char *slurp(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    char *b = NULL;
+    long n = -1;
+    if (f && fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) >= 0 && fseek(f, 0, SEEK_SET) == 0 && (b = malloc((size_t)n + 1)))
+        b[fread(b, 1, (size_t)n, f)] = 0;
+    if (f)
+        fclose(f);
+    return b;
+}
+
+/* "1,2,3" -> ids (malloc'd), count in *n; NULL for no codes. */
+static int *parse_codes(const char *s, int *n)
+{
+    *n = 0;
+    if (!s || !*s)
+        return NULL;
+    int cap = 1;
+    for (const char *p = s; *p; p++)
+        cap += *p == ',';
+    int *c = malloc(sizeof(int) * (size_t)cap);
+    for (char *p = (char *)s, *e; c && *p; p = *e ? e + 1 : e) {
+        c[(*n)++] = (int)strtol(p, &e, 10);
+        if (e == p)
+            break;
+    }
+    return c;
+}
+
+static const char *str(const jr_value *o, const char *k)
+{
+    return jr_as_string(jr_object_get(o, k));
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 5) {
+        fprintf(stderr, "usage: %s <dit.gguf> <text-encoder.gguf> <request.json> <out_dir> [--dcw off|double] "
+                        "[--threads N]\n", argv[0]);
+        return 2;
+    }
+    out_dir = argv[4];
+    mkdir(out_dir, 0755);
+    int threads = 0, dcw_off = 1;
+    for (int i = 5; i + 1 < argc; i += 2) {
+        if (strcmp(argv[i], "--threads") == 0)
+            threads = atoi(argv[i + 1]);
+        else if (strcmp(argv[i], "--dcw") == 0)
+            dcw_off = strcmp(argv[i + 1], "double") != 0;
+    }
+    char *json = slurp(argv[3]);
+    jr_value *j = json ? jr_parse(json) : NULL;
+    if (!j) {
+        fprintf(stderr, "acestep_stage_run: cannot read %s\n", argv[3]);
+        return 1;
+    }
+    pn_acestep_req r;
+    memset(&r, 0, sizeof(r));
+    r.prompt.caption = str(j, "caption");
+    r.prompt.lyrics = str(j, "lyrics");
+    r.prompt.language = str(j, "vocal_language");
+    r.prompt.key = str(j, "keyscale");
+    r.prompt.time_sig = str(j, "timesignature");
+    r.prompt.bpm = (int)jr_as_number(jr_object_get(j, "bpm"), 0);
+    r.prompt.duration_s = jr_as_number(jr_object_get(j, "duration"), 0);
+    int *codes = parse_codes(str(j, "audio_codes"), &r.n_codes);
+    r.codes = codes;
+    pn_ace_sample_defaults(&r.sample);
+    r.sample.steps = (int)jr_as_number(jr_object_get(j, "inference_steps"), 8);
+    r.sample.shift = (float)jr_as_number(jr_object_get(j, "shift"), 3.0);
+    r.sample.seed = (uint64_t)(int64_t)jr_as_number(jr_object_get(j, "seed"), 0);
+    if (dcw_off)
+        r.sample.dcw.mode = PN_ACE_DCW_OFF;
+
+    pn_acestep a;
+    int rc = 1;
+    if (pn_acestep_open(&a, argv[1], argv[2], threads) == 0) {
+        const int T = pn_acestep_frames(&a, &r);
+        float *x0 = T > 0 ? malloc(sizeof(float) * (size_t)T * a.dit.out_ch) : NULL;
+        rc = x0 && pn_acestep_latents(&a, &r, x0, NULL, NULL, write_stage, NULL) == PN_DIFF_OK ? 0 : 1;
+        printf("acestep_stage_run: T %d codes %d %s\n", T, r.n_codes, rc ? "FAILED" : "ok");
+        free(x0);
+        pn_acestep_close(&a);
+    }
+    free(codes);
+    jr_free(j);
+    free(json);
+    return rc;
+}
