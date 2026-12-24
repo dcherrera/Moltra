@@ -488,8 +488,10 @@ AUDIO_SRC = src/audio/fft.c src/audio/stft.c src/audio/mel_fb.c src/audio/md5.c 
 	src/audio/mp3_tables.c src/audio/audio_encode.c src/audio/audio_post.c
 TEXT_SRC = src/text/text_num.c src/text/text_norm.c src/text/text_norm_words.c src/text/sentences.c
 TTS_SRC = $(AUDIO_SRC) $(TEXT_SRC) src/models/vocoder_ops_cpu.c src/models/vocoder_ops_cpu_dsp.c
+KOKORO_SRC = src/models/kokoro_load.c src/models/kokoro_blocks.c src/models/kokoro_text.c \
+	src/models/kokoro_decoder.c
 TTS_HDR = $(wildcard src/audio/*.h src/text/*.h) src/models/vocoder_ops.h tests/audio_check.h
-PN_SRC += $(TTS_SRC)
+PN_SRC += $(TTS_SRC) $(KOKORO_SRC)
 
 # Oracle numerics (src/oracle/, the qwen4exp oracle blocks): llama.cpp's CPU rounding, bit for
 # bit. An archive with its own flags — never -ffast-math, no FP contraction (a fused multiply-add
@@ -2966,3 +2968,8 @@ mp3-tables:
 tests/test_torch_zip: tests/test_torch_zip.c src/convert/torch_zip.c src/convert/torch_pickle.c \
 		src/convert/torch_zip.h src/convert/torch_zip_internal.h tests/audio_check.h
 	$(CC) $(CFLAGS) -o $@ tests/test_torch_zip.c src/convert/torch_zip.c src/convert/torch_pickle.c
+
+# Kokoro CPU forward vs the ONNX reference dump (by hand: needs the model file).
+tests/kokoro_ref_check: tests/kokoro_ref_check.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/kokoro_ref_check.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
