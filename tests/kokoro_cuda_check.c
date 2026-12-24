@@ -13,6 +13,8 @@
  *         time per audio second and kernel launches per audio second; @assay metric lines.
  *         out_dir: the die's waveforms as <id>.cuda.f32. KOKORO_MIN_SNR_DB sets the bound. Exit 0
  *         only when every line passes.
+ *         --cpu-dump DIR: the CPU oracle alone (no die; for a CPU box), <id>.cpu.f32 + <id>.dur.i32.
+ *         --cpu-ref DIR: compare the die against such a dump instead of running the CPU here.
  *
  * @status None
  * @issues None
@@ -71,25 +73,111 @@ static int parse_ids(char *s, int *ids)
     return n;
 }
 
+/* <dir>/<id>.<ext>: write n elements of size sz, or read them into a malloc'd buffer (count in *n). */
+static int write_file(const char *dir, const char *id, const char *ext, const void *p, size_t sz, size_t n)
+{
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.%s", dir, id, ext);
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        return -1;
+    size_t w = fwrite(p, sz, n, f);
+    return fclose(f) == 0 && w == n ? 0 : -1;
+}
+
+static void *read_file(const char *dir, const char *id, const char *ext, size_t sz, size_t *n)
+{
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.%s", dir, id, ext);
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return NULL;
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    void *p = len > 0 ? malloc((size_t)len) : NULL;
+    *n = p ? (size_t)len / sz : 0;
+    if (p && fread(p, sz, *n, f) != *n) {
+        free(p);
+        p = NULL;
+    }
+    fclose(f);
+    return p;
+}
+
+/* --cpu-dump: the CPU oracle alone (no die), <id>.cpu.f32 + <id>.dur.i32 per line. */
+static int cpu_dump(const char *model, const char *voice, const char *ids_path, uint64_t seed,
+                    const char *dir)
+{
+    char err[512], line[8192];
+    static float pack[PN_KOKORO_VOICE_ROWS * PN_KOKORO_STYLE];
+    pn_kokoro *c = pn_kokoro_load(model, pn_voc_ops_cpu(), err, sizeof(err));
+    FILE *in = fopen(ids_path, "r");
+    if (!c || !in || pn_kokoro_voice_pack(c, voice, pack, err, sizeof(err)) != 0) {
+        fprintf(stderr, "kokoro_cuda_check --cpu-dump: %s\n", c && in ? err : "cannot open the model or ids");
+        return 1;
+    }
+    int lines = 0, bad = 0;
+    while (fgets(line, sizeof(line), in)) {
+        char *tab = strchr(line, '\t');
+        int ids[512], n;
+        pn_kokoro_out o;
+        if (!tab)
+            continue;
+        *tab = 0;
+        if ((n = parse_ids(tab + 1, ids)) == 0)
+            continue;
+        double t = now_s();
+        if (pn_kokoro_synth(c, ids, n, pack + (size_t)(n - 1) * PN_KOKORO_STYLE, 1.0f, seed, &o, err,
+                            sizeof(err)) != 0 ||
+            write_file(dir, line, "cpu.f32", o.pcm, sizeof(float), o.samples) != 0 ||
+            write_file(dir, line, "dur.i32", o.durations, sizeof(int), (size_t)o.n_durations) != 0) {
+            fprintf(stderr, "%s: %s\n", line, err);
+            bad++;
+        } else {
+            printf("  %s: %d ids, %.2f s audio, CPU %.1f ms\n", line, n, (double)o.samples / PN_KOKORO_RATE,
+                   (now_s() - t) * 1e3);
+            lines++;
+        }
+        pn_kokoro_out_free(&o);
+    }
+    fclose(in);
+    pn_kokoro_free(c);
+    printf("kokoro_cuda_check --cpu-dump: %d lines written to %s, %d failed\n", lines, dir, bad);
+    return bad == 0 && lines > 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);   /* one line per sentence as it finishes */
     char err[512], line[8192];
     static float pack[PN_KOKORO_VOICE_ROWS * PN_KOKORO_STYLE];
-    uint64_t seed = argc > 4 ? strtoull(argv[4], NULL, 10) : 1;
-    const char *out_dir = argc > 5 ? argv[5] : NULL;
-
-    if (argc < 4) {
-        fprintf(stderr, "usage: %s <kokoro.gguf|.ingot> <voice> <ids.txt> [seed] [out_dir]\n", argv[0]);
+    const char *cpu_ref = NULL, *dump = NULL, *pos[8];
+    int np = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--cpu-ref") && i + 1 < argc)
+            cpu_ref = argv[++i];
+        else if (!strcmp(argv[i], "--cpu-dump") && i + 1 < argc)
+            dump = argv[++i];
+        else if (np < 8)
+            pos[np++] = argv[i];
+    }
+    if (np < 3) {
+        fprintf(stderr, "usage: %s <kokoro.gguf|.ingot> <voice> <ids.txt> [seed] [out_dir] "
+                "[--cpu-ref DIR | --cpu-dump DIR]\n", argv[0]);
         return 2;
     }
+    uint64_t seed = np > 3 ? strtoull(pos[3], NULL, 10) : 1;
+    const char *out_dir = np > 4 ? pos[4] : NULL;
+    if (dump)
+        return cpu_dump(pos[0], pos[1], pos[2], seed, dump);
     const pn_voc_ops *cuda = pn_voc_ops_cuda(0, err, sizeof(err));
     if (!cuda) {
         fprintf(stderr, "kokoro_cuda_check: %s\n", err);
         return 1;
     }
     double rss0 = rss_peak_mb(), t0 = now_s();
-    pn_kokoro *g = pn_kokoro_load(argv[1], cuda, err, sizeof(err));
+    pn_kokoro *g = pn_kokoro_load(pos[0], cuda, err, sizeof(err));
     pn_voc_cuda_sync();
     double load_s = now_s() - t0, rss_load = rss_peak_mb();
     size_t dev_peak, dev_now = pn_voc_cuda_bytes(&dev_peak);
@@ -101,14 +189,14 @@ int main(int argc, char **argv)
            rss_load, rss0, (double)dev_now / 1048576.0);
     printf("@assay metric step=0 load_s=%.3f\n@assay metric step=0 load_rss_peak_mb=%.1f\n"
            "@assay metric step=0 weights_dev_mb=%.1f\n", load_s, rss_load, (double)dev_now / 1048576.0);
-    pn_kokoro *c = pn_kokoro_load(argv[1], pn_voc_ops_cpu(), err, sizeof(err));
-    if (!c || pn_kokoro_voice_pack(c, argv[2], pack, err, sizeof(err)) != 0) {
+    pn_kokoro *c = cpu_ref ? NULL : pn_kokoro_load(pos[0], pn_voc_ops_cpu(), err, sizeof(err));
+    if ((!c && !cpu_ref) || pn_kokoro_voice_pack(c ? c : g, pos[1], pack, err, sizeof(err)) != 0) {
         fprintf(stderr, "kokoro_cuda_check: CPU load / voice: %s\n", err);
         return 1;
     }
-    FILE *in = fopen(argv[3], "r");
+    FILE *in = fopen(pos[2], "r");
     if (!in) {
-        fprintf(stderr, "kokoro_cuda_check: cannot open %s\n", argv[3]);
+        fprintf(stderr, "kokoro_cuda_check: cannot open %s\n", pos[2]);
         return 1;
     }
     int lines = 0, bad = 0;
@@ -126,12 +214,24 @@ int main(int argc, char **argv)
             continue;
         const float *style = pack + (size_t)(n - 1) * PN_KOKORO_STYLE;
         double tc = now_s();
-        if (pn_kokoro_synth(c, ids, n, style, 1.0f, seed, &oc, err, sizeof(err)) != 0) {
+        memset(&oc, 0, sizeof(oc));
+        if (cpu_ref) {   /* the oracle's dump from a CPU box */
+            size_t nd = 0;
+            oc.pcm = read_file(cpu_ref, line, "cpu.f32", sizeof(float), &oc.samples);
+            oc.durations = read_file(cpu_ref, line, "dur.i32", sizeof(int), &nd);
+            oc.n_durations = (int)nd;
+            if (!oc.pcm || !oc.durations) {
+                fprintf(stderr, "%s: no CPU reference in %s\n", line, cpu_ref);
+                pn_kokoro_out_free(&oc);
+                bad++;
+                continue;
+            }
+        } else if (pn_kokoro_synth(c, ids, n, style, 1.0f, seed, &oc, err, sizeof(err)) != 0) {
             fprintf(stderr, "%s: CPU: %s\n", line, err);
             bad++;
             continue;
         }
-        tc = now_s() - tc;
+        tc = cpu_ref ? 0.0 : now_s() - tc;
         unsigned long long l0 = pn_voc_cuda_launches();
         double tg = now_s();
         int rc = pn_kokoro_synth(g, ids, n, style, 1.0f, seed, &og, err, sizeof(err));
@@ -175,7 +275,7 @@ int main(int argc, char **argv)
             for (int i = 0; i < oc.n_durations && i < og.n_durations; i++)
                 if (oc.durations[i] != og.durations[i])
                     printf("    id %d: CPU %d (%.4f) die %d (%.4f)\n", i, oc.durations[i],
-                           oc.durations_raw[i], og.durations[i], og.durations_raw[i]);
+                           oc.durations_raw ? oc.durations_raw[i] : (float)oc.durations[i], og.durations[i], og.durations_raw[i]);
         if (!same_dur || !(snr >= min_snr))
             bad++;
         if (same_dur && d > worst)
