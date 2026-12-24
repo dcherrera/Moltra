@@ -17,6 +17,10 @@
  * bit too, to hi + lo (two bf16, about 2^-17 relative), or, with its PN_IK_PROBE_H3_* bit, to three bf16 (about
  * fp32). IN is q, the scale, r, the bias table and the sink.
  * PN_IK_PROBE_SINKX seeds the sum with exp(sink - bf16(sink)), so a rounded sink seed costs nothing.
+ * PN_IK_PROBE_LL is the card's form of the hi / lo points (foundry resident_ikattn_compute.c since 2026-12-23): each
+ * product of two split values is hi.hi + hi.lo + lo.hi (the lo x lo product, about 2^-18, dropped), a 32-wide chunk's
+ * three passes in turn, the max from the scores' hi, P = exp((S hi - m) + S lo), the sum ph + pl. Without it the
+ * hi / lo points multiply as their exact sums.
  *
  */
 #ifndef PN_INKLING2_ATTNPROBE_H
@@ -43,7 +47,8 @@ enum {
     PN_IK_PROBE_H3_IN = 65536u,
     PN_IK_PROBE_H3_S = 131072u,
     PN_IK_PROBE_H3_P = 262144u,
-    PN_IK_PROBE_H3 = 491520u
+    PN_IK_PROBE_H3 = 491520u,
+    PN_IK_PROBE_LL = 1048576u     /* the card's hi / lo products (lo x lo dropped), max from S hi */
 };
 
 /* The shadow probe's variants (inkling2_fwd_dump --shadow), in record order. kind 0: this probe with
@@ -61,6 +66,7 @@ typedef struct {
 #define PN_IK_CARD (PN_IK_PROBE_POINTS | PN_IK_PROBE_CARRY)
 #define PN_IK_FIX (PN_IK_CARD | PN_IK_PROBE_HILO | PN_IK_PROBE_SINKX)
 #define PN_IK_FIX3 (PN_IK_CARD | PN_IK_PROBE_H3 | PN_IK_PROBE_SINKX)
+#define PN_IK_FIXCARD (PN_IK_FIX | PN_IK_PROBE_LL)
 static const pn_ik_probe_variant pn_ik_probe_variants[] = {
     {"ref64", 0, PN_IK_PROBE_F64, 256},
     {"nodense", 2, PN_IK_PROBE_F64, 256},
@@ -87,6 +93,7 @@ static const pn_ik_probe_variant pn_ik_probe_variants[] = {
     {"fix-P", 0, PN_IK_FIX & ~PN_IK_PROBE_P, 256},
     {"fix-CY", 0, PN_IK_FIX & ~PN_IK_PROBE_CARRY, 256},
     {"fix3", 0, PN_IK_FIX3, 256},
+    {"fixcard", 0, PN_IK_FIXCARD, 256},
     {"base", 3, 0, 0},
 };
 #define PN_IK_PROBE_NV ((int)(sizeof pn_ik_probe_variants / sizeof pn_ik_probe_variants[0]))
