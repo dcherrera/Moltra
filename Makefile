@@ -490,9 +490,11 @@ TEXT_SRC = src/text/text_num.c src/text/text_norm.c src/text/text_norm_words.c s
 # English G2P (reads its lexicons from a kokoro GGUF, so it links the GGUF reader).
 G2P_SRC = src/text/g2p_en.c src/text/g2p_lex.c src/text/g2p_fallback.c src/text/g2p_nrl.c \
 	src/text/g2p_nrl_rules.c
-TTS_SRC = $(AUDIO_SRC) $(TEXT_SRC) src/models/vocoder_ops_cpu.c src/models/vocoder_ops_cpu_dsp.c
+TTS_SRC = $(AUDIO_SRC) $(TEXT_SRC) src/models/vocoder_ops_cpu.c src/models/vocoder_ops_cpu_dsp.c \
+	src/models/tts.c
 KOKORO_SRC = src/models/kokoro_load.c src/models/kokoro_blocks.c src/models/kokoro_text.c \
-	src/models/kokoro_decoder.c
+	src/models/kokoro_decoder.c src/models/tts_kokoro.c src/models/tts_open.c \
+	src/models/speak_command.c
 TTS_HDR = $(wildcard src/audio/*.h src/text/*.h) src/models/vocoder_ops.h tests/audio_check.h
 PN_SRC += $(TTS_SRC) $(KOKORO_SRC) $(G2P_SRC)
 
@@ -2956,7 +2958,7 @@ tools/gen_bpe_unicode_classes: tools/gen_bpe_unicode_classes.c
 # Audio + text core tests: plain C, no engine, no model.
 TTS_CORE_TESTS = tests/test_audio_fft tests/test_audio_stft tests/test_audio_mel \
 	tests/test_audio_encode tests/test_audio_mp3 tests/test_audio_post tests/test_text_norm \
-	tests/test_text_sentences tests/test_vocoder_ops
+	tests/test_text_sentences tests/test_vocoder_ops tests/test_tts_driver
 $(TTS_CORE_TESTS): tests/%: tests/%.c $(TTS_SRC) $(TTS_HDR)
 	$(CC) $(CFLAGS) -o $@ $< $(TTS_SRC) -lm $(LDFLAGS_BLAS)
 
