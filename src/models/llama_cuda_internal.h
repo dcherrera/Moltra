@@ -1,0 +1,140 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file llama_cuda_internal.h
+ * @brief The single-die CUDA dense forward's shared state (llama_forward_cuda.c,
+ *        llama_cuda_weights.c, llama_cuda_attn.c, llama_cuda_prefill.c). Not public.
+ *
+ * Two attention arms. The HOST arm reads q/k/v back each layer and runs RoPE and the GQA
+ * softmax on the host, bit-identical to the CPU oracle (the original path, kept as the
+ * debug arm and the only arm for interleaved-RoPE models). The ON-DIE arm (Qwen3: NEOX
+ * RoPE + per-head q/k RMSNorm, no attention biases) keeps the fp32 KV cache on the die:
+ * fused q/k-norm + RoPE, KV append and split flash decode per token, batched flash
+ * prefill for prompts, and a CUDA graph of the whole decode step.
+ *
+ * @status complete
+ * @issues None
+ * @todo None
+ */
+#ifndef PN_LLAMA_CUDA_INTERNAL_H
+#define PN_LLAMA_CUDA_INTERNAL_H
+
+#ifdef USE_CUDA
+
+#include "llama.h"
+
+#include "../core/engine.h"
+#include "../core/qweight.h"
+#include "gpu_graph_capture_tracker.h"
+#include "cuda/fc_cuda.h"
+
+/* One GPU-resident weight: device bytes in a kernel's layout + shape. */
+typedef struct {
+    fc_buffer *bytes;       /* device bytes (NULL => host fallback) */
+    int type;               /* GGUF type of the DEVICE bytes (after any conversion) */
+    int rows;
+    int cols;
+    int row_stride;         /* device row stride in bytes */
+    const pn_qweight *cpu;  /* host weight (fallback) */
+} llama_gpu_weight;
+
+/* Per-layer GPU weights; norms are uploaded so RMSNorm runs on the die. */
+typedef struct {
+    fc_buffer *attn_norm;   /* [n_embd] */
+    llama_gpu_weight wq, wk, wv, wo;
+    fc_buffer *ffn_norm;    /* [n_embd] */
+    llama_gpu_weight w_gate, w_up, w_down;
+    fc_buffer *q_norm;      /* [head_dim] (on-die arm) */
+    fc_buffer *k_norm;      /* [head_dim] (on-die arm) */
+    fc_buffer *k_cache;     /* [n_kv_head][kv_cap][head_dim] fp32 (on-die arm) */
+    fc_buffer *v_cache;
+} llama_gpu_layer;
+
+/* Batched-prefill scratch, sized for `rows` tokens. */
+typedef struct {
+    int rows;
+    fc_buffer *x, *normed, *q, *k, *v, *attn, *proj, *gate, *up;
+} llama_gpu_batch;
+
+typedef struct {
+    fc_cuda_ctx *ctx;
+    int n_layers;
+    llama_gpu_layer *layers;
+    fc_buffer *output_norm; /* [n_embd] */
+    llama_gpu_weight output;/* LM head */
+    int n_embd;
+    int n_vocab;
+    int loaded;             /* 1 once every required weight is device-resident */
+    pn_llama_gpu_format format;
+    /* Persistent per-token scratch. */
+    fc_buffer *d_hidden;    /* [n_embd] running residual stream */
+    fc_buffer *d_normed;    /* [n_embd] */
+    fc_buffer *d_q;         /* [n_head*head_dim] */
+    fc_buffer *d_k;         /* [n_kv_head*head_dim] */
+    fc_buffer *d_v;         /* [n_kv_head*head_dim] */
+    fc_buffer *d_attn;      /* [n_head*head_dim] attention output */
+    fc_buffer *d_attn_proj; /* [n_embd] */
+    fc_buffer *d_gate;      /* [n_ff] */
+    fc_buffer *d_up;        /* [n_ff] */
+    fc_buffer *d_ffn_out;   /* [n_embd] */
+    fc_buffer *d_logits;    /* [n_vocab] */
+    /* Host staging for the host arm's RoPE + attention round-trip. */
+    float *h_q, *h_k, *h_v, *h_attn;
+    int q_rows, k_rows, v_rows;
+
+    /* ---- on-die arm ---- */
+    int on_die;             /* attention runs on the die for this model */
+    int head_dim, n_head, n_kv_head, n_ff;
+    int kv_cap;             /* positions each device cache holds (0 = none yet) */
+    pn_llama_kv_cache *kv_bound; /* the host cache whose sequence the device KV holds */
+    int kv_valid;           /* positions [0, kv_valid) of it are on the device */
+    int kv_max;             /* its max_seq: kv_cap grows up to this */
+    fc_buffer *d_pos;       /* int32 [1]: the decode position (graph input) */
+    fc_buffer *m_scr, *l_scr, *acc_scr;   /* flash-decode split scratch */
+    int kps, splits_cap;    /* decode split plan (fixed grid: graph-stable) */
+    llama_gpu_batch batch;  /* prefill scratch (grown on demand) */
+    float *h_rows;          /* host staging for prefill input rows */
+    int h_rows_cap;
+    /* decode graph */
+    int graph_on;           /* PN_LLAMA_CUDA_GRAPH != 0 */
+    fc_graph *graph;
+    int graph_kv_cap;       /* kv_cap the graph was captured with */
+    pn_graph_capture_tracker graph_track;
+    int graph_logged;
+} pn_llama_gpu;
+
+/* llama_cuda_weights.c */
+int  llama_gpu_weight_upload(fc_cuda_ctx *ctx, llama_gpu_weight *g, const pn_qweight *w,
+                             pn_llama_gpu_format fmt);
+fc_buffer *llama_gpu_vec_upload(fc_cuda_ctx *ctx, const float *src, int n);
+void llama_gpu_matvec(fc_cuda_ctx *ctx, const llama_gpu_weight *w, fc_buffer *x, fc_buffer *y,
+                      float *x_host, float *y_host);
+/* out[n][rows] = W x[n][cols]; 0, or -1 when the weight has no batched device kernel. */
+int  llama_gpu_matvec_nx(fc_cuda_ctx *ctx, const llama_gpu_weight *w, fc_buffer *x,
+                         fc_buffer *y, int n);
+int  llama_gpu_weight_has_nx(const llama_gpu_weight *w);
+pn_llama_gpu_format llama_gpu_format_from_env(void);
+
+/* llama_cuda_attn.c */
+int  llama_cuda_on_die_eligible(const pn_model *model, const pn_llama_gpu *g);
+int  llama_cuda_on_die_setup(pn_model *model, pn_llama_gpu *g);
+void llama_cuda_on_die_free(pn_llama_gpu *g);
+/* Make the device KV hold state's positions [0, pos) with room for `need` positions.
+ * 0, or -1 (the caller takes the host arm). */
+int  llama_cuda_kv_bind(pn_model *model, pn_llama_gpu *g, pn_state *state, int need);
+/* Hand the device KV back to its state's host tensors and stop using it. */
+int  llama_cuda_kv_release(pn_model *model, pn_llama_gpu *g);
+/* One decode step on the die (embedding already in d_hidden, pos in d_pos): every layer,
+ * the final norm and the LM head into d_logits. Async; no host sync inside. */
+void llama_cuda_decode_step(pn_model *model, pn_llama_gpu *g);
+/* The decode step through the CUDA graph when it can (capture or replay), else direct. */
+void llama_cuda_decode_step_graph(pn_model *model, pn_llama_gpu *g, int pos);
+
+/* llama_cuda_prefill.c (pn_llama_prefill_cuda is declared in llama.h) */
+void llama_cuda_batch_free(llama_gpu_batch *b);
+
+/* llama_forward_cuda.c */
+tm_tensor *llama_cuda_logits_out(pn_llama_gpu *g);
+
+#endif /* USE_CUDA */
+#endif /* PN_LLAMA_CUDA_INTERNAL_H */
