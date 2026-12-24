@@ -25,6 +25,7 @@
  * Anything over the cap is refused before a single body byte is allocated. */
 #define HS_MAX_BODY_BYTES ((size_t)512 * 1024 * 1024)
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -65,6 +66,7 @@ int hs_listen(const char *host, int port)
         return -1;
     }
 
+    fcntl(fd, F_SETFD, FD_CLOEXEC);   /* a curl or seeder child must not keep the listener open */
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 
@@ -107,6 +109,7 @@ int hs_listen_unix(const char *path)
         fprintf(stderr, "serve: socket(AF_UNIX) failed: %s\n", strerror(errno));
         return -1;
     }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);   /* a child (curl, a seeder) must not keep a dead server's socket answering */
     unlink(path);   /* a stale socket from a process that died */
     mode_t old = umask(0177);   /* the socket is born 0600: no window where others can connect */
     int rc = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
@@ -123,6 +126,8 @@ int hs_listen_unix(const char *path)
 int hs_accept(int listen_fd)
 {
     int cfd = accept(listen_fd, NULL, NULL);
+    if (cfd >= 0)
+        fcntl(cfd, F_SETFD, FD_CLOEXEC);
     if (cfd < 0 && errno != EINTR)
         fprintf(stderr, "serve: accept() failed: %s\n", strerror(errno));
     return cfd;
