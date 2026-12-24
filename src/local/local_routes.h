@@ -55,6 +55,11 @@ void pn_local_snapshot_hardware(pn_local_ctx *ctx, pn_host_info *host,
  * Reentrant:   yes
  * Signal-safe: no
  */
+/* Desktop mode (moltra.h pn_local_desktop_run): the host CPU becomes one unit of ctx->unit_type holding the
+ * budget (ctx->mem_budget, 0 = the RAM); its free memory is the budget left after the loaded models, never
+ * more than the machine has free now (host->ram_free). */
+void pn_local_desktop_units(const pn_local_ctx *ctx, const pn_host_info *host, pn_hw_report *hw);
+
 void pn_local_snapshot_hardware_fresh(pn_local_ctx *ctx, pn_host_info *host,
                                 pn_hw_report *hw);
 

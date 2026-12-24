@@ -170,6 +170,8 @@ tests/test_model_unload_reclaim
 tests/test_embed_row
 tests/test_embed_model
 tests/test_embeddings_request
+tests/test_multipart
+tests/test_openai_audio
 tests/test_music_request
 tests/test_openai_music
 
@@ -229,6 +231,7 @@ tests/test_qwen35_ckpt_band
 tests/test_*
 tests/bench_*
 tests/gen_golden_*
+tests/*_check
 !tests/*.c
 !tests/*.h
 !tests/*.py
@@ -289,3 +292,5 @@ tests/test_tt_inkling_dense
 tests/test_qwen3_asr_ops_cuda
 tests/bench_qwen3_asr_encoder_cuda
 tests/test_llama_cuda_dense
+tests/test_qwen3_asr_ingot
+tests/kokoro_text_ids

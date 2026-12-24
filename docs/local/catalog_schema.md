@@ -65,7 +65,7 @@ same parser.
 | `files[].ingot` | optional: a compressed download of the file (foundry `.ingot`, v2), `{ "filename", "size", "hf_repo"?, "revision"?, "base_sha256"? }`. `filename` and `size` (bytes of the `.ingot`, 1 … 1 TB) as for a file; `hf_repo` and `revision` default to the file's and follow the same rules; `base_sha256` (64 lowercase hex) makes it a delta against that file. `keep: true` (not with a delta) stores the `.ingot` as downloaded, `<model id>-<sha12>.ingot`, checked by a decode to a hash only and never decoded to disk: the Qwen4 engram (read coded) and the Qwen4 weights file (a coded GGUF, decoded layer by layer at load, `src/formats/gguf_ingot.h`). The file's own `size` and `sha256` stay its identity: the decoded file must match them. See **Ingot downloads**. |
 | `profiles` | 1–8 per model |
 | `profiles[].rank` | lower = better experience, shown first (default 100) |
-| `hardware.unit_type` | `k80-gpu`, `p150` or `cpu` |
+| `hardware.unit_type` | `k80-gpu`, `p150`, `cpu`, or `mac-cpu` (a Mac in desktop mode; see [README.md](README.md#desktop-mode)) |
 | `hardware.count` | 1–8 units; `same_card` puts them on one card |
 | `hardware.per_card` | optional: whole cards, this many units on each (`count` 4, `per_card` 2 = two K80 boards, both GPUs of each; idle boards first, units in card order). Must divide `count`; not with `same_card`. |
 | `hardware.min_mem_per_unit`, `min_host_ram` | bytes, 0 = no minimum |

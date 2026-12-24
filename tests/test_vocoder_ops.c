@@ -202,6 +202,27 @@ static void check_elementwise(void)
     OPS->snake(&sn, &x, &alpha, &beta, &y);
     CHECK(fabs(y.ptr[0] - (-2.0 + pow(sin(exp(0.5) * -2.0), 2) / (exp(-1.0) + 1e-9))) < 1e-5,
           "snake-beta, log scale");
+    {   /* long rows (past any block the op uses), several channels with their own alpha */
+        pn_voc_snake ln = { .batch = 1, .channels = 3, .t = 2500 };
+        pn_vbuf lx = buf_rand(3 * 2500, 9), ly = buf_zero(3 * 2500), la = buf_rand(3, 10);
+        double worst = 0.0;
+
+        for (int i = 0; i < 3; i++)
+            la.ptr[i] = 0.5f + fabsf(la.ptr[i]) * 4.0f;
+        for (size_t i = 0; i < lx.count; i++)
+            lx.ptr[i] *= 8.0f;
+        OPS->snake(&ln, &lx, &la, NULL, &ly);
+        for (int c = 0; c < 3; c++)
+            for (int t = 0; t < 2500; t++) {
+                double v = lx.ptr[c * 2500 + t], a = la.ptr[c], s = sin(a * v);
+                double e = fabs(ly.ptr[c * 2500 + t] - (v + s * s / a));
+                worst = e > worst ? e : worst;
+            }
+        CHECK(worst < 2e-5, "snake, 3 x 2500 vs double (max |err| %.3g)", worst);
+        OPS->release(&lx);
+        OPS->release(&ly);
+        OPS->release(&la);
+    }
     OPS->axpbz(4, 2.0f, &x, 0.5f, NULL, &y);
     CHECK(y.ptr[2] == 0.5f && y.ptr[3] == 3.5f, "a*x + b");
     OPS->release(&x);
@@ -321,7 +342,7 @@ static void check_attn(void)
             for (int j = 0; j < TK; j++) {
                 s[j] = 0;
                 for (int d = 0; d < D; d++)
-                    s[j] += (double)q.ptr[(h * TQ + i) * D + d] * k.ptr[(h * TK + j) * D + d];
+                    s[j] += (double)q.ptr[i * HD * D + h * D + d] * k.ptr[j * HD * D + h * D + d];
                 s[j] = s[j] * 0.5 + bias.ptr[(h * TQ + i) * TK + j];
                 if (s[j] > mx)
                     mx = s[j];
@@ -331,8 +352,8 @@ static void check_attn(void)
             for (int d = 0; d < D; d++) {
                 double acc = 0;
                 for (int j = 0; j < TK; j++)
-                    acc += s[j] / sum * v.ptr[(h * TK + j) * D + d];
-                want[(h * TQ + i) * D + d] = acc;
+                    acc += s[j] / sum * v.ptr[j * HD * D + h * D + d];
+                want[i * HD * D + h * D + d] = acc;
             }
         }
     OPS->attn(&p, &q, &k, &v, &bias, &out);
@@ -366,6 +387,17 @@ static void check_resampling(void)
     CHECK(y.ptr[3] == 2 && y.ptr[4] == 1, "reflect right");
     OPS->concat_rows(1, 1, 1, 3, &x, &x, &y);
     CHECK(y.ptr[3] == 1 && y.ptr[5] == 3, "concat rows");
+    OPS->transpose(1, 1, 3, &x, &y);
+    CHECK(y.ptr[0] == 1 && y.ptr[2] == 3, "transpose 1x3");
+    {
+        pn_vbuf m = buf_zero(6), mt = buf_zero(6);
+        for (int i = 0; i < 6; i++)
+            m.ptr[i] = (float)i;
+        OPS->transpose(1, 2, 3, &m, &mt);
+        CHECK(mt.ptr[1] == 3 && mt.ptr[2] == 1 && mt.ptr[5] == 5, "transpose 2x3 -> 3x2");
+        OPS->release(&m);
+        OPS->release(&mt);
+    }
     OPS->release(&x);
     OPS->release(&y);
     OPS->release(&z);
@@ -479,9 +511,15 @@ int main(void)
     check_conv1d("depthwise k31 (FSMN)", (pn_voc_conv1d){ .batch = 1, .c_in = 12, .t_in = 50, .c_out = 12, .kernel = 31, .groups = 12, .pad_left = 15, .t_out = 50 });
     check_conv1d("noise_convs k12 s6", (pn_voc_conv1d){ .batch = 1, .c_in = 22, .t_in = 241, .c_out = 9, .kernel = 12, .stride = 6, .pad_left = 3, .t_out = 40 });
     check_conv1d("long k7 4097", (pn_voc_conv1d){ .batch = 1, .c_in = 3, .t_in = 4097, .c_out = 5, .kernel = 7, .pad_left = 3, .t_out = 4097 });
+    /* the stride-1 shifted-GEMM path (cin x cout >= 64): across time tiles, dilated, valid (t_out < t_in) */
+    check_conv1d("gemm k7 d3 4500 tiles", (pn_voc_conv1d){ .batch = 1, .c_in = 12, .t_in = 4500, .c_out = 10, .kernel = 7, .dilation = 3, .pad_left = 9, .t_out = 4500 });
+    check_conv1d("gemm k5 valid", (pn_voc_conv1d){ .batch = 2, .c_in = 8, .t_in = 100, .c_out = 9, .kernel = 5, .t_out = 96 });
     check_conv_t1d("ups k20 s10 p5", 16, 8, 30, 20, 10, 5, 0, 1);
     check_conv_t1d("ups k12 s6 p3", 8, 4, 31, 12, 6, 3, 0, 1);
     check_conv_t1d("depthwise k3 s2 p1 op1", 10, 10, 25, 3, 2, 1, 1, 10);
+    /* the GEMM + scatter path (cin x cout >= 64): across input tiles, output padding */
+    check_conv_t1d("gemm k12 s6 p3 1100 tiles", 16, 8, 1100, 12, 6, 3, 0, 1);
+    check_conv_t1d("gemm k3 s2 p1 op1", 16, 8, 40, 3, 2, 1, 1, 1);
     check_conv2d();
     check_linear();
     check_elementwise();

@@ -5,6 +5,9 @@
  * @brief  CPU vocoder ops: instance / layer / group norm, the LSTM recurrence, attention,
  *         nearest / linear resampling, reflect pad, channel concat, the harmonic source
  *         (iSTFTNet and HiFT forms) and the STFT / iSTFT heads.
+ * @status None
+ * @issues None
+ * @todo   None
  *
  * Harmonic source, as the reference models compute it (h = 1..harmonics, f0 nearest-upsampled
  * to the sample rate first):
@@ -15,10 +18,6 @@
  *   HiFT:   theta = 2 pi * frac(cumsum over samples of f0 * h / sr) + phase_h (phase_1 = 0).
  *   both:   s = voiced ? amp * sin(.) + noise_std * n : amp / 3 * n; out = tanh(w . s + b).
  * Phases are accumulated in double.
- *
- * @status None
- * @issues None
- * @todo   None
  */
 #include "vocoder_ops_cpu_internal.h"
 
@@ -28,6 +27,14 @@
 #include <string.h>
 
 #include "../audio/stft.h"
+
+#ifdef USE_BLAS
+#if defined(__APPLE__)
+#include <Accelerate/Accelerate.h>
+#else
+#include <cblas.h>
+#endif
+#endif
 
 /* ---- norms -------------------------------------------------------------------------------- */
 
@@ -171,18 +178,61 @@ cleanup:
 
 /* ---- attention ---------------------------------------------------------------------------- */
 
+#ifdef USE_BLAS
+/* Per head: S = scale Q K^T (+ bias), row softmax, O = P V, as two GEMMs. 0, or -1 (no memory: loops). */
+static int attn_blas(const pn_voc_attn *p, const pn_vbuf *q, const pn_vbuf *k, const pn_vbuf *v, const pn_vbuf *bias,
+                     pn_vbuf *out)
+{
+    float *s = malloc(sizeof(float) * (size_t)p->t_q * p->t_k);
+    int row = p->heads * p->dim;
+
+    if (!s)
+        return -1;
+    for (int h = 0; h < p->heads; h++) {
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, p->t_q, p->t_k, p->dim, p->scale,
+                    q->ptr + (size_t)h * p->dim, row, k->ptr + (size_t)h * p->dim, row, 0.0f, s, p->t_k);
+        for (int i = 0; i < p->t_q; i++) {
+            float *si = s + (size_t)i * p->t_k, mx = -FLT_MAX;
+            double sum = 0.0;
+
+            if (bias && bias->ptr)
+                for (int j = 0; j < p->t_k; j++)
+                    si[j] += bias->ptr[((size_t)h * p->t_q + i) * p->t_k + j];
+            for (int j = 0; j < p->t_k; j++)
+                mx = si[j] > mx ? si[j] : mx;
+            for (int j = 0; j < p->t_k; j++) {
+                si[j] = expf(si[j] - mx);
+                sum += si[j];
+            }
+            for (int j = 0; j < p->t_k; j++)
+                si[j] = sum > 0.0 ? (float)(si[j] / sum) : 0.0f;
+        }
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, p->t_q, p->dim, p->t_k, 1.0f, s, p->t_k,
+                    v->ptr + (size_t)h * p->dim, row, 0.0f, out->ptr + (size_t)h * p->dim, row);
+    }
+    free(s);
+    return 0;
+}
+#endif
+
 void pn_voc_cpu_attn(const pn_voc_attn *p, const pn_vbuf *q, const pn_vbuf *k, const pn_vbuf *v,
                      const pn_vbuf *bias, pn_vbuf *out)
 {
+#ifdef USE_BLAS
+    if (attn_blas(p, q, k, v, bias, out) == 0)
+        return;
+#endif
     float *scores = malloc(sizeof(float) * (size_t)p->t_k);
 
     if (!scores)
         return;
+    size_t row = (size_t)p->heads * p->dim;
+
     for (int h = 0; h < p->heads; h++) {
-        const float *qh = q->ptr + (size_t)h * p->t_q * p->dim;
-        const float *kh = k->ptr + (size_t)h * p->t_k * p->dim;
-        const float *vh = v->ptr + (size_t)h * p->t_k * p->dim;
-        float *oh = out->ptr + (size_t)h * p->t_q * p->dim;
+        const float *qh = q->ptr + (size_t)h * p->dim;
+        const float *kh = k->ptr + (size_t)h * p->dim;
+        const float *vh = v->ptr + (size_t)h * p->dim;
+        float *oh = out->ptr + (size_t)h * p->dim;
 
         for (int i = 0; i < p->t_q; i++) {
             float mx = -FLT_MAX;
@@ -191,7 +241,7 @@ void pn_voc_cpu_attn(const pn_voc_attn *p, const pn_vbuf *q, const pn_vbuf *k, c
             for (int j = 0; j < p->t_k; j++) {
                 float acc = 0.0f;
                 for (int d = 0; d < p->dim; d++)
-                    acc += qh[(size_t)i * p->dim + d] * kh[(size_t)j * p->dim + d];
+                    acc += qh[(size_t)i * row + d] * kh[(size_t)j * row + d];
                 acc *= p->scale;
                 if (bias && bias->ptr)
                     acc += bias->ptr[((size_t)h * p->t_q + i) * p->t_k + j];
@@ -204,11 +254,11 @@ void pn_voc_cpu_attn(const pn_voc_attn *p, const pn_vbuf *q, const pn_vbuf *k, c
                 sum += scores[j];
             }
             for (int d = 0; d < p->dim; d++)
-                oh[(size_t)i * p->dim + d] = 0.0f;
+                oh[(size_t)i * row + d] = 0.0f;
             for (int j = 0; j < p->t_k; j++) {
                 float w = sum > 0.0 ? (float)(scores[j] / sum) : 0.0f;
                 for (int d = 0; d < p->dim; d++)
-                    oh[(size_t)i * p->dim + d] += w * vh[(size_t)j * p->dim + d];
+                    oh[(size_t)i * row + d] += w * vh[(size_t)j * row + d];
             }
         }
     }
@@ -399,4 +449,14 @@ cleanup:
     free(im);
     free(re);
     free(win);
+}
+
+void pn_voc_cpu_transpose(int batch, int rows, int cols, const pn_vbuf *x, pn_vbuf *y)
+{
+    size_t plane = (size_t)rows * cols;
+
+    for (int b = 0; b < batch; b++)
+        for (int r = 0; r < rows; r++)
+            for (int c = 0; c < cols; c++)
+                y->ptr[b * plane + (size_t)c * rows + r] = x->ptr[b * plane + (size_t)r * cols + c];
 }

@@ -211,6 +211,11 @@ int hs_read_request(int client_fd, hs_request *req)
         const char *e = strstr(auth, "\r\n");
         req->authorization = strndup(auth, e ? (size_t)(e - auth) : strlen(auth));
     }
+    const char *ctype = find_header(buf, "Content-Type");
+    if (ctype) {
+        const char *e = strstr(ctype, "\r\n");
+        req->content_type = strndup(ctype, e ? (size_t)(e - ctype) : strlen(ctype));
+    }
 
     /* Body: read Content-Length bytes past the header terminator. */
     size_t body_offset = (size_t)(header_end - buf) + 4;
@@ -234,6 +239,11 @@ int hs_read_request(int client_fd, hs_request *req)
         size_t have = len - body_offset;
         if (have > content_length) have = content_length;
         memcpy(req->body, buf + body_offset, have);
+        /* A client that sent "Expect: 100-continue" (curl does past 1 KiB) holds the body
+         * back until told to go on; without this it stalls about a second first. */
+        const char *expect = find_header(buf, "Expect");
+        if (have < content_length && expect && strncasecmp(expect, "100-continue", 12) == 0)
+            write_all(client_fd, "HTTP/1.1 100 Continue\r\n\r\n", 25);
         size_t got = have;
         while (got < content_length) {
             ssize_t n = read(client_fd, req->body + got, content_length - got);
@@ -257,6 +267,7 @@ void hs_request_free(hs_request *req)
     free(req->session_id);
     free(req->replica);
     free(req->tenant);
+    free(req->content_type);
     free(req->authorization);
     memset(req, 0, sizeof(*req));
 }

@@ -1,0 +1,333 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   zimage_cli.c
+ * @brief  `moltra image`: text-to-image from a Z-Image GGUF, with per-stage timing and an optional
+ *         dump (prompt ids, caption features, noise, latent per step, image) as .npy for comparing
+ *         against a reference; caption features and noise can be read from .npy instead.
+ *
+ * @status None
+ * @issues None
+ * @todo   None
+ */
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
+#define _DEFAULT_SOURCE
+#endif
+
+#include "zimage.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#ifdef __APPLE__
+#include <pthread.h>
+#include <sys/qos.h>
+#endif
+
+#include "../image/png.h"
+#include "../image/rgb.h"
+
+static double now_s(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+/* A little-endian f32 C-order .npy (version 1.0). */
+static int npy_save(const char *path, const float *v, const long *shape, int ndim) {
+    char dict[160], sh[96] = "";
+    size_t count = 1;
+    for (int i = 0; i < ndim; i++) {
+        char d[24];
+        snprintf(d, sizeof(d), "%ld,%s", shape[i], ndim == 1 || i < ndim - 1 ? " " : "");
+        strncat(sh, d, sizeof(sh) - strlen(sh) - 1);
+        count *= (size_t)shape[i];
+    }
+    int n = snprintf(dict, sizeof(dict), "{'descr': '<f4', 'fortran_order': False, 'shape': (%s), }", sh);
+    const int total = (10 + n + 1 + 63) / 64 * 64, hlen = total - 10;
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        return -1;
+    unsigned char pre[10] = { 0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0, (unsigned char)(hlen & 0xff),
+                              (unsigned char)(hlen >> 8) };
+    int ok = fwrite(pre, 1, 10, f) == 10 && fwrite(dict, 1, (size_t)n, f) == (size_t)n;
+    for (int i = n; ok && i < hlen - 1; i++)
+        ok = fputc(' ', f) != EOF;
+    ok = ok && fputc('\n', f) != EOF && fwrite(v, sizeof(float), count, f) == count;
+    return fclose(f) == 0 && ok ? 0 : -1;
+}
+
+/* Read a '<f4' C-order .npy: values (malloc'd) and the element count. */
+static float *npy_load(const char *path, size_t *count) {
+    FILE *f = fopen(path, "rb");
+    unsigned char pre[10];
+    float *v = NULL;
+    char hdr[1024];
+    if (!f)
+        return NULL;
+    if (fread(pre, 1, 10, f) == 10 && pre[0] == 0x93 && memcmp(pre + 1, "NUMPY", 5) == 0 && pre[6] == 1) {
+        const size_t hlen = (size_t)pre[8] | (size_t)pre[9] << 8;
+        if (hlen < sizeof(hdr) && fread(hdr, 1, hlen, f) == hlen) {
+            hdr[hlen] = 0;
+            const char *s = strstr(hdr, "'shape': (");
+            size_t n = 1;
+            if (strstr(hdr, "'<f4'") && strstr(hdr, "'fortran_order': False") && s) {
+                for (s += 10; *s && *s != ')';) {
+                    char *e;
+                    long d = strtol(s, &e, 10);
+                    if (e == s)
+                        break;
+                    n *= (size_t)d;
+                    s = *e == ',' ? e + 1 : e;
+                    while (*s == ' ')
+                        s++;
+                }
+                v = malloc(n * sizeof(float));
+                if (v && fread(v, sizeof(float), n, f) != n) {
+                    free(v);
+                    v = NULL;
+                }
+                *count = n;
+            }
+        }
+    }
+    fclose(f);
+    return v;
+}
+
+typedef struct {
+    const char *dir;
+    int lh, lw, c;
+} dump_ctx;
+
+static int dump_step(int done, int total, const float *latent, size_t n, void *user) {
+    (void)total, (void)n;
+    const dump_ctx *d = user;
+    fprintf(stderr, "zimage: step %d/%d\n", done, total);
+    if (!d->dir)
+        return 0;
+    char p[1200];
+    const long sh[4] = { 1, d->c, d->lh, d->lw };
+    snprintf(p, sizeof(p), "%s/lat_%d.npy", d->dir, done);
+    return npy_save(p, latent, sh, 4) == 0 ? 0 : 1;
+}
+
+static int write_png(const char *path, const uint8_t *rgb, int w, int h) {
+    unsigned char *png = NULL;
+    size_t n = 0;
+    FILE *f = pn_png_encode(rgb, w, h, &png, &n) == 0 ? fopen(path, "wb") : NULL;
+    int ok = f && fwrite(png, 1, n, f) == n;
+    if (f)
+        ok = fclose(f) == 0 && ok;
+    free(png);
+    return ok ? 0 : -1;
+}
+
+/*
+ * A PNG at w x h, resized when it is not (Pillow Lanczos, as diffusers' VaeImageProcessor does); *w = 0 on
+ * entry takes the file's own size floored to a multiple of 16 (diffusers' default). With `mask`: the luma
+ * (alpha 0 reads as white = repaint) resized as one channel, then binarised at 0.5 as diffusers' mask
+ * processor does, w * h bytes of 0 / 1; else packed RGB. NULL on failure.
+ */
+static uint8_t *load_png(const char *path, int *w, int *h, int mask) {
+    FILE *f = fopen(path, "rb");
+    unsigned char *bytes = NULL;
+    long n = -1;
+    if (f && fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) > 0 && fseek(f, 0, SEEK_SET) == 0 &&
+        (bytes = malloc((size_t)n)) && fread(bytes, 1, (size_t)n, f) != (size_t)n)
+        n = -1;
+    if (f)
+        fclose(f);
+    uint8_t *rgb = NULL, *alpha = NULL, *src = NULL, *out = NULL;
+    int pw = 0, ph = 0;
+    if (!(n > 0 && bytes && pn_png_decode(bytes, (size_t)n, &rgb, &pw, &ph, mask ? &alpha : NULL) == 0)) {
+        fprintf(stderr, "zimage: cannot read %s as PNG\n", path);
+        free(bytes);
+        return NULL;
+    }
+    free(bytes);
+    if (*w == 0)
+        *w = pw - pw % 16, *h = ph - ph % 16;
+    const int ch = mask ? 1 : 3;
+    const size_t np = (size_t)pw * ph;
+    if (*w < 16 || *h < 16)
+        fprintf(stderr, "zimage: %s is %dx%d, smaller than 16x16\n", path, pw, ph);
+    else if ((out = malloc((size_t)*w * *h * ch)) && mask && (src = malloc(np))) {
+        pn_rgb_to_luma(rgb, pw, ph, src);
+        for (size_t i = 0; alpha && i < np; i++)
+            src[i] = alpha[i] == 0 ? 255 : src[i];
+    }
+    if (out && ((mask && !src) || pn_u8_resize_lanczos(mask ? src : rgb, pw, ph, ch, out, *w, *h) != 0))
+        free(out), out = NULL;
+    for (size_t i = 0; out && mask && i < (size_t)*w * *h; i++)
+        out[i] = out[i] >= 128;
+    if (out && (pw != *w || ph != *h))
+        fprintf(stderr, "zimage: %s %dx%d resized to %dx%d\n", path, pw, ph, *w, *h);
+    free(rgb), free(alpha), free(src);
+    return out;
+}
+
+static void usage(void) {
+    fprintf(stderr, "usage: moltra image --model Z.gguf --prompt TEXT [--size WxH] [--seed N] [-o out.png]\n"
+                    "                    [--profile oracle|q8] [--te f32|q8] [--threads N] [--dump DIR] [--cap te.npy] [--noise noise.npy]\n"
+                    "                    [--init base.png [--strength S] [--mask repaint.png]]\n"
+                    "  --init / --mask are resized to --size (Lanczos); without --size, the init image's size floored to 16\n");
+}
+
+int pn_zimage_cli_main(int argc, char **argv) {
+    const char *model = NULL, *prompt = NULL, *out = "out.png", *dump = NULL, *cap_in = NULL, *noise_in = NULL;
+    const char *init_in = NULL, *mask_in = NULL;
+    int q8 = 0;
+    float strength = -1.0f;
+    int w = 512, h = 512, threads = 0, size_set = 0;
+    unsigned long long seed = 42;
+    zim_te_format tef = ZIM_TE_F32;
+    for (int i = 1; i < argc; i += 2) {
+        const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
+        int used = 1;
+        if (strcmp(a, "--model") == 0 && v) model = v;
+        else if (strcmp(a, "--prompt") == 0 && v) prompt = v;
+        else if (strcmp(a, "--size") == 0 && v && sscanf(v, "%dx%d", &w, &h) == 2) size_set = 1;
+        else if (strcmp(a, "--seed") == 0 && v) seed = strtoull(v, NULL, 10);
+        else if (strcmp(a, "-o") == 0 && v) out = v;
+        else if (strcmp(a, "--te") == 0 && v && (strcmp(v, "f32") == 0 || strcmp(v, "q8") == 0))
+            tef = strcmp(v, "q8") == 0 ? ZIM_TE_Q8_0 : ZIM_TE_F32;
+        else if (strcmp(a, "--threads") == 0 && v) threads = atoi(v);
+        else if (strcmp(a, "--profile") == 0 && v && (strcmp(v, "oracle") == 0 || strcmp(v, "q8") == 0))
+            q8 = strcmp(v, "q8") == 0;
+        else if (strcmp(a, "--dump") == 0 && v) dump = v;
+        else if (strcmp(a, "--cap") == 0 && v) cap_in = v;
+        else if (strcmp(a, "--noise") == 0 && v) noise_in = v;
+        else if (strcmp(a, "--init") == 0 && v) init_in = v;
+        else if (strcmp(a, "--mask") == 0 && v) mask_in = v;
+        else if (strcmp(a, "--strength") == 0 && v) strength = strtof(v, NULL);
+        else used = 0;
+        if (!used) {
+            usage();
+            return 2;
+        }
+    }
+    if (!model || (!prompt && !cap_in) || w < 16 || h < 16 || w % 16 || h % 16 || (mask_in && !init_in) ||
+        (strength != -1.0f && !(strength > 0.0f && strength <= 1.0f))) {
+        usage();
+        return 2;
+    }
+    /* image-to-image / inpaint inputs first: the init image may set the size */
+    uint8_t *init_rgb = NULL, *mask_full = NULL;
+    if (init_in) {
+        if (!size_set)
+            w = h = 0;
+        if (!(init_rgb = load_png(init_in, &w, &h, 0)))
+            return 1;
+        if (mask_in && !(mask_full = load_png(mask_in, &w, &h, 1))) {
+            free(init_rgb);
+            return 1;
+        }
+    }
+    if (dump)
+        mkdir(dump, 0755);
+    double t0 = now_s();
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);   /* threads started from here inherit it */
+#endif
+    zim_model *m = q8 ? zim_open_q8(model) : zim_open(model, tef);
+    if (!m) {
+        free(init_rgb), free(mask_full);
+        return 1;
+    }
+    pn_dit_ops_cpu(threads);
+    fprintf(stderr, "zimage: loaded in %.1f s\n", now_s() - t0);
+    float *cap = NULL, *noise = NULL, *lat = NULL;
+    uint8_t *rgb = NULL;
+    float *init_lat = NULL, *mask_lat = NULL;
+    double enc_s = 0;
+    int n_cap = 0, rc = 1;
+    char p[1200];
+    t0 = now_s();
+    if (cap_in) {
+        size_t cnt = 0;
+        cap = npy_load(cap_in, &cnt);
+        n_cap = cap && cnt % (size_t)m->cap_dim == 0 ? (int)(cnt / (size_t)m->cap_dim) : 0;
+    } else if (zim_te_encode(m, prompt, &cap, &n_cap) == 0) {
+        zim_te_unload(m);
+    }
+    const double te_s = now_s() - t0;
+    const int lh = h / 8, lw = w / 8;
+    const size_t ln = (size_t)m->in_ch * lh * lw;
+    if (n_cap < 1) {
+        fprintf(stderr, "zimage: no caption features\n");
+        goto done;
+    }
+    if (noise_in) {
+        size_t cnt = 0;
+        if (!(noise = npy_load(noise_in, &cnt)) || cnt != ln) {
+            fprintf(stderr, "zimage: %s is not a %zu-value latent\n", noise_in, ln);
+            goto done;
+        }
+    }
+    if (dump) {
+        const long sh[3] = { 1, n_cap, m->cap_dim };
+        snprintf(p, sizeof(p), "%s/te.npy", dump);
+        if (npy_save(p, cap, sh, 3) != 0)
+            goto done;
+    }
+    /* image-to-image / inpaint: the init image encoded, the mask (white or alpha 0 = repaint) at latent size */
+    if (init_in) {
+        float *planar = malloc((size_t)3 * w * h * sizeof(float));
+        init_lat = malloc(ln * sizeof(float));
+        t0 = now_s();
+        int ok = planar && init_lat;
+        if (ok)
+            pn_rgb_to_planar(init_rgb, w, h, planar);
+        ok = ok && zim_vae_encode(m, planar, h, w, init_lat) == 0;
+        enc_s = now_s() - t0;
+        free(planar);
+        if (!ok) {
+            fprintf(stderr, "zimage: cannot encode %s (the model needs its VAE encoder)\n", init_in);
+            goto done;
+        }
+    }
+    if (mask_full) {
+        if (!(mask_lat = malloc((size_t)lh * lw * sizeof(float))))
+            goto done;
+        zim_mask_to_latent(mask_full, w, h, mask_lat);
+    }
+    lat = malloc(ln * sizeof(float));
+    rgb = malloc((size_t)3 * w * h);
+    dump_ctx dc = { dump, lh, lw, m->in_ch };
+    zim_sample_req req = { .cap = cap, .n_cap = n_cap, .width = w, .height = h, .seed = (uint64_t)seed, .noise = noise,
+                           .on_step = dump_step, .user = &dc };
+    req.init = init_lat, req.mask = mask_lat;
+    req.strength = strength > 0.0f ? strength : mask_lat ? 1.0f : 0.6f;
+    t0 = now_s();
+    if (!lat || !rgb || zim_sample(m, &req, lat, NULL) != 0)
+        goto done;
+    const double dit_s = now_s() - t0;
+    float *img = malloc((size_t)3 * w * h * sizeof(float));
+    t0 = now_s();
+    int dec = img ? zim_vae_decode(m, lat, lh, lw, img) : -1;
+    const double vae_s = now_s() - t0;
+    if (dec == 0) {
+        pn_rgb_from_planar(img, w, h, rgb);
+        if (mask_full)
+            zim_inpaint_paste(rgb, init_rgb, mask_full, w, h, 8);
+        if (dump) {
+            const long sh[4] = { 1, 3, h, w };
+            snprintf(p, sizeof(p), "%s/image.npy", dump);
+            dec = npy_save(p, img, sh, 4);
+        }
+    }
+    free(img);
+    if (dec == 0 && write_png(out, rgb, w, h) == 0) {
+        fprintf(stderr, "zimage: %s  te %.1f s  enc %.1f s  dit %.1f s  vae %.1f s\n", out, te_s, enc_s, dit_s, vae_s);
+        rc = 0;
+    }
+done:
+    free(cap), free(noise), free(lat), free(rgb), free(init_lat), free(mask_lat), free(init_rgb), free(mask_full);
+    zim_close(m);
+    return rc;
+}

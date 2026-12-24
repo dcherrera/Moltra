@@ -114,7 +114,8 @@ static void check_edge_normalisation(void)
     free(re);
 }
 
-/* A cosine on bin k: |X| peaks at k with amplitude sum(w)/2, phase 0 at frame 0's centre. */
+/* A cosine at one FFT bin: the magnitude peaks there at half the window sum, with zero phase
+ * at the centre of the first frame. */
 static void check_mag_phase(void)
 {
     enum { N = 1024, NFFT = 64, K = 8 };

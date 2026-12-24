@@ -156,8 +156,6 @@ unsigned pn_model_caps(const pn_model *model)
 {
     if (!model)
         return 0;
-    if (model->asr)
-        return PN_CAP_TRANSCRIBE;
     return pn_embed_dim(model) > 0 ? PN_CAP_EMBED : PN_CAP_CHAT;
 }
 
