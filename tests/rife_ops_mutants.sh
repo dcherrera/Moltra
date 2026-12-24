@@ -2,6 +2,7 @@
 # Red-proof for tests/test_rife_ops: each mutant breaks one op in src/models/rife_ops_cpu.c; the test
 # must fail on every one (the control mutant changes nothing and must pass). Run from the repo root.
 set -u
+F=${FOUNDRY:-$( [ -f foundry/cuda_kernels/rife_math.h ] && echo foundry || echo ../foundry )}
 D=build/scratch/rife_ops_mutants
 mkdir -p "$D"
 fail=0
@@ -10,7 +11,7 @@ mut() {  # name sed-expression expect(pass|fail)
     if [ "$3" = fail ] && cmp -s src/models/rife_ops_cpu.c "$D/rife_ops_cpu.c"; then echo "$1: not applied"; fail=1; return; fi
     rm -f "$D/t"
     cp src/models/rife.h src/models/rife_ops_cpu_internal.h "$D/"
-    cc -std=c11 -O1 -fno-fast-math -ffp-contract=off -I. -o "$D/t" tests/test_rife_ops.c "$D/rife_ops_cpu.c" -lm \
+    cc -std=c11 -O1 -fno-fast-math -ffp-contract=off -I"$F" -I. -o "$D/t" tests/test_rife_ops.c "$D/rife_ops_cpu.c" -lm \
         || { echo "$1: does not build"; fail=1; return; }
     if "$D/t" >/dev/null 2>&1; then got=pass; else got=fail; fi
     if [ "$got" = "$3" ]; then echo "$1: $got (ok)"; else echo "$1: $got, expected $3"; fail=1; fi

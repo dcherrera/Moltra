@@ -2999,11 +2999,21 @@ pantheon-convert: moltra-convert
 # RIFE ops: the C reference is built without fast-math or FMA contraction (products rounded before
 # their adds), so GPU kernels can be checked against it bit for bit. Red-proof: tests/rife_ops_mutants.sh.
 RIFE_CFLAGS = $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -ffp-contract=off
+# The blend's sigmoid is foundry's (cuda_kernels/rife_math.h), so every backend gets its bits.
 RIFE_OPS_SRC = src/models/rife_ops_cpu.c src/models/rife.c src/models/rife_arch.c
-tests/test_rife_ops: tests/test_rife_ops.c $(RIFE_OPS_SRC) src/models/rife.h src/models/rife_ops_cpu_internal.h
+RIFE_OPS_HDR = src/models/rife.h src/models/rife_ops_cpu_internal.h $(FOUNDRY)/cuda_kernels/rife_math.h \
+	$(FOUNDRY)/cuda_kernels/encoder_math.h
+tests/test_rife_ops: tests/test_rife_ops.c $(RIFE_OPS_SRC) $(RIFE_OPS_HDR)
 	$(CC) $(RIFE_CFLAGS) -o $@ tests/test_rife_ops.c $(RIFE_OPS_SRC) -lm
-tests/test_rife_net: tests/test_rife_net.c $(RIFE_OPS_SRC) src/models/rife.h src/models/rife_arch.h
+tests/test_rife_net: tests/test_rife_net.c $(RIFE_OPS_SRC) $(RIFE_OPS_HDR) src/models/rife_arch.h
 	$(CC) $(RIFE_CFLAGS) -o $@ tests/test_rife_net.c $(RIFE_OPS_SRC) -lm
+# The CUDA op table against the reference on ONE K80 die (USE_CUDA=1; not in `test`). RIFE_CUDA_SRC is
+# overridden by the red proof, tests/rife_ops_cuda_mutants.sh.
+RIFE_CUDA_SRC ?= src/models/rife_ops_cuda.c
+tests/test_rife_ops_cuda: tests/test_rife_ops_cuda.c $(RIFE_OPS_SRC) $(RIFE_CUDA_SRC) $(RIFE_OPS_HDR) \
+		src/models/rife_ops_cuda.h $(PN_PTX_HEADER)
+	$(CC) $(RIFE_CFLAGS) -o $@ tests/test_rife_ops_cuda.c $(RIFE_OPS_SRC) $(RIFE_CUDA_SRC) $(CUDA_SRC) -lm \
+		$(LDFLAGS_CUDA)
 # The BLAS backend against the reference (always built with BLAS: Accelerate on macOS, OpenBLAS elsewhere).
 ifeq ($(shell uname -s),Darwin)
   RIFE_BLAS = -DUSE_BLAS -DACCELERATE_NEW_LAPACK -framework Accelerate

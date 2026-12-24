@@ -15,6 +15,7 @@
 
 #include "rife.h"
 #include "rife_ops_cpu_internal.h"
+#include "cuda_kernels/rife_math.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -365,7 +366,7 @@ static int cpu_blend(void *be, float *out, const float *a, const float *b, const
     if (!out || !a || !b || !mask || c <= 0 || hw <= 0)
         return -1;
     for (int i = 0; i < hw; i++) {
-        float s = 1.0f / (1.0f + expf(-mask[i]));
+        float s = fc_rife_sigmoid(mask[i]);   /* 1 / (1 + exp(-m)) in double, as the GPU kernels */
         float r = 1.0f - s;
         for (int ch = 0; ch < c; ch++) {
             size_t at = (size_t)ch * hw + i;
