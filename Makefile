@@ -1994,7 +1994,7 @@ tests/test_qwen35moe: tests/test_qwen35moe.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 
 # Qwen4 HF BF16 checkpoint -> GGUF converter. Standalone: the converter, the GGUF
 # writers / dequant, the JSON reader and foundry's safetensors reader + sha256.
-QWEN4EXP_CONVERT_SRC = $(filter-out src/convert/qwen3asr_% src/convert/hf_bpe_tokenizer.c,$(wildcard src/convert/*.c)) \
+QWEN4EXP_CONVERT_SRC = $(filter-out src/convert/qwen3asr_% src/convert/qwen3tts_% src/convert/hf_bpe_tokenizer.c,$(wildcard src/convert/*.c)) \
 	src/formats/gguf_stream_write.c src/formats/gguf_kv_write.c src/formats/gguf_encode.c src/formats/gguf.c \
 	src/core/pn_log.c src/formats/gguf_dequant.c \
 	$(TILED_SRC) $(HOST_ADMIT_SRC) src/serve/json_reader.c src/serve/json_writer.c \
@@ -2930,7 +2930,9 @@ QWEN3ASR_CONVERT_SRC = $(wildcard src/convert/qwen3asr_*.c) src/convert/hf_bpe_t
 	src/formats/gguf_kv_write.c src/formats/gguf.c src/formats/gguf_dequant.c src/core/pn_log.c $(TILED_SRC) \
 	$(HOST_ADMIT_SRC) src/serve/json_reader.c src/serve/json_writer.c \
 	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
-CONVERT_CLI_SRC = $(sort $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c $(TTS_CONVERT_SRC) $(QWEN3ASR_CONVERT_SRC))
+# Qwen3-TTS HF -> GGUF converter (src/convert/qwen3tts_*.c): reuses the ASR converter's name map, sha256 and BPE writer.
+QWEN3TTS_CONVERT_SRC = $(wildcard src/convert/qwen3tts_*.c) $(QWEN3ASR_CONVERT_SRC)
+CONVERT_CLI_SRC = $(sort $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c $(TTS_CONVERT_SRC) $(QWEN3ASR_CONVERT_SRC) $(wildcard src/convert/qwen3tts_*.c))
 moltra-convert: cli/convert.c $(CONVERT_CLI_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ cli/convert.c $(CONVERT_CLI_SRC) -lm
 	@rm -f pantheon-convert
@@ -2943,6 +2945,10 @@ tests/test_hf_bpe_tokenizer: tests/test_hf_bpe_tokenizer.c $(QWEN3ASR_CONVERT_SR
 # Qwen3-ASR output parse + repetition fix (self-contained).
 tests/test_qwen3_asr_parse: tests/test_qwen3_asr_parse.c src/models/qwen3_asr_parse.c src/models/qwen3_asr_parse.h
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_parse.c src/models/qwen3_asr_parse.c
+
+# The Qwen3-TTS converter on a tiny synthetic checkpoint the test writes under build/
+tests/test_qwen3tts_convert: tests/test_qwen3tts_convert.c $(QWEN3TTS_CONVERT_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3tts_convert.c $(QWEN3TTS_CONVERT_SRC) -lm
 
 # The Qwen3-ASR converter on a tiny synthetic checkpoint the test writes under build/
 tests/test_qwen3asr_convert: tests/test_qwen3asr_convert.c $(QWEN3ASR_CONVERT_SRC) $(ALL_HDR)
