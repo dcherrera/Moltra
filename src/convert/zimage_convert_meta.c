@@ -225,7 +225,11 @@ static int provenance(const zic_model *m, const pn_zimconv_opts *o, ft_gguf_kv_b
             snprintf(names[n++], sizeof(names[0]), "%s/%s", part_dir[p], m->part[p].shard_names[s]);
     for (int i = 0; i < n; i++) {
         char path[1400];
-        snprintf(path, sizeof(path), "%s/%s", m->dir, names[i]);
+        const int pn = snprintf(path, sizeof(path), "%s/%s", m->dir, names[i]);
+        if (pn < 0 || (size_t)pn >= sizeof(path)) {
+            fprintf(stderr, "zimage_convert: path too long: %s/%s\n", m->dir, names[i]);
+            return -1;
+        }
         if (o->skip_source_sha256)
             snprintf(sums[i], sizeof(sums[i]), "-");
         else if (sha256_file(path, sums[i]) != 0) {
