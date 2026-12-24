@@ -10,10 +10,13 @@
 #      GPU run's greedy tokens equal the CPU's;
 #   3. reports (no pass bar) native weights (BF16 kernels), f16 and q8_0, and the second
 #      model if given (e.g. a Q8_0 GGUF of the same model);
-#   4. red proof: rebuilt with -DPN_LLAMA_CUDA_RED=1 (decode scale) and 2 (prefill RoPE), the
+#   4. with GATE_EXISTING=<gguf> and GATE_BASE_BIN=<moltra built from the base>: an existing
+#      dense model (host arm) greedy through the CLI, the branch build and the base build on
+#      this die; the two outputs must be equal;
+#   5. red proof: rebuilt with -DPN_LLAMA_CUDA_RED=1 (decode scale) and 2 (prefill RoPE), the
 #      strict fp32 run must FAIL; then the clean build again.
 #
-#   [GATE_REF=ref1 GATE_REF2=ref2] bash tests/run_llama_cuda_dense_gate.sh <out dir> <model.gguf> [second.gguf] [build]
+#   [GATE_REF=ref1 GATE_REF2=ref2 GATE_EXISTING=m.gguf GATE_BASE_BIN=bin] bash tests/run_llama_cuda_dense_gate.sh <out dir> <model.gguf> [second.gguf] [build]
 # Writes <out>/DONE (BUILT for "build", no GPU) or <out>/FAILED; <out>/summary.txt.
 set -uo pipefail
 OUT=$(mkdir -p "${1:?out dir}" && cd "$1" && pwd)
@@ -23,6 +26,7 @@ MODE=${4:-run}
 [ "$SECOND" = build ] && { SECOND=; MODE=build; }
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 GEN=${GATE_GEN:-48}
+EXISTING_PROMPT="The capital of France is Paris. The capital of Japan is Tokyo. The capital of Italy is"
 # CPU references made on a CPU box (test_llama_cuda_dense --cpu-ref FILE): without one the
 # test runs the CPU forward in process, which needs the host RAM for both.
 R1=${GATE_REF:+--ref $GATE_REF}
@@ -61,6 +65,26 @@ run native PN_LLAMA_GPU_WEIGHTS=native "$MODEL" --gen "$GEN" $R1
 run f16 PN_LLAMA_GPU_WEIGHTS=f16 "$MODEL" --gen "$GEN" $R1
 run q8_0 PN_LLAMA_GPU_WEIGHTS=q8_0 "$MODEL" --gen "$GEN" $R1
 [ -n "$SECOND" ] && run second-native PN_LLAMA_GPU_WEIGHTS=native "$SECOND" --gen "$GEN" $R2
+
+if [ -n "${GATE_EXISTING:-}" ]; then
+    [ -x "${GATE_BASE_BIN:-}" ] || fail "GATE_BASE_BIN is not a binary"
+    rm -f moltra-cuda && make USE_CUDA=1 moltra-cuda > "$OUT/make_cli.txt" 2>&1 || fail "cli build"
+    for b in branch base; do
+        bin=./moltra-cuda; [ $b = base ] && bin=$GATE_BASE_BIN
+        "$bin" --model "$GATE_EXISTING" --raw --prompt "$EXISTING_PROMPT" \
+            --max-tokens "$GEN" --temperature 0 > "$OUT/existing-$b.txt" 2> "$OUT/existing-$b.err" ||
+            fail "existing model on the $b build"
+    done
+    if ! cmp -s "$OUT/existing-branch.txt" "$OUT/existing-base.txt"; then
+        diff "$OUT/existing-base.txt" "$OUT/existing-branch.txt" | head -20 >> "$OUT/summary.txt"
+        fail "existing model output differs from the base build"
+    fi
+    # The comparison can fail: one token fewer on the base build must differ.
+    "$GATE_BASE_BIN" --model "$GATE_EXISTING" --raw --prompt "$EXISTING_PROMPT" --max-tokens $((GEN - 1)) \
+        --temperature 0 > "$OUT/existing-red.txt" 2>/dev/null
+    ! cmp -s "$OUT/existing-red.txt" "$OUT/existing-base.txt" || fail "existing-model red did not differ"
+    note "existing $(basename "$GATE_EXISTING"): branch == base ($(wc -c < "$OUT/existing-base.txt") bytes)"
+fi
 
 for red in 1 2; do
     build "-DPN_LLAMA_CUDA_RED=$red" || fail "red build $red"
