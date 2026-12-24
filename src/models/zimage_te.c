@@ -23,7 +23,7 @@
 #include <string.h>
 
 #include "../../foundry/tokenizer/tokenizer.h"
-#include "../core/bpe_pretokenize.h"
+#include "../core/bpe_specials.h"
 #include "../core/engine.h"
 #include "llama.h"
 #include "llama_view.h"
@@ -31,71 +31,6 @@
 #define TE_CTX_SLACK 64   /* KV positions beyond the prompt cap */
 
 /* ---- tokenizer ---- */
-
-typedef struct {
-    uint32_t *ids;
-    int n, cap;
-} id_list;
-
-static int push(id_list *l, uint32_t id) {
-    if (l->n == l->cap) {
-        int cap = l->cap ? l->cap * 2 : 64;
-        uint32_t *g = realloc(l->ids, (size_t)cap * sizeof(*g));
-        if (!g)
-            return -1;
-        l->ids = g, l->cap = cap;
-    }
-    l->ids[l->n++] = id;
-    return 0;
-}
-
-/* Plain text (no specials) of [s, s + len) through the model's BPE (byte-level + pre-split, as chat prompts). */
-static int encode_plain(ft_tokenizer *tok, const char *s, size_t len, id_list *out) {
-    if (len == 0)
-        return 0;
-    char *seg = malloc(len + 1);
-    if (!seg)
-        return -1;
-    memcpy(seg, s, len);
-    seg[len] = 0;
-    int n = 0, rc = 0;
-    int *ids = ft_get_model_type(tok) == 0 ? pn_bpe_encode(tok, seg, &n) : ft_encode(tok, seg, &n);
-    free(seg);
-    if (!ids && n != 0)
-        return -1;
-    for (int i = 0; rc == 0 && i < n; i++)
-        rc = ids[i] < 0 ? -1 : push(out, (uint32_t)ids[i]);
-    free(ids);
-    return rc;
-}
-
-/* Text with `<|...|>` special tokens: each special that is in the vocab is one id; the segments
- * between are encoded on their own (as the reference splits on added tokens before BPE). */
-static int encode_with_specials(ft_tokenizer *tok, const char *s, id_list *out) {
-    const char *seg = s;
-    while (*s) {
-        const char *end = s[0] == '<' && s[1] == '|' ? strstr(s + 2, "|>") : NULL;
-        if (end) {
-            const size_t n = (size_t)(end + 2 - s);
-            char name[64];
-            int id = -1;
-            if (n < sizeof(name)) {
-                memcpy(name, s, n);
-                name[n] = 0;
-                id = ft_token_to_id(tok, name);
-            }
-            if (id >= 0) {
-                if (encode_plain(tok, seg, (size_t)(s - seg), out) || push(out, (uint32_t)id))
-                    return -1;
-                s += n;
-                seg = s;
-                continue;
-            }
-        }
-        s++;
-    }
-    return encode_plain(tok, seg, (size_t)(s - seg), out);
-}
 
 int zim_te_tokenize(zim_model *m, const char *prompt, uint32_t **ids, int *n) {
     if (!m || !prompt || !ids || !n)
@@ -105,19 +40,19 @@ int zim_te_tokenize(zim_model *m, const char *prompt, uint32_t **ids, int *n) {
     if (!text)
         return -1;
     snprintf(text, len + 1, "%s%s%s", m->prompt_prefix, prompt, m->prompt_suffix);
-    id_list l = { 0 };
-    int rc = encode_with_specials(m->tok, text, &l);
+    int nt = 0;
+    int *raw = pn_bpe_encode_specials(m->tok, text, &nt);
     free(text);
-    if (rc == 0 && (l.n < 1 || l.n > m->max_prompt_tokens)) {
-        fprintf(stderr, "zimage: prompt is %d tokens (1..%d)\n", l.n, m->max_prompt_tokens);
-        rc = -1;
-    }
-    if (rc != 0) {
-        free(l.ids);
+    uint32_t *out = raw && nt >= 1 && nt <= m->max_prompt_tokens ? malloc((size_t)nt * sizeof(*out)) : NULL;
+    if (raw && !out)
+        fprintf(stderr, "zimage: prompt is %d tokens (1..%d)\n", nt, m->max_prompt_tokens);
+    for (int i = 0; out && i < nt; i++)
+        out[i] = (uint32_t)raw[i];
+    free(raw);
+    if (!out)
         return -1;
-    }
-    *ids = l.ids;
-    *n = l.n;
+    *ids = out;
+    *n = nt;
     return 0;
 }
 
