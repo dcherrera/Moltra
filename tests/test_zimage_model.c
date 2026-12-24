@@ -513,12 +513,19 @@ static void test_vae_matches_reference(void) {
     const float e = rel_err(ours, ref, (size_t)3 * 64 * LH * LW);
     printf("    VAE rel err %.3g\n", (double)e);
     ASSERT_TRUE(e < 2e-5f);
-    /* conv row chunks of one output row: the same bytes */
+    /* conv row chunks of one output row: the same bytes with Accelerate (its sum order does not depend on the
+     * GEMM's N); other BLAS (OpenBLAS) pick kernels by shape, so there the chunked decode meets the same bar */
     float *chunked = malloc(3 * 64 * LH * LW * 4);
     zim_vae_cpu_set_chunk_floats(1);
     ASSERT_INT_EQ(0, zim_vae_decode(m, lat, LH, LW, chunked));
     zim_vae_cpu_set_chunk_floats(0);
+#ifdef __APPLE__
     ASSERT_TRUE(memcmp(ours, chunked, (size_t)3 * 64 * LH * LW * 4) == 0);
+#else
+    const float ec = rel_err(chunked, ref, (size_t)3 * 64 * LH * LW);
+    printf("    chunked VAE rel err %.3g\n", (double)ec);
+    ASSERT_TRUE(ec < 2e-5f);
+#endif
     free(chunked);
     free(ours), free(ref);
     zim_close(m);
