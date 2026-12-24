@@ -153,7 +153,8 @@ A program on the same machine can run Moltra Local itself, on a unix socket inst
   discovery: those routes answer 404.
 - Routes: `/local/hardware`, `/local/catalog`, `/local/models/install` (+ status), `/local/models/load`,
   `/local/models/loaded`, `/local/models/uninstall`, `/admin/models/unload` and the `/v1/` API, plus:
-  - `GET /local/models/serving`: `{"serving":{"chat":id|null,"embeddings":id|null,"transcription":id|null}}`,
+  - `GET /local/models/serving`: `{"serving":{"chat":id|null,"embeddings":id|null,"transcription":id|null,
+    "speech":id|null}}`,
     which loaded model answers each kind (unchosen: the first loaded model that can);
   - `POST /local/models/serving` `{"capability","catalog_id"}`: that loaded model answers it from now on;
   - `POST /local/models/load/cancel` `{"catalog_id"}`: stop the running load (it ends unloaded when the
