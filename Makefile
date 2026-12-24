@@ -1985,8 +1985,9 @@ tests/test_qwen35moe: tests/test_qwen35moe.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 
 # Qwen4 HF BF16 checkpoint -> GGUF converter. Standalone: the converter, the GGUF
 # writers / dequant, the JSON reader and foundry's safetensors reader + sha256.
-QWEN4EXP_CONVERT_SRC = $(wildcard src/convert/*.c) src/formats/gguf_stream_write.c \
-	src/formats/gguf_kv_write.c src/formats/gguf_encode.c src/formats/gguf.c src/core/pn_log.c src/formats/gguf_dequant.c \
+QWEN4EXP_CONVERT_SRC = $(filter-out src/convert/qwen3asr_% src/convert/hf_bpe_tokenizer.c,$(wildcard src/convert/*.c)) \
+	src/formats/gguf_stream_write.c src/formats/gguf_kv_write.c src/formats/gguf_encode.c src/formats/gguf.c \
+	src/core/pn_log.c src/formats/gguf_dequant.c \
 	$(TILED_SRC) $(HOST_ADMIT_SRC) src/serve/json_reader.c src/serve/json_writer.c \
 	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c \
 	$(FOUNDRY)/tt/convert/ft_gguf_write.c
@@ -2906,16 +2907,33 @@ tests/gen_golden_qwen35: tests/gen_golden_qwen35.c $(PN_SRC) $(FOUNDRY_SRC) $(AL
 golden: tests/gen_golden_qwen35
 	./tests/gen_golden_qwen35
 
-# Converter CLI (pantheon-convert: the old name, a symlink)
+# Converter CLI (pantheon-convert: the old name, a symlink). `moltra-convert qwen3-asr` is the
+# Qwen3-ASR HF -> GGUF converter (src/convert/qwen3asr_*.c).
 # Narration converters: torch .pt reader, GGUF writer, JSON reader, sha256.
 TTS_CONVERT_SRC = cli/convert_tts.c src/convert/kokoro_convert.c src/convert/torch_zip.c \
 	src/convert/torch_pickle.c src/formats/gguf_kv_write.c src/serve/json_reader.c \
 	src/serve/json_writer.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(FOUNDRY)/tt/convert/ft_sha256.c
-moltra-convert: cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c $(TTS_CONVERT_SRC)
-	$(CC) $(CFLAGS) -o $@ cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c \
-		$(TTS_CONVERT_SRC) -lm
+QWEN3ASR_CONVERT_SRC = $(wildcard src/convert/qwen3asr_*.c) src/convert/hf_bpe_tokenizer.c src/formats/gguf_stream_write.c \
+	src/formats/gguf_kv_write.c src/formats/gguf.c src/formats/gguf_dequant.c src/core/pn_log.c $(TILED_SRC) \
+	$(HOST_ADMIT_SRC) src/serve/json_reader.c src/serve/json_writer.c \
+	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
+CONVERT_CLI_SRC = $(sort $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c $(TTS_CONVERT_SRC) $(QWEN3ASR_CONVERT_SRC))
+moltra-convert: cli/convert.c $(CONVERT_CLI_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ cli/convert.c $(CONVERT_CLI_SRC) -lm
 	@rm -f pantheon-convert
 	@ln -s moltra-convert pantheon-convert
+
+# The shared HF byte-BPE tokenizer -> GGUF keys unit.
+tests/test_hf_bpe_tokenizer: tests/test_hf_bpe_tokenizer.c $(QWEN3ASR_CONVERT_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_hf_bpe_tokenizer.c $(QWEN3ASR_CONVERT_SRC) -lm
+
+# Qwen3-ASR output parse + repetition fix (self-contained).
+tests/test_qwen3_asr_parse: tests/test_qwen3_asr_parse.c src/models/qwen3_asr_parse.c src/models/qwen3_asr_parse.h
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_parse.c src/models/qwen3_asr_parse.c
+
+# The Qwen3-ASR converter on a tiny synthetic checkpoint the test writes under build/
+tests/test_qwen3asr_convert: tests/test_qwen3asr_convert.c $(QWEN3ASR_CONVERT_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3asr_convert.c $(QWEN3ASR_CONVERT_SRC) -lm
 
 pantheon-convert: moltra-convert
 
