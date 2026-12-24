@@ -55,6 +55,10 @@ int main(void)
     mkdir(DIR, 0755);
     mkdir(DIR "/run", 0700);
     pid_t child = fork();
+    if (child < 0) {   /* never kill(-1) below: it signals every process the user owns */
+        fprintf(stderr, "test_local_desktop: fork failed\n");
+        return 1;
+    }
     if (child == 0) {
         freopen(DIR "/serve.log", "w", stderr);
         char err[256];
