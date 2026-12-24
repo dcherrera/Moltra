@@ -5,6 +5,9 @@
  * @brief  CPU vocoder ops: instance / layer / group norm, the LSTM recurrence, attention,
  *         nearest / linear resampling, reflect pad, channel concat, the harmonic source
  *         (iSTFTNet and HiFT forms) and the STFT / iSTFT heads.
+ * @status None
+ * @issues None
+ * @todo   None
  *
  * Harmonic source, as the reference models compute it (h = 1..harmonics, f0 nearest-upsampled
  * to the sample rate first):
@@ -15,10 +18,6 @@
  *   HiFT:   theta = 2 pi * frac(cumsum over samples of f0 * h / sr) + phase_h (phase_1 = 0).
  *   both:   s = voiced ? amp * sin(.) + noise_std * n : amp / 3 * n; out = tanh(w . s + b).
  * Phases are accumulated in double.
- *
- * @status None
- * @issues None
- * @todo   None
  */
 #include "vocoder_ops_cpu_internal.h"
 

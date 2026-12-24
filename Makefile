@@ -3060,7 +3060,7 @@ TTS_CORE_TESTS = tests/test_audio_fft tests/test_audio_stft tests/test_audio_mel
 	tests/test_audio_encode tests/test_audio_mp3 tests/test_audio_post tests/test_text_norm \
 	tests/test_text_sentences tests/test_vocoder_ops
 $(TTS_CORE_TESTS): tests/%: tests/%.c $(TTS_SRC) $(TTS_HDR)
-	$(CC) $(CFLAGS) -o $@ $< $(TTS_SRC) -lm
+	$(CC) $(CFLAGS) -o $@ $< $(TTS_SRC) -lm $(LDFLAGS_BLAS)
 
 # The ACE-Step Oobleck VAE decoder on a tiny synthetic GGUF vs a double-precision reference
 # (red proof: tests/host/acestep_vae_red.sh)

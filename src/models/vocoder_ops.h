@@ -6,6 +6,9 @@
  *         and HiFT, the voice encoders) and the music VAE: convolutions, activations, norms,
  *         LSTM, linear, attention, resampling, the harmonic source and the STFT pair. Model code
  *         calls only this table, so the same model file runs on every backend.
+ * @status None
+ * @issues None
+ * @todo   None
  *
  * Conventions (every backend):
  *   - Tensors are pn_vbuf handles (host or device memory), f32, channel-first [B][C][T]
@@ -16,10 +19,6 @@
  *   - Weight norm and eval-mode batch norm are folded at load (pn_voc_fold_weight_norm,
  *     pn_voc_fold_batch_norm), so the table sees plain weights.
  *   - Randomness comes in as buffers (uniform phases, normal noise): an op never draws numbers.
- *
- * @status None
- * @issues None
- * @todo   None
  */
 #ifndef PN_MODELS_VOCODER_OPS_H
 #define PN_MODELS_VOCODER_OPS_H
