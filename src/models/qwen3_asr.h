@@ -67,7 +67,7 @@ typedef struct {
 } pn_asr_enc_layer;
 
 /** The audio tower. */
-typedef struct {
+typedef struct pn_asr_encoder_weights {
     pn_asr_weight conv[3];        /* [480][c_in * 9] */
     pn_asr_buf conv_b[3];
     pn_asr_weight conv_out;       /* [1024][7680], no bias */
@@ -98,10 +98,11 @@ typedef struct pn_asr_ops {
                            int rows, int d, float eps);
     int (*gelu_erf)(void *ctx, pn_asr_buf *x, size_t n);              /* in place, 0.5 x (1 + erf(x / sqrt 2)) */
     int (*add)(void *ctx, pn_asr_buf *y, const pn_asr_buf *a, size_t n); /* y += a */
-    /* One stem layer on n chunks: x [n][c_in][h][w] -> y [n][c_out][(h+1)/2][(w+1)/2], 3x3 stride 2 pad 1, + bias,
-     * GELU. `w` is [c_out][c_in * 9]. */
-    int (*conv3x3s2_gelu)(void *ctx, pn_asr_buf *y, const pn_asr_buf *x, const pn_asr_weight *w, const pn_asr_buf *b,
-                          int n, int c_in, int h, int w_in);
+    /* The conv stem on n chunks: mel = n zero-padded chunks [n_mels][chunk_frames] (chunk-major), y = [n * 13][d_model]
+     * chunk-major rows = 3 x (conv 3x3 stride 2 pad 1 + bias + GELU) then conv_out over the (channel, freq) flatten
+     * index c * f3 + f. The layout inside is the backend's. */
+    int (*stem)(void *ctx, pn_asr_buf *y, const pn_asr_buf *mel, const struct pn_asr_encoder_weights *w, int n,
+                int n_mels, int chunk_frames);
     /* Bidirectional attention of n_tok tokens within windows: win[k] .. win[k + 1] (n_win windows, win[n_win] =
      * n_tok). q / k / v / out are [n_tok][n_head * head_dim]; scale 1 / sqrt(head_dim). */
     int (*attn_window_bidir)(void *ctx, pn_asr_buf *out, const pn_asr_buf *q, const pn_asr_buf *k,
@@ -113,6 +114,10 @@ typedef struct pn_asr_ops {
 
 /** The C reference backend (host buffers). */
 const pn_asr_ops *pn_asr_ops_cpu(void);
+
+/** The reference stem layer (tests): x [n][c_in][h][w] -> y [n][c_out][(h + 1) / 2][(w + 1) / 2] + bias + GELU. */
+int pn_asr_cpu_conv3x3s2_gelu(pn_asr_buf *y, const pn_asr_buf *x, const pn_asr_weight *w, const pn_asr_buf *b, int n,
+                              int c_in, int h, int w_in);
 
 /**
  * The decoder the ASR core drives: the Qwen3 dense LM with embedding-override rows. Backed by the CPU path

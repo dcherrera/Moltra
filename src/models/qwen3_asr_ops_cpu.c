@@ -185,10 +185,9 @@ static int cpu_add(void *ctx, pn_asr_buf *y, const pn_asr_buf *a, size_t n)
     return 0;
 }
 
-static int cpu_conv3x3s2_gelu(void *ctx, pn_asr_buf *y, const pn_asr_buf *x, const pn_asr_weight *w,
-                              const pn_asr_buf *b, int n, int c_in, int h, int w_in)
+int pn_asr_cpu_conv3x3s2_gelu(pn_asr_buf *y, const pn_asr_buf *x, const pn_asr_weight *w, const pn_asr_buf *b, int n,
+                              int c_in, int h, int w_in)
 {
-    (void)ctx;
     int c_out = w->rows, ho = (h + 1) / 2, wo = (w_in + 1) / 2;
     float *wr = malloc((size_t)w->cols * sizeof(float));
     if (!wr || w->cols != c_in * 9 || y->n < (size_t)n * (size_t)c_out * (size_t)ho * (size_t)wo) {
@@ -223,6 +222,37 @@ static int cpu_conv3x3s2_gelu(void *ctx, pn_asr_buf *y, const pn_asr_buf *x, con
     }
     free(wr);
     return 0;
+}
+
+/* The stem on host buffers: three reference conv layers (NCHW), the (t, c * f3 + f) flatten, conv_out. */
+static int cpu_stem(void *ctx, pn_asr_buf *y, const pn_asr_buf *mel, const pn_asr_encoder_weights *w, int n, int nm,
+                    int cf)
+{
+    int ch = w->conv[0].rows, h1 = (nm + 1) / 2, w1 = (cf + 1) / 2, h2 = (h1 + 1) / 2, w2 = (w1 + 1) / 2;
+    int h3 = (h2 + 1) / 2, w3 = (w2 + 1) / 2, rc = -1;
+    size_t s1 = (size_t)n * (size_t)ch * (size_t)h1 * (size_t)w1, s2 = (size_t)n * (size_t)ch * (size_t)h2 * (size_t)w2;
+    size_t s3 = (size_t)n * (size_t)ch * (size_t)h3 * (size_t)w3;
+    pn_asr_buf b1 = { malloc(s1 * sizeof(float)), s1 }, b2 = { malloc(s2 * sizeof(float)), s2 };
+    pn_asr_buf b3 = { malloc(s3 * sizeof(float)), s3 }, flat = { malloc(s3 * sizeof(float)), s3 };
+    if (!b1.p || !b2.p || !b3.p || !flat.p || pn_asr_cpu_conv3x3s2_gelu(&b1, mel, &w->conv[0], &w->conv_b[0], n, 1, nm, cf) ||
+        pn_asr_cpu_conv3x3s2_gelu(&b2, &b1, &w->conv[1], &w->conv_b[1], n, ch, h1, w1) ||
+        pn_asr_cpu_conv3x3s2_gelu(&b3, &b2, &w->conv[2], &w->conv_b[2], n, ch, h2, w2))
+        goto out;
+    const float *f3 = b3.p;
+    float *ff = flat.p;
+    for (int c = 0; c < n; c++)   /* (chunk, k, f, t) -> (chunk, t, k * h3 + f) */
+        for (int t = 0; t < w3; t++)
+            for (int k = 0; k < ch; k++)
+                for (int f = 0; f < h3; f++)
+                    ff[(((size_t)c * (size_t)w3 + (size_t)t) * (size_t)ch + (size_t)k) * (size_t)h3 + (size_t)f] =
+                        f3[(((size_t)c * (size_t)ch + (size_t)k) * (size_t)h3 + (size_t)f) * (size_t)w3 + (size_t)t];
+    rc = cpu_gemm_bias(ctx, y, &flat, &w->conv_out, NULL, n * w3);
+out:
+    free(b1.p);
+    free(b2.p);
+    free(b3.p);
+    free(flat.p);
+    return rc;
 }
 
 static int cpu_attn_window_bidir(void *ctx, pn_asr_buf *out, const pn_asr_buf *q, const pn_asr_buf *k,
@@ -290,7 +320,7 @@ static int cpu_sinusoid_pe_add(void *ctx, pn_asr_buf *x, int n_tok, int d, const
 
 static const pn_asr_ops CPU_OPS = {
     "cpu", NULL, cpu_alloc, cpu_release, cpu_upload, cpu_download, cpu_upload_weight, cpu_gemm_bias,
-    cpu_layer_norm_bias, cpu_gelu_erf, cpu_add, cpu_conv3x3s2_gelu, cpu_attn_window_bidir, cpu_sinusoid_pe_add,
+    cpu_layer_norm_bias, cpu_gelu_erf, cpu_add, cpu_stem, cpu_attn_window_bidir, cpu_sinusoid_pe_add,
 };
 
 const pn_asr_ops *pn_asr_ops_cpu(void)

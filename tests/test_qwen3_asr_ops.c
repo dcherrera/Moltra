@@ -95,7 +95,7 @@ static void test_gemm(const pn_asr_ops *o)
     }
 }
 
-static void test_conv(const pn_asr_ops *o)
+static void test_conv(void)
 {
     /* one input channel 4x4 = 0..15, one output channel, centre tap 1: y = gelu(x[2oy][2ox]) */
     float x[16], wv[9] = { 0, 0, 0, 0, 1, 0, 0, 0, 0 }, b[1] = { 0 }, y[4];
@@ -103,12 +103,12 @@ static void test_conv(const pn_asr_ops *o)
         x[i] = (float)i / 8.0f;
     pn_asr_weight w = { wv, NULL, PN_ASR_W_F32, 1, 9 };
     pn_asr_buf X = host(x, 16), Y = host(y, 4), B = host(b, 1);
-    CHECK(o->conv3x3s2_gelu(NULL, &Y, &X, &w, &B, 1, 1, 4, 4) == 0);
+    CHECK(pn_asr_cpu_conv3x3s2_gelu(&Y, &X, &w, &B, 1, 1, 4, 4) == 0);
     float g10 = 0.5f * 1.0f * (1.0f + erff(1.0f / sqrtf(2.0f)));   /* x[2][0] = 8 / 8 */
     CHECK(y[0] == 0.0f && near(y[2], g10, 1e-6f));
     float wl[9] = { 1, 0, 0, 0, 0, 0, 0, 0, 0 };   /* top-left tap: out (0,0) reads the padding */
     pn_asr_weight w2 = { wl, NULL, PN_ASR_W_F32, 1, 9 };
-    CHECK(o->conv3x3s2_gelu(NULL, &Y, &X, &w2, &B, 1, 1, 4, 4) == 0 && y[0] == 0.0f);
+    CHECK(pn_asr_cpu_conv3x3s2_gelu(&Y, &X, &w2, &B, 1, 1, 4, 4) == 0 && y[0] == 0.0f);
 }
 
 static void test_attention(const pn_asr_ops *o)
@@ -214,7 +214,7 @@ int main(void)
     test_tokens();
     test_elementwise(o);
     test_gemm(o);
-    test_conv(o);
+    test_conv();
     test_attention(o);
     test_pe(o);
     test_tiny_encoder(o);

@@ -56,46 +56,22 @@ static void release_all(buf_set *s)
 static int stem(const pn_asr_ops *ops, const pn_asr_hparams *hp, const pn_asr_encoder_weights *w, const float *mel,
                 int n_frames, int c0, int n_chunks, float *xh)
 {
-    int cf = hp->chunk_frames, nm = hp->n_mels, ch = hp->conv_ch;
-    int h1 = (nm + 1) / 2, w1 = (cf + 1) / 2, h2 = (h1 + 1) / 2, w2 = (w1 + 1) / 2, h3 = (h2 + 1) / 2, w3 = (w2 + 1) / 2;
-    float *in = calloc((size_t)n_chunks * (size_t)nm * (size_t)cf, sizeof(float));
+    int cf = hp->chunk_frames, nm = hp->n_mels, rc = -1;
+    size_t n_in = (size_t)n_chunks * (size_t)nm * (size_t)cf;
+    float *in = calloc(n_in, sizeof(float));
     buf_set s = { ops, { { 0 } }, 0 };
-    int rc = -1;
     if (!in)
         return -1;
-    for (int c = 0; c < n_chunks; c++)   /* [chunk][1][mel][time], the tail chunk zero padded */
+    for (int c = 0; c < n_chunks; c++)   /* [chunk][mel][time], the tail chunk zero padded */
         for (int m = 0; m < nm; m++)
             for (int t = 0; t < cf && (c0 + c) * cf + t < n_frames; t++)
                 in[((size_t)c * (size_t)nm + (size_t)m) * (size_t)cf + (size_t)t] =
                     mel[(size_t)m * (size_t)n_frames + (size_t)((c0 + c) * cf + t)];
-    pn_asr_buf *a = take(&s, (size_t)n_chunks * (size_t)nm * (size_t)cf), *b1 = take(&s, (size_t)n_chunks * (size_t)ch * (size_t)h1 * (size_t)w1);
-    pn_asr_buf *b2 = take(&s, (size_t)n_chunks * (size_t)ch * (size_t)h2 * (size_t)w2), *b3 = take(&s, (size_t)n_chunks * (size_t)ch * (size_t)h3 * (size_t)w3);
-    pn_asr_buf *flat = take(&s, (size_t)n_chunks * (size_t)w3 * (size_t)ch * (size_t)h3);
-    pn_asr_buf *x = take(&s, (size_t)n_chunks * (size_t)w3 * (size_t)hp->d_model);
-    float *f3 = malloc((size_t)n_chunks * (size_t)ch * (size_t)h3 * (size_t)w3 * sizeof(float));
-    float *ff = malloc((size_t)n_chunks * (size_t)w3 * (size_t)ch * (size_t)h3 * sizeof(float));
-    if (!a || !b1 || !b2 || !b3 || !flat || !f3 || !ff || ops->upload(ops->ctx, a, in, a->n) != 0 ||
-        ops->conv3x3s2_gelu(ops->ctx, b1, a, &w->conv[0], &w->conv_b[0], n_chunks, 1, nm, cf) != 0 ||
-        ops->conv3x3s2_gelu(ops->ctx, b2, b1, &w->conv[1], &w->conv_b[1], n_chunks, ch, h1, w1) != 0 ||
-        ops->conv3x3s2_gelu(ops->ctx, b3, b2, &w->conv[2], &w->conv_b[2], n_chunks, ch, h2, w2) != 0 ||
-        ops->download(ops->ctx, f3, b3, b3->n) != 0)
-        goto out;
-    /* permute (chunk, c, f, t) -> (chunk, t, c * h3 + f): the conv_out input */
-    for (int c = 0; c < n_chunks; c++)
-        for (int t = 0; t < w3; t++)
-            for (int k = 0; k < ch; k++)
-                for (int f = 0; f < h3; f++)
-                    ff[(((size_t)c * (size_t)w3 + (size_t)t) * (size_t)ch + (size_t)k) * (size_t)h3 + (size_t)f] =
-                        f3[(((size_t)c * (size_t)ch + (size_t)k) * (size_t)h3 + (size_t)f) * (size_t)w3 + (size_t)t];
-    rc = !x || ops->upload(ops->ctx, flat, ff, flat->n) != 0 ||
-                 ops->gemm_bias(ops->ctx, x, flat, &w->conv_out, NULL, n_chunks * w3) != 0 ||
-                 ops->download(ops->ctx, xh, x, x->n) != 0
-             ? -1
-             : 0;
-out:
+    pn_asr_buf *a = take(&s, n_in), *x = a ? take(&s, (size_t)n_chunks * PN_ASR_CHUNK_TOKENS * (size_t)hp->d_model) : NULL;
+    if (x && ops->upload(ops->ctx, a, in, n_in) == 0 && ops->stem(ops->ctx, x, a, w, n_chunks, nm, cf) == 0 &&
+        ops->download(ops->ctx, xh, x, x->n) == 0)
+        rc = 0;
     free(in);
-    free(f3);
-    free(ff);
     release_all(&s);
     return rc;
 }
