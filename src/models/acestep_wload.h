@@ -34,6 +34,9 @@ typedef struct {
     pn_dit_buf *q_norm, *k_norm;  /* head_dim floats each */
 } pn_ace_attn_w;
 
+/** Open a plain GGUF or a kept .ingot (decoded whole, all tensors resident; threads 0 = 4), or NULL. */
+pn_gguf_file *pn_ace_open_gguf(const char *path, int threads);
+
 /** The data of tensor `name` with GGUF dims d0, d1, d2 (0 = absent, 1 when listed); NULL with a message. */
 const void *pn_ace_w_tensor(pn_gguf_file *f, const char *name, uint64_t d0, uint64_t d1, uint64_t d2,
                             const pn_gguf_tensor_info **ti);

@@ -14,6 +14,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../formats/gguf_ingot.h"
+
+pn_gguf_file *pn_ace_open_gguf(const char *path, int threads)
+{
+    pn_gguf_file *f = pn_gguf_open_any(path);
+    if (f && pn_gguf_is_coded(f) && pn_gguf_acquire(f, NULL, NULL, threads > 0 ? threads : 4) != 0) {
+        fprintf(stderr, "acestep: cannot decode %s\n", path);
+        pn_gguf_close(f);
+        return NULL;
+    }
+    return f;
+}
+
 static float bf16f(uint16_t b)
 {
     uint32_t u = (uint32_t)b << 16;

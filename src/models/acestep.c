@@ -14,26 +14,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../formats/gguf_ingot.h"
-
-/* A GGUF (or a coded one, decoded whole: the resident profile). */
-static pn_gguf_file *open_resident(const char *path, int threads)
-{
-    pn_gguf_file *f = pn_gguf_open_any(path);
-    if (f && pn_gguf_is_coded(f) && pn_gguf_acquire(f, NULL, NULL, threads > 0 ? threads : 4) != 0) {
-        fprintf(stderr, "acestep: cannot decode %s\n", path);
-        pn_gguf_close(f);
-        return NULL;
-    }
-    return f;
-}
-
 int pn_acestep_open(pn_acestep *a, const char *dit_path, const char *te_path, int threads)
 {
     memset(a, 0, sizeof(*a));
     const pn_dit_ops *ops = pn_dit_ops_cpu(threads);
-    a->dit_f = open_resident(dit_path, threads);
-    a->te_f = a->dit_f ? open_resident(te_path, threads) : NULL;
+    a->dit_f = pn_ace_open_gguf(dit_path, threads);
+    a->te_f = a->dit_f ? pn_ace_open_gguf(te_path, threads) : NULL;
     if (!a->te_f || pn_ace_dit_load(&a->dit, a->dit_f, ops) || pn_ace_cond_load(&a->cond, a->dit_f, ops) ||
         pn_ace_te_load(&a->te, a->te_f, PN_ACE_CAPTION_MAX_TOKENS) || a->te.hidden != a->cond.text_dim) {
         pn_acestep_close(a);

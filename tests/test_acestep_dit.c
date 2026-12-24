@@ -6,7 +6,7 @@
  *         4/2 x 8, odd T so the frame pad is used) against a plain double-precision reference written from the
  *         layer math: Conv1d / ConvTranspose1d patches, both time embeddings, AdaLN chunk order, q/k norms, NEOX
  *         RoPE, the +-window mask, cross-attention with k-norm and no RoPE, SwiGLU, gated residuals. Also the stage
- *         dump names and the loader's refusals.
+ *         dump names, the loader's refusals and a kept .ingot running bit-identical to the plain GGUF.
  *
  * @status Done.
  * @issues None
@@ -18,10 +18,13 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "ingot/container/ingot_writer.h"
 #include "tt/convert/ft_gguf_write.h"
 
 #include "../src/formats/gguf_kv_write.h"
+#include "../src/formats/gguf_ingot.h"
 #include "../src/models/acestep_dit.h"
+#include "../src/models/acestep_wload.h"
 
 #define H 32
 #define FF 48
@@ -224,6 +227,51 @@ static void test_forward(const char *path)
     pn_gguf_close(f);
 }
 
+/* One DiT forward of the file at `path` (opened as the oracle opens it) into v; 0 or -1. */
+static int forward_file(const char *path, const float *x, const float *enc, float *v, int *coded)
+{
+    pn_gguf_file *f = pn_ace_open_gguf(path, 2);
+    pn_ace_dit m;
+    if (!f || pn_ace_dit_load(&m, f, pn_dit_ops_cpu(1)) != 0) {
+        if (f)
+            pn_gguf_close(f);
+        return -1;
+    }
+    *coded = pn_gguf_is_coded(f);
+    pn_ace_dit_cond c;
+    pn_ace_dit_run r;
+    int rc = -1;
+    if (pn_ace_dit_cond_build(&m, enc, ER, &c) == 0) {
+        if (pn_ace_dit_run_init(&m, NT, &r) == 0) {
+            rc = pn_ace_dit_forward(&m, &c, &r, x, 0.5f, v, NULL, NULL);
+            pn_ace_dit_run_free(&m, &r);
+        }
+        pn_ace_dit_cond_free(&m, &c);
+    }
+    pn_ace_dit_free(&m);
+    pn_gguf_close(f);
+    return rc;
+}
+
+/* The kept .ingot of the same file loads and runs bit-identical to the plain GGUF. */
+static void test_ingot(const char *dir, const char *path)
+{
+    char ip[256];
+    snprintf(ip, sizeof(ip), "%s/tiny.gguf.ingot", dir);
+    ingot_encode_options opt = { .threads = 2 };
+    ingot_encode_stats st;
+    CHECK(ingot_encode_file(path, ip, &opt, &st) == 0, "ingot encode");
+    float x[NT * IN], enc[ER * ED], a[NT * OUT], b[NT * OUT];
+    for (int i = 0; i < NT * IN; i++)
+        x[i] = rnd(1.0f);
+    for (int i = 0; i < ER * ED; i++)
+        enc[i] = rnd(1.0f);
+    int ca = 1, cb = 0;
+    CHECK(forward_file(path, x, enc, a, &ca) == 0 && !ca, "plain forward");
+    CHECK(forward_file(ip, x, enc, b, &cb) == 0 && cb, "ingot forward (coded %d)", cb);
+    CHECK(memcmp(a, b, sizeof(a)) == 0, "ingot forward differs from the plain GGUF");
+}
+
 static void test_refusals(const char *dir)
 {
     char path[256];
@@ -263,6 +311,7 @@ int main(void)
     }
     test_forward(path);
     test_refusals(dir);
+    test_ingot(dir, path);
     if (failures) {
         printf("test_acestep_dit: %d FAILED\n", failures);
         return 1;

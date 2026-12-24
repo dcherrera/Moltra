@@ -22,6 +22,8 @@ src/models/acestep_dit.c|s/o->swiglu\(BE, r->g, r->g, r->u, n_ff\)/o->swiglu(BE,
 src/models/acestep_dit_load.c|s/L->sliding = sliding\[i\] != 0;/L->sliding = sliding[i] == 0;/
 src/models/acestep_dit.c|s/o->download\(BE, temb, e, 0, H\) \|\|\n             o->silu\(BE, e, H\) \|\|/o->download(BE, temb, e, 0, H) ||/
 src/models/acestep_dit.c|s/m->head_dim, -1, NULL, 0\.0f \};\n    return o->rms_norm/m->head_dim, m->window, NULL, 0.0f };\n    return o->rms_norm/
+src/models/acestep_wload.c|s/pn_gguf_open_any\(path\)/pn_gguf_open(path)/
+src/models/acestep_wload.c|s/f && pn_gguf_is_coded\(f\) && pn_gguf_acquire/f \&\& 0 \&\& pn_gguf_acquire/
 '
 copy_tree() {
     rm -rf "$D" && mkdir -p "$D"
