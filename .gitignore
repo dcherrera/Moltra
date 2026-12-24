@@ -286,3 +286,5 @@ tests/inkling2_fwd_gate
 tests/inkling2_shadow_report
 tests/test_tt_inkling_dense
 tests/kokoro_text_ids
+tests/test_vocoder_ops_cuda
+tests/kokoro_cuda_check
