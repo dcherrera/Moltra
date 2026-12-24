@@ -4,6 +4,9 @@
  * @file llama_cuda_prefill.c
  * @brief Batched prompt prefill on the die for the single-die CUDA dense forward (the
  *        on-die arm): pn_llama_prefill routes here.
+ * @status complete
+ * @issues None
+ * @todo None
  *
  * A chunk of n rows at positions pos0 .. pos0+n-1 (each row a token's embedding, or the
  * caller's embedding-override row, e.g. audio or image features) runs every layer at once:
@@ -11,10 +14,6 @@
  * append, causal flash prefill, batched o projection, residual, batched SwiGLU FFN. Only
  * the last row goes through the final norm and the LM head. Chunks of
  * PN_LLAMA_CUDA_PREFILL_CHUNK rows (default 256) bound the scratch.
- *
- * @status complete
- * @issues None
- * @todo None
  */
 #include "llama_cuda_internal.h"
 

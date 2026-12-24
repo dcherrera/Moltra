@@ -4,6 +4,9 @@
  * @file llama_cuda_internal.h
  * @brief The single-die CUDA dense forward's shared state (llama_forward_cuda.c,
  *        llama_cuda_weights.c, llama_cuda_attn.c, llama_cuda_prefill.c). Not public.
+ * @status complete
+ * @issues None
+ * @todo None
  *
  * Two attention arms. The HOST arm reads q/k/v back each layer and runs RoPE and the GQA
  * softmax on the host, bit-identical to the CPU oracle (the original path, kept as the
@@ -11,10 +14,6 @@
  * RoPE + per-head q/k RMSNorm, no attention biases) keeps the fp32 KV cache on the die:
  * fused q/k-norm + RoPE, KV append and split flash decode per token, batched flash
  * prefill for prompts, and a CUDA graph of the whole decode step.
- *
- * @status complete
- * @issues None
- * @todo None
  */
 #ifndef PN_LLAMA_CUDA_INTERNAL_H
 #define PN_LLAMA_CUDA_INTERNAL_H
