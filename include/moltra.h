@@ -422,6 +422,28 @@ char* pn_transcribe(pn_model *model, pn_state *state,
                     const float *audio_samples, int n_samples,
                     int sample_rate);
 
+/* ---- Moltra Local in desktop mode: for a program on this machine ---- */
+
+typedef struct {
+    const char *listen_unix;      /* the socket (made 0600; keep its folder 0700) */
+    const char *store_dir;        /* model store; its state/ folder holds the session registry */
+    const char *catalog_url;      /* the signed catalog, as Moltra Local fetches it; NULL = the default */
+    const char *unit_type;        /* "mac-cpu" (reserved: the unit Local reports) */
+    uint64_t mem_budget_bytes;    /* what loads may use (reserved: the fit check) */
+    int threads;
+} pn_local_desktop_opts;
+
+/*
+ * Serve Moltra Local's model routes (the /local/models/ family, /local/catalog, /local/hardware,
+ * /admin/models/unload and the /v1/ API) on a unix socket with no pairing, keys, people, relay, hosts or LAN discovery: the socket's mode is
+ * the access control. Blocks until pn_local_desktop_stop. 0, or -1 with the reason in err.
+ * Thread-safe: no (one per process). Reentrant: no. Signal-safe: no
+ */
+int pn_local_desktop_run(const pn_local_desktop_opts *opts, char *err, size_t err_cap);
+
+/* Ask a running desktop serve to stop (drains, then returns from pn_local_desktop_run). Signal-safe: yes */
+void pn_local_desktop_stop(void);
+
 /* ---- Speech recognition (Qwen3-ASR) ---- */
 
 typedef struct {

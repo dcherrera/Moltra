@@ -12,6 +12,7 @@
 #include "local_command.h"
 #include "local_kv_policy.h"
 
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,7 +20,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "../../include/moltra.h"
 #include "../serve/serve_command.h"
+#include "../serve/serve_shutdown.h"
 #include "catalog.h"
 #include "local_service.h"
 #include "state_root.h"
@@ -352,4 +355,47 @@ int pn_local_main(int argc, char **argv)
     rc = pn_serve_main(6, serve_argv);
     pn_local_service_release(c);
     return rc;
+}
+
+/* Moltra Local for a program on this machine (moltra.h pn_local_desktop_run): the model routes on a 0600 unix
+ * socket, no pairing, keys, people, relay, hosts or LAN discovery. Blocks until pn_local_desktop_stop. */
+int pn_local_desktop_run(const pn_local_desktop_opts *o, char *err, size_t err_cap)
+{
+    pn_local_ctx *c = &g_local;
+    char *argv0[] = { "local", NULL };
+    if (!o || !o->listen_unix || !o->store_dir) {
+        snprintf(err, err_cap, "desktop mode needs a socket path and a store folder");
+        return -1;
+    }
+    if (pn_local_parse_args(c, 1, argv0, 1) != 0) {
+        snprintf(err, err_cap, "cannot set up the local state");
+        return -1;
+    }
+    c->desktop = 1;
+    c->no_mdns = 1;
+    snprintf(c->unix_path, sizeof(c->unix_path), "%s", o->listen_unix);
+    snprintf(c->store_dir, sizeof(c->store_dir), "%s", o->store_dir);
+    if (pn_local_path_join(c->state_dir, sizeof(c->state_dir), o->store_dir, "state") != 0 ||
+        pn_local_mkdir_p(c->state_dir, 0700) != 0 || pn_local_mkdir_p(c->store_dir, 0700) != 0) {
+        snprintf(err, err_cap, "cannot create %s", o->store_dir);
+        return -1;
+    }
+    if (o->catalog_url)
+        snprintf(c->catalog_url, sizeof(c->catalog_url), "%s", o->catalog_url);
+    c->catalog_fallback_url[0] = '\0';
+    if (pn_local_service_install(c) != 0) {
+        snprintf(err, err_cap, "the local service did not start (see the log)");
+        return -1;
+    }
+    char *serve_argv[] = { "serve", "--local", "--unix", c->unix_path, NULL };
+    int rc = pn_serve_main(4, serve_argv);
+    pn_local_service_release(c);
+    if (rc != 0)
+        snprintf(err, err_cap, "serving on %s failed (see the log)", c->unix_path);
+    return rc == 0 ? 0 : -1;
+}
+
+void pn_local_desktop_stop(void)
+{
+    pn_serve_shutdown_note_signal(SIGTERM);
 }
