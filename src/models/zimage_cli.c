@@ -23,6 +23,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#ifdef __APPLE__
+#include <pthread.h>
+#include <sys/qos.h>
+#endif
 
 #include "../image/png.h"
 #include "../image/rgb.h"
@@ -150,13 +154,14 @@ static int load_png(const char *path, int w, int h, uint8_t **rgb, uint8_t **alp
 
 static void usage(void) {
     fprintf(stderr, "usage: moltra image --model Z.gguf --prompt TEXT [--size WxH] [--seed N] [-o out.png]\n"
-                    "                    [--te f32|q8] [--threads N] [--dump DIR] [--cap te.npy] [--noise noise.npy]\n"
+                    "                    [--profile oracle|q8] [--te f32|q8] [--threads N] [--dump DIR] [--cap te.npy] [--noise noise.npy]\n"
                     "                    [--init base.png [--strength S] [--mask repaint.png]]\n");
 }
 
 int pn_zimage_cli_main(int argc, char **argv) {
     const char *model = NULL, *prompt = NULL, *out = "out.png", *dump = NULL, *cap_in = NULL, *noise_in = NULL;
     const char *init_in = NULL, *mask_in = NULL;
+    int q8 = 0;
     float strength = -1.0f;
     int w = 512, h = 512, threads = 0;
     unsigned long long seed = 42;
@@ -172,6 +177,8 @@ int pn_zimage_cli_main(int argc, char **argv) {
         else if (strcmp(a, "--te") == 0 && v && (strcmp(v, "f32") == 0 || strcmp(v, "q8") == 0))
             tef = strcmp(v, "q8") == 0 ? ZIM_TE_Q8_0 : ZIM_TE_F32;
         else if (strcmp(a, "--threads") == 0 && v) threads = atoi(v);
+        else if (strcmp(a, "--profile") == 0 && v && (strcmp(v, "oracle") == 0 || strcmp(v, "q8") == 0))
+            q8 = strcmp(v, "q8") == 0;
         else if (strcmp(a, "--dump") == 0 && v) dump = v;
         else if (strcmp(a, "--cap") == 0 && v) cap_in = v;
         else if (strcmp(a, "--noise") == 0 && v) noise_in = v;
@@ -192,7 +199,10 @@ int pn_zimage_cli_main(int argc, char **argv) {
     if (dump)
         mkdir(dump, 0755);
     double t0 = now_s();
-    zim_model *m = zim_open(model, tef);
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);   /* threads started from here inherit it */
+#endif
+    zim_model *m = q8 ? zim_open_q8(model) : zim_open(model, tef);
     if (!m)
         return 1;
     pn_dit_ops_cpu(threads);

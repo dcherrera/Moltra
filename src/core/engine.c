@@ -1290,8 +1290,8 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
 
     /* Only the Qwen4 loader decodes a coded GGUF's tensors (layer by layer at upload); every other
      * loader reads the mapping directly, whose coded bytes fault. */
-    if (pn_gguf_is_coded(gguf) && arch != PN_ARCH_QWEN4EXP) {
-        pn_load_guard_refuse(path, "a .ingot weights file loads only for Qwen4 (decoded at load)");
+    if (pn_gguf_is_coded(gguf) && arch != PN_ARCH_QWEN4EXP && arch != PN_ARCH_ZIMAGE) {
+        pn_load_guard_refuse(path, "a .ingot weights file loads only for Qwen4 and Z-Image (decoded at load)");
         pn_gguf_close(gguf);
         return NULL;
     }

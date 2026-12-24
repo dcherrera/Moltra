@@ -156,8 +156,8 @@ static void bf16_rows(const void *src, pn_gguf_quant st, size_t at, size_t n, fl
 }
 
 /* Convert one tensor into dst (row by row for Q8_0). */
-static int convert(pn_gguf_file *src, const pn_gguf_tensor_info *t, pn_gguf_quant type, void *dst) {
-    const void *data = pn_gguf_tensor_data(src, t->name.data);
+static int convert(zim_model *m, const pn_gguf_tensor_info *t, pn_gguf_quant type, void *dst) {
+    const void *data = zim_tensor_acquire(m, t->name.data);
     if (!data || (t->type != GGUF_QUANT_BF16 && t->type != GGUF_QUANT_F32))
         return -1;
     uint64_t n = 1;
@@ -165,6 +165,7 @@ static int convert(pn_gguf_file *src, const pn_gguf_tensor_info *t, pn_gguf_quan
         n *= t->dims[d];
     if (type == GGUF_QUANT_F32) {
         bf16_rows(data, t->type, 0, (size_t)n, dst);
+        zim_tensor_release(m, t->name.data);
         return 0;
     }
     const size_t cols = (size_t)t->dims[0], rows = (size_t)(n / cols);
@@ -176,6 +177,7 @@ static int convert(pn_gguf_file *src, const pn_gguf_tensor_info *t, pn_gguf_quan
         pn_encode_q8_0(row, (uint8_t *)dst + r * (cols / 32) * PN_Q8_0_BLOCK_BYTES, cols);
     }
     free(row);
+    zim_tensor_release(m, t->name.data);
     return 0;
 }
 
@@ -250,7 +252,7 @@ static pn_gguf_file *te_view(zim_model *m) {
     }
     for (uint64_t i = 0; ok && i < v->n_tensors; i++) {
         const pn_gguf_tensor_info *t = pn_gguf_find_tensor(src, v->tensors[i].name.data);
-        ok = t && convert(src, t, v->tensors[i].type, (char *)v->data + v->tensors[i].offset) == 0;
+        ok = t && convert(m, t, v->tensors[i].type, (char *)v->data + v->tensors[i].offset) == 0;
     }
     if (!ok) {
         fprintf(stderr, "zimage: cannot build the text-encoder view\n");
