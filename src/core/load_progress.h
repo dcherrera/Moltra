@@ -100,6 +100,18 @@ int pn_load_progress_find(const char *tag, int replica, pn_load_progress *out);
  */
 uint64_t pn_load_progress_die_bytes(int die, int *active);
 
+/**
+ * A CPU-side load hook for the calling thread (the embedding API's progress callback): every layer a loader
+ * reports with pn_load_progress_layer_loaded reaches `fn`. NULL clears it.
+ *
+ * Thread-safe: yes (per thread). Reentrant: no. Signal-safe: no
+ */
+typedef void (*pn_load_hook_fn)(int layer, int n_layers, void *user);
+void pn_load_progress_hook(pn_load_hook_fn fn, void *user);
+
+/** Loader side: `layer` of `n_layers` is in memory (the slot's layer and the hook). */
+void pn_load_progress_layer_loaded(int layer, int n_layers);
+
 #ifdef __cplusplus
 }
 #endif

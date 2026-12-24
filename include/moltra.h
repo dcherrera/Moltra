@@ -675,6 +675,65 @@ int pn_embed_tokens(pn_model *model, pn_state *state, const uint32_t *ids,
 float* pn_embed(pn_model *model, pn_state *state,
                 const char *text, int *n_dims_out);
 
+/* ============================================================
+ * Embedding Moltra in another program
+ *
+ * Library rules: no exit() / abort() on the load and inference paths of the CPU and CUDA dense models (a
+ * failure returns NULL or an error with its reason); nothing printed to stdout; log lines go to the function
+ * set with pn_set_log_fn (default stderr). Process-wide state a program shares between loads: the CPU thread
+ * pool (one, created by the first load, sized by pn_open's threads or PN_THREADS, freed with the last model),
+ * host-RAM admission totals, the memory watch, the live load-progress slots (8) and the log sink. Several
+ * models may be loaded at once; loads run one per thread at a time (progress and cancel are per thread).
+ * Environment variables still tune the engine as they do for the CLI.
+ * ============================================================ */
+
+/** Receives every log line (no trailing newline). Called on the logging thread. */
+typedef void (*pn_log_fn)(const char *line, void *user);
+
+/**
+ * Send log lines to `fn` (NULL = back to stderr). Thread-safe: yes. Reentrant: yes. Signal-safe: no
+ */
+void pn_set_log_fn(pn_log_fn fn, void *user);
+
+/** Load progress: fraction 0..1 and a stage name ("open", "layers", "ready"). */
+typedef void (*pn_load_progress_fn)(double fraction, const char *stage, void *user);
+
+typedef struct {
+    const char *profile;          /* "mac-bf16", "cpu", ...: a "mac-" / "cpu" profile loads on the CPU only;
+                                   * NULL = the model's default placement */
+    int threads;                  /* CPU threads for the shared pool if this load creates it; 0 = default */
+    pn_load_progress_fn progress; /* may be NULL */
+    void *user;
+    const volatile int *cancel;   /* nonzero = stop: the load frees everything and returns NULL */
+} pn_open_opts;
+
+/**
+ * Load a model with options. NULL on failure (or cancel) with the reason in err. A cancel is seen before the
+ * load, at every layer a loader reports, and before returning.
+ * Thread-safe: yes (one load per thread). Reentrant: no. Signal-safe: no
+ */
+pn_model *pn_open(const char *path, const pn_open_opts *opts, char *err, size_t err_cap);
+
+#define PN_CAP_CHAT       1u
+#define PN_CAP_EMBED      2u
+#define PN_CAP_TRANSCRIBE 4u
+
+/** What a loaded model can do (PN_CAP_*). */
+unsigned pn_model_caps(const pn_model *model);
+
+typedef struct {
+    const char *arch, *profile, *backend;  /* e.g. "qwen3", "mac-bf16", "cpu" */
+    uint64_t weights_bytes;                /* the model file on disk */
+    uint64_t host_bytes;                   /* host RAM the load admitted (weight copies) */
+    int busy;                              /* a request is running */
+    double decode_tok_s;                   /* last request (0 = none yet) */
+    double rtf_last, rtf_p50;              /* transcription: wall / audio seconds (0 = none) */
+    double audio_s_total;                  /* audio seconds transcribed since load */
+} pn_model_status;
+
+/** Fill `out` for `model`. 0, or -1 for a NULL model. */
+int pn_model_status_get(const pn_model *model, pn_model_status *out);
+
 #ifdef __cplusplus
 }
 #endif
