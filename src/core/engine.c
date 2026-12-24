@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 #include "engine.h"
+#include "engine_pool.h"
+#include "pn_log.h"
 #include "grammar_mask_shortlist.h"
 #include "sampler_topn_tail.h"
 #include "sampler_topn_surgery.h"
@@ -282,7 +284,7 @@ static pn_arch detect_arch_from_gguf(pn_gguf_file *gguf) {
      * tagged file ever fails to load, that prefix mismatch is why. Prefer the
      * official arch="llama" GGUF; warn so the operator knows to check. */
     if (strcmp(arch, "minicpm") == 0) {
-        fprintf(stderr, "engine: architecture='minicpm' -> routing to the dense "
+        pn_logf("engine: architecture='minicpm' -> routing to the dense "
                         "Llama-GQA path (PN_ARCH_LLAMA). If dims read wrong, the "
                         "GGUF likely uses a 'minicpm.*' metadata prefix; use the "
                         "official arch=\"llama\" MiniCPM5-1B-GGUF instead.\n");
@@ -301,7 +303,7 @@ static pn_arch detect_arch_from_gguf(pn_gguf_file *gguf) {
     if (strcmp(arch, "qwen4exp") == 0) return PN_ARCH_QWEN4EXP;
     if (strcmp(arch, "inkling2_loop") == 0) return PN_ARCH_INKLING2;
 
-    fprintf(stderr, "engine: unknown architecture '%s'\n", arch);
+    pn_logf("engine: unknown architecture '%s'\n", arch);
     return PN_ARCH_UNKNOWN;
 }
 
@@ -312,12 +314,12 @@ static pn_arch detect_arch_from_gguf(pn_gguf_file *gguf) {
 ft_tokenizer *pn_tokenizer_from_gguf(pn_gguf_file *gguf) {
     pn_gguf_arr *tokens_arr = pn_gguf_get_arr(gguf, "tokenizer.ggml.tokens");
     if (!tokens_arr) {
-        fprintf(stderr, "engine: no tokenizer.ggml.tokens in GGUF\n");
+        pn_logf("engine: no tokenizer.ggml.tokens in GGUF\n");
         return NULL;
     }
 
     if (tokens_arr->elem_type != GGUF_TYPE_STRING) {
-        fprintf(stderr, "engine: tokenizer.ggml.tokens is not string array\n");
+        pn_logf("engine: tokenizer.ggml.tokens is not string array\n");
         free(tokens_arr);
         return NULL;
     }
@@ -348,7 +350,7 @@ ft_tokenizer *pn_tokenizer_from_gguf(pn_gguf_file *gguf) {
 
     free(tokens_arr);
 
-    fprintf(stderr, "engine: loaded %llu vocab tokens\n", (unsigned long long)n_vocab);
+    pn_logf("engine: loaded %llu vocab tokens\n", (unsigned long long)n_vocab);
 
     /* Detect tokenizer model type */
     const char *tok_model = pn_gguf_get_str(gguf, "tokenizer.ggml.model");
@@ -360,7 +362,7 @@ ft_tokenizer *pn_tokenizer_from_gguf(pn_gguf_file *gguf) {
         pn_gguf_arr *scores_arr = pn_gguf_get_arr(gguf, "tokenizer.ggml.scores");
         if (scores_arr && scores_arr->elem_type == GGUF_TYPE_FLOAT32) {
             ft_set_scores(tok, (float *)scores_arr->data, (int)scores_arr->n);
-            fprintf(stderr, "engine: loaded %llu unigram scores (SentencePiece)\n",
+            pn_logf("engine: loaded %llu unigram scores (SentencePiece)\n",
                     (unsigned long long)scores_arr->n);
         }
         free(scores_arr);
@@ -390,14 +392,14 @@ ft_tokenizer *pn_tokenizer_from_gguf(pn_gguf_file *gguf) {
                 free(merge_str);
             }
 
-            fprintf(stderr, "engine: loaded %llu merges (BPE)\n", (unsigned long long)n_merges);
+            pn_logf("engine: loaded %llu merges (BPE)\n", (unsigned long long)n_merges);
             free(merges_arr);
         }
 
         /* Select the BPE pre-tokenizer scanner from tokenizer.ggml.pre. */
         const char *pre = pn_gguf_get_str(gguf, "tokenizer.ggml.pre");
         ft_set_pre_type(tok, pn_bpe_pre_from_name(pre));
-        fprintf(stderr, "engine: BPE pre-tokenizer = %s\n", pre ? pre : "(unset)");
+        pn_logf("engine: BPE pre-tokenizer = %s\n", pre ? pre : "(unset)");
     }
 
     uint32_t bos_id = pn_gguf_get_u32(gguf, "tokenizer.ggml.bos_token_id", 0);
@@ -883,16 +885,16 @@ static void pn_log_effective_window(const pn_model *model, int configured,
     pn_model_tag(model, tag, sizeof(tag));
 
     if (prev == 0)
-        fprintf(stderr, "[window] %s: effective context %d (configured %d) "
+        pn_logf("[window] %s: effective context %d (configured %d) "
                         "[mem %s]\n",
                 tag, effective, configured, pn_mem_level_name(level));
     else if (effective < prev)
-        fprintf(stderr, "[window] %s: effective context CLAMPED %d -> %d "
+        pn_logf("[window] %s: effective context CLAMPED %d -> %d "
                         "(configured %d) [mem %s: %s]\n",
                 tag, prev, effective, configured, pn_mem_level_name(level),
                 note ? note : "");
     else
-        fprintf(stderr, "[window] %s: effective context RESTORED %d -> %d "
+        pn_logf("[window] %s: effective context RESTORED %d -> %d "
                         "(configured %d) [mem %s]\n",
                 tag, prev, effective, configured, pn_mem_level_name(level));
 }
@@ -961,7 +963,7 @@ pn_admit_status pn_admit(pn_model *model, int n_tokens, int *fit_tokens_out) {
     int clamped = pn_apply_window_clamp(&st, max_window, gpu_resident, kv_q4,
                                         &ladder);
     if (clamped < max_window) {
-        fprintf(stderr, "[ladder] %s -> prefill window clamped %d -> %d (%s)\n",
+        pn_logf("[ladder] %s -> prefill window clamped %d -> %d (%s)\n",
                 pn_mem_level_name(st.level), max_window, clamped, ladder.note);
         max_window = clamped;
     }
@@ -979,7 +981,7 @@ pn_admit_status pn_admit(pn_model *model, int n_tokens, int *fit_tokens_out) {
     if (res.verdict == PN_ADMIT_CAP && fit_tokens_out)
         *fit_tokens_out = res.fit_tokens;
 
-    fprintf(stderr,
+    pn_logf(
             "[admit] n=%d path=%s -> %s (%s) host_need=%llu MiB "
             "host_avail=%llu MiB\n",
             n_tokens, gpu_resident ? "gpu" : "cpu",
@@ -1007,7 +1009,7 @@ static void model_record_dies(pn_model *model, const int *dies, int n_dies)
          * split fewer ways than it holds dies. Refuse the placement instead;
          * the model still loads, with no placement recorded, and the load gate
          * prices it as such. */
-        fprintf(stderr, "pn_load_on: REFUSE placement on %d dies — the max is "
+        pn_logf("pn_load_on: REFUSE placement on %d dies — the max is "
                 "%d (PN_MODEL_MAX_DIES); ignoring the placement rather than "
                 "silently narrowing it\n", n_dies, PN_MODEL_MAX_DIES);
         return;
@@ -1078,7 +1080,7 @@ pn_model* pn_load_on(const char *path, const pn_load_opts *opts,
     model->host_admitted = admitted;
     int sessions = opts && opts->host_sessions > 0 ? opts->host_sessions : 1;
     if (pn_session_host_fit(model, sessions, NULL, 0) != 0) {
-        fprintf(stderr, "pn_load: refused - %s\n", pn_host_admit_last_refusal());
+        pn_logf("pn_load: refused - %s\n", pn_host_admit_last_refusal());
         pn_model_free(model);
         return NULL;
     }
@@ -1095,11 +1097,11 @@ static int engine_apply_mixw_bfp4(pn_gguf_file *gguf, const char *oracle_fttw)
     if (!map_path || !*map_path)
         return 0;
     if (!oracle_fttw || !*oracle_fttw) {
-        fprintf(stderr, "pn_load: PN_MIXW_BFP4 needs PN_FTTW_ORACLE (the CPU oracle over the artifact)\n");
+        pn_logf("pn_load: PN_MIXW_BFP4 needs PN_FTTW_ORACLE (the CPU oracle over the artifact)\n");
         return -1;
     }
     if (pn_gguf_repack_bfp4_from_map_file(gguf, map_path) < 0) {
-        fprintf(stderr, "pn_load: PN_MIXW_BFP4=%s refused\n", map_path);
+        pn_logf("pn_load: PN_MIXW_BFP4=%s refused\n", map_path);
         return -1;
     }
     return 0;
@@ -1108,7 +1110,7 @@ static int engine_apply_mixw_bfp4(pn_gguf_file *gguf, const char *oracle_fttw)
 static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
                                      const int *dies, int n_dies) {
     if (!path) {
-        fprintf(stderr, "pn_load: path is NULL\n");
+        pn_logf("pn_load: path is NULL\n");
         return NULL;
     }
 
@@ -1143,21 +1145,18 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
 
             model->tokenizer = pn_llama_load_hf_tokenizer(tok_dir, &model->config);
             if (!model->tokenizer) {
-                fprintf(stderr, "engine: warning: no tokenizer loaded (need vocab.json+merges.txt)\n");
+                pn_logf("engine: warning: no tokenizer loaded (need vocab.json+merges.txt)\n");
             }
 
             model->chat_style = pn_chat_style_from_arch(model->config.arch);
 
 #ifdef USE_THREADS
-            model->pool = fw_pool_new(0);
-            if (model->pool) {
-                fprintf(stderr, "engine: thread pool created\n");
-            }
+            model->pool = pn_engine_pool_acquire();
 #endif
 
             const char *fmt = (qw->layers && qw->layers[0].wq.type == PN_QUANT_TERNARY)
                               ? "ternary" : "F32";
-            fprintf(stderr, "engine: loaded %s safetensors (%d layers, %d embd, %s weights)\n",
+            pn_logf("engine: loaded %s safetensors (%d layers, %d embd, %s weights)\n",
                    model->config.arch == PN_ARCH_QWEN2 ? "Qwen2" : "LLaMA",
                    model->config.n_layer, model->config.n_embd, fmt);
 
@@ -1185,7 +1184,7 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
 
         if (vocab) {
             if (pn_rwkvx_load_tokenizer(model->weights, vocab) != 0) {
-                fprintf(stderr, "engine: failed to load RWKV vocab: %s\n", vocab);
+                pn_logf("engine: failed to load RWKV vocab: %s\n", vocab);
                 pn_rwkvx_free(model->weights);
                 free(model->path);
                 free(model);
@@ -1196,14 +1195,11 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         model->chat_style = PN_CHAT_NONE;
 
 #ifdef USE_THREADS
-        model->pool = fw_pool_new(0);
-        if (model->pool) {
-            fprintf(stderr, "engine: thread pool created\n");
-        }
+        model->pool = pn_engine_pool_acquire();
 #endif
 
         const char *rwkv_type = pn_rwkvx_n_attn_layers(model->weights) > 0 ? "RWKV-X" : "RWKV-7";
-        fprintf(stderr, "engine: loaded %s (%d layers, %d embd)\n",
+        pn_logf("engine: loaded %s (%d layers, %d embd)\n",
                rwkv_type, model->config.n_layer, model->config.n_embd);
 
         return model;
@@ -1212,7 +1208,7 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
     /* ---- GGUF path (Llama, Phi, Qwen, Mistral, Mixtral) ---- */
     /* A coded GGUF (a .ingot Pantheon Local keeps) opens as its GGUF; Qwen4 decodes it at load. */
     if (!pn_is_gguf(path) && pn_gguf_ingot_probe(path) != 1) {
-        fprintf(stderr, "pn_load: unrecognized file format: %s\n", path);
+        pn_logf("pn_load: unrecognized file format: %s\n", path);
         return NULL;
     }
 
@@ -1222,14 +1218,14 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
      * artifact's own tiles instead of the GGUF's weights. Refused loudly, never skipped. */
     const char *oracle_fttw = getenv("PN_FTTW_ORACLE");
     if (oracle_fttw && *oracle_fttw && pn_gguf_attach_fttw(gguf, oracle_fttw) < 0) {
-        fprintf(stderr, "pn_load: PN_FTTW_ORACLE=%s could not be attached\n", oracle_fttw);
+        pn_logf("pn_load: PN_FTTW_ORACLE=%s could not be attached\n", oracle_fttw);
         pn_gguf_close(gguf);
         return NULL;
     }
     /* An IngotTT artifact's coded weights are card-only: the TT backend expands them at upload,
      * but a CPU forward over them faults (their overlay pages are PROT_NONE). */
     if (oracle_fttw && *oracle_fttw && gguf->overlay_card_only)
-        fprintf(stderr, "pn_load: PN_FTTW_ORACLE=%s is an IngotTT artifact: card-only weights; a CPU "
+        pn_logf("pn_load: PN_FTTW_ORACLE=%s is an IngotTT artifact: card-only weights; a CPU "
                         "forward needs it expanded first (foundry ft_tt_ingottt expand)\n", oracle_fttw);
     if (engine_apply_mixw_bfp4(gguf, oracle_fttw) != 0) {
         pn_gguf_close(gguf);
@@ -1241,14 +1237,14 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
     char card_artifact[1024] = "";
     if (!(oracle_fttw && *oracle_fttw) &&
         pn_gguf_attach_card_artifact(gguf, path, card_artifact, sizeof(card_artifact)) < 0) {
-        fprintf(stderr, "pn_load: %s: its card artifact could not be attached\n", path);
+        pn_logf("pn_load: %s: its card artifact could not be attached\n", path);
         pn_gguf_close(gguf);
         return NULL;
     }
 
     pn_arch arch = detect_arch_from_gguf(gguf);
     if (arch == PN_ARCH_UNKNOWN) {
-        fprintf(stderr, "engine: no architecture detected, trying llama\n");
+        pn_logf("engine: no architecture detected, trying llama\n");
         arch = PN_ARCH_LLAMA;
     }
     /* Only the Qwen4 loader decodes a coded GGUF's tensors (layer by layer at upload); every other
@@ -1274,7 +1270,7 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
      * carries: no CUDA / Tenstorrent / Metal upload is attempted (Local H2g). */
     const bool accel_ok = !(opts && opts->cpu_only);
     if (!accel_ok)
-        fprintf(stderr, "engine: cpu placement requested; no accelerator upload\n");
+        pn_logf("engine: cpu placement requested; no accelerator upload\n");
     (void)accel_ok;   /* a build with no accelerator never reads it */
     /* Per-model context cap must be in the config BEFORE the arch
      * loader sizes the KV ring, so ornith can run a 40K window without moving
@@ -1328,7 +1324,7 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         if (qw) {
             model->weights = qw;
             model->forward = pn_phi3_forward;
-            fprintf(stderr, "engine: using phi3 quantized weights (zero-copy mmap)\n");
+            pn_logf("engine: using phi3 quantized weights (zero-copy mmap)\n");
         } else {
             pn_model_free(model);
             pn_gguf_close(gguf);
@@ -1339,7 +1335,7 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
          * the qwen4exp caches' formats, not this arch's. */
         if (opts && (opts->kv_format == PN_KV_FORMAT_F16 || opts->kv_format == PN_KV_FORMAT_Q8 ||
                      opts->kv_format == PN_KV_FORMAT_Q8W)) {
-            fprintf(stderr, "engine: KV %s is a Qwen4 cache format; this model takes fp32 or q4\n",
+            pn_logf("engine: KV %s is a Qwen4 cache format; this model takes fp32 or q4\n",
                     opts->kv_format == PN_KV_FORMAT_F16 ? "f16"
                     : opts->kv_format == PN_KV_FORMAT_Q8 ? "q8" : "q8w");
             pn_model_free(model);
@@ -1350,11 +1346,11 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         if (qw) {
             model->weights = qw;
             model->forward = pn_qwen35moe_forward;
-            fprintf(stderr, "engine: using qwen35moe weights (zero-copy mmap)\n");
+            pn_logf("engine: using qwen35moe weights (zero-copy mmap)\n");
             /* The load's KV format, before the upload's die admission and any state. */
             if (opts && opts->kv_format != PN_KV_FORMAT_DEFAULT) {
                 pn_qwen35moe_model_set_kv_format(qw, opts->kv_format);
-                fprintf(stderr, "engine: KV cache %s (the load's choice)\n",
+                pn_logf("engine: KV cache %s (the load's choice)\n",
                         opts->kv_format == PN_KV_FORMAT_Q4 ? "Q4" : "fp32");
             }
             /* Explicit placement (pn_load_on) must reach the GPU upload's
@@ -1377,9 +1373,9 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
                 if (pn_qwen35moe_gpu_upload(qw) == 0 &&
                     pn_qwen35moe_model_gpu_loaded(qw)) {
                     model->forward = pn_qwen35moe_forward_cuda;
-                    fprintf(stderr, "engine: qwen35moe on GPU (single die)\n");
+                    pn_logf("engine: qwen35moe on GPU (single die)\n");
                 } else {
-                    fprintf(stderr, "engine: qwen35moe GPU upload skipped/"
+                    pn_logf("engine: qwen35moe GPU upload skipped/"
                                     "failed\n");
                 }
             }
@@ -1397,10 +1393,10 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
             if (accel_ok && fm_init() == 0 && fm_available() &&
                 pn_qwen35moe_metal_upload(qw) == 0) {
                 model->forward = pn_qwen35moe_forward_metal;
-                fprintf(stderr, "engine: qwen35moe Metal backend selected "
+                pn_logf("engine: qwen35moe Metal backend selected "
                                 "(scaffold — compute still on CPU)\n");
             } else {
-                fprintf(stderr, "engine: qwen35moe Metal upload skipped/"
+                pn_logf("engine: qwen35moe Metal upload skipped/"
                                 "failed; using CPU forward\n");
             }
 #endif
@@ -1411,9 +1407,9 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
             if (accel_ok && model->forward == pn_qwen35moe_forward) {
                 if (pn_qwen35moe_tt_upload(model) == 0 && pn_qwen35moe_model_tt_loaded(model)) {
                     model->forward = pn_qwen35moe_forward_tt;
-                    fprintf(stderr, "engine: qwen35moe on Tenstorrent (matmuls on card)\n");
+                    pn_logf("engine: qwen35moe on Tenstorrent (matmuls on card)\n");
                 } else {
-                    fprintf(stderr, "engine: qwen35moe Tenstorrent upload skipped/failed; "
+                    pn_logf("engine: qwen35moe Tenstorrent upload skipped/failed; "
                                     "no CPU fallback\n");
                 }
             }
@@ -1431,7 +1427,7 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         if (bw) {
             model->weights = bw;
             model->forward = pn_bonsai_forward;
-            fprintf(stderr, "engine: using bonsai (dense-FFN ternary) weights (zero-copy mmap)\n");
+            pn_logf("engine: using bonsai (dense-FFN ternary) weights (zero-copy mmap)\n");
             if (model->n_gpu_dies > 0)
                 pn_bonsai_model_set_dies(bw, model->gpu_dies, model->n_gpu_dies);
 #ifdef USE_CUDA
@@ -1441,9 +1437,9 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
                 if (pn_bonsai_gpu_upload(bw) == 0 &&
                     pn_bonsai_model_gpu_loaded(bw)) {
                     model->forward = pn_bonsai_forward_cuda;
-                    fprintf(stderr, "engine: bonsai on GPU (single die)\n");
+                    pn_logf("engine: bonsai on GPU (single die)\n");
                 } else {
-                    fprintf(stderr, "engine: bonsai GPU upload skipped/"
+                    pn_logf("engine: bonsai GPU upload skipped/"
                                     "failed\n");
                 }
             }
@@ -1455,10 +1451,10 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
                 if (pn_qwen35moe_tt_upload(model) == 0 &&
                     pn_qwen35moe_model_tt_loaded(model)) {
                     model->forward = pn_qwen35moe_forward_tt;
-                    fprintf(stderr, "engine: qwen35 (dense) on Tenstorrent "
+                    pn_logf("engine: qwen35 (dense) on Tenstorrent "
                                     "(matmuls on card)\n");
                 } else {
-                    fprintf(stderr, "engine: qwen35 Tenstorrent upload skipped/"
+                    pn_logf("engine: qwen35 Tenstorrent upload skipped/"
                                     "failed\n");
                 }
             }
@@ -1474,7 +1470,7 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         if (qw) {
             model->weights = qw;
             model->forward = pn_llama_forward;
-            fprintf(stderr, "engine: using quantized weights (zero-copy mmap)\n");
+            pn_logf("engine: using quantized weights (zero-copy mmap)\n");
 #ifdef USE_CUDA
             /* Plain-Llama GPU forward: upload the (non-MoE) weights to a single
              * die and select the CUDA forward. No GPU or a failed upload is
@@ -1486,9 +1482,9 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
                 if (pn_llama_gpu_upload(model) == 0 &&
                     pn_llama_model_gpu_loaded(model)) {
                     model->forward = pn_llama_forward_cuda;
-                    fprintf(stderr, "engine: llama on GPU (single die)\n");
+                    pn_logf("engine: llama on GPU (single die)\n");
                 } else {
-                    fprintf(stderr, "engine: llama GPU upload skipped/"
+                    pn_logf("engine: llama GPU upload skipped/"
                                     "failed\n");
                 }
             }
@@ -1501,9 +1497,9 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
             if (accel_ok && model->forward == pn_llama_forward) {
                 if (pn_llama_tt_upload(model) == 0 && pn_llama_model_tt_loaded(model)) {
                     model->forward = pn_llama_forward_tt;
-                    fprintf(stderr, "engine: llama on Tenstorrent (projections on card)\n");
+                    pn_logf("engine: llama on Tenstorrent (projections on card)\n");
                 } else {
-                    fprintf(stderr, "engine: llama Tenstorrent upload skipped/"
+                    pn_logf("engine: llama Tenstorrent upload skipped/"
                                     "failed\n");
                 }
             }
@@ -1520,7 +1516,7 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
             model->forward = pn_llama_forward_f32;
         }
     } else {
-        fprintf(stderr, "pn_load: architecture not yet supported\n");
+        pn_logf("pn_load: architecture not yet supported\n");
         pn_model_free(model);
         pn_gguf_close(gguf);
         return NULL;
@@ -1528,7 +1524,7 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
 
     model->tokenizer = pn_tokenizer_from_gguf(gguf);
     if (!model->tokenizer) {
-        fprintf(stderr, "pn_load: failed to build tokenizer\n");
+        pn_logf("pn_load: failed to build tokenizer\n");
         pn_model_free(model);
         pn_gguf_close(gguf);
         return NULL;
@@ -1551,24 +1547,17 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         model->chat_add_bos = (b && (!im || b < im)) ? 1 : 0;
         model->chat_trim_content = pn_chat_template_trims_content(chat_tmpl) ? 1 : 0;
     }
-    fprintf(stderr, "engine: chat style: %s%s%s\n",
+    pn_logf("engine: chat style: %s%s%s\n",
             pn_chat_style_name(model->chat_style),
             model->chat_add_bos ? " +bos" : "",
             model->chat_trim_content ? " +trim" : "");
 
 #ifdef USE_THREADS
-    {
-        const char *nt = getenv("PN_THREADS");
-        model->pool = fw_pool_new(nt ? atoi(nt) : 0);
-    }
-    if (model->pool) {
-        fprintf(stderr, "engine: thread pool created\n");
-        pn_qmv_set_pool(model->pool);
-    }
+    model->pool = pn_engine_pool_acquire();
 #endif
 
     const char *name = pn_gguf_get_str(gguf, "general.name");
-    fprintf(stderr, "engine: loaded %s (%d layers, %d params roughly)\n",
+    pn_logf("engine: loaded %s (%d layers, %d params roughly)\n",
            name ? name : path,
            model->config.n_layer,
            model->config.n_vocab * model->config.n_embd);
@@ -1659,10 +1648,7 @@ void pn_model_free(pn_model *model) {
 
     if (model->tokenizer) ft_free(model->tokenizer);
 #ifdef USE_THREADS
-    if (model->pool) {
-        pn_qmv_set_pool(NULL);
-        fw_pool_free(model->pool);
-    }
+    pn_engine_pool_release(model->pool);
 #endif
     pn_host_release(model->host_admitted);
     free(model->path);
@@ -1788,7 +1774,7 @@ pn_state* pn_state_new(pn_model *model) {
         free(state);
         return NULL;
     }
-    fprintf(stderr, "engine: arena allocated (%.1f KB)\n", (double)arena_size / 1024.0);
+    pn_logf("engine: arena allocated (%.1f KB)\n", (double)arena_size / 1024.0);
 
     return state;
 }
@@ -2293,7 +2279,7 @@ static int short_row_refill(float *logits, int n_vocab, int reason)
     __atomic_fetch_add(&g_short_stats.refill[reason], 1ul, __ATOMIC_RELAXED);
     if (t_short_fill(t_short_ctx, logits, n_vocab) != 0) {
         __atomic_fetch_add(&g_short_stats.fill_failed, 1ul, __ATOMIC_RELAXED);
-        fprintf(stderr, "sampler: short row fill failed; sampling the short row\n");
+        pn_logf("sampler: short row fill failed; sampling the short row\n");
         return 0;
     }
     return 1;
@@ -2746,7 +2732,7 @@ static void grammar_note_mask_step(const float *logits, int n_vocab)
     g_grammar_mask_steps++;
     if (!grammar_row_is_sparse(logits, n_vocab)) return;
     g_grammar_sparse_rows++;
-    fprintf(stderr, "[tool_grammar] INVARIANT VIOLATED: mask applied to a "
+    pn_logf("[tool_grammar] INVARIANT VIOLATED: mask applied to a "
             "SPARSE top-k row (masked_steps=%lu sparse_rows=%lu) — the "
             "full-logits row was armed LATE; the grammar can only see ~k "
             "tokens this step and may fail open\n",
@@ -3119,7 +3105,7 @@ static struct {
 static void sampler_dist_report(void)
 {
     if (g_dist.draws)
-        fprintf(stderr, "SAMPLER DIST — %lu draws, %lu scored, %lu inexact (refill), TVD max %.3e "
+        pn_logf("SAMPLER DIST — %lu draws, %lu scored, %lu inexact (refill), TVD max %.3e "
                         "mean %.3e\n", g_dist.draws, g_dist.scored, g_dist.inexact,
                 g_dist.max_tvd, g_dist.scored ? g_dist.sum_tvd / (double)g_dist.scored : 0.0);
 }
@@ -3136,7 +3122,7 @@ static struct {
 static void sampler_dist_tail_report(void)
 {
     if (g_dist_tail.nucleus + g_dist_tail.mixture + g_dist_tail.dense)
-        fprintf(stderr, "SAMPLER DIST TAIL — nucleus %lu, mixture %lu (residual rate mean %.3e, "
+        pn_logf("SAMPLER DIST TAIL — nucleus %lu, mixture %lu (residual rate mean %.3e, "
                         "true tail mass mean %.3e max %.3e), dense %lu, TVD max %.3e\n",
                 g_dist_tail.nucleus, g_dist_tail.mixture,
                 g_dist_tail.mixture ? g_dist_tail.sum_residual / (double)g_dist_tail.mixture : 0.0,
@@ -3290,7 +3276,7 @@ static int sampler_refill(float *logits, int n_vocab, pn_sampling_params *params
     g_topn_refills++;
     if (params->dense_row(params->dense_ctx, logits, n_vocab) == 0)
         return 1;
-    fprintf(stderr, "sampler: dense refill failed; sampling the top-N row\n");
+    pn_logf("sampler: dense refill failed; sampling the top-N row\n");
     return 0;
 }
 
@@ -3870,7 +3856,7 @@ static uint32_t sample_token_draw(float *logits, int n_vocab, pn_sampling_params
             if (!short_row_refill(logits, n_vocab, PN_SR_MASK)) {
                 g_topn_refills++;
                 if (params->dense_row(params->dense_ctx, logits, n_vocab) != 0)
-                    fprintf(stderr, "sampler: dense refill for the grammar mask failed\n");
+                    pn_logf("sampler: dense refill for the grammar mask failed\n");
             }
             t_grammar_row_final = 1;
             if (grammar_mask_from_shortlist(logits, n_vocab, params, tg, recent_tokens,
@@ -3930,7 +3916,7 @@ static uint32_t sample_token_draw(float *logits, int n_vocab, pn_sampling_params
              * never emits garbage.  Advance the grammar by it (so a driver-side
              * hook that tracks completion sees the end) and return immediately;
              * skip normal sampling entirely. */
-            fprintf(stderr, "[tool_grammar] 0 survivors — fail-CLOSED (forcing EOS %u)\n",
+            pn_logf("[tool_grammar] 0 survivors — fail-CLOSED (forcing EOS %u)\n",
                     tg->forced_token);
             if (tg->advance && tg->st) {
                 const char *etxt = tg->token_text(tg->user, tg->forced_token);
@@ -3954,7 +3940,7 @@ static uint32_t sample_token_draw(float *logits, int n_vocab, pn_sampling_params
                 n_rejected++;
                 if (n_sample < 3) sample[n_sample++] = txt;
             }
-            fprintf(stderr, "[tool_grammar] WARN: 0 survivors this step — "
+            pn_logf("[tool_grammar] WARN: 0 survivors this step — "
                     "fail-open (mask skipped) [nv=%d n_vocab=%d empty=%d "
                     "logit_skipped=%d rejected=%d s0='%s' s1='%s' s2='%s']\n",
                     nv, n_vocab, n_empty, n_skipped, n_rejected,
@@ -4089,7 +4075,7 @@ char* pn_generate(pn_model *model, pn_state *state,
         int n_prompt = pn_rwkvx_encode(model->weights, prompt, prompt_buf, 8192);
         if (n_prompt == 0) return NULL;
 
-        fprintf(stderr, "generate: prompt tokenized to %d tokens\n", n_prompt);
+        pn_logf("generate: prompt tokenized to %d tokens\n", n_prompt);
 
         int max_recent = params->repeat_last_n;
         uint32_t *recent = calloc(max_recent, sizeof(uint32_t));
@@ -4164,12 +4150,12 @@ char* pn_generate(pn_model *model, pn_state *state,
                                                false);  /* no EOS */
     }
     if (!prompt_tokens || n_prompt_tokens == 0) {
-        fprintf(stderr, "generate: tokenization failed\n");
+        pn_logf("generate: tokenization failed\n");
         free(prompt_tokens);
         return NULL;
     }
 
-    fprintf(stderr, "generate: prompt tokenized to %d tokens\n", n_prompt_tokens);
+    pn_logf("generate: prompt tokenized to %d tokens\n", n_prompt_tokens);
 
     int max_recent = params->repeat_last_n;
     uint32_t *recent = calloc(max_recent, sizeof(uint32_t));
@@ -4202,7 +4188,7 @@ char* pn_generate(pn_model *model, pn_state *state,
         if (logits) tm_free(logits);
         logits = model->forward(model, (uint32_t)prompt_tokens[i], state);
         if (!logits) {
-            fprintf(stderr, "generate: forward pass failed at token %d\n", i);
+            pn_logf("generate: forward pass failed at token %d\n", i);
             free(prompt_tokens);
             free(recent);
             return NULL;
@@ -4515,7 +4501,7 @@ char* pn_transcribe(pn_model *model, pn_state *state,
                     const float *audio_samples, int n_samples,
                     int sample_rate) {
     (void)model; (void)state; (void)audio_samples; (void)n_samples; (void)sample_rate;
-    fprintf(stderr, "pn_transcribe: not yet supported (requires Whisper model)\n");
+    pn_logf("pn_transcribe: not yet supported (requires Whisper model)\n");
     return NULL;
 }
 
@@ -4523,14 +4509,14 @@ int pn_synthesize(pn_model *model, pn_state *state,
                   const char *text, float **out_samples,
                   int *out_sample_rate) {
     (void)model; (void)state; (void)text; (void)out_samples; (void)out_sample_rate;
-    fprintf(stderr, "pn_synthesize: not yet supported (requires TTS model)\n");
+    pn_logf("pn_synthesize: not yet supported (requires TTS model)\n");
     return -1;
 }
 
 int pn_attach_vision(pn_model *model, const char *mmproj_path) {
     if (!model || !mmproj_path) return -1;
     pn_gguf_file *g = pn_gguf_open(mmproj_path);
-    if (!g) { fprintf(stderr, "pn_attach_vision: cannot open %s\n", mmproj_path); return -1; }
+    if (!g) { pn_logf("pn_attach_vision: cannot open %s\n", mmproj_path); return -1; }
     uint64_t admitted_before = pn_host_admit_thread_total();
     pn_vision_model *v = pn_vision_load(g);
     pn_gguf_close(g);   /* vision weights are dequantized to owned F32 copies */
@@ -4631,7 +4617,7 @@ char* pn_describe_embeds(pn_model *model, pn_state *state,
                          pn_stop_callback should_stop, void *stop_data) {
     if (!model || !state || !img_embds || n_img <= 0) return NULL;
     if (embd_dim != model->config.n_embd) {
-        fprintf(stderr, "pn_describe_embeds: embd_dim %d != n_embd %d\n",
+        pn_logf("pn_describe_embeds: embd_dim %d != n_embd %d\n",
                 embd_dim, model->config.n_embd);
         return NULL;
     }
@@ -4656,7 +4642,7 @@ char* pn_describe_embeds(pn_model *model, pn_state *state,
                 else if (ld[v] > ld[b]) { cc = b; b = v; }
                 else if (ld[v] > ld[cc]) cc = v;
             }
-            fprintf(stderr, "  step %d: sampled=%u  top=[%d %.2f, %d %.2f, %d %.2f] (im_end=%d eos=%d)\n",
+            pn_logf("  step %d: sampled=%u  top=[%d %.2f, %d %.2f, %d %.2f] (im_end=%d eos=%d)\n",
                     i, nt, a, ld[a], b, ld[b], cc, ld[cc], im_end, eos);
         }
         tm_free(logits);
@@ -5175,14 +5161,14 @@ char* pn_describe_stream(pn_model *model, pn_state *state,
                          pn_token_callback callback, void *user_data,
                          pn_stop_callback should_stop, void *stop_data) {
     if (!model || !state || !image_rgb) return NULL;
-    if (!model->vision) { fprintf(stderr, "pn_describe: no vision encoder attached\n"); return NULL; }
+    if (!model->vision) { pn_logf("pn_describe: no vision encoder attached\n"); return NULL; }
 
     float *img_embd = NULL;
     int img_dim = 0;
     int n_img = pn_vision_encode((pn_vision_model *)model->vision, image_rgb, width, height,
                                  &img_embd, &img_dim);
     if (n_img <= 0 || img_dim != model->config.n_embd) {
-        fprintf(stderr, "pn_describe: vision encode failed (n=%d dim=%d vs n_embd=%d)\n",
+        pn_logf("pn_describe: vision encode failed (n=%d dim=%d vs n_embd=%d)\n",
                 n_img, img_dim, model->config.n_embd);
         free(img_embd);
         return NULL;
@@ -5210,7 +5196,7 @@ char* pn_describe(pn_model *model, pn_state *state,
 int pn_vision_encode_rgb(pn_model *model, const uint8_t *image_rgb, int width, int height,
                          float **embeds_out, int *n_img_out, int *embd_dim_out) {
     if (!model || !image_rgb || !embeds_out || !n_img_out) return -1;
-    if (!model->vision) { fprintf(stderr, "pn_vision_encode_rgb: no vision encoder\n"); return -1; }
+    if (!model->vision) { pn_logf("pn_vision_encode_rgb: no vision encoder\n"); return -1; }
     float *emb = NULL;
     int dim = 0;
     int n_img = pn_vision_encode((pn_vision_model *)model->vision, image_rgb, width, height,
@@ -5228,7 +5214,7 @@ float* pn_detect(pn_model *model, pn_state *state,
     (void)model; (void)state; (void)image_rgb; (void)width; (void)height;
     (void)confidence_threshold;
     if (n_boxes_out) *n_boxes_out = 0;
-    fprintf(stderr, "pn_detect: not yet supported (requires YOLO/RF-DETR model)\n");
+    pn_logf("pn_detect: not yet supported (requires YOLO/RF-DETR model)\n");
     return NULL;
 }
 
@@ -5267,7 +5253,7 @@ static void spec_maxp_probe(const pn_spec_sample_ctx *c)
     sum1 += p1;
     sum2 += p1 + p2;
     if (++rows % 128u == 0u)
-        fprintf(stderr, "SPEC MAXP PROBE — rows %lu mean max p %.4f mean top-2 mass %.4f\n", rows,
+        pn_logf("SPEC MAXP PROBE — rows %lu mean max p %.4f mean top-2 mass %.4f\n", rows,
                 sum1 / (double)rows, sum2 / (double)rows);
 }
 
@@ -5548,7 +5534,7 @@ spec_emit:
                 continue;
             }
             else {
-                fprintf(stderr, "engine: speculative step failed; plain decode from here\n");
+                pn_logf("engine: speculative step failed; plain decode from here\n");
                 spec_k = 0;
                 spec_n_pending = spec_at = 0;
             }
@@ -5563,7 +5549,7 @@ spec_emit:
 #ifdef USE_TT
     pn_spec_rule_report(&spec_ctx, "cli");
     if (spec_aim)
-        fprintf(stderr, "engine: aimed drafts — %lu drafted, %lu moved off the head's argmax\n",
+        pn_logf("engine: aimed drafts — %lu drafted, %lu moved off the head's argmax\n",
                 aim.drafted, aim.moved);
     pn_spec_sample_rule_free(&spec_ctx);
     free(spec_ctx.row);
