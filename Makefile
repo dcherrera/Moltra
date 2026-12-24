@@ -3001,11 +3001,12 @@ tests/kokoro_text_ids: tests/kokoro_text_ids.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HD
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # The CUDA vocoder table vs the CPU table, op by op at Kokoro shapes (needs one die; USE_CUDA=1).
+# VC_RED=N builds a red mutation of the table (the test must then fail).
 tests/test_vocoder_ops_cuda: tests/test_vocoder_ops_cuda.c $(TTS_SRC) $(VOC_CUDA_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ $< $(TTS_SRC) $(VOC_CUDA_SRC) $(if $(USE_CUDA),$(FOUNDRY)/cuda/fc_cuda.c) \
-		-lm $(LDFLAGS_BLAS) $(LDFLAGS_CUDA)
+	$(CC) $(CFLAGS) $(if $(VC_RED),-DVC_RED=$(VC_RED)) -o $@ $< $(TTS_SRC) $(VOC_CUDA_SRC) \
+		$(if $(USE_CUDA),$(FOUNDRY)/cuda/fc_cuda.c) -lm $(LDFLAGS_BLAS) $(LDFLAGS_CUDA)
 
-# Kokoro on one die vs the CPU oracle, gate G1c (by hand or as a job: needs the model and a die).
+# Kokoro on one die vs the CPU oracle (by hand or as a job: needs the model and a die).
 tests/kokoro_cuda_check: tests/kokoro_cuda_check.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/kokoro_cuda_check.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
