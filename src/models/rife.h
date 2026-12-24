@@ -89,6 +89,11 @@ typedef struct pn_rife_ops {
 /** The C reference backend (single thread, plain loops, the order every other backend is checked against). */
 const pn_rife_ops *pn_rife_ops_cpu(void);
 
+#ifdef USE_BLAS
+/** The host backend with the conv GEMMs on BLAS (Accelerate / OpenBLAS); other ops are the C reference. */
+const pn_rife_ops *pn_rife_ops_blas(void);
+#endif
+
 /* ---- the network (rife.c) ---- */
 
 /** One sized instance of the network on one backend: two image slots with their Head features. */
