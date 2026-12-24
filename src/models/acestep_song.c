@@ -117,21 +117,96 @@ static int n_tiles(int T, int chunk, int overlap)
     return (T + stride - 1) / stride;
 }
 
+/* An edit mode's source and reference, encoded. */
+typedef struct {
+    float *pad;        /* the source, planar [ch][n_pad] (extend: padded with silence) */
+    size_t n_pad;
+    float *lat, *ref;  /* their latents [n][64] */
+    int n_lat, n_ref, t0, t1;
+} src_t;
+
+static void src_free(src_t *s)
+{
+    free(s->pad), free(s->lat), free(s->ref);
+    memset(s, 0, sizeof(*s));
+}
+
+/* Interleaved [n][ch] -> planar [ch][n] (malloc'd), or NULL. */
+static float *planar(const float *x, int ch, size_t n)
+{
+    float *p = malloc(sizeof(float) * (size_t)ch * n);
+    for (size_t i = 0; p && i < n; i++)
+        for (int c = 0; c < ch; c++)
+            p[(size_t)c * n + i] = x[i * (size_t)ch + (size_t)c];
+    return p;
+}
+
+/* VAE-encode planar audio[ch][n] into *lat (malloc'd); the frame count, or -1. */
+static int encode(const pn_acestep_model *m, const float *audio, size_t n, float **lat, int chunk, int ov)
+{
+    const pn_ace_vae *v = &m->core.vae;
+    *lat = malloc(sizeof(float) * (n / (size_t)v->hop + 2) * (size_t)v->latent_ch);
+    const int T = *lat ? pn_ace_vae_encode_tiled(v, audio, (int)n, chunk, ov, *lat, NULL, NULL) : -1;
+    return T;
+}
+
+/* The edit's source (when edit) and the reference (when given), encoded. 0 or -1. */
+static int prepare(const pn_acestep_model *m, const pn_acestep_song_req *r, int edit, src_t *s, int chunk, int ov)
+{
+    const int ch = m->core.vae.audio_ch;
+    memset(s, 0, sizeof(*s));
+    if (!m->core.vae.enc.loaded || (edit && (!r->src || r->src_n == 0))) {
+        pn_logf("acestep: an edit needs the source song, and a reference the VAE encoder\n");
+        return -1;
+    }
+    float *p = edit ? planar(r->src, ch, r->src_n) : NULL;
+    int rc = edit && !p;
+    if (!rc && r->mode == PN_ACE_REPAINT) {
+        rc = pn_ace_outpaint(p, ch, r->src_n, PN_ACE_SAMPLE_RATE, m->core.vae.hop, r->start_s, r->end_s, &s->pad,
+                             &s->n_pad, &s->t0, &s->t1);
+        free(p);
+    } else if (!rc && edit) {
+        s->pad = p, s->n_pad = r->src_n;
+    }
+    if (!rc && edit)
+        rc = (s->n_lat = encode(m, s->pad, s->n_pad, &s->lat, chunk, ov)) <= 0;
+    if (!rc && r->ref && r->ref_n > 0) {  /* the timbre: the reference's first seconds */
+        const size_t cap = (size_t)PN_ACE_REF_MAX_S * PN_ACE_SAMPLE_RATE, n = r->ref_n < cap ? r->ref_n : cap;
+        float *q = planar(r->ref, ch, n);
+        rc = !q || (s->n_ref = encode(m, q, n, &s->ref, chunk, ov)) <= 0;
+        free(q);
+    }
+    if (rc)
+        src_free(s);
+    return rc ? -1 : 0;
+}
+
 int pn_acestep_song_make(pn_acestep_model *m, const pn_acestep_song_req *r, pn_acestep_song *out,
                          pn_acestep_progress_fn progress, void *user)
 {
     memset(out, 0, sizeof(*out));
-    if (r->plan && !m->lm_f) {
+    const int edit = r->mode == PN_ACE_COVER || r->mode == PN_ACE_REPAINT, plan = r->plan && !edit;
+    const int chunk = r->vae_chunk > 0 ? r->vae_chunk : PN_ACE_VAE_CHUNK;
+    const int ov = r->vae_overlap > 0 ? r->vae_overlap : PN_ACE_VAE_OVERLAP;
+    src_t s = { 0 };
+    if ((edit || r->ref) && prepare(m, r, edit, &s, chunk, ov) != 0)
+        return -1;
+    if (plan && !m->lm_f) {
+        src_free(&s);
         pn_logf("acestep: a planned song needs the LM (open the model with it, or plan off)\n");
         return -1;
     }
-    if (pn_ace_lm_meta_from(&out->plan, &r->prompt) != 0)
+    if (pn_ace_lm_meta_from(&out->plan, &r->prompt) != 0) {
+        src_free(&s);
         return -1;
-    if (!r->plan && out->plan.duration_s <= 0)
+    }
+    if (edit)
+        out->plan.duration_s = (double)s.n_lat / PN_ACE_FRAMES_PER_SECOND;
+    else if (!plan && out->plan.duration_s <= 0)
         out->plan.duration_s = PN_ACE_DEFAULT_DURATION;
     relay_t rl = { progress, user, "plan", 0, (int)(out->plan.duration_s * PN_ACE_LM_CODES_PER_SECOND) };
     int rc = 0;
-    if (r->plan) {
+    if (plan) {
         rc = pn_ace_lm_plan(&m->lm, &out->plan, &r->lm, &out->codes, &out->n_codes, relay_count, &rl);
         if (rc != 0)
             goto fail;
@@ -144,6 +219,9 @@ int pn_acestep_song_make(pn_acestep_model *m, const pn_acestep_song_req *r, pn_a
     q.codes = out->codes;
     q.n_codes = out->n_codes;
     q.sample = r->sample;
+    q.mode = r->mode;
+    q.src = s.lat, q.n_src = s.n_lat, q.region0 = s.t0, q.region1 = s.t1, q.strength = r->strength;
+    q.timbre = s.ref, q.n_timbre = s.n_ref;
     const int T = pn_acestep_frames(&m->core, &q);
     const size_t frames = pn_acestep_samples(&m->core, T);
     const int ch = m->core.vae.audio_ch;
@@ -162,11 +240,12 @@ int pn_acestep_song_make(pn_acestep_model *m, const pn_acestep_song_req *r, pn_a
         rc = d == PN_DIFF_OK ? 0 : d == PN_DIFF_CANCELLED ? -2 : -1;
     }
     if (!rc) {
-        const int chunk = r->vae_chunk > 0 ? r->vae_chunk : PN_ACE_VAE_CHUNK;
-        const int ov = r->vae_overlap > 0 ? r->vae_overlap : PN_ACE_VAE_OVERLAP;
         rl.stage = "decode", rl.done = 0, rl.total = n_tiles(T, chunk, ov);
         rc = pn_acestep_decode(&m->core, x0, T, chunk, ov, audio, relay_count, &rl, NULL, NULL);
     }
+    if (!rc && r->mode == PN_ACE_REPAINT)  /* the source's own samples outside the region (the VAE is lossy) */
+        pn_ace_wave_splice(audio, ch, frames, s.pad, s.n_pad, (size_t)s.t0 * m->core.vae.hop,
+                           (size_t)s.t1 * m->core.vae.hop);
     if (!rc) {
         out->gain = pn_acestep_post(audio, ch, frames, out->pcm);
         out->frames = frames;
@@ -175,9 +254,38 @@ int pn_acestep_song_make(pn_acestep_model *m, const pn_acestep_song_req *r, pn_a
     }
     free(x0);
     free(audio);
-    if (rc == 0)
+    if (rc == 0) {
+        src_free(&s);
         return 0;
+    }
 fail:
+    src_free(&s);
     pn_acestep_song_free(out);
     return rc;
+}
+
+int pn_acestep_song_task(pn_acestep_song_req *r, const char *task, double duration_s, char *err, size_t err_cap)
+{
+    const double src_s = (double)r->src_n / PN_ACE_SAMPLE_RATE;
+    r->mode = PN_ACE_TEXT2MUSIC;
+    if (r->end_s <= 0)
+        r->end_s = -1;
+    if (!task || !*task || strcmp(task, "text2music") == 0)
+        return 0;
+    const int extend = strcmp(task, "extend") == 0;
+    r->mode = strcmp(task, "cover") == 0 ? PN_ACE_COVER : strcmp(task, "repaint") == 0 || extend ? PN_ACE_REPAINT
+                                                                                             : PN_ACE_TEXT2MUSIC;
+    const char *why = r->mode == PN_ACE_TEXT2MUSIC ? "task is text2music, cover, repaint or extend"
+                    : !r->src || r->src_n == 0      ? "the task needs the source audio"
+                    : r->strength < 0 || r->strength > 1 ? "strength is 0 .. 1"
+                    : extend && duration_s <= src_s ? "extend needs a duration past the source"
+                                                     : NULL;
+    if (why) {
+        if (err && err_cap)
+            snprintf(err, err_cap, "%s", why);
+        return -1;
+    }
+    if (extend)  /* the new part: from the source end to the new length */
+        r->start_s = src_s, r->end_s = duration_s;
+    return 0;
 }

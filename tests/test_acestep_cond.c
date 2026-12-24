@@ -5,8 +5,9 @@
  * @brief  The ACE-Step condition encoder on a tiny synthetic `acestep-dit` GGUF (lyric and timbre encoders of 2
  *         bidirectional Qwen3 layers each, sliding then full, GQA 4/2 x 8; text projector; silence latent) against
  *         a plain double-precision reference: packing order lyric / timbre (first position) / text, the silence
- *         default for the timbre input, an explicit reference, the lyric token lookup, the loader's refusals, and the FSQ tokenizer (pooler on CLS + pool
- *         frames, silence padding, tanh and round-half-up).
+ *         default for the timbre input, an explicit reference, the lyric token lookup, the loader's refusals, the
+ *         FSQ tokenizer (pooler on CLS + pool frames, silence padding, tanh and round-half-up), and the edit modes'
+ *         contexts, splices and extend padding.
  *
  * @status Done.
  * @issues None
@@ -23,6 +24,7 @@
 #include "../src/formats/gguf_kv_write.h"
 #include "../src/models/acestep_cond.h"
 #include "../src/models/acestep_fsq.h"
+#include "../src/models/acestep_modes.h"
 
 #define H 32
 #define FF 48
@@ -349,6 +351,77 @@ static void test_tokenize(pn_ace_cond *c)
     CHECK(pn_ace_fsq_quantize(mid) == 4 + 4 * 8 + 4 * 64 + 2 * 512 + 2 * 2560 + 2 * 12800, "quantizer middle (half up)");
 }
 
+/* Mode contexts: cover = the round trip of the source (mask 1); repaint = region silence with mask 1, the source with
+ * mask 0 elsewhere; the silence latent past the source either way. */
+static void test_mode_context(pn_ace_cond *c)
+{
+    enum { NS = 7, T = 8 };
+    float src[NS * TB], ctx[T * 2 * TB], rt[3 * POOL * TB];
+    int codes[3];
+    for (int i = 0; i < NS * TB; i++)
+        src[i] = rnd(1.5f);
+    const double *sil = V("silence_latent", 0);
+    CHECK(pn_ace_mode_context(c, PN_ACE_COVER, src, NS, T, 0, 0, ctx) == 0, "cover context");
+    const int G = pn_ace_cond_tokenize(c, src, NS, codes);
+    CHECK(G == 3 && pn_ace_cond_detok(c, codes, G, rt, NULL, NULL) == 0, "round trip");
+    int ok = 1;
+    for (int t = 0; t < T; t++)
+        for (int j = 0; j < TB; j++) {
+            const float want = t < NS ? rt[t * TB + j] : (float)sil[t * TB + j];
+            ok &= ctx[t * 2 * TB + j] == want && ctx[t * 2 * TB + TB + j] == 1.0f;
+        }
+    CHECK(ok, "cover: the round trip, then silence; mask 1");
+    CHECK(pn_ace_mode_context(c, PN_ACE_REPAINT, src, NS, T, 2, 5, ctx) == 0, "repaint context");
+    ok = 1;
+    for (int t = 0; t < T; t++) {
+        const int in = t >= 2 && t < 5;
+        for (int j = 0; j < TB; j++) {
+            const float want = in || t >= NS ? (float)sil[t * TB + j] : src[t * TB + j];
+            ok &= ctx[t * 2 * TB + j] == want && ctx[t * 2 * TB + TB + j] == (in ? 1.0f : 0.0f);
+        }
+    }
+    CHECK(ok, "repaint: region silence with mask 1, the source with mask 0");
+    CHECK(pn_ace_mode_context(c, PN_ACE_TEXT2MUSIC, src, NS, T, 0, 0, ctx) == -1, "text2music has no source context");
+    CHECK(pn_ace_mode_context(c, PN_ACE_REPAINT, NULL, 0, T, 0, 1, ctx) == -1, "repaint without a source");
+}
+
+/* Repaint splices keep the source outside the region; extend pads the source with silence and moves the region. */
+static void test_splices(void)
+{
+    float x[6 * 2], s[4 * 2];
+    for (int i = 0; i < 12; i++)
+        x[i] = 100.0f + (float)i;
+    for (int i = 0; i < 8; i++)
+        s[i] = -(float)i;
+    pn_ace_latent_splice(x, s, 4, 6, 2, 1, 3);  /* frames 0 and 3 from the source; 1, 2 kept; 4, 5 past it */
+    CHECK(x[0] == 0.0f && x[1] == -1.0f && x[2] == 102.0f && x[5] == 105.0f && x[6] == -6.0f && x[7] == -7.0f &&
+          x[8] == 108.0f && x[11] == 111.0f, "latent splice");
+    float a[2 * 5], b[2 * 4];
+    for (int i = 0; i < 10; i++)
+        a[i] = 10.0f + (float)i;
+    for (int i = 0; i < 8; i++)
+        b[i] = -(float)i - 1;
+    pn_ace_wave_splice(a, 2, 5, b, 4, 1, 3);  /* planar: channel 1 starts at a[5] / b[4] */
+    CHECK(a[0] == -1.0f && a[1] == 11.0f && a[2] == 12.0f && a[3] == -4.0f && a[4] == 14.0f && a[5] == -5.0f &&
+          a[8] == -8.0f && a[9] == 19.0f, "wave splice");
+    float src[2 * 100], *p = NULL;
+    for (int i = 0; i < 200; i++)
+        src[i] = 1.0f + (float)i;
+    size_t n = 0;
+    int t0 = -1, t1 = -1;
+    CHECK(pn_ace_outpaint(src, 2, 100, 100, 10, -0.5, 1.2, &p, &n, &t0, &t1) == 0 && n == 170 && t0 == 0 && t1 == 17 &&
+          p[0] == 0.0f && p[49] == 0.0f && p[50] == 1.0f && p[149] == 100.0f && p[150] == 0.0f && p[169] == 0.0f &&
+          p[170 + 50] == 101.0f, "extend both ways: n %zu region %d..%d", n, t0, t1);
+    free(p), p = NULL;
+    CHECK(pn_ace_outpaint(src, 2, 100, 100, 10, 0.3, -1, &p, &n, &t0, &t1) == 0 && n == 100 && t0 == 3 && t1 == 10,
+          "inpaint to the end: region %d..%d", t0, t1);
+    free(p), p = NULL;
+    CHECK(pn_ace_outpaint(src, 2, 100, 100, 10, -0.4, -1, &p, &n, &t0, &t1) == 0 && n == 140 && t0 == 0 && t1 == 4,
+          "prepend: region %d..%d", t0, t1);
+    free(p), p = NULL;
+    CHECK(pn_ace_outpaint(src, 2, 100, 100, 10, 0.5, 0.5, &p, &n, &t0, &t1) == -1 && p == NULL, "an empty region");
+}
+
 static void test_lookup(const char *dir)
 {
     char path[256];
@@ -407,6 +480,8 @@ int main(void)
     test_encode(&c);
     test_detok(&c);
     test_tokenize(&c);
+    test_mode_context(&c);
+    test_splices();
     pn_ace_cond_free(&c);
     pn_gguf_close(f);
     test_lookup(dir);

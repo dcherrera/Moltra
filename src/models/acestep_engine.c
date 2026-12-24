@@ -199,13 +199,18 @@ int pn_music_generate(pn_model *model, const pn_music_req *q, pn_music_progress_
         snprintf(ts, sizeof(ts), "%d", q->time_sig);
     pn_acestep_song_req r;
     pn_acestep_song_defaults(&r);
-    r.prompt = (pn_ace_prompt_in){ q->prompt, q->lyrics, q->language, q->key, ts[0] ? ts : NULL, q->bpm, q->duration_s, 0 };
+    r.prompt = (pn_ace_prompt_in){ q->prompt, q->lyrics, q->language, q->key, ts[0] ? ts : NULL, q->bpm, q->duration_s,
+                                   0, NULL };
     r.plan = q->plan != 0;
     r.lm.seed = r.sample.seed = q->seed;
     if (q->steps > 0)
         r.sample.steps = q->steps;
     if (q->shift > 0)
         r.sample.shift = (float)q->shift;
+    r.src = q->src_pcm, r.src_n = q->src_n, r.start_s = q->start_s, r.end_s = q->end_s, r.strength = (float)q->strength;
+    r.ref = q->ref_pcm, r.ref_n = q->ref_pcm ? q->ref_n : 0;
+    if (pn_acestep_song_task(&r, q->task, q->duration_s, err, err_cap) != 0)
+        return PN_MUSIC_GEN_INVALID;
     stage_clock c = { progress, user, NULL, 0, 0, 0, 0, 0 };
     const double t0 = now_s();
     pn_acestep_song s;

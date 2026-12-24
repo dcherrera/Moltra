@@ -4,9 +4,10 @@
  * @file   acestep.h
  * @brief  ACE-Step 1.5 turbo, a song on the CPU op tables: the caption and lyric prompts, the text
  *         encoder, the condition encoder, the context (LM codes detokenized, or silence), the turbo sampler -> the
- *         clean latent x0 [T][64] at 25 Hz. T = 5 per code, else int(duration * 25), rounded up to the DiT patch
- *         (the C reference's rule), so an odd length runs one more frame. Then the Oobleck VAE (x1920: 48 kHz
- *         stereo) and the song post-process (peak at -1 dBFS) in acestep_audio.c.
+ *         clean latent x0 [T][64] at 25 Hz. T = 5 per code, the source's frames (cover, repaint), else
+ *         int(duration * 25), rounded up to the DiT patch (the C reference's rule), so an odd length runs one more
+ *         frame. Edit modes per acestep_modes.h. Then the Oobleck VAE (x1920: 48 kHz stereo) and the song
+ *         post-process (peak at -1 dBFS) in acestep_audio.c.
  *
  * @status Done.
  * @issues None
@@ -17,6 +18,7 @@
 
 #include "acestep_cond.h"
 #include "acestep_dit.h"
+#include "acestep_modes.h"
 #include "acestep_prompt.h"
 #include "acestep_sample.h"
 #include "acestep_te.h"
@@ -41,6 +43,13 @@ typedef struct {
     const int *codes;         /* the LM's 5 Hz codes (0 .. 63,999), or NULL: text2music from silence */
     int n_codes;
     pn_ace_sample_opts sample;
+    pn_ace_mode mode;         /* PN_ACE_TEXT2MUSIC (codes or silence), PN_ACE_COVER, PN_ACE_REPAINT */
+    const float *src;         /* cover / repaint: the source's latents [n_src][64] (VAE-encoded); T = n_src */
+    int n_src;
+    int region0, region1;     /* repaint: latent frames [region0, region1) regenerate, the rest is the source */
+    float strength;           /* cover: the share of the steps on the source (then silence and text2music); 0 = 1 */
+    const float *timbre;      /* a reference's latents [n_timbre][64] for the timbre encoder, or NULL (silence) */
+    int n_timbre;
 } pn_acestep_req;
 
 typedef struct pn_acestep {

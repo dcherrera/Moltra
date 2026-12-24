@@ -8,6 +8,7 @@
 set -u
 D=build/acestep_sample_red
 MUTANTS='
+src/models/acestep_sample.c|s/o->context_after && i >= o->switch_step/o->context_after \&\& i > o->switch_step/
 src/models/acestep_sample.c|s/pn_diff_rng_randn\(&g, x, n, 1\);/pn_diff_rng_randn(\&g, x, n, 0);/
 src/models/acestep_sample.c|s/memcpy\(xin \+ \(size_t\)f \* w, context/memcpy(xin + (size_t)f * w + oc, context/
 src/models/acestep_sample.c|s/pn_diff_flow_x0\(den, x, v, n, t\);/pn_diff_flow_x0(den, x, v, n, s.sigma[i + 1]);/

@@ -2929,9 +2929,10 @@ tests/test_acestep_dit: tests/test_acestep_dit.c tests/acestep_dit_ref.inc tests
 
 # The ACE-Step condition encoder on a tiny synthetic GGUF vs a double-precision reference
 # (red proof: tests/host/acestep_cond_red.sh)
-tests/test_acestep_cond: tests/test_acestep_cond.c tests/acestep_ref_ops.inc src/models/acestep_cond.c src/models/acestep_detok.c \
+tests/test_acestep_cond: tests/test_acestep_cond.c tests/acestep_ref_ops.inc src/models/acestep_cond.c src/models/acestep_detok.c src/models/acestep_modes.c \
 		src/models/acestep_wload.c $(DIFFUSION_LIB) $(INGOT_LIB) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_acestep_cond.c src/models/acestep_cond.c src/models/acestep_detok.c src/models/acestep_fsq.c \
+		src/models/acestep_modes.c \
 		src/models/acestep_wload.c src/formats/gguf.c src/formats/gguf_ingot.c src/core/pn_log.c \
 		src/formats/gguf_kv_write.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(FOUNDRY)/safetensors/safetensors.c \
 		$(DIFFUSION_LIB) $(INGOT_LIB) -lm $(LDFLAGS) $(LDFLAGS_BLAS)

@@ -803,6 +803,14 @@ typedef struct {
     int plan;                     /* 1: the LM plans the song; 0: DiT only */
     int steps;                    /* 0 = 8 */
     double shift;                 /* 0 = 3 */
+    /* edit modes (need the model's VAE encoder; they run without the planner) */
+    const char *task;             /* NULL or "text2music", "cover", "repaint", "extend" */
+    const float *src_pcm;         /* cover / repaint / extend: the source, interleaved stereo 48 kHz */
+    size_t src_n;                 /* its frames */
+    double start_s, end_s;        /* repaint: the region (end 0 = the source end; outside the source = extend) */
+    double strength;              /* cover: the share of the steps on the source, 0 .. 1 (0 = 1) */
+    const float *ref_pcm;         /* a timbre reference (interleaved stereo 48 kHz; its first 30 s), or NULL */
+    size_t ref_n;
 } pn_music_req;
 
 typedef struct {
