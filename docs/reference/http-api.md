@@ -1,3 +1,5 @@
+| `capabilities` | array | What the model serves beyond chat: `["music"]` for a music model (`POST /v1/audio/generations`). Omitted for every other model. |
+| `POST` | `/v1/audio/generations` | songs from a music model | client |
 # Moltra — HTTP API Reference
 
 The server speaks HTTP/1.1 over TCP. Every response carries
@@ -565,6 +567,96 @@ All errors use the OpenAI shape (`error.type`, `error.code`, `error.param`).
 | 503 | `server_shutting_down` | Server is draining |
 
 Source: `openai_embeddings.c`, `embeddings_request.c`, `src/core/embed.c`.
+
+---
+
+## POST /v1/audio/generations
+
+A song (style prompt, optional lyrics, length) from a music model (`capabilities: ["music"]` in
+`GET /v1/models`). OpenAI has no music route: the shape follows `/v1/images/generations` (JSON in,
+`data[]` out) and `/v1/audio/speech` (raw audio out).
+
+```sh
+curl -s localhost:8080/v1/audio/generations -H 'Content-Type: application/json' \
+    -d '{"prompt":"warm lo-fi hip hop, rhodes, vinyl crackle","lyrics":"[Instrumental]","duration":60,"seed":42}'
+```
+
+### Request body
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `prompt` | string | required | The style / caption. At most 8192 bytes. |
+| `model` | string | the loaded music model | Routed like chat: with one model loaded any name reaches it (outside gateway mode). |
+| `lyrics` | string | `""` | `""` = instrumental. Structure tags (`[Verse 1]`, `[Chorus]`) are plain text. At most 2048 tokens (413 above). |
+| `duration` | number, seconds | the model picks (with a plan) | 10-600. |
+| `bpm` | integer | auto | 30-300. |
+| `key` | string | auto | `<A-G>[#\|b\|♯\|♭] major\|minor`, e.g. `"F# minor"`. |
+| `time_signature` | integer | auto | 2, 3, 4 or 6. |
+| `language` | string | auto | The lyrics' language code: `ar az bg bn ca cs da de el en es fa fi fr he hi hr ht hu id is it ja ko la lt ms ne nl no pa pl pt ro ru sa sk sr sv sw ta te th tl tr uk ur vi yue zh`, or `unknown`. |
+| `seed` | integer | random | 0 to 2^53 - 1. Same seed + same request = the same song on every target. Song i of `n` uses seed + i. |
+| `n` | integer | 1 | 1-4 songs, made one after another. |
+| `plan` | bool | true | false skips the planner (metadata + audio codes): faster, the diffusion model works from prompt and lyrics alone. |
+| `steps` | integer | the model's | 1-20 diffusion steps. |
+| `shift` | integer | the model's | 1, 2 or 3 (timestep schedule). |
+| `response_format` | `flac` / `wav` / `mp3` | `flac` | FLAC 16-bit, WAV PCM16, MP3 CBR; 48 kHz stereo. 400 `unsupported_format` when this build has no encoder for it. |
+| `output` | `json` / `binary` | `json` | `binary`: the raw file (`Content-Type: audio/flac`, `audio/wav`, `audio/mpeg`); `n` = 1, no `stream`. |
+| `stream` | bool | false | SSE progress, below. |
+
+Unknown fields are ignored.
+
+### Response — 200 (json)
+
+```json
+{
+  "created": 1798090000,
+  "data": [
+    {"b64_json": "ZkxhQwAA...", "seed": 42, "duration": 60.000, "format": "flac",
+     "plan": {"bpm": 84, "time_signature": 4, "key": "A minor", "language": "en"}}
+  ],
+  "usage": {"audio_seconds": 60.000, "lm_tokens": 352}
+}
+```
+
+`plan` holds what the song was made with (given or planned); a field the model did not report is
+left out. Each request writes one `[usage]` line (`id=mu-…`, `completion` = planner tokens,
+`choices` = songs).
+
+### Streaming response — 200 (SSE)
+
+```
+event: progress
+data: {"step":1,"of":1,"stage":"plan","index":0}
+
+event: progress
+data: {"step":3,"of":8,"stage":"diffuse","index":0}
+
+event: done
+data: {"created":...,"data":[...],"usage":{...}}
+```
+
+`stage` is `plan`, `encode`, `diffuse` or `decode`; `index` is the song (0 .. n-1). A failure after the
+stream opened is `event: error` with `data: {"error":{"message","type","code"}}`; a request refused
+before any progress gets a plain HTTP error. Closing the connection (any output) cancels at the
+next progress report.
+
+One request runs at a time per model; a second waits.
+
+### Error responses
+
+| Status | `code` | Condition |
+|--------|--------|-----------|
+| 400 | `invalid_json` | Body is not a JSON object |
+| 400 | `missing_required_parameter` | No `prompt` |
+| 400 | `invalid_value` / `invalid_type` | A field out of range or of the wrong type (`param` names it); `binary` with `n` > 1 or `stream` |
+| 400 | `unsupported_format` | This build cannot encode `response_format` |
+| 400 | `model_not_supported` | The model does not make music |
+| 404 | `model_not_found` | Several models loaded (or gateway mode) and `model` matches none |
+| 413 | `lyrics_too_long` | Lyrics over 2048 tokens (the message gives the count) |
+| 500 | `server_error` | The generation failed |
+| 503 | `no_models_loaded` | No model loaded |
+| 503 | `server_shutting_down` | Server is draining |
+
+Source: `openai_music.c`, `music_request.c`.
 
 ---
 
