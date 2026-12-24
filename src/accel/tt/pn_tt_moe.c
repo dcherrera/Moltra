@@ -805,7 +805,9 @@ static void moe_plant_pull_table(pn_tt_device *device, struct pn_tt_moe *moe)
      * leader posted. Cause not found; the pull bought no decode speed
      * (12.32 vs 12.29 tok/s), so it stays off. */
     moe->pull = false;
-    if (pn_tt_env_u32("PN_TT_MOE_PULL", 0u) == 0u || moe->member_count < 2u || !moe->cache[0])
+    /* the leader's table holds kPullMaxMembers (64, foundry resident_queue_protocol.h) */
+    if (pn_tt_env_u32("PN_TT_MOE_PULL", 0u) == 0u || moe->member_count < 2u || moe->member_count > 64u ||
+        !moe->cache[0])
         return;
     table[0] = PN_TT_MOE_PULL_MAGIC;
     table[1] = moe->member_count;
