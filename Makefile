@@ -2376,6 +2376,11 @@ tests/test_serve_nonstream_disconnect: tests/test_serve_nonstream_disconnect.c $
 tests/test_asr_backend: tests/test_asr_backend.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_asr_backend.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# POST /v1/audio/transcriptions end to end on the CPU core with the tiny Qwen3-ASR model.
+QWEN3_ASR_TINY_SRC = tests/qwen3_asr_tiny.c tests/qwen4exp_tiny_meta.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
+tests/test_asr_route_e2e: tests/test_asr_route_e2e.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_asr_route_e2e.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # POST /v1/audio/transcriptions through the real handler with a fake backend (no model).
 tests/test_openai_audio: tests/test_openai_audio.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
