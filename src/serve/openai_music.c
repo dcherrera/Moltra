@@ -24,17 +24,6 @@
 #define MU_ERR_MAX 256
 #define MU_SEED_MASK ((1ull << 53) - 1)   /* a drawn seed stays exact as a JSON number */
 
-static const pn_music_backend *g_backend;
-
-void oai_music_set_backend(const pn_music_backend *backend)
-{
-    g_backend = backend;
-}
-
-int oai_music_model_makes_music(const pn_model *model)
-{
-    return g_backend && g_backend->is_music && model && g_backend->is_music(model);
-}
 
 /* A fresh seed: splitmix64 over the clock, the pid and a counter. */
 static uint64_t draw_seed(void)
@@ -125,16 +114,17 @@ typedef struct {
 static int make_song(const oai_music_target *t, const pn_mu_request *mreq, uint64_t seed,
                      mu_stream *s, mu_done *d, int *lm_tokens, char *err, size_t err_cap)
 {
+    const pn_music_backend *be = oai_music_backend();
     pn_music_gen_opts opts = { mreq->prompt, mreq->lyrics, mreq->language, mreq->key,
                                mreq->duration_s, mreq->bpm, mreq->time_sig, seed,
                                mreq->plan ? 1 : 0, mreq->steps, mreq->shift };
     pn_music_gen_result r;
     memset(&r, 0, sizeof r);
-    int rc = g_backend->generate(t->model, t->state, &opts, on_progress, s, &r, err, err_cap);
+    int rc = be->generate(t->model, t->state, &opts, on_progress, s, &r, err, err_cap);
     if (rc == PN_MUSIC_OK && s->gone)
         rc = PN_MUSIC_ESTOPPED;
     if (rc == PN_MUSIC_OK)
-        rc = g_backend->encode(&r, mreq->format, &d->bytes, &d->n_bytes, err, err_cap);
+        rc = be->encode(&r, mreq->format, &d->bytes, &d->n_bytes, err, err_cap);
     if (rc == PN_MUSIC_OK) {
         *lm_tokens += r.lm_tokens;
         snprintf(d->key, sizeof d->key, "%s", r.key);
@@ -143,8 +133,8 @@ static int make_song(const oai_music_target *t, const pn_mu_request *mreq, uint6
                                 r.rate > 0 ? (double)r.n_frames / r.rate : 0.0,
                                 r.bpm, r.time_sig, d->key, d->language };
     }
-    if (g_backend->result_free)
-        g_backend->result_free(&r);
+    if (be->result_free)
+        be->result_free(&r);
     return rc;
 }
 
@@ -172,14 +162,15 @@ static void send_songs(mu_stream *s, const pn_mu_request *mreq, mu_done *done, i
 const char *oai_music_answer(int client_fd, const oai_music_target *target,
                              const pn_mu_request *mreq, int *lm_tokens)
 {
-    if (!oai_music_model_makes_music(target->model) || !g_backend->generate ||
-        !g_backend->encode) {
+    const pn_music_backend *be = oai_music_backend();
+    if (!oai_music_model_makes_music(target->model) || !be->generate ||
+        !be->encode) {
         hs_send_openai_error(client_fd, 400, "invalid_request_error", "model_not_supported",
                              "model", "this model does not make music");
         return "error";
     }
-    if (mreq->lyrics[0] && g_backend->lyric_tokens) {
-        int nt = g_backend->lyric_tokens(target->model, mreq->lyrics);
+    if (mreq->lyrics[0] && be->lyric_tokens) {
+        int nt = be->lyric_tokens(target->model, mreq->lyrics);
         if (nt > PN_MU_LYRICS_MAX_TOKENS) {
             char msg[160];
             snprintf(msg, sizeof msg, "the lyrics are %d tokens; the model reads at most %d",

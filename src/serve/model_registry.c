@@ -49,7 +49,7 @@
 #include "batch_sched.h"
 #include "batch_sched_slots.h"
 #include "model_session.h"
-#include "openai_music.h"
+#include "music_backend.h"
 #include "replica_affinity.h"
 #include "serve_backend_guard.h"
 
