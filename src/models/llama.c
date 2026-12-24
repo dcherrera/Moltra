@@ -1851,6 +1851,8 @@ tm_tensor* pn_llama_forward(pn_model *model, uint32_t token, pn_state *state) {
     if (!final_normed) return NULL;
     pn_vrms_norm_f32(hidden, qw->output_norm, final_normed, n_embd, cfg->rms_norm_eps);
     pn_residual_trace_record(cfg->n_layer, final_normed, n_embd);
+    if (state->hidden_out)
+        memcpy(state->hidden_out, final_normed, (size_t)n_embd * sizeof(float));
 
     /* 4. LM head: output @ normed -> logits */
     float *logits_raw = pn_arena_alloc_f32(arena, cfg->n_vocab);
@@ -2400,7 +2402,7 @@ tm_tensor* pn_llama_prefill(pn_model *model, const uint32_t *tokens,
                             pn_state *state) {
     tm_tensor *last = NULL;
     if (llama_batch_forward_seq(model, tokens, embd_rows, n_tokens, state,
-                                &last, NULL, NULL, /*commit_pos=*/1, 0, NULL) != 0)
+                                &last, NULL, state ? state->hidden_out : NULL, /*commit_pos=*/1, 0, NULL) != 0)
         return NULL;
     return last;
 }
@@ -3109,6 +3111,8 @@ tm_tensor* pn_llama_forward_f32(pn_model *model, uint32_t token, pn_state *state
     /* 3. Final RMSNorm */
     tm_tensor *normed = tm_rms_norm(hidden, w->output_norm, cfg->rms_norm_eps);
     tm_free(hidden);
+    if (state->hidden_out && normed)
+        memcpy(state->hidden_out, normed->data, (size_t)cfg->n_embd * sizeof(float));
 
     /* 4. LM head */
     tm_tensor *logits = tm_mv(w->output, normed);

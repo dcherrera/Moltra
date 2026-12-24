@@ -266,7 +266,7 @@ TILED_SRC = src/formats/gguf_tiled.c $(FOUNDRY)/tt/convert/ft_bfp.c
 
 # Qwen3-ASR shared core (CPU reference; the CUDA op table is QWEN3_ASR_CUDA_SRC).
 QWEN3_ASR_SRC = src/models/qwen3_asr_ops_cpu.c src/models/qwen3_asr_encoder.c src/models/qwen3_asr_load.c \
-	src/models/qwen3_asr.c src/models/qwen3_asr_parse.c src/models/qwen3_asr_split.c
+	src/models/qwen3_asr.c src/models/qwen3_asr_decoder.c src/models/qwen3_asr_parse.c src/models/qwen3_asr_split.c
 
 PN_SRC = \
 	src/core/engine.c \
@@ -3096,6 +3096,11 @@ tests/test_qwen3_asr_parse: tests/test_qwen3_asr_parse.c src/models/qwen3_asr_pa
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_parse.c src/models/qwen3_asr_parse.c
 tests/test_qwen3_asr_split: tests/test_qwen3_asr_split.c src/models/qwen3_asr_split.c src/models/qwen3_asr.h
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_split.c src/models/qwen3_asr_split.c -lm
+# The CPU pn_asr_decoder (prefill / step / reset, hidden_out) on a tiny model the test writes.
+tests/test_qwen3_asr_decoder: tests/test_qwen3_asr_decoder.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_decoder.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # PyTorch .pt reader (zip + whitelisted pickle) on archives the test builds.
 tests/test_torch_zip: tests/test_torch_zip.c src/convert/torch_zip.c src/convert/torch_pickle.c \
 		src/convert/torch_zip.h src/convert/torch_zip_internal.h tests/audio_check.h

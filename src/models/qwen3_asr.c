@@ -180,47 +180,34 @@ static int stream_delta(raw_text *r, pn_asr_delta_fn fn, void *user)
 static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok_list *t, int audio_at, int n_audio,
                   const float *emb, int max_new, pn_asr_delta_fn fn, void *user, raw_text *raw, double *prefill_s)
 {
-    const float **rows = calloc((size_t)t->n, sizeof(float *));
-    if (!rows)
+    pn_asr_decoder dec;
+    unsigned char *use = calloc((size_t)t->n, 1);
+    float *logits = malloc((size_t)m->config.n_vocab * sizeof(float));
+    if (!use || !logits || pn_asr_decoder_cpu(&dec, m, st) != 0) {
+        free(use);
+        free(logits);
         return -1;
-    for (int i = 0; i < n_audio; i++)
-        rows[audio_at + i] = emb + (size_t)i * (size_t)hp->out_dim;
-    double t0 = now_s();
-    pn_state_reset(st);
-    tm_tensor *logits = pn_llama_prefill(m, t->v, rows, t->n, st);
-    for (int i = 0; !logits && i < t->n; i++) {   /* the per-token path when the batched one declines */
-        if (i)
-            tm_free(logits);
-        st->embd_override = rows[i];
-        logits = m->forward(m, rows[i] ? 0 : t->v[i], st);
-        st->embd_override = NULL;
-        if (!logits)
-            break;
-        if (i + 1 < t->n) {
-            tm_free(logits);
-            logits = NULL;
-        }
     }
-    free(rows);
+    memset(use + audio_at, 1, (size_t)n_audio);
+    double t0 = now_s();
+    int ok = dec.reset(dec.ctx) == 0 && dec.prefill(dec.ctx, t->v, emb, use, t->n, logits, NULL) == 0;
+    free(use);
     *prefill_s = now_s() - t0;
-    if (logits)
-        dump_stage("logits0.f32", (const float *)logits->data, (size_t)logits->shape[0]);
-    int n = 0;
-    for (; logits && n < max_new; n++) {
-        int tok = argmax((const float *)logits->data, logits->shape[0]);
-        tm_free(logits);
-        logits = NULL;
+    int n = ok ? 0 : -1;
+    if (ok)
+        dump_stage("logits0.f32", logits, (size_t)dec.n_vocab);
+    for (; ok && n < max_new; n++) {
+        int tok = argmax(logits, dec.n_vocab);
         if (is_stop(hp, (uint32_t)tok))
             break;
         char *piece = ft_decode(m->tokenizer, &tok, 1);
         int bad = !piece || append_raw(raw, piece) != 0;
         free(piece);
-        if (bad || stream_delta(raw, fn, user) != 0)
+        if (bad || stream_delta(raw, fn, user) != 0 || dec.step(dec.ctx, (uint32_t)tok, logits, NULL) != 0)
             break;
-        logits = m->forward(m, (uint32_t)tok, st);
     }
-    if (logits)
-        tm_free(logits);
+    pn_asr_decoder_close(&dec);
+    free(logits);
     return n;
 }
 

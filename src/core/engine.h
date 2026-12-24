@@ -158,7 +158,9 @@ struct pn_state {
     pn_config *config;          /* Reference to model config */
     struct pn_arena *arena;     /* Per-token scratch arena */
     const float *embd_override; /* if set, forward uses this embedding (image token) */
-    uint64_t host_admitted;     /* host bytes admitted for this state
+    float *hidden_out;          /* if set, the CPU dense path (pn_llama_forward, pn_llama_prefill) writes the
+                                 * last row's final-normed hidden state here (n_embd floats) */
+    uint64_t host_admitted;    /* host bytes admitted for this state
                                  * (pn_host_admission.h); released on free */
 };
 
