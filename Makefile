@@ -297,6 +297,7 @@ PN_SRC = \
 	src/core/sampler_topn_surgery.c \
 	src/core/chat.c \
 	src/core/bpe_pretokenize.c \
+	src/core/bpe_specials.c \
 	src/core/ngram_draft.c \
 	src/core/spec_sampling_rule.c \
 	src/core/spec_sampling_chooser.c \
@@ -406,6 +407,7 @@ PN_SRC = \
 	src/formats/gguf_kv_write.c \
 	src/formats/gguf_encode.c \
 	src/models/llama.c \
+	src/models/llama_view.c \
 	src/models/llama_state_snapshot.c \
 	src/models/llama_attention_trace.c \
 	src/models/llama_residual_trace.c \
@@ -643,6 +645,9 @@ QWEN3_ASR_SERVE_SRC = src/serve/multipart.c src/serve/transcription_request.c sr
 SERVE_SRC += $(QWEN3_ASR_SERVE_SRC)
 # POST /v1/audio/generations (songs): request / response bodies, the route.
 ACESTEP_SERVE_SRC = src/serve/music_backend.c src/serve/music_request.c src/serve/openai_music.c
+# Narration: POST /v1/audio/speech, GET /v1/audio/voices (the engine backend calls pn_tts_*).
+TTS_SERVE_SRC = src/serve/speech_backend.c src/serve/speech_engine.c src/serve/speech_request.c src/serve/openai_speech.c
+SERVE_SRC += $(TTS_SERVE_SRC)
 SERVE_SRC += $(ACESTEP_SERVE_SRC)
 SERVE_SRC += $(LOCAL_SRC) $(MONOCYPHER_SRC) $(INGOT_LIB)
 # make LOCAL_TEST_CATALOG_KEY=1: also trust tests/local/fixtures/test_catalog.pub.
@@ -1989,8 +1994,9 @@ tests/test_qwen35moe: tests/test_qwen35moe.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 
 # Qwen4 HF BF16 checkpoint -> GGUF converter. Standalone: the converter, the GGUF
 # writers / dequant, the JSON reader and foundry's safetensors reader + sha256.
-QWEN4EXP_CONVERT_SRC = $(wildcard src/convert/*.c) src/formats/gguf_stream_write.c \
-	src/formats/gguf_kv_write.c src/formats/gguf_encode.c src/formats/gguf.c src/core/pn_log.c src/formats/gguf_dequant.c \
+QWEN4EXP_CONVERT_SRC = $(filter-out src/convert/qwen3asr_% src/convert/hf_bpe_tokenizer.c,$(wildcard src/convert/*.c)) \
+	src/formats/gguf_stream_write.c src/formats/gguf_kv_write.c src/formats/gguf_encode.c src/formats/gguf.c \
+	src/core/pn_log.c src/formats/gguf_dequant.c \
 	$(TILED_SRC) $(HOST_ADMIT_SRC) src/serve/json_reader.c src/serve/json_writer.c \
 	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c \
 	$(FOUNDRY)/tt/convert/ft_gguf_write.c
@@ -2426,8 +2432,8 @@ tests/test_die_manager: tests/test_die_manager.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_
 # run everywhere; the model-backed part (two names resident, generation,
 # unload-drain) uses models/qwen3-0.6b-Q8_0.gguf and skips if it is absent
 # (override with PN_TEST_MODEL).
-tests/test_model_registry: tests/test_model_registry.c src/serve/model_registry.c src/serve/music_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_model_registry.c src/serve/model_registry.c src/serve/music_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
+tests/test_model_registry: tests/test_model_registry.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_model_registry.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
 		$(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
@@ -2436,8 +2442,8 @@ tests/test_model_registry: tests/test_model_registry.c src/serve/model_registry.
 # process, on a die sized to fit exactly one — and that an unload which cannot
 # drain REFUSES instead of reporting success and stranding the dies. Same link
 # set as test_model_registry; logical dies only, so it runs on the Mac.
-tests/test_model_unload_reclaim: tests/test_model_unload_reclaim.c src/serve/model_registry.c src/serve/music_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_model_unload_reclaim.c src/serve/model_registry.c src/serve/music_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
+tests/test_model_unload_reclaim: tests/test_model_unload_reclaim.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_model_unload_reclaim.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
 		$(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
@@ -2445,8 +2451,8 @@ tests/test_model_unload_reclaim: tests/test_model_unload_reclaim.c src/serve/mod
 # open). Real registry + real watch manager + poll thread over a socketpair: an
 # idle or in-grace watch never blocks an unload and gets `model_unloaded`; a
 # live turn is waited for, then cancelled; a turn that will not stop refuses.
-tests/test_unload_closes_watch: tests/test_unload_closes_watch.c src/serve/model_registry.c src/serve/music_backend.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/session_watch.c src/serve/model_session.c src/serve/http_server.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_unload_closes_watch.c src/serve/model_registry.c src/serve/music_backend.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/session_watch.c src/serve/model_session.c src/serve/http_server.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
+tests/test_unload_closes_watch: tests/test_unload_closes_watch.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/session_watch.c src/serve/model_session.c src/serve/http_server.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_unload_closes_watch.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/session_watch.c src/serve/model_session.c src/serve/http_server.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
 		$(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
@@ -2466,6 +2472,10 @@ tests/test_openai_audio: tests/test_openai_audio.c $(PN_SRC) $(SERVE_SRC) $(FOUN
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # POST /v1/audio/generations through the real handler with a fake music backend (no model).
+tests/test_openai_speech: tests/test_openai_speech.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_openai_speech.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 tests/test_openai_music: tests/test_openai_music.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_openai_music.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
@@ -2910,16 +2920,33 @@ tests/gen_golden_qwen35: tests/gen_golden_qwen35.c $(PN_SRC) $(FOUNDRY_SRC) $(AL
 golden: tests/gen_golden_qwen35
 	./tests/gen_golden_qwen35
 
-# Converter CLI (pantheon-convert: the old name, a symlink)
+# Converter CLI (pantheon-convert: the old name, a symlink). `moltra-convert qwen3-asr` is the
+# Qwen3-ASR HF -> GGUF converter (src/convert/qwen3asr_*.c).
 # Narration converters: torch .pt reader, GGUF writer, JSON reader, sha256.
 TTS_CONVERT_SRC = cli/convert_tts.c src/convert/kokoro_convert.c src/convert/torch_zip.c \
 	src/convert/torch_pickle.c src/formats/gguf_kv_write.c src/serve/json_reader.c \
 	src/serve/json_writer.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(FOUNDRY)/tt/convert/ft_sha256.c
-moltra-convert: cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c $(TTS_CONVERT_SRC)
-	$(CC) $(CFLAGS) -o $@ cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c \
-		$(TTS_CONVERT_SRC) -lm
+QWEN3ASR_CONVERT_SRC = $(wildcard src/convert/qwen3asr_*.c) src/convert/hf_bpe_tokenizer.c src/formats/gguf_stream_write.c \
+	src/formats/gguf_kv_write.c src/formats/gguf.c src/formats/gguf_dequant.c src/core/pn_log.c $(TILED_SRC) \
+	$(HOST_ADMIT_SRC) src/serve/json_reader.c src/serve/json_writer.c \
+	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
+CONVERT_CLI_SRC = $(sort $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c $(TTS_CONVERT_SRC) $(QWEN3ASR_CONVERT_SRC))
+moltra-convert: cli/convert.c $(CONVERT_CLI_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ cli/convert.c $(CONVERT_CLI_SRC) -lm
 	@rm -f pantheon-convert
 	@ln -s moltra-convert pantheon-convert
+
+# The shared HF byte-BPE tokenizer -> GGUF keys unit.
+tests/test_hf_bpe_tokenizer: tests/test_hf_bpe_tokenizer.c $(QWEN3ASR_CONVERT_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_hf_bpe_tokenizer.c $(QWEN3ASR_CONVERT_SRC) -lm
+
+# Qwen3-ASR output parse + repetition fix (self-contained).
+tests/test_qwen3_asr_parse: tests/test_qwen3_asr_parse.c src/models/qwen3_asr_parse.c src/models/qwen3_asr_parse.h
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_parse.c src/models/qwen3_asr_parse.c
+
+# The Qwen3-ASR converter on a tiny synthetic checkpoint the test writes under build/
+tests/test_qwen3asr_convert: tests/test_qwen3asr_convert.c $(QWEN3ASR_CONVERT_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3asr_convert.c $(QWEN3ASR_CONVERT_SRC) -lm
 
 pantheon-convert: moltra-convert
 

@@ -97,6 +97,10 @@ int pn_stft(const pn_stft_cfg *cfg, const float *window, const float *x, size_t 
             frame[j] = padded_sample(cfg, x, n, start + j) * full[j];
         if (pn_fft_r2c(plan, frame, spec) != 0)
             goto cleanup;
+        /* DC and Nyquist are real: imag +0 as torch.stft, so a negative real part has phase +pi, not -pi. */
+        spec[1] = 0.0f;
+        if (n_fft % 2 == 0)
+            spec[2 * (n_freq - 1) + 1] = 0.0f;
         for (int f = 0; f < n_freq; f++) {
             re[(size_t)f * frames + t] = spec[2 * f];
             im[(size_t)f * frames + t] = spec[2 * f + 1];
