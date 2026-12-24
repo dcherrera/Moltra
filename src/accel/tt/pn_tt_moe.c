@@ -102,6 +102,11 @@ typedef struct {
     uint64_t awaits, descriptors, busy_max, busy_sum, idle_sum, pull;
     double issue_seconds, await_seconds;
     uint64_t member_busy[PN_TT_MOE_MAX_MEMBERS];
+    /* PN_TT_MOE_CENSUS=2: output tiles issued, the operand's bank, busy by the weights' bank */
+    uint64_t member_work[PN_TT_MOE_MAX_MEMBERS];
+    uint32_t member_abank[PN_TT_MOE_MAX_MEMBERS];
+    uint64_t wbank_busy[FT_TT_MAX_DRAM_BANKS][PN_TT_MOE_MAX_MEMBERS];
+    uint64_t wbank_awaits[FT_TT_MAX_DRAM_BANKS];
 } pn_tt_moe_census_row;
 
 struct pn_tt_moe {
@@ -144,7 +149,9 @@ struct pn_tt_moe {
      *  plain; 61 member 0's pull wait) is read and its delta charged to the phase just awaited
      *  (row 1 gate/up, 2 down, 0 anything else). One 16-byte read a member an await. */
     bool census;
+    bool census_detail;   /**< PN_TT_MOE_CENSUS=2: per member and weight bank */
     uint32_t census_phase;
+    uint32_t census_wbank; /**< the awaited phase's weight stack bank */
     uint32_t census_last[PN_TT_MOE_MAX_MEMBERS][3];
     uint32_t census_pull_last;
     uint32_t census_stamp_prev; /**< member 0's word 12 (last end stamp, raw cycles) at the last read */
@@ -1038,6 +1045,8 @@ int pn_tt_moe_arm(pn_tt_device *device, const pn_tt_moe_shape *shape)
     moe->pull_delay_us = pn_tt_env_u32("PN_TT_MOE_PULL_DELAY_US", 0u);
     moe->pull_delay_phase = pn_tt_env_u32("PN_TT_MOE_PULL_DELAY_PHASE", 0u);
     moe->census = pn_tt_env_u32("PN_TT_MOE_CENSUS", 0u) != 0u;
+    moe->census_detail = pn_tt_env_u32("PN_TT_MOE_CENSUS", 0u) >= 2u;
+    moe->census_wbank = UINT32_MAX;
     fprintf(stderr, "pn_tt: MoE block ARMED — router on core %u (%s), %u expert residencies (%s) "
                     "from core %u; top-%u of %u, expert ff %u, shared ff %u; parameter cache "
                     "%s, PULL completion %s%s\n",
@@ -1248,6 +1257,18 @@ static void moe_operand(const pn_tt_device *device, const pn_tt_activation *a, u
     *address = replica ? a->replica_address[replica] : a->address;
 }
 
+/** CENSUS=2: member `m`'s issued tiles and operand bank in phase `row` (moe_operand's replica rule). */
+static void moe_census_issue(struct pn_tt_moe *moe, uint32_t row, uint32_t m, const pn_tt_activation *a,
+                             uint32_t tiles)
+{
+    const uint32_t replica = a->replica_count > 1u ? m % a->replica_count : 0u;
+
+    if (!moe->census_detail)
+        return;
+    moe->census_row[row].member_work[m] += tiles;
+    moe->census_row[row].member_abank[m] = replica ? a->replica_bank[replica] : a->bank;
+}
+
 int pn_tt_moe_route(pn_tt_device *device, const pn_tt_moe_router *router,
                     const pn_tt_activation *normed)
 {
@@ -1407,6 +1428,7 @@ int pn_tt_moe_gate_up_act(pn_tt_device *device, const pn_tt_moe_stack *gate_up,
 
         count[m] = 0u;
         moe_operand(device, normed, m, &ax, &ay, &a);
+        moe_census_issue(moe, 1u, m, normed, end - first);
         while (cell < end) {
             const uint32_t rank = cell / pairs;
             const uint32_t column = cell % pairs;
@@ -1438,6 +1460,7 @@ int pn_tt_moe_gate_up_act(pn_tt_device *device, const pn_tt_moe_stack *gate_up,
         if (moe_issue_phase_a2(device, moe, m, words[m], a2, count[m], sequence) != 0)
             return -1;
     moe->issue_seconds += pn_tt_now_seconds() - started;
+    moe->census_wbank = gate_up->bank;
     moe->census_phase = 1u;
     moe->census_row[1].issue_seconds += pn_tt_now_seconds() - started;
     return 0;
@@ -1479,6 +1502,7 @@ int pn_tt_moe_down(pn_tt_device *device, const pn_tt_moe_stack *down,
         if (!count[m])
             continue;
         moe_operand(device, scaled, m, &ax, &ay, &a);
+        moe_census_issue(moe, 2u, m, scaled, end - first);
         moe_words(words[m][0], moe->depth, moe->shape.k * down->tile_rows, end - first, ax, ay, a,
                   down->x, down->y, base + first * down->tile_rows * tile,
                   (uint16_t)device->dram[out->bank].x, (uint16_t)device->dram[out->bank].y,
@@ -1493,6 +1517,7 @@ int pn_tt_moe_down(pn_tt_device *device, const pn_tt_moe_stack *down,
         if (moe_issue_phase(device, moe, m, words[m], count[m], sequence) != 0)
             return -1;
     moe->issue_seconds += pn_tt_now_seconds() - started;
+    moe->census_wbank = down->bank;
     moe->census_phase = 2u;
     moe->census_row[2].issue_seconds += pn_tt_now_seconds() - started;
     return 0;
@@ -1849,6 +1874,8 @@ static void moe_census(pn_tt_device *device, struct pn_tt_moe *moe, double await
             moe->census_t_last = now;
         }
         moe->census_row[row].member_busy[m] += d[0];
+        if (moe->census_wbank < FT_TT_MAX_DRAM_BANKS)
+            moe->census_row[row].wbank_busy[moe->census_wbank][m] += d[0];
         moe->census_row[row].busy_sum += d[0];
         moe->census_row[row].idle_sum += d[1];
         moe->census_row[row].descriptors += d[2];
@@ -1856,6 +1883,8 @@ static void moe_census(pn_tt_device *device, struct pn_tt_moe *moe, double await
             busy_max = d[0];
     }
     moe->census_row[row].busy_max += busy_max;
+    if (moe->census_wbank < FT_TT_MAX_DRAM_BANKS)
+        moe->census_row[row].wbank_awaits[moe->census_wbank]++;
     if (moe->member_count > 0u) {
         const ft_tt_queue *q = &moe->member[0].queue;
         uint32_t pull = 0u;
@@ -1867,6 +1896,7 @@ static void moe_census(pn_tt_device *device, struct pn_tt_moe *moe, double await
         }
     }
     moe->census_phase = 0u;
+    moe->census_wbank = UINT32_MAX;
 }
 
 int pn_tt_moe_await(pn_tt_device *device)
@@ -2009,6 +2039,28 @@ void pn_tt_moe_report(const pn_tt_device *device, double tokens)
                     (double)c->busy_max * ms, (double)c->busy_sum * ms / moe->member_count,
                     (double)top[0] * ms, (double)top[1] * ms, (double)top[2] * ms, (double)low * ms,
                     (double)c->idle_sum * ms / moe->member_count, (double)c->pull * ms);
+            if (!moe->census_detail || r == 0u)
+                continue;
+            for (uint32_t b = 0; b < FT_TT_MAX_DRAM_BANKS; b++)
+                if (c->wbank_awaits[b])
+                    fprintf(stderr, "pn_tt: MoE CENSUS %s weights in bank %u: %.1f awaits a token\n", name[r], b,
+                            (double)c->wbank_awaits[b] / tokens);
+            for (uint32_t m = 0; m < moe->member_count; m++) {
+                const pn_tt_residency *mr = &moe->member[m];
+                char by[160];
+                int n = 0;
+
+                by[0] = '\0';
+                for (uint32_t b = 0; b < FT_TT_MAX_DRAM_BANKS && n >= 0 && n < (int)sizeof(by) - 12; b++)
+                    if (c->wbank_awaits[b])
+                        n += snprintf(by + n, sizeof(by) - (size_t)n, " %u:%.2f", b,
+                                      (double)c->wbank_busy[b][m] * ms);
+                fprintf(stderr, "pn_tt: MoE CENSUS %s m%02u core %3u (%2u,%2u) A bank %u: %.2f ms, %.1f tiles a "
+                                "visit; by weight bank%s\n",
+                        name[r], m, mr->core_index, (unsigned)mr->core_x, (unsigned)mr->core_y,
+                        c->member_abank[m], (double)c->member_busy[m] * ms,
+                        (double)c->member_work[m] / (double)c->awaits, by);
+            }
         }
     }
     if (moe->pull_verify)
