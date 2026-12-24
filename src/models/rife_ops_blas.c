@@ -3,8 +3,9 @@
 /**
  * @file   rife_ops_blas.c
  * @brief  Host RIFE op table: the conv GEMMs on BLAS (Accelerate on macOS, OpenBLAS elsewhere) and the
- *         pixel loops (im2col, col2im, conv epilogue, resize, warp) split by rows over a few threads.
- *         The remaining ops are the C reference's. Built only with USE_BLAS.
+ *         pixel loops (im2col, col2im, conv epilogue, resize, warp) split by rows over a few threads,
+ *         resize and warp on NEON where the target has it (rife_ops_neon.c). The remaining ops
+ *         are the C reference's. Built only with USE_BLAS.
  *
  * The GEMM sums run in the library's order, so conv outputs match the C reference within the usual
  * K * 2^-24 * sum|w x| bound, not bit for bit. The threaded loops run the reference's own row-range
@@ -19,6 +20,7 @@
 
 #include "rife.h"
 #include "rife_ops_cpu_internal.h"
+#include "rife_ops_neon.h"
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -30,6 +32,13 @@
 #endif
 
 enum { MAX_THREADS = 16, MIN_ROWS = 8 };
+
+/* resize and warp rows: the NEON kernels where built (bit-exact with the reference), else the reference */
+#ifdef PN_RIFE_NEON
+#define ROWS(f) pn_rife_neon_##f
+#else
+#define ROWS(f) pn_rife_cpu_##f
+#endif
 
 static int g_threads = PN_RIFE_HOST_THREADS;
 
@@ -96,12 +105,12 @@ static void col2im_rows(void *v, int r0, int r1)
 static void resize_rows(void *v, int r0, int r1)
 {
     args *a = v;
-    pn_rife_cpu_resize_rows(a->y, a->x, a->h, a->w, a->h_out, a->w_out, a->mul, a->xi, a->xl, r0, r1);
+    ROWS(resize_rows)(a->y, a->x, a->h, a->w, a->h_out, a->w_out, a->mul, a->xi, a->xl, r0, r1);
 }
 static void warp_rows(void *v, int r0, int r1)
 {
     args *a = v;
-    pn_rife_cpu_warp_rows(a->y, a->x, a->flow, a->c, a->h, a->w, r0, r1);
+    ROWS(warp_rows)(a->y, a->x, a->flow, a->c, a->h, a->w, r0, r1);
 }
 
 static int blas_conv3x3(void *be, const pn_rife_conv *p, float *y, const float *x, const float *wt,

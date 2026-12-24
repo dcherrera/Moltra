@@ -4,9 +4,10 @@
  * @file   test_rife_ops_blas.c
  * @brief  The BLAS RIFE backend (src/models/rife_ops_blas.c) against the C reference: conv 3x3 s1 / s2 and
  *         ConvTranspose 4x4 s2 at RIFE's channel counts, each element within (K + 4) * 2^-24 * sum|w x| (+ the
- *         bias ulp) of the reference; threaded resize and warp bit-exact (memcmp) at 1, 4 and 7 threads; the whole
- *         net on random weights stays within 1e-4 of the reference. Prints the worst fraction of the bound and
- *         both backends' time for one 256x448 in-between. Red-proof: tests/rife_ops_blas_mutants.sh.
+ *         bias ulp) of the reference; threaded resize and warp (NEON where built) bit-exact (memcmp) at 1, 4 and
+ *         7 threads; the whole net on random weights stays within 1e-4 of the reference. Prints the worst
+ *         fraction of the bound and both backends' time for one 256x448 in-between. Red-proof:
+ *         tests/rife_ops_blas_mutants.sh, tests/rife_ops_neon_mutants.sh.
  *
  * @status None
  * @issues None
@@ -170,8 +171,8 @@ static void exact_case(int threads)
     float *x = rnd((size_t)C * H * W, 1.0f), *f = rnd((size_t)2 * H * W, 9.0f);
     size_t big = (size_t)C * 4 * H * 4 * W;
     float *ya = malloc(big * sizeof(float)), *yb = malloc(big * sizeof(float));
-    const int sizes[3][2] = {{H / 4, W / 2}, {H * 4, W * 4}, {H * 2 - 3, W + 7}};
-    for (int s = 0; s < 3; s++) {
+    const int sizes[5][2] = {{H / 4, W / 2}, {H * 4, W * 4}, {H * 2 - 3, W + 7}, {H, W}, {H * 2, W}};
+    for (int s = 0; s < 5; s++) { /* the last two: equal widths (the identity resize of the last block) */
         int ho = sizes[s][0], wo = sizes[s][1];
         size_t n = (size_t)C * ho * wo;
         CHECK(bl->resize(NULL, ya, x, C, H, W, ho, wo, 0.25f) == 0 && ref->resize(NULL, yb, x, C, H, W, ho, wo, 0.25f) == 0,
@@ -179,6 +180,12 @@ static void exact_case(int threads)
         CHECK(memcmp(ya, yb, n * sizeof(float)) == 0, "resize %dx%d -> %dx%d, %d threads: not bit-exact", H, W, ho, wo,
               threads);
     }
+    /* the same data as 2-row channels: a row of one channel must never stand in for the next channel's */
+    CHECK(bl->resize(NULL, ya, x, C * H / 2, 2, W, 5, W, 1.0f) == 0 &&
+              ref->resize(NULL, yb, x, C * H / 2, 2, W, 5, W, 1.0f) == 0,
+          "resize ran");
+    CHECK(memcmp(ya, yb, (size_t)C * H / 2 * 5 * W * sizeof(float)) == 0,
+          "resize of 2-row channels, %d threads: not bit-exact", threads);
     CHECK(bl->warp(NULL, ya, x, f, C, H, W) == 0 && ref->warp(NULL, yb, x, f, C, H, W) == 0, "warp ran");
     CHECK(memcmp(ya, yb, (size_t)C * H * W * sizeof(float)) == 0, "warp, %d threads: not bit-exact", threads);
     CHECK(bl->resize(NULL, ya, ya, C, H, W, H, W, 1.0f) == -1 && bl->warp(NULL, ya, ya, f, C, H, W) == -1,

@@ -29,6 +29,8 @@ void pn_rife_cpu_im2col3x3_rows(float *col, const float *x, int c_in, int h, int
                                 int k0, int k1);
 void pn_rife_cpu_bias_act_rows(float *y, const float *bias, size_t np, int act, int co0, int co1);
 void pn_rife_cpu_col2im4x4s2_rows(float *y, const float *cols, const float *bias, int h, int w, int r0, int r1);
+/** Source index pair and weights of output o for a bilinear resize n_in -> n_in / scale (align_corners off). */
+void pn_rife_cpu_src_index(int o, int n_in, float scale, int *i0, int *i1, float *l0, float *l1);
 /** resize: the column table (xi, xl: 2 * w_out each) once per call, then output rows r = ch * h_out + oy in
  *  [r0, r1); warp over rows [i0, i1). */
 void pn_rife_cpu_resize_table(int *xi, float *xl, int w_in, int w_out);

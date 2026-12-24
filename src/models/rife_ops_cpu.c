@@ -263,6 +263,11 @@ static void src_index(int o, int n_in, float scale, int *i0, int *i1, float *l0,
     *l0 = 1.0f - *l1;
 }
 
+void pn_rife_cpu_src_index(int o, int n_in, float scale, int *i0, int *i1, float *l0, float *l1)
+{
+    src_index(o, n_in, scale, i0, i1, l0, l1);
+}
+
 void pn_rife_cpu_resize_table(int *xi, float *xl, int w_in, int w_out)
 {
     float sx = (float)w_in / (float)w_out;

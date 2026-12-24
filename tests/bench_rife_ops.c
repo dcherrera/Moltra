@@ -4,8 +4,11 @@
  * @file   bench_rife_ops.c
  * @brief  Where one RIFE in-between's time goes on a host backend: the net on random weights (no model file)
  *         through a timing wrapper of the op table, per op name and total.
+ *         --cpu times by this thread's CPU clock instead of the wall clock: with --threads 1 every pixel
+ *         loop runs on this thread, so the resize / warp / pixel-shuffle numbers hold on a loaded machine
+ *         (the GEMMs may run on the library's own threads and are not counted then).
  *
- *   bench_rife_ops [--backend cpu|blas] [--h 576] [--w 1024] [--reps 3] [--scale 1|0.5] [--threads 4]|0.5]
+ *   bench_rife_ops [--backend cpu|blas] [--h 576] [--w 1024] [--reps 3] [--scale 1|0.5] [--threads 4] [--cpu]
  *
  * @status None
  * @issues None
@@ -22,10 +25,12 @@
 #include "src/models/rife.h"
 #include "src/models/rife_arch.h"
 
+static clockid_t g_clock = CLOCK_MONOTONIC;
+
 static double now(void)
 {
     struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
+    clock_gettime(g_clock, &t);
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
@@ -64,6 +69,9 @@ int main(int argc, char **argv)
     int h = 576, w = 1024, reps = 3;
     float scale = 1.0f;
     int threads = 4;
+    for (int i = 1; i < argc; i++)
+        if (!strcmp(argv[i], "--cpu"))
+            g_clock = CLOCK_THREAD_CPUTIME_ID;
     for (int i = 1; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--backend")) backend = argv[i + 1];
         else if (!strcmp(argv[i], "--h")) h = atoi(argv[i + 1]);
@@ -106,19 +114,24 @@ int main(int argc, char **argv)
     pn_rife_net_set_image(n, 0, a);
     pn_rife_net_set_image(n, 1, b);
     double head = (now() - t0) / 2.0;
-    memset(g_sec, 0, sizeof(g_sec));
-    double best = 1e9, sum = 0.0;
+    double best = 1e9, sum = 0.0, op_best[OP_N], op_sum[OP_N] = {0};
+    for (int i = 0; i < OP_N; i++)
+        op_best[i] = 1e9;
     for (int k = 0; k < reps; k++) {
+        memset(g_sec, 0, sizeof(g_sec));
         double s0 = now();
         pn_rife_net_interp(n, 0.5f, o, NULL, NULL);
         double s = now() - s0;
+        for (int i = 0; i < OP_N; i++)
+            op_sum[i] += g_sec[i], op_best[i] = g_sec[i] < op_best[i] ? g_sec[i] : op_best[i];
         best = s < best ? s : best;
         sum += s;
     }
-    printf("backend %s (%d threads) %dx%d scale %g: Head %.3f s per image; in-between best %.3f s, mean %.3f s (%d reps)\n",
-           g_in->name, threads, w, h, (double)scale, head, best, sum / reps, reps);
+    printf("backend %s (%d threads, %s clock) %dx%d scale %g: Head %.3f s per image; in-between best %.3f s, mean %.3f s (%d reps)\n",
+           g_in->name, threads, g_clock == CLOCK_MONOTONIC ? "wall" : "thread CPU", w, h, (double)scale, head, best, sum / reps, reps);
     for (int i = 0; i < OP_N; i++)
-        printf("  %-24s %7.3f s per in-between (%4.1f%%)\n", k_names[i], g_sec[i] / reps, 100.0 * g_sec[i] / sum);
+        printf("  %-24s best %7.3f s, mean %7.3f s per in-between (%4.1f%%)\n", k_names[i], op_best[i], op_sum[i] / reps,
+               100.0 * op_sum[i] / sum);
     pn_rife_net_free(n);
     for (int i = 0; i < PN_RIFE_TENSORS; i++)
         free(ws[i]);

@@ -3010,11 +3010,12 @@ ifeq ($(shell uname -s),Darwin)
 else
   RIFE_BLAS = -DUSE_BLAS -lopenblas
 endif
-tests/test_rife_ops_blas: tests/test_rife_ops_blas.c $(RIFE_OPS_SRC) src/models/rife_ops_blas.c src/models/rife.h \
-		src/models/rife_ops_cpu_internal.h
-	$(CC) $(RIFE_CFLAGS) -o $@ tests/test_rife_ops_blas.c $(RIFE_OPS_SRC) src/models/rife_ops_blas.c -lm $(RIFE_BLAS)
-tests/bench_rife_ops: tests/bench_rife_ops.c $(RIFE_OPS_SRC) src/models/rife_ops_blas.c src/models/rife.h
-	$(CC) $(RIFE_CFLAGS) -o $@ tests/bench_rife_ops.c $(RIFE_OPS_SRC) src/models/rife_ops_blas.c -lm $(RIFE_BLAS)
+RIFE_HOST_SRC = src/models/rife_ops_blas.c src/models/rife_ops_neon.c
+tests/test_rife_ops_blas: tests/test_rife_ops_blas.c $(RIFE_OPS_SRC) $(RIFE_HOST_SRC) src/models/rife.h \
+		src/models/rife_ops_cpu_internal.h src/models/rife_ops_neon.h
+	$(CC) $(RIFE_CFLAGS) -o $@ tests/test_rife_ops_blas.c $(RIFE_OPS_SRC) $(RIFE_HOST_SRC) -lm $(RIFE_BLAS)
+tests/bench_rife_ops: tests/bench_rife_ops.c $(RIFE_OPS_SRC) $(RIFE_HOST_SRC) src/models/rife.h src/models/rife_ops_neon.h
+	$(CC) $(RIFE_CFLAGS) -o $@ tests/bench_rife_ops.c $(RIFE_OPS_SRC) $(RIFE_HOST_SRC) -lm $(RIFE_BLAS)
 
 # Clean. Test/bench/debug binaries go by pattern (sources are .c/.h), the same rule as
 # .gitignore, so a new test cannot be missed.

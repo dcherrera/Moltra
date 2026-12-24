@@ -10,10 +10,11 @@ mut() {  # name sed-expression expect(pass|fail)
     sed "$2" src/models/rife_ops_blas.c > "$D/rife_ops_blas.c"
     if [ "$3" = fail ] && cmp -s src/models/rife_ops_blas.c "$D/rife_ops_blas.c"; then echo "$1: not applied"; fail=1; return; fi
     rm -f "$D/t"
-    cp src/models/rife.h src/models/rife_ops_cpu_internal.h "$D/"
+    cp src/models/rife.h src/models/rife_ops_cpu_internal.h src/models/rife_ops_neon.h "$D/"
     # shellcheck disable=SC2086
     cc -std=c11 -O2 -fno-fast-math -ffp-contract=off -DUSE_BLAS -pthread -I. -o "$D/t" tests/test_rife_ops_blas.c \
-        "$D/rife_ops_blas.c" src/models/rife_ops_cpu.c src/models/rife.c src/models/rife_arch.c -lm $BL \
+        "$D/rife_ops_blas.c" src/models/rife_ops_neon.c src/models/rife_ops_cpu.c src/models/rife.c src/models/rife_arch.c \
+        -lm $BL \
         || { echo "$1: does not build"; fail=1; return; }
     if "$D/t" >/dev/null 2>&1; then got=pass; else got=fail; fi
     if [ "$got" = "$3" ]; then echo "$1: $got (ok)"; else echo "$1: $got, expected $3"; fail=1; fi
