@@ -5,6 +5,12 @@
  * @brief  Z-Image Hugging Face checkpoint (diffusers layout) -> one BF16 GGUF holding the DiT,
  *         the text encoder (layers it runs) and the VAE, with the tokenizer and chat template.
  *
+ * @status None
+ * @issues None
+ * @todo   None
+ */
+
+/*
  * Tensor names: `dit.` + the diffusers name (`all_x_embedder.2-1.` -> `x_embedder.`,
  * `all_final_layer.2-1.` -> `final_layer.`); the text encoder under its llama.cpp Qwen3 names
  * (`token_embd.weight`, `blk.N.attn_q.weight`, `output_norm.weight`, ...) so the dense decoder
@@ -12,10 +18,6 @@
  * layer is dropped: the model reads hidden_states[-2].
  * Every value is stored BF16; an F32 source tensor must hold bf16 values exactly (its low 16
  * bits zero), else the conversion fails naming the tensor. Deterministic.
- *
- * @status None
- * @issues None
- * @todo   None
  */
 #ifndef PN_ZIMAGE_CONVERT_H
 #define PN_ZIMAGE_CONVERT_H
