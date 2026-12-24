@@ -145,6 +145,8 @@ static void stage_rows(pn_model *model, pn_llama_gpu *g, const uint32_t *tokens,
 tm_tensor *pn_llama_prefill_cuda(pn_model *model, const uint32_t *tokens,
                                  const float *const *embd_rows, int n_tokens, pn_state *state)
 {
+    if (getenv("PN_DIAG_NO_PREFILL"))
+        return NULL;
     pn_llama_gpu *g = (pn_llama_gpu *)model->gpu;
     if (!g || !g->on_die || n_tokens <= 0 || !all_have_nx(g))
         return NULL;

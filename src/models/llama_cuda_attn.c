@@ -182,6 +182,14 @@ static int kv_ensure_cap(pn_llama_gpu *g, int need)
             fc_buffer_free(v);
             return -1;
         }
+        if (getenv("PN_DIAG_KV_ZERO")) {
+            float *z = calloc(1, bytes);
+            if (z) {
+                fc_buffer_from_cpu_n(k, z, bytes);
+                fc_buffer_from_cpu_n(v, z, bytes);
+            }
+            free(z);
+        }
         for (int h = 0; d->k_cache && h < g->n_kv_head && g->kv_valid > 0; h++) {
             fc_buffer_copy_d2d_ctx(g->ctx, k, head_off(g, h, cap), d->k_cache, head_off(g, h, g->kv_cap),
                                    head_bytes(g, g->kv_valid));
