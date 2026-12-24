@@ -4,7 +4,7 @@
  * @file   inkling2_attnprobe.h
  * @brief  One attention head under a chosen arithmetic: fp64, the fp32 flash form, or the card's ikattn
  *         model with each of its rounding points at bf16, at hi / lo precision, or exact.
- * @status New 2026-12-22 (Inkling p150 build 12: where the card attention loses routing agreement).
+ * @status New 2026-12-22 (where the card attention loses routing agreement).
  * @issues None
  * @todo None
  *
@@ -33,7 +33,7 @@ enum {
     PN_IK_PROBE_F64 = 128u,      /* everything in double, the sink one more logit (the reference) */
     PN_IK_PROBE_TREE_DOT = 256u, /* the dots as balanced pairwise trees */
     PN_IK_PROBE_TREE_SUM = 512u, /* the exp-sum and P . V as trees */
-    PN_IK_PROBE_BIAS_SEQ = 1024u, /* the bias terms added one by one onto the dot (build 10's emu form) */
+    PN_IK_PROBE_BIAS_SEQ = 1024u, /* the bias terms added one by one onto the dot (the --bf16-attn floor's form) */
     PN_IK_PROBE_HL_KV = 2048u,    /* point << 11: that point at hi / lo */
     PN_IK_PROBE_HL_IN = 4096u,
     PN_IK_PROBE_HL_S = 8192u,
@@ -50,7 +50,7 @@ enum {
  * `flags` and `block`; 1: pn_ik_flash_order order `flags` (the online orders); 2: variant 0's attention with
  * the post-attention path unrounded (the floor's own rounding, measured at the visit); 3: the trajectory's own
  * attention (its set must equal the trajectory's routing: the replayed post path is the forward's). ord0 and ord2-6 are
- * the flash orders' shapes in this probe (bit for bit, test_ik_attn_probe); ord8 is build 10's emu128 form. */
+ * the flash orders' shapes in this probe (bit for bit, test_ik_attn_probe); ord8 is the --bf16-attn floor's form. */
 typedef struct {
     const char *name;
     int kind;

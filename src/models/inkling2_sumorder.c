@@ -5,7 +5,7 @@
  * @brief  fp32 flash-form attention under one registered summation order (inkling2_sumorder.h).
  * Compiled without fast-math reassociation: an order is an association, and a contraction would
  * silently pick another one.
- * @status New 2026-12-19 (Inkling p150 build 11: the fp32 summation-order null ensemble).
+ * @status New 2026-12-19 (the fp32 summation-order null ensemble).
  * @issues None
  * @todo None
  */

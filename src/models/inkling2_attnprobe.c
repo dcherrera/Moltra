@@ -3,7 +3,7 @@
 /**
  * @file   inkling2_attnprobe.c
  * @brief  One attention head under a chosen arithmetic (inkling2_attnprobe.h).
- * @status New 2026-12-22 (Inkling p150 build 12).
+ * @status New 2026-12-22.
  * @issues None
  * @todo None
  * Compiled without fast-math reassociation or contraction: the association is part of the arithmetic.

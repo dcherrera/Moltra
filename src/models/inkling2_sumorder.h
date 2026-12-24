@@ -3,7 +3,7 @@
 /**
  * @file   inkling2_sumorder.h
  * @brief  One head of the flash-form attention in fp32, under a registered summation order.
- * @status New 2026-12-19 (Inkling p150 build 11: the fp32 summation-order null ensemble).
+ * @status New 2026-12-19 (the fp32 summation-order null ensemble).
  * @issues None
  * @todo None
  * Eight orders (PN_IK_SUM_ORDERS). Each is the same softmax in exact arithmetic: the sink is the
