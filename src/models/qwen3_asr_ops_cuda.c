@@ -32,8 +32,11 @@
 #include <string.h>
 
 #include "cuda/fc_cuda.h"
+#include "../core/engine.h"
 #include "../formats/gguf.h"
 #include "../formats/gguf_dequant.h"
+#include "llama.h"
+#include "qwen3_asr_load.h"
 
 #define ASR_STEM_CONVS 3
 #define ASR_WEIGHTS_MAX 512
@@ -58,6 +61,9 @@ typedef struct {
     fc_buffer *conv_f32[ASR_STEM_CONVS + 1];     /* conv1..3, conv_out (permuted) */
     asr_dev_weight *weights[ASR_WEIGHTS_MAX];    /* every upload_weight, freed with the table */
     int n_weights;
+    fc_buffer *vecs[ASR_WEIGHTS_MAX];             /* a loaded model's vectors on the die (attach) */
+    int n_vecs;
+    int own_fc;                                  /* fc is this table's own context */
 } asr_cuda;
 
 static fc_buffer *B(const pn_asr_buf *b) { return (fc_buffer *)b->p; }
@@ -401,27 +407,39 @@ static int cu_sinusoid_pe_add(void *ctx, pn_asr_buf *x, int n_tok, int d, const 
 
 /* ---- the table ---- */
 
-pn_asr_ops *pn_asr_ops_cuda_new(int die, char *err, size_t err_cap)
+/* A table on context fc; own_fc: the table frees fc with itself. */
+static pn_asr_ops *ops_new(fc_cuda_ctx *fc, int own_fc, char *err, size_t err_cap)
 {
+    if (!fc || !fc_encoder_available_ctx(fc)) {
+        snprintf(err, err_cap, fc ? "this build's kernels have no audio encoder set" : "no CUDA context");
+        if (fc && own_fc)
+            fc_cuda_ctx_free(fc);
+        return NULL;
+    }
     asr_cuda *c = calloc(1, sizeof *c);
     if (!c) {
         snprintf(err, err_cap, "out of memory");
+        if (own_fc)
+            fc_cuda_ctx_free(fc);
         return NULL;
     }
-    c->fc = fc_cuda_init_device(die);
-    if (!c->fc || !fc_encoder_available_ctx(c->fc)) {
-        snprintf(err, err_cap, c->fc ? "this build's kernels have no audio encoder set"
-                                     : "no CUDA context on GPU die %d", die);
-        if (c->fc)
-            fc_cuda_ctx_free(c->fc);
-        free(c);
-        return NULL;
-    }
+    c->fc = fc;
+    c->own_fc = own_fc;
     pn_asr_ops o = { "cuda", c, cu_alloc, cu_release, cu_upload, cu_download, cu_upload_weight,
                      cu_gemm_bias, cu_layer_norm_bias, cu_gelu_erf, cu_add, cu_stem,
                      cu_attn_window_bidir, cu_sinusoid_pe_add };
     c->ops = o;
     return &c->ops;
+}
+
+pn_asr_ops *pn_asr_ops_cuda_new(int die, char *err, size_t err_cap)
+{
+    fc_cuda_ctx *fc = fc_cuda_init_device(die);
+    if (!fc) {
+        snprintf(err, err_cap, "no CUDA context on GPU die %d", die);
+        return NULL;
+    }
+    return ops_new(fc, 1, err, err_cap);
 }
 
 void pn_asr_ops_cuda_free(pn_asr_ops *ops)
@@ -440,8 +458,75 @@ void pn_asr_ops_cuda_free(pn_asr_ops *ops)
     fc_buffer_free(c->col);
     fc_buffer_free(c->sa);
     fc_buffer_free(c->sb);
-    fc_cuda_ctx_free(c->fc);
+    for (int i = 0; i < c->n_vecs; i++)
+        fc_buffer_free(c->vecs[i]);
+    if (c->own_fc)
+        fc_cuda_ctx_free(c->fc);
     free(c);
+}
+
+/* ---- a loaded model's encoder on its decoder's die ---- */
+
+/* b (a host f32 vector of the model) -> a device copy the table frees. */
+static int vec_to_die(asr_cuda *c, pn_asr_buf *b)
+{
+    if (!b->p || b->n == 0)
+        return 0;
+    if (c->n_vecs == ASR_WEIGHTS_MAX)
+        return -1;
+    fc_buffer *d = fc_buffer_alloc_ctx(c->fc, b->n * sizeof(float));
+    if (!d)
+        return -1;
+    fc_buffer_from_cpu_n(d, b->p, b->n * sizeof(float));
+    c->vecs[c->n_vecs++] = d;
+    b->p = d;   /* the host copy stays in the model's owned list */
+    return 0;
+}
+
+static int weights_to_die(asr_cuda *c, pn_asr_encoder_weights *w, int n_layer)
+{
+    int rc = 0;
+    for (int i = 0; i < ASR_STEM_CONVS; i++)
+        rc |= vec_to_die(c, &w->conv_b[i]);   /* conv matrices: the stem keeps fp32 copies itself */
+    for (int l = 0; l < n_layer; l++) {
+        pn_asr_enc_layer *L = &w->layer[l];
+        pn_asr_buf *v[] = { &L->ln1_g, &L->ln1_b, &L->ln2_g, &L->ln2_b, &L->bq, &L->bk, &L->bv,
+                            &L->bo, &L->b1, &L->b2 };
+        for (size_t i = 0; i < sizeof v / sizeof v[0]; i++)
+            rc |= vec_to_die(c, v[i]);
+        pn_asr_weight *m[] = { &L->wq, &L->wk, &L->wv, &L->wo, &L->w1, &L->w2 };
+        for (size_t i = 0; i < sizeof m / sizeof m[0]; i++)
+            rc |= cu_upload_weight(c, m[i]);
+    }
+    pn_asr_buf *v[] = { &w->ln_post_g, &w->ln_post_b, &w->proj1_b, &w->proj2_b };
+    for (size_t i = 0; i < sizeof v / sizeof v[0]; i++)
+        rc |= vec_to_die(c, v[i]);
+    rc |= cu_upload_weight(c, &w->proj1) | cu_upload_weight(c, &w->proj2);
+    return rc ? -1 : 0;
+}
+
+static void model_ops_free(pn_qwen3_asr_model *m)
+{
+    pn_asr_ops_cuda_free((pn_asr_ops *)m->ops);
+    m->ops = NULL;
+    m->ops_free = NULL;
+}
+
+int pn_qwen3_asr_cuda_attach(void *model, pn_qwen3_asr_model *m, char *err, size_t err_cap)
+{
+    pn_model *pm = model;
+    if (!pn_llama_model_gpu_loaded(pm))
+        return 0;   /* the decoder runs on the host: so does the encoder */
+    pn_asr_ops *ops = ops_new(pn_llama_cuda_ctx(pm), 0, err, err_cap);
+    if (!ops)
+        return -1;
+    m->ops = ops;
+    m->ops_free = model_ops_free;
+    if (weights_to_die(ops->ctx, &m->enc, m->hp.n_layer) != 0) {
+        snprintf(err, err_cap, "the audio encoder's weights do not fit on the die");
+        return -1;   /* the caller frees the model, and with it the table */
+    }
+    return 0;
 }
 
 #endif /* USE_CUDA */
