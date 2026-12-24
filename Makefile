@@ -2358,6 +2358,8 @@ tests/test_serve_nonstream_disconnect: tests/test_serve_nonstream_disconnect.c $
 # POST /v1/audio/transcriptions through the real handler with a fake backend (no model).
 tests/test_openai_audio: tests/test_openai_audio.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_openai_audio.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # POST /v1/audio/generations through the real handler with a fake music backend (no model).
 tests/test_openai_music: tests/test_openai_music.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_openai_music.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
