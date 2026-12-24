@@ -3020,6 +3020,11 @@ tests/test_qwen3_asr_ops_cuda: tests/test_qwen3_asr_ops_cuda.c $(PN_SRC) $(FOUND
 tests/bench_qwen3_asr_encoder_cuda: tests/bench_qwen3_asr_encoder_cuda.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/bench_qwen3_asr_encoder_cuda.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# A .ingot Qwen3-ASR model vs its plain GGUF (tiny model; CPU, or ONE die a layer at a time).
+QWEN3_ASR_TINY_SRC = tests/qwen3_asr_tiny.c tests/qwen4exp_tiny_meta.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
+tests/test_qwen3_asr_ingot: tests/test_qwen3_asr_ingot.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_ingot.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # The reference op table keeps its sum order: no fast-math reassociation, no fused multiply-add.
 $(LIB_OBJDIR)/src/models/qwen3_asr_ops_cpu.c.o $(LIB_OBJDIR)/src/models/qwen3_asr_encoder.c.o: CFLAGS += -fno-fast-math -ffp-contract=off
 tests/test_qwen3_asr_parse: tests/test_qwen3_asr_parse.c src/models/qwen3_asr_parse.c src/models/qwen3_asr_parse.h

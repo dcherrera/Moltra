@@ -3,6 +3,9 @@
 /**
  * @file   qwen3_asr_ops_cuda.c
  * @brief  The Qwen3-ASR encoder op table on one CUDA die (see qwen3_asr_ops_cuda.h).
+ * @status complete
+ * @issues None
+ * @todo   None
  *
  * Kernels: Foundry's audio encoder set (LayerNorm + bias, GELU erf, row bias add with a period,
  * im2col 3x3 stride 2, windowed bidirectional attention: each bit-exact against its C
@@ -18,9 +21,9 @@
  * arithmetic and added by the row-bias kernel (13 rows repeating when the chunks are 13
  * tokens apart, else one row per token), so the sum has the CPU's bits.
  *
- * @status complete
- * @issues None
- * @todo   None
+ * Load (pn_qwen3_asr_cuda_attach): every weight goes to the die, the stem's fp32 conv copies
+ * too. From a kept .ingot each encoder layer is decoded, uploaded and given back, and then the
+ * whole tower's host bytes: host memory holds one layer at a time.
  */
 #include "qwen3_asr_ops_cuda.h"
 
@@ -35,6 +38,7 @@
 #include "../core/engine.h"
 #include "../formats/gguf.h"
 #include "../formats/gguf_dequant.h"
+#include "../formats/gguf_ingot.h"
 #include "llama.h"
 #include "qwen3_asr_load.h"
 
@@ -303,6 +307,21 @@ static int stem_conv(asr_cuda *c, fc_buffer *in, fc_buffer *out, const fc_im2col
     return fc_bias_gelu_erf_nx_ctx(c->fc, out, B(bias), pos, c_out, 1);
 }
 
+/* The stem's fp32 conv weights (built on first use, or by attach before the host bytes go). */
+static int stem_weights(asr_cuda *c, const struct pn_asr_encoder_weights *w, int n_mels,
+                        fc_buffer *wf[ASR_STEM_CONVS + 1])
+{
+    int h1 = (n_mels - 1) / 2 + 1, h2 = (h1 - 1) / 2 + 1, h3 = (h2 - 1) / 2 + 1;
+    for (int i = 0; i < ASR_STEM_CONVS; i++)
+        wf[i] = conv_f32(c, i, &w->conv[i], 0);
+#if defined(QWEN3_ASR_CUDA_RED) && QWEN3_ASR_CUDA_RED == 1   /* red: conv_out not permuted */
+    wf[ASR_STEM_CONVS] = conv_f32(c, ASR_STEM_CONVS, &w->conv_out, 0);
+#else
+    wf[ASR_STEM_CONVS] = conv_f32(c, ASR_STEM_CONVS, &w->conv_out, h3);
+#endif
+    return wf[0] && wf[1] && wf[2] && wf[3] ? 0 : -1;
+}
+
 static int cu_stem(void *ctx, pn_asr_buf *y, const pn_asr_buf *mel,
                    const struct pn_asr_encoder_weights *w, int n, int n_mels, int chunk_frames)
 {
@@ -312,14 +331,7 @@ static int cu_stem(void *ctx, pn_asr_buf *y, const pn_asr_buf *mel,
     int h2 = (h1 - 1) / 2 + 1, w2 = (w1 - 1) / 2 + 1;
     int h3 = (h2 - 1) / 2 + 1, w3 = (w2 - 1) / 2 + 1;
     fc_buffer *wf[ASR_STEM_CONVS + 1];
-    for (int i = 0; i < ASR_STEM_CONVS; i++)
-        wf[i] = conv_f32(c, i, &w->conv[i], 0);
-#if defined(QWEN3_ASR_CUDA_RED) && QWEN3_ASR_CUDA_RED == 1   /* red: conv_out not permuted */
-    wf[ASR_STEM_CONVS] = conv_f32(c, ASR_STEM_CONVS, &w->conv_out, 0);
-#else
-    wf[ASR_STEM_CONVS] = conv_f32(c, ASR_STEM_CONVS, &w->conv_out, h3);
-#endif
-    if (!wf[0] || !wf[1] || !wf[2] || !wf[3] || w->conv_out.cols != ch * h3 ||
+    if (stem_weights(c, w, n_mels, wf) != 0 || w->conv_out.cols != ch * h3 ||
         (size_t)n * w3 * w->conv_out.rows > y->n || w3 != PN_ASR_CHUNK_TOKENS ||
         scratch(c, &c->sa, &c->sa_n, (size_t)n * h1 * w1 * ch) != 0 ||
         scratch(c, &c->sb, &c->sb_n, (size_t)n * h2 * w2 * ch) != 0)
@@ -494,25 +506,57 @@ static int vec_to_die(asr_cuda *c, pn_asr_buf *b)
     return 0;
 }
 
-static int weights_to_die(asr_cuda *c, pn_asr_encoder_weights *w, int n_layer)
+/* A coded GGUF (.ingot): the engine decoded only what loading reads on the host
+ * (pn_qwen3_asr_host_pick); each encoder layer's matrices decode here, upload and go back. */
+static bool pick_enc_layer(const char *name, void *ctx)
+{
+    char p[40];
+    int n = snprintf(p, sizeof p, "audio_tower.layers.%d.", *(const int *)ctx);
+    return strncmp(name, p, (size_t)n) == 0;
+}
+
+static bool pick_tower(const char *name, void *ctx)
+{
+    (void)ctx;
+    return strncmp(name, "audio_tower.", 12) == 0;
+}
+
+bool pn_qwen3_asr_host_pick(const char *name, void *gguf)
+{
+    const pn_gguf_tensor_info *t = pn_gguf_find_tensor(gguf, name);
+    if (t && t->n_dims <= 1)
+        return true;   /* vectors: the loaders keep f32 copies */
+    return strncmp(name, "blk.", 4) != 0 && strncmp(name, "audio_tower.layers.", 19) != 0 &&
+           strcmp(name, "output.weight") != 0;
+}
+
+static int weights_to_die(asr_cuda *c, pn_gguf_file *g, pn_asr_encoder_weights *w,
+                          const pn_asr_hparams *hp)
 {
     int rc = 0;
+    fc_buffer *wf[ASR_STEM_CONVS + 1];
     for (int i = 0; i < ASR_STEM_CONVS; i++)
-        rc |= vec_to_die(c, &w->conv_b[i]);   /* conv matrices: the stem keeps fp32 copies itself */
-    for (int l = 0; l < n_layer; l++) {
+        rc |= vec_to_die(c, &w->conv_b[i]);
+    rc |= stem_weights(c, w, hp->n_mels, wf);   /* conv matrices: the stem's fp32 copies */
+    for (int l = 0; l < hp->n_layer && rc == 0; l++) {
         pn_asr_enc_layer *L = &w->layer[l];
         pn_asr_buf *v[] = { &L->ln1_g, &L->ln1_b, &L->ln2_g, &L->ln2_b, &L->bq, &L->bk, &L->bv,
                             &L->bo, &L->b1, &L->b2 };
         for (size_t i = 0; i < sizeof v / sizeof v[0]; i++)
             rc |= vec_to_die(c, v[i]);
+        if (pn_gguf_acquire(g, pick_enc_layer, &l, 0) != 0)
+            return -1;
         pn_asr_weight *m[] = { &L->wq, &L->wk, &L->wv, &L->wo, &L->w1, &L->w2 };
         for (size_t i = 0; i < sizeof m / sizeof m[0]; i++)
             rc |= cu_upload_weight(c, m[i]);
+        pn_gguf_release(g, pick_enc_layer, &l);
     }
     pn_asr_buf *v[] = { &w->ln_post_g, &w->ln_post_b, &w->proj1_b, &w->proj2_b };
     for (size_t i = 0; i < sizeof v / sizeof v[0]; i++)
         rc |= vec_to_die(c, v[i]);
     rc |= cu_upload_weight(c, &w->proj1) | cu_upload_weight(c, &w->proj2);
+    if (rc == 0)
+        pn_gguf_release(g, pick_tower, NULL);   /* the encoder reads only the die from here */
     return rc ? -1 : 0;
 }
 
@@ -533,7 +577,8 @@ int pn_qwen3_asr_cuda_attach(void *model, pn_qwen3_asr_model *m, char *err, size
         return -1;
     m->ops = ops;
     m->ops_free = model_ops_free;
-    if (weights_to_die(ops->ctx, &m->enc, m->hp.n_layer) != 0) {
+    pn_gguf_file *g = ((pn_llama_qweights *)pm->weights)->gguf;
+    if (weights_to_die(ops->ctx, g, &m->enc, &m->hp) != 0) {
         snprintf(err, err_cap, "the audio encoder's weights do not fit on the die");
         return -1;   /* the caller frees the model, and with it the table */
     }
