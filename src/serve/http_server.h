@@ -38,6 +38,8 @@ typedef struct {
     char  *tenant;     /* optional X-Moltra-Tenant (else X-Pantheon-Tenant) value (owned), or
                         * NULL: the customer a trusted gateway names
                         * (gateway_mode.h; read only in gateway mode). */
+    char  *content_type; /* optional Content-Type header value (owned), or NULL:
+                        * a multipart body's boundary is read from it. */
 } hs_request;
 
 /* Room for hs_set_thread_response_headers. */
@@ -82,6 +84,10 @@ int hs_auth_check(int client_fd, const hs_request *req);
  */
 int hs_listen(const char *host, int port);
 
+/* Listen on a unix socket at `path` (a stale one is replaced), mode 0600 from birth: only this user connects.
+ * The caller keeps the folder 0700. Returns the listening fd, or -1 (stderr). */
+int hs_listen_unix(const char *path);
+
 /** Accept one client connection. Returns the client fd, or -1 on error. */
 int hs_accept(int listen_fd);
 
@@ -97,6 +103,10 @@ void hs_request_free(hs_request *req);
 
 /** Send a complete JSON response with the given HTTP status code. */
 void hs_send_json(int client_fd, int status, const char *json_body);
+
+/** Send a complete response of blen bytes with the given Content-Type value. */
+void hs_send_body(int client_fd, int status, const char *content_type, const char *body,
+                  size_t blen);
 
 /**
  * Send an OpenAI-shaped error response:
@@ -194,6 +204,10 @@ int hs_send_sse(int client_fd, const char *json_data);
  * it is body bytes, so a stall watchdog that counts bytes sees the stream alive.
  * `text` must not contain a newline. Returns 0, or -1 when the client is gone. */
 int hs_send_sse_comment(int client_fd, const char *text);
+
+/** Send one named SSE event: "event: <event>\ndata: <json>\n\n" (event and json without
+ * newlines). Returns 0, or -1 when the client is gone. */
+int hs_send_sse_event(int client_fd, const char *event, const char *json_data);
 
 /** Send the terminal "data: [DONE]\n\n" SSE event. Returns 0, or -1 when the
  * client is gone. */

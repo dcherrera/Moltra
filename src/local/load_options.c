@@ -10,6 +10,7 @@
  */
 
 #include "load_options.h"
+#include "unit_place.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -80,7 +81,7 @@ pn_unit_request pn_load_option_request(const pn_cat_profile *p, const pn_load_op
     uint64_t reserve = hw->die_reserve;
     pn_unit_request r = p->hardware;
 
-    if (p->options.present && strcmp(r.unit_type, "cpu") != 0) {
+    if (p->options.present && !pn_unit_type_is_cpu(r.unit_type)) {
         uint64_t want = o->need_per_unit + pn_load_option_margin(&p->options);
         uint64_t budget = want > reserve ? want - reserve : 0;
         if (budget > r.min_mem_per_unit)

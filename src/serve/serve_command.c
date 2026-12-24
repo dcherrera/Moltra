@@ -71,7 +71,9 @@
 #include "../accel/die_manager.h"
 #include "gateway_mode.h"
 #include "gateway_request_gate.h"
+#include "openai_audio.h"
 #include "openai_embeddings.h"
+#include "openai_music.h"
 #include "http_server.h"
 #include "model_admin.h"
 #include "model_registry.h"
@@ -439,6 +441,31 @@ static int dispatch(int cfd, serve_ctx *ctx, const hs_request *req)
         pn_serve_generation_leave();
         return 0;
     }
+    if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/v1/audio/generations") == 0) {
+        /* Bracketed like chat: a drain waits for an in-flight song too. */
+        if (pn_serve_generation_enter() != 0) {
+            hs_send_error_ex(cfd, 503, "server_shutting_down",
+                             "the server is shutting down; retry shortly",
+                             "Retry-After: 1\r\n");
+            return 0;
+        }
+        oai_handle_music(cfd, ctx->reg, req);
+        pn_serve_generation_leave();
+        return 0;
+    }
+    if (strcmp(req->method, "POST") == 0 &&
+        strcmp(req->path, "/v1/audio/transcriptions") == 0) {
+        /* Bracketed like chat: a drain waits for an in-flight transcription too. */
+        if (pn_serve_generation_enter() != 0) {
+            hs_send_error_ex(cfd, 503, "server_shutting_down",
+                             "the server is shutting down; retry shortly",
+                             "Retry-After: 1\r\n");
+            return 0;
+        }
+        oai_handle_transcriptions(cfd, ctx->reg, req);
+        pn_serve_generation_leave();
+        return 0;
+    }
     if (strcmp(req->method, "POST") == 0 &&
         strcmp(req->path, "/admin/models/load") == 0) {
         ma_handle_load(cfd, ctx->reg, req->body);
@@ -691,12 +718,16 @@ static pn_shutdown_drain_decision serve_drain_generations(void)
  * core held with no host attached. What is left instead is exactly what a
  * SIGKILL leaves, which SET_NOC_CLEANUP and recovery-on-acquire already cover.
  */
+static const char *g_serve_unix_path;   /* the --unix socket, removed at shutdown */
+
 static void serve_run_shutdown(int listen_fd, pn_session_watch_mgr *watch,
                                mr_registry *reg)
 {
     pn_shutdown_drain_decision decision;
 
     hs_close(listen_fd);
+    if (g_serve_unix_path)
+        unlink(g_serve_unix_path);
     serve_registry_deregister_all();
     if (g_local_hooks.on_shutdown)
         g_local_hooks.on_shutdown(g_local_hooks.user);
@@ -774,6 +805,7 @@ int pn_serve_main(int argc, char **argv)
     const char *served_name = NULL;
     const char *host = SERVE_DEFAULT_HOST;
     int port = SERVE_DEFAULT_PORT;
+    const char *unix_path = NULL;   /* --unix: listen on a 0600 unix socket instead of TCP */
     int quantize = 0;
     bool local_mode = false;
     bool gateway_mode = false;
@@ -954,6 +986,8 @@ int pn_serve_main(int argc, char **argv)
             host = argv[++i];
         } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
             port = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--unix") == 0 && i + 1 < argc) {
+            unix_path = argv[++i];
         } else if (strcmp(argv[i], "--served-name") == 0 && i + 1 < argc) {
             served_name = argv[++i];
         } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
@@ -1152,7 +1186,12 @@ int pn_serve_main(int argc, char **argv)
         pn_session_watch_install_backstop_hooks(watch);
     serve_ctx ctx = { .reg = &reg, .watch = watch };
 
-    int listen_fd = hs_listen(host, port);
+    int listen_fd = unix_path ? hs_listen_unix(unix_path) : hs_listen(host, port);
+    if (unix_path) {
+        host = unix_path;   /* what the hooks and the log name */
+        port = 0;
+        g_serve_unix_path = listen_fd >= 0 ? unix_path : NULL;
+    }
     if (listen_fd < 0) {
         pn_session_watch_stop(watch);
         mr_free(&reg);
@@ -1257,7 +1296,7 @@ int pn_serve_main(int argc, char **argv)
     {
         int sig = pn_serve_shutdown_signal_number();
 
-        if (sig > 0) {
+        if (sig > 0 && !unix_path) {   /* desktop mode (--unix) returns to the program that embeds it */
             signal(sig, SIG_DFL);
             raise(sig);
         }
