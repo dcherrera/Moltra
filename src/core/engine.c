@@ -21,6 +21,7 @@
 #include "spec_draft_aim.h"
 #include "spec_sampling_chooser.h"
 #include "../models/bonsai.h"
+#include "../models/zimage.h"
 #include "../models/qwen4exp.h"
 #include "../models/qwen4exp_serve.h"
 #include "../models/inkling2_engine.h"
@@ -253,6 +254,13 @@ pn_forward_fn pn_get_forward_fn(pn_arch arch) {
     }
 }
 
+/* An image model has no token forward: generation on it is refused. */
+static tm_tensor *zimage_no_token_forward(pn_model *model, uint32_t token, pn_state *state) {
+    (void)model, (void)token, (void)state;
+    fprintf(stderr, "engine: a Z-Image model generates images (moltra image), not tokens\n");
+    return NULL;
+}
+
 static pn_arch detect_arch_from_gguf(pn_gguf_file *gguf) {
     const char *arch = pn_gguf_get_str(gguf, "general.architecture");
     if (!arch) return PN_ARCH_UNKNOWN;
@@ -265,6 +273,7 @@ static pn_arch detect_arch_from_gguf(pn_gguf_file *gguf) {
     }
     if (strcmp(arch, "qwen2") == 0) return PN_ARCH_QWEN2;
     if (strcmp(arch, "qwen3") == 0) return PN_ARCH_QWEN3;
+    if (strcmp(arch, "zimage") == 0) return PN_ARCH_ZIMAGE;
     if (strcmp(arch, "phi") == 0)   return PN_ARCH_PHI;
     if (strcmp(arch, "phi3") == 0)  return PN_ARCH_PHI;
     if (strcmp(arch, "mistral") == 0) return PN_ARCH_MISTRAL;
@@ -1519,6 +1528,16 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
             model->weights = w;
             model->forward = pn_llama_forward_f32;
         }
+    } else if (arch == PN_ARCH_ZIMAGE) {
+        /* Z-Image: an image model (zimage.h); `moltra image` and the image API drive it. */
+        zim_model *zm = zim_from_gguf(gguf, ZIM_TE_F32, 0);
+        if (!zm) {
+            pn_model_free(model);
+            pn_gguf_close(gguf);
+            return NULL;
+        }
+        model->weights = zm;
+        model->forward = zimage_no_token_forward;
     } else {
         fprintf(stderr, "pn_load: architecture not yet supported\n");
         pn_model_free(model);
@@ -1631,6 +1650,10 @@ void pn_model_free(pn_model *model) {
             pn_qwen4exp_engine_close((pn_qwen4exp_engine *)model->weights);
         } else if (model->config.arch == PN_ARCH_INKLING2) {
             pn_inkling2_engine_close((pn_ik_engine *)model->weights);
+        } else if (model->config.arch == PN_ARCH_ZIMAGE) {
+            pn_gguf_file *gguf = ((zim_model *)model->weights)->gguf;
+            zim_close((zim_model *)model->weights);
+            if (gguf) pn_gguf_close(gguf);
         } else if (model->config.arch == PN_ARCH_BONSAI) {
             void *bw = model->weights;
             pn_gguf_file *gguf = pn_bonsai_gguf(bw);
@@ -1722,6 +1745,12 @@ pn_state* pn_state_new(pn_model *model) {
             free(state);
             return NULL;
         }
+        return state;
+    }
+
+    /* Z-Image: an image model keeps no token state. */
+    if (model->config.arch == PN_ARCH_ZIMAGE) {
+        state->arena = NULL;
         return state;
     }
 
@@ -1817,6 +1846,10 @@ void pn_state_free(pn_state *state) {
     }
     if (state->config && state->config->arch == PN_ARCH_INKLING2) {
         pn_inkling2_state_release(state);
+        free(state);
+        return;
+    }
+    if (state->config && state->config->arch == PN_ARCH_ZIMAGE) {
         free(state);
         return;
     }

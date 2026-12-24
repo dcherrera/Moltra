@@ -1,0 +1,530 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   test_zimage_model.c
+ * @brief  Z-Image on a tiny synthetic GGUF: the DiT forward and the VAE decode against naive
+ *         references written here from the model's definition; the text encoder's in-memory view
+ *         against the same weights as a plain Qwen3 file; the template's token ids; sampling
+ *         determinism and cancel; refusal of a file missing a tensor; the engine's arch hook.
+ *
+ * @status None
+ * @issues None
+ * @todo   None
+ */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "lib/test.h"
+
+#include "../include/moltra.h"
+#include "../src/core/engine.h"
+#include "../src/models/llama.h"
+#include "../src/models/zimage.h"
+#include "zimage_tiny.h"
+
+#define DIR "build/test_zimage_model"
+#define ZPATH DIR "/tiny_zimage.gguf"
+
+static tz_model TZ;
+
+/* ---- naive references ---- */
+
+static void r_lin(const float *x, int rows, const float *w, const float *b, int out, int in, float *y) {
+    for (int r = 0; r < rows; r++)
+        for (int o = 0; o < out; o++) {
+            double acc = b ? b[o] : 0.0;
+            for (int i = 0; i < in; i++)
+                acc += (double)x[(size_t)r * in + i] * w[(size_t)o * in + i];
+            y[(size_t)r * out + o] = (float)acc;
+        }
+}
+
+static void r_rms(float *y, const float *x, const float *g, int rows, int d, float eps) {
+    for (int r = 0; r < rows; r++) {
+        double ss = 0;
+        for (int i = 0; i < d; i++)
+            ss += (double)x[(size_t)r * d + i] * x[(size_t)r * d + i];
+        const double inv = 1.0 / sqrt(ss / d + eps);
+        for (int i = 0; i < d; i++)
+            y[(size_t)r * d + i] = (float)(x[(size_t)r * d + i] * inv * (g ? g[i] : 1.0f));
+    }
+}
+
+static float r_silu(float x) { return x / (1.0f + expf(-x)); }
+
+/* Interleaved pairs; pair p of a head: axis by the 4/6/6 split, angle = pos * 256^(-2j / d_axis). */
+static void r_rope(float *x, int rows, int heads, const int *pos) {
+    for (int r = 0; r < rows; r++)
+        for (int h = 0; h < heads; h++)
+            for (int p = 0; p < TZ_HD / 2; p++) {
+                const int a = p < 4 ? 0 : p < 10 ? 1 : 2, j = p - (a == 0 ? 0 : a == 1 ? 4 : 10);
+                const int da = TZ_AXES[a];
+                const float ang = (float)((double)pos[r * 3 + a] * pow(256.0, -2.0 * j / da));
+                float *v = x + ((size_t)r * heads + h) * TZ_HD + 2 * p;
+                const float c = cosf(ang), s = sinf(ang), x0 = v[0], x1 = v[1];
+                v[0] = x0 * c - x1 * s;
+                v[1] = x0 * s + x1 * c;
+            }
+}
+
+static void r_attn(const float *q, const float *k, const float *v, int rows, int heads, int hd, float *out) {
+    double *sc = malloc((size_t)rows * sizeof(double));
+    for (int h = 0; h < heads; h++)
+        for (int i = 0; i < rows; i++) {
+            double mx = -1e300, sum = 0;
+            for (int j = 0; j < rows; j++) {
+                double d = 0;
+                for (int e = 0; e < hd; e++)
+                    d += (double)q[((size_t)i * heads + h) * hd + e] * k[((size_t)j * heads + h) * hd + e];
+                sc[j] = d / sqrt((double)hd);
+                mx = sc[j] > mx ? sc[j] : mx;
+            }
+            for (int j = 0; j < rows; j++)
+                sum += (sc[j] = exp(sc[j] - mx));
+            for (int e = 0; e < hd; e++) {
+                double acc = 0;
+                for (int j = 0; j < rows; j++)
+                    acc += sc[j] / sum * v[((size_t)j * heads + h) * hd + e];
+                out[((size_t)i * heads + h) * hd + e] = (float)acc;
+            }
+        }
+    free(sc);
+}
+
+#define G(s) tz_get(&TZ, s)
+
+/* One block (diffusers' ZImageTransformerBlock), x[rows][dim] in place. adaln NULL: unmodulated. */
+static void r_block(const char *pre, float *x, int rows, const int *pos, const float *adaln) {
+    char n[128];
+#define W(s) (snprintf(n, sizeof(n), "%s.%s", pre, s), G(n))
+    const int d = TZ_DIM, nd = rows * d;
+    float mod[4 * TZ_DIM];
+    float *h = malloc(nd * 4), *q = malloc(nd * 4), *k = malloc(nd * 4), *v = malloc(nd * 4), *a = malloc(nd * 4);
+    float *f1 = malloc((size_t)rows * TZ_FFN * 4), *f3 = malloc((size_t)rows * TZ_FFN * 4);
+    if (adaln)
+        r_lin(adaln, 1, W("adaLN_modulation.0.weight"), W("adaLN_modulation.0.bias"), 4 * d, 256, mod);
+    r_rms(h, x, W("attention_norm1.weight"), rows, d, 1e-5f);
+    for (int i = 0; adaln && i < nd; i++)
+        h[i] *= 1.0f + mod[i % d];
+    r_lin(h, rows, W("attention.to_q.weight"), NULL, d, d, q);
+    r_lin(h, rows, W("attention.to_k.weight"), NULL, d, d, k);
+    r_lin(h, rows, W("attention.to_v.weight"), NULL, d, d, v);
+    r_rms(q, q, W("attention.norm_q.weight"), rows * TZ_HEADS, TZ_HD, 1e-5f);
+    r_rms(k, k, W("attention.norm_k.weight"), rows * TZ_HEADS, TZ_HD, 1e-5f);
+    r_rope(q, rows, TZ_HEADS, pos), r_rope(k, rows, TZ_HEADS, pos);
+    r_attn(q, k, v, rows, TZ_HEADS, TZ_HD, a);
+    r_lin(a, rows, W("attention.to_out.0.weight"), NULL, d, d, h);
+    r_rms(h, h, W("attention_norm2.weight"), rows, d, 1e-5f);
+    for (int i = 0; i < nd; i++)
+        x[i] += adaln ? tanhf(mod[d + i % d]) * h[i] : h[i];
+    r_rms(h, x, W("ffn_norm1.weight"), rows, d, 1e-5f);
+    for (int i = 0; adaln && i < nd; i++)
+        h[i] *= 1.0f + mod[2 * d + i % d];
+    r_lin(h, rows, W("feed_forward.w1.weight"), NULL, TZ_FFN, d, f1);
+    r_lin(h, rows, W("feed_forward.w3.weight"), NULL, TZ_FFN, d, f3);
+    for (int i = 0; i < rows * TZ_FFN; i++)
+        f1[i] = r_silu(f1[i]) * f3[i];
+    r_lin(f1, rows, W("feed_forward.w2.weight"), NULL, d, TZ_FFN, h);
+    r_rms(h, h, W("ffn_norm2.weight"), rows, d, 1e-5f);
+    for (int i = 0; i < nd; i++)
+        x[i] += adaln ? tanhf(mod[3 * d + i % d]) * h[i] : h[i];
+#undef W
+    free(h), free(q), free(k), free(v), free(a), free(f1), free(f3);
+}
+
+/* The DiT (diffusers ZImageTransformer2DModel at batch 1), raw output. */
+static void r_dit(const float *x, int lh, int lw, float sigma, const float *cap, int n_cap, float *out) {
+    const int d = TZ_DIM, tw = lw / 2, n_img = (lh / 2) * tw, pin = 4 * TZ_IN;
+    const int capP = (n_cap + 31) / 32 * 32, imgP = (n_img + 31) / 32 * 32, rows = capP + imgP;
+    float emb[256], hid[128], adaln[256], sa[256], fscale[TZ_DIM];
+    const float t = (1.0f - sigma) * 1000.0f;
+    for (int k = 0; k < 128; k++) {
+        const float f = expf(-logf(10000.0f) * (float)k / 128.0f);
+        emb[k] = cosf(t * f), emb[128 + k] = sinf(t * f);
+    }
+    r_lin(emb, 1, G("dit.t_embedder.mlp.0.weight"), G("dit.t_embedder.mlp.0.bias"), 128, 256, hid);
+    for (int i = 0; i < 128; i++)
+        hid[i] = r_silu(hid[i]);
+    r_lin(hid, 1, G("dit.t_embedder.mlp.2.weight"), G("dit.t_embedder.mlp.2.bias"), 256, 128, adaln);
+    for (int i = 0; i < 256; i++)
+        sa[i] = r_silu(adaln[i]);
+    r_lin(sa, 1, G("dit.final_layer.adaLN_modulation.1.weight"), G("dit.final_layer.adaLN_modulation.1.bias"), d, 256,
+          fscale);
+    float *seq = calloc((size_t)rows * d, 4), *patch = malloc((size_t)n_img * pin * 4), *cn = malloc((size_t)n_cap * TZ_CAP * 4);
+    int *pos = calloc((size_t)rows * 3, sizeof(int));
+    r_rms(cn, cap, G("dit.cap_embedder.0.weight"), n_cap, TZ_CAP, 1e-5f);
+    r_lin(cn, n_cap, G("dit.cap_embedder.1.weight"), G("dit.cap_embedder.1.bias"), d, TZ_CAP, seq);
+    for (int r = n_cap; r < capP; r++)
+        memcpy(seq + (size_t)r * d, G("dit.cap_pad_token"), (size_t)d * 4);
+    for (int i = 0; i < n_img; i++)
+        for (int py = 0; py < 2; py++)
+            for (int px = 0; px < 2; px++)
+                for (int c = 0; c < TZ_IN; c++)
+                    patch[(size_t)i * pin + (py * 2 + px) * TZ_IN + c] =
+                        x[((size_t)c * lh + (i / tw) * 2 + py) * lw + (i % tw) * 2 + px];
+    float *img = seq + (size_t)capP * d;
+    r_lin(patch, n_img, G("dit.x_embedder.weight"), G("dit.x_embedder.bias"), d, pin, img);
+    for (int r = n_img; r < imgP; r++)
+        memcpy(img + (size_t)r * d, G("dit.x_pad_token"), (size_t)d * 4);
+    for (int i = 0; i < capP; i++)
+        pos[i * 3] = i + 1;
+    for (int i = 0; i < n_img; i++)
+        pos[(capP + i) * 3] = capP + 1, pos[(capP + i) * 3 + 1] = i / tw, pos[(capP + i) * 3 + 2] = i % tw;
+    char n[64];
+    for (int i = 0; i < TZ_REF; i++)
+        snprintf(n, sizeof(n), "dit.context_refiner.%d", i), r_block(n, seq, capP, pos, NULL);
+    for (int i = 0; i < TZ_REF; i++)
+        snprintf(n, sizeof(n), "dit.noise_refiner.%d", i), r_block(n, img, imgP, pos + capP * 3, adaln);
+    for (int i = 0; i < TZ_LAYERS; i++)
+        snprintf(n, sizeof(n), "dit.layers.%d", i), r_block(n, seq, rows, pos, adaln);
+    float *o = malloc((size_t)n_img * pin * 4);
+    for (int r = 0; r < n_img; r++) {
+        float *v = img + (size_t)r * d;
+        double mu = 0, var = 0;
+        for (int i = 0; i < d; i++)
+            mu += v[i];
+        mu /= d;
+        for (int i = 0; i < d; i++)
+            var += (v[i] - mu) * (v[i] - mu);
+        for (int i = 0; i < d; i++)
+            v[i] = (float)((v[i] - mu) / sqrt(var / d + 1e-6)) * (1.0f + fscale[i]);
+    }
+    r_lin(img, n_img, G("dit.final_layer.linear.weight"), G("dit.final_layer.linear.bias"), pin, d, o);
+    for (int i = 0; i < n_img; i++)
+        for (int py = 0; py < 2; py++)
+            for (int px = 0; px < 2; px++)
+                for (int c = 0; c < TZ_IN; c++)
+                    out[((size_t)c * lh + (i / tw) * 2 + py) * lw + (i % tw) * 2 + px] =
+                        o[(size_t)i * pin + (py * 2 + px) * TZ_IN + c];
+    free(seq), free(patch), free(cn), free(pos), free(o);
+}
+
+static float rel_err(const float *a, const float *b, size_t n) {
+    double mx = 0, ref = 0;
+    for (size_t i = 0; i < n; i++) {
+        mx = fabs((double)a[i] - b[i]) > mx ? fabs((double)a[i] - b[i]) : mx;
+        ref = fabs(b[i]) > ref ? fabs(b[i]) : ref;
+    }
+    return (float)(mx / (ref > 0 ? ref : 1));
+}
+
+static void fill(float *x, size_t n, unsigned s) {
+    for (size_t i = 0; i < n; i++)
+        x[i] = (float)((int)(tz_rng(&s) & 0xffff) - 32768) / 32768.0f;
+}
+
+/* ---- tests ---- */
+
+static void test_dit_matches_reference(void) {
+    zim_model *m = zim_open(ZPATH, ZIM_TE_F32);
+    ASSERT_NOT_NULL(m);
+    enum { LH = 8, LW = 12, NC = 7 };
+    float x[TZ_IN * LH * LW], cap[NC * TZ_CAP], ours[TZ_IN * LH * LW], ref[TZ_IN * LH * LW];
+    fill(x, sizeof(x) / 4, 11), fill(cap, sizeof(cap) / 4, 12);
+    ASSERT_INT_EQ(0, zim_dit_forward(m, x, LH, LW, 0.75f, cap, NC, ours));
+    r_dit(x, LH, LW, 0.75f, cap, NC, ref);
+    const float e = rel_err(ours, ref, sizeof(ours) / 4);
+    printf("    DiT rel err %.3g\n", (double)e);
+    ASSERT_TRUE(e < 2e-5f);
+    /* a different sigma changes the output (the timestep path is live) */
+    ASSERT_INT_EQ(0, zim_dit_forward(m, x, LH, LW, 0.3f, cap, NC, ref));
+    ASSERT_TRUE(rel_err(ours, ref, sizeof(ours) / 4) > 1e-3f);
+    zim_close(m);
+}
+
+/* VAE decoder reference: direct convolutions, GroupNorm in double. */
+static void r_conv(const float *x, int c, int h, int w, const char *base, int out, int k, float *y) {
+    char n[128];
+    snprintf(n, sizeof(n), "%s.weight", base);
+    const float *wt = G(n);
+    snprintf(n, sizeof(n), "%s.bias", base);
+    const float *b = G(n);
+    const int pad = k / 2;
+    for (int o = 0; o < out; o++)
+        for (int oy = 0; oy < h; oy++)
+            for (int ox = 0; ox < w; ox++) {
+                double acc = b[o];
+                for (int ci = 0; ci < c; ci++)
+                    for (int ky = 0; ky < k; ky++)
+                        for (int kx = 0; kx < k; kx++) {
+                            const int iy = oy + ky - pad, ix = ox + kx - pad;
+                            if (iy >= 0 && iy < h && ix >= 0 && ix < w)
+                                acc += (double)wt[((size_t)(o * c + ci) * k + ky) * k + kx] * x[((size_t)ci * h + iy) * w + ix];
+                        }
+                y[((size_t)o * h + oy) * w + ox] = (float)acc;
+            }
+}
+
+static void r_gn(float *y, const float *x, const char *base, int c, int hw, int silu) {
+    char n[128];
+    snprintf(n, sizeof(n), "%s.weight", base);
+    const float *g = G(n);
+    snprintf(n, sizeof(n), "%s.bias", base);
+    const float *b = G(n);
+    const int cg = c / TZ_GROUPS;
+    for (int gi = 0; gi < TZ_GROUPS; gi++) {
+        const float *xs = x + (size_t)gi * cg * hw;
+        double mu = 0, var = 0;
+        for (int i = 0; i < cg * hw; i++)
+            mu += xs[i];
+        mu /= cg * hw;
+        for (int i = 0; i < cg * hw; i++)
+            var += (xs[i] - mu) * (xs[i] - mu);
+        const double inv = 1.0 / sqrt(var / (cg * hw) + 1e-6);
+        for (int i = 0; i < cg * hw; i++) {
+            const int ch = gi * cg + i / hw;
+            const float t = (float)((xs[i] - mu) * inv) * g[ch] + b[ch];
+            y[(size_t)gi * cg * hw + i] = silu ? r_silu(t) : t;
+        }
+    }
+}
+
+static float *r_resnet(const char *pre, const float *x, int cin, int cout, int h, int w) {
+    char n[128];
+    const int hw = h * w;
+    float *t = malloc((size_t)cin * hw * 4), *y = malloc((size_t)cout * hw * 4), *t2 = malloc((size_t)cout * hw * 4);
+    snprintf(n, sizeof(n), "%s.norm1", pre), r_gn(t, x, n, cin, hw, 1);
+    snprintf(n, sizeof(n), "%s.conv1", pre), r_conv(t, cin, h, w, n, cout, 3, y);
+    snprintf(n, sizeof(n), "%s.norm2", pre), r_gn(t2, y, n, cout, hw, 1);
+    snprintf(n, sizeof(n), "%s.conv2", pre), r_conv(t2, cout, h, w, n, cout, 3, y);
+    if (cin != cout) {
+        snprintf(n, sizeof(n), "%s.conv_shortcut", pre), r_conv(x, cin, h, w, n, cout, 1, t2);
+        for (int i = 0; i < cout * hw; i++)
+            y[i] += t2[i];
+    } else {
+        for (int i = 0; i < cout * hw; i++)
+            y[i] += x[i];
+    }
+    free(t), free(t2);
+    return y;
+}
+
+static void r_vae(const float *lat, int lh, int lw, float *rgb) {
+    const int top = TZ_VAE_CH[3];
+    int h = lh, w = lw, c = top;
+    float *z = malloc((size_t)TZ_IN * h * w * 4), *x = malloc((size_t)top * h * w * 4), *y;
+    for (int i = 0; i < TZ_IN * h * w; i++)
+        z[i] = lat[i] / 0.3611f + 0.1159f;
+    r_conv(z, TZ_IN, h, w, "vae.decoder.conv_in", top, 3, x);
+    y = r_resnet("vae.decoder.mid_block.resnets.0", x, c, c, h, w), free(x), x = y;
+    {   /* mid attention */
+        const int hw = h * w;
+        const char *A = "vae.decoder.mid_block.attentions.0";
+        char n[128];
+        float *t = malloc((size_t)c * hw * 4), *tt = malloc((size_t)c * hw * 4), *q = malloc((size_t)c * hw * 4),
+              *k = malloc((size_t)c * hw * 4), *v = malloc((size_t)c * hw * 4), *a = malloc((size_t)c * hw * 4);
+        snprintf(n, sizeof(n), "%s.group_norm", A), r_gn(t, x, n, c, hw, 0);
+        for (int ch = 0; ch < c; ch++)
+            for (int p = 0; p < hw; p++)
+                tt[(size_t)p * c + ch] = t[(size_t)ch * hw + p];
+#define AW(s) (snprintf(n, sizeof(n), "%s.%s", A, s), G(n))
+        r_lin(tt, hw, AW("to_q.weight"), AW("to_q.bias"), c, c, q);
+        r_lin(tt, hw, AW("to_k.weight"), AW("to_k.bias"), c, c, k);
+        r_lin(tt, hw, AW("to_v.weight"), AW("to_v.bias"), c, c, v);
+        r_attn(q, k, v, hw, 1, c, a);
+        r_lin(a, hw, AW("to_out.0.weight"), AW("to_out.0.bias"), c, c, tt);
+#undef AW
+        for (int ch = 0; ch < c; ch++)
+            for (int p = 0; p < hw; p++)
+                x[(size_t)ch * hw + p] += tt[(size_t)p * c + ch];
+        free(t), free(tt), free(q), free(k), free(v), free(a);
+    }
+    y = r_resnet("vae.decoder.mid_block.resnets.1", x, c, c, h, w), free(x), x = y;
+    char n[128];
+    for (int lvl = 0; lvl < 4; lvl++) {
+        const int cout = TZ_VAE_CH[3 - lvl];
+        for (int r = 0; r < 2; r++) {
+            snprintf(n, sizeof(n), "vae.decoder.up_blocks.%d.resnets.%d", lvl, r);
+            y = r_resnet(n, x, r ? cout : c, cout, h, w), free(x), x = y;
+        }
+        c = cout;
+        if (lvl < 3) {
+            float *u = malloc((size_t)c * 4 * h * w * 4);
+            for (int ch = 0; ch < c; ch++)
+                for (int iy = 0; iy < 2 * h; iy++)
+                    for (int ix = 0; ix < 2 * w; ix++)
+                        u[((size_t)ch * 2 * h + iy) * 2 * w + ix] = x[((size_t)ch * h + iy / 2) * w + ix / 2];
+            h *= 2, w *= 2;
+            y = malloc((size_t)c * h * w * 4);
+            snprintf(n, sizeof(n), "vae.decoder.up_blocks.%d.upsamplers.0.conv", lvl), r_conv(u, c, h, w, n, c, 3, y);
+            free(u), free(x), x = y;
+        }
+    }
+    float *t = malloc((size_t)c * h * w * 4);
+    r_gn(t, x, "vae.decoder.conv_norm_out", c, h * w, 1);
+    r_conv(t, c, h, w, "vae.decoder.conv_out", 3, 3, rgb);
+    free(t), free(x), free(z);
+}
+
+static void test_vae_matches_reference(void) {
+    zim_model *m = zim_open(ZPATH, ZIM_TE_F32);
+    ASSERT_NOT_NULL(m);
+    enum { LH = 4, LW = 6 };
+    float lat[TZ_IN * LH * LW], *ours = malloc(3 * 64 * LH * LW * 4), *ref = malloc(3 * 64 * LH * LW * 4);
+    fill(lat, sizeof(lat) / 4, 21);
+    ASSERT_INT_EQ(0, zim_vae_decode(m, lat, LH, LW, ours));
+    r_vae(lat, LH, LW, ref);
+    const float e = rel_err(ours, ref, (size_t)3 * 64 * LH * LW);
+    printf("    VAE rel err %.3g\n", (double)e);
+    ASSERT_TRUE(e < 2e-5f);
+    /* conv row chunks of one output row: the same bytes */
+    float *chunked = malloc(3 * 64 * LH * LW * 4);
+    zim_vae_cpu_set_chunk_floats(1);
+    ASSERT_INT_EQ(0, zim_vae_decode(m, lat, LH, LW, chunked));
+    zim_vae_cpu_set_chunk_floats(0);
+    ASSERT_TRUE(memcmp(ours, chunked, (size_t)3 * 64 * LH * LW * 4) == 0);
+    free(chunked);
+    free(ours), free(ref);
+    zim_close(m);
+}
+
+static void test_template_ids(void) {
+    zim_model *m = zim_open(ZPATH, ZIM_TE_F32);
+    ASSERT_NOT_NULL(m);
+    uint32_t *ids = NULL;
+    int n = 0;
+    ASSERT_INT_EQ(0, zim_te_tokenize(m, "ab", &ids, &n));
+    /* <|im_start|> u s e r \n a b <|im_end|> \n <|im_start|> a s s i s t a n t \n */
+    ASSERT_INT_EQ(21, n);
+    ASSERT_INT_EQ(28, (int)ids[0]);
+    ASSERT_INT_EQ(20, (int)ids[1]);
+    ASSERT_INT_EQ(26, (int)ids[5]);
+    ASSERT_INT_EQ(0, (int)ids[6]);
+    ASSERT_INT_EQ(29, (int)ids[8]);
+    ASSERT_INT_EQ(28, (int)ids[10]);
+    free(ids);
+    zim_close(m);
+}
+
+static void test_te_view_equals_plain_qwen3(void) {
+    zim_model *m = zim_open(ZPATH, ZIM_TE_F32);
+    pn_model *plain = pn_load(DIR "/tiny_qwen3.gguf");
+    ASSERT_TRUE(m && plain);
+    uint32_t *ids = NULL;
+    int n = 0, nf = 0;
+    float *feats = NULL;
+    ASSERT_INT_EQ(0, zim_te_tokenize(m, "abc", &ids, &n));
+    ASSERT_INT_EQ(0, zim_te_encode(m, "abc", &feats, &nf));
+    ASSERT_INT_EQ(n, nf);
+    float *want = malloc((size_t)n * TZ_CAP * 4);
+    pn_state *st = pn_state_new(plain);
+    ASSERT_INT_EQ(0, pn_llama_hidden_rows(plain, ids, n, 0, st, want));
+    ASSERT_TRUE(memcmp(feats, want, (size_t)n * TZ_CAP * 4) == 0);
+    /* the view's KV holds the prompt cap, not the encoder's training context */
+    ASSERT_INT_EQ(512 + 64, m->te->config.n_ctx);
+    /* the Q8_0 view: close, not equal */
+    zim_model *q = zim_open(ZPATH, ZIM_TE_Q8_0);
+    float *fq = NULL;
+    ASSERT_TRUE(q && zim_te_encode(q, "abc", &fq, &nf) == 0);
+    const float e = rel_err(fq, want, (size_t)n * TZ_CAP);
+    printf("    Q8_0 text encoder rel err %.3g\n", (double)e);
+    ASSERT_TRUE(e > 0.0f && e < 0.05f);
+    pn_state_free(st);
+    pn_model_free(plain);
+    free(ids), free(feats), free(want), free(fq);
+    zim_close(m), zim_close(q);
+}
+
+static int cancel_at = 0, calls = 0;
+static int on_step(int done, int total, const float *latent, size_t n, void *user) {
+    (void)total, (void)latent, (void)n, (void)user;
+    calls++;
+    return cancel_at && done == cancel_at;
+}
+
+static void test_sample_deterministic_and_cancel(void) {
+    zim_model *m = zim_open(ZPATH, ZIM_TE_F32);
+    ASSERT_NOT_NULL(m);
+    float *cap = NULL;
+    int nc = 0;
+    ASSERT_INT_EQ(0, zim_te_encode(m, "a red cube", &cap, &nc));
+    enum { W = 48, H = 32 };
+    uint8_t a[W * H * 3], b[W * H * 3], c[W * H * 3];
+    zim_sample_req req = { cap, nc, W, H, 42, NULL, on_step, NULL };
+    calls = 0;
+    ASSERT_INT_EQ(0, zim_sample(m, &req, NULL, a));
+    ASSERT_INT_EQ(8, calls);
+    ASSERT_INT_EQ(0, zim_sample(m, &req, NULL, b));
+    ASSERT_TRUE(memcmp(a, b, sizeof(a)) == 0);
+    req.seed = 7;
+    ASSERT_INT_EQ(0, zim_sample(m, &req, NULL, c));
+    ASSERT_TRUE(memcmp(a, c, sizeof(a)) != 0);
+    cancel_at = 3, calls = 0;
+    ASSERT_INT_EQ(-2, zim_sample(m, &req, NULL, c));
+    ASSERT_INT_EQ(3, calls);
+    cancel_at = 0;
+    req.width = 40;   /* not a multiple of 16 */
+    ASSERT_INT_EQ(-1, zim_sample(m, &req, NULL, c));
+    free(cap);
+    zim_close(m);
+}
+
+/* The pinned Turbo table (shift 3, 8 steps; M0 dump) and the loop: the Euler steps over -DiT, by hand. */
+static void test_sigmas_and_manual_euler(void) {
+    static const float pinned[9] = { 1.0f, 0.954545f, 0.9f, 0.833333f, 0.75f, 0.642857f, 0.5f, 0.3f, 0.0f };
+    zim_model *m = zim_open(ZPATH, ZIM_TE_F32);
+    ASSERT_NOT_NULL(m);
+    pn_diff_sigmas sg;
+    ASSERT_INT_EQ(0, zim_sigmas(m, &sg));
+    ASSERT_INT_EQ(8, sg.n);
+    for (int i = 0; i <= 8; i++)
+        ASSERT_FLT_NEAR(pinned[i], sg.sigma[i], 1e-6f);
+    enum { W = 32, H = 32, N = TZ_IN * (H / 8) * (W / 8), NC = 5 };
+    float cap[NC * TZ_CAP], noise[N], x[N], v[N], got[N];
+    fill(cap, sizeof(cap) / 4, 31), fill(noise, N, 32);
+    zim_sample_req req = { cap, NC, W, H, 0, noise, NULL, NULL };
+    ASSERT_INT_EQ(0, zim_sample(m, &req, got, NULL));
+    memcpy(x, noise, sizeof(x));
+    for (int s = 0; s < 8; s++) {
+        ASSERT_INT_EQ(0, zim_dit_forward(m, x, H / 8, W / 8, sg.sigma[s], cap, NC, v));
+        const float dt = sg.sigma[s + 1] - sg.sigma[s];
+        for (int i = 0; i < N; i++)
+            x[i] = x[i] + dt * -v[i];
+    }
+    ASSERT_TRUE(memcmp(x, got, sizeof(x)) == 0);
+    zim_close(m);
+}
+
+static void test_missing_tensor_refused(void) {
+    ASSERT_INT_EQ(0, tz_write(&TZ, DIR "/missing.gguf", "dit.layers.1.feed_forward.w2.weight"));
+    ASSERT_NULL(zim_open(DIR "/missing.gguf", ZIM_TE_F32));
+    ASSERT_INT_EQ(0, tz_write(&TZ, DIR "/missing_vae.gguf", "vae.decoder.up_blocks.3.resnets.0.conv_shortcut.weight"));
+    ASSERT_NULL(zim_open(DIR "/missing_vae.gguf", ZIM_TE_F32));
+}
+
+static void test_engine_arch_hook(void) {
+    pn_model *pm = pn_load(ZPATH);
+    ASSERT_NOT_NULL(pm);
+    ASSERT_INT_EQ(PN_ARCH_ZIMAGE, (int)pm->config.arch);
+    ASSERT_NOT_NULL(pm->weights);
+    pn_state *st = pn_state_new(pm);
+    ASSERT_NOT_NULL(st);
+    ASSERT_NULL(pm->forward(pm, 0, st));   /* no token forward */
+    pn_state_free(st);
+    pn_model_free(pm);
+}
+
+int main(void) {
+    printf("Z-Image model tests (tiny synthetic GGUF)\n");
+    mkdir("build", 0755);
+    mkdir(DIR, 0755);
+    tz_build(&TZ);
+    if (tz_write(&TZ, ZPATH, NULL) != 0 || tz_write_qwen3(&TZ, DIR "/tiny_qwen3.gguf") != 0) {
+        printf("cannot write the tiny model\n");
+        return 1;
+    }
+    RUN_TEST(dit_matches_reference);
+    RUN_TEST(vae_matches_reference);
+    RUN_TEST(template_ids);
+    RUN_TEST(te_view_equals_plain_qwen3);
+    RUN_TEST(sample_deterministic_and_cancel);
+    RUN_TEST(sigmas_and_manual_euler);
+    RUN_TEST(missing_tensor_refused);
+    RUN_TEST(engine_arch_hook);
+    tz_free(&TZ);
+    TEST_REPORT();
+    return __ft_failed > 0 ? 1 : 0;
+}

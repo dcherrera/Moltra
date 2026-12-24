@@ -13,6 +13,7 @@
 #include "../src/serve/serve_command.h"
 #include "../src/serve/router_command.h"
 #include "../src/local/local_command.h"
+#include "../src/models/zimage.h"
 #include "tensor/tensor.h"
 
 #define PN_VERSION "0.4.0"
@@ -81,6 +82,9 @@ int main(int argc, char **argv) {
     /* `pantheon local ...` is the appliance mode of the serve (src/local/). */
     if (argc > 1 && strcmp(argv[1], "local") == 0)
         return pn_local_main(argc - 1, argv + 1);
+    /* `moltra image ...`: text-to-image from a Z-Image GGUF (src/models/zimage_cli.c). */
+    if (argc > 1 && strcmp(argv[1], "image") == 0)
+        return pn_zimage_cli_main(argc - 1, argv + 1);
 
     const char *model_path = NULL;
     const char *config_path = NULL;
