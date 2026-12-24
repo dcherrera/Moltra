@@ -38,6 +38,8 @@ typedef struct {
     char  *tenant;     /* optional X-Moltra-Tenant (else X-Pantheon-Tenant) value (owned), or
                         * NULL: the customer a trusted gateway names
                         * (gateway_mode.h; read only in gateway mode). */
+    char  *content_type; /* optional Content-Type header value (owned), or NULL:
+                        * a multipart body's boundary is read from it. */
 } hs_request;
 
 /* Room for hs_set_thread_response_headers. */
@@ -97,6 +99,10 @@ void hs_request_free(hs_request *req);
 
 /** Send a complete JSON response with the given HTTP status code. */
 void hs_send_json(int client_fd, int status, const char *json_body);
+
+/** Send a complete response of blen bytes with the given Content-Type value. */
+void hs_send_body(int client_fd, int status, const char *content_type, const char *body,
+                  size_t blen);
 
 /**
  * Send an OpenAI-shaped error response:
