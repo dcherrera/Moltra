@@ -610,7 +610,8 @@ LOCAL_SRC = $(wildcard src/local/*.c)
 # signature. Vendored, CC0-1.0 OR BSD-2-Clause.
 MONOCYPHER_SRC = lib/monocypher/monocypher.c lib/monocypher/monocypher-ed25519.c
 # POST /v1/audio/transcriptions: multipart parser, request / response bodies, the route.
-QWEN3_ASR_SERVE_SRC = src/serve/multipart.c src/serve/transcription_request.c src/serve/openai_audio.c
+QWEN3_ASR_SERVE_SRC = src/serve/multipart.c src/serve/transcription_request.c src/serve/openai_audio.c \
+                      src/serve/asr_backend.c
 SERVE_SRC += $(QWEN3_ASR_SERVE_SRC)
 SERVE_SRC += $(LOCAL_SRC) $(MONOCYPHER_SRC) $(INGOT_LIB)
 # make LOCAL_TEST_CATALOG_KEY=1: also trust tests/local/fixtures/test_catalog.pub.
@@ -2369,6 +2370,11 @@ tests/test_unload_closes_watch: tests/test_unload_closes_watch.c src/serve/model
 # reimplementation of them. No GPU, no model file, no network.
 tests/test_serve_nonstream_disconnect: tests/test_serve_nonstream_disconnect.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_serve_nonstream_disconnect.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The engine's transcription backend without a model (bad inputs, which models transcribe).
+tests/test_asr_backend: tests/test_asr_backend.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_asr_backend.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # POST /v1/audio/transcriptions through the real handler with a fake backend (no model).

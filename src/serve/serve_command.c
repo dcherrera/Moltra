@@ -71,6 +71,7 @@
 #include "../accel/die_manager.h"
 #include "gateway_mode.h"
 #include "gateway_request_gate.h"
+#include "asr_backend.h"
 #include "openai_audio.h"
 #include "openai_embeddings.h"
 #include "http_server.h"
@@ -1172,6 +1173,7 @@ int pn_serve_main(int argc, char **argv)
          * from the 12 h backstop while a watch on their base is alive. */
         pn_session_watch_install_backstop_hooks(watch);
     serve_ctx ctx = { .reg = &reg, .watch = watch };
+    oai_audio_set_backend(pn_asr_audio_backend());   /* POST /v1/audio/transcriptions */
 
     int listen_fd = unix_path ? hs_listen_unix(unix_path) : hs_listen(host, port);
     if (unix_path) {
