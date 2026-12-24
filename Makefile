@@ -263,8 +263,9 @@ HOST_ADMIT_SRC = src/core/mem/pn_host_admission.c src/core/mem/pn_host_signals.c
 # gguf_dequant.c links these too. foundry's ft_bfp.c is the one block-float codec.
 TILED_SRC = src/formats/gguf_tiled.c $(FOUNDRY)/tt/convert/ft_bfp.c
 
-# Qwen3-ASR shared core (CPU reference; the CUDA op table is QWEN3_ASR_CUDA_SRC).
-QWEN3_ASR_SRC = src/models/qwen3_asr_ops_cpu.c src/models/qwen3_asr_encoder.c src/models/qwen3_asr_load.c \
+# Qwen3-ASR shared core (CPU reference + the BLAS fast path; the CUDA op table is QWEN3_ASR_CUDA_SRC).
+QWEN3_ASR_SRC = src/models/qwen3_asr_ops_cpu.c src/models/qwen3_asr_ops_blas.c src/models/qwen3_asr_encoder.c \
+	src/models/qwen3_asr_load.c \
 	src/models/qwen3_asr.c src/models/qwen3_asr_parse.c src/models/qwen3_asr_split.c
 
 PN_SRC = \
@@ -2980,6 +2981,13 @@ tests/test_qwen3_asr_ops: tests/test_qwen3_asr_ops.c $(QWEN3_ASR_SRC) src/models
 	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tests/test_qwen3_asr_ops.c src/models/qwen3_asr_ops_cpu.c src/models/qwen3_asr_encoder.c -lm
 # The reference op table keeps its sum order: no fast-math reassociation, no fused multiply-add.
 $(LIB_OBJDIR)/src/models/qwen3_asr_ops_cpu.c.o $(LIB_OBJDIR)/src/models/qwen3_asr_encoder.c.o: CFLAGS += -fno-fast-math -ffp-contract=off
+# The fast CPU op table against the reference: with BLAS on macOS (Accelerate is always there), else as built.
+ASR_BLAS_TEST_FLAGS = $(if $(filter Darwin,$(shell uname -s)),-DUSE_BLAS -DACCELERATE_NEW_LAPACK,)
+ASR_BLAS_TEST_LIBS = $(if $(filter Darwin,$(shell uname -s)),-framework Accelerate,$(LDFLAGS_BLAS))
+tests/test_qwen3_asr_ops_blas: tests/test_qwen3_asr_ops_blas.c src/models/qwen3_asr_ops_blas.c src/models/qwen3_asr_ops_cpu.c \
+		src/models/qwen3_asr.h
+	$(CC) $(CFLAGS) $(ASR_BLAS_TEST_FLAGS) -fno-fast-math -ffp-contract=off -o $@ tests/test_qwen3_asr_ops_blas.c \
+		src/models/qwen3_asr_ops_blas.c src/models/qwen3_asr_ops_cpu.c -lm -lpthread $(ASR_BLAS_TEST_LIBS)
 tests/test_qwen3_asr_parse: tests/test_qwen3_asr_parse.c src/models/qwen3_asr_parse.c src/models/qwen3_asr_parse.h
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_parse.c src/models/qwen3_asr_parse.c
 tests/test_qwen3_asr_split: tests/test_qwen3_asr_split.c src/models/qwen3_asr_split.c src/models/qwen3_asr.h

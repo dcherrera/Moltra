@@ -5,7 +5,7 @@
  * @brief  The C reference backend of the Qwen3-ASR encoder op table: host buffers, f32 math in a fixed order
  *         (sums run over the input index ascending), weights read in their storage type (F32 / BF16 / F16 / Q8_0).
  *
- * @status Done (reference order; the fast CPU path is a later profile).
+ * @status Done (reference order; the fast CPU path is qwen3_asr_ops_blas.c).
  * @issues None
  * @todo   None
  */
@@ -77,6 +77,12 @@ static void weight_row(const pn_asr_weight *w, int o, float *dst)
         break;
     }
     }
+}
+
+void pn_asr_cpu_weight_rows(const pn_asr_weight *w, int r0, int n, float *dst)
+{
+    for (int i = 0; i < n; i++)
+        weight_row(w, r0 + i, dst + (size_t)i * (size_t)w->cols);
 }
 
 static int cpu_alloc(void *ctx, pn_asr_buf *b, size_t n)
