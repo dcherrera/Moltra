@@ -21,7 +21,8 @@
 extern "C" {
 #endif
 
-typedef enum { PN_LLAMA_VIEW_F32 = 0, PN_LLAMA_VIEW_Q8_0 = 1 } pn_llama_view_format;
+/* Matrices F32 (exact, 2x the BF16 bytes), Q8_0 (approximate), or BF16 as stored (exact: widened per row at use) */
+typedef enum { PN_LLAMA_VIEW_F32 = 0, PN_LLAMA_VIEW_Q8_0 = 1, PN_LLAMA_VIEW_BF16 = 2 } pn_llama_view_format;
 
 typedef struct {
     const char *key_prefix;  /* scalar keys starting with this become `<arch>.<rest>`; arrays are not copied */

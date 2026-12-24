@@ -8,6 +8,9 @@
 set -u
 D=build/acestep_te_red
 MUTANTS='
+src/models/llama_view.c|s/const int bf16 = fmt == PN_LLAMA_VIEW_BF16 && matrix && t->type == GGUF_QUANT_BF16;/const int bf16 = 0;/
+src/models/llama_view.c|s/memcpy\(dst, data, \(size_t\)n \* sizeof\(uint16_t\)\);/memcpy(dst, data, (size_t)(n - 1) * sizeof(uint16_t));/
+src/models/llama.c|s/        case GGUF_QUANT_BF16:   \/\*/        \/*/
 src/models/acestep_te.c|s/for \(int r = 0; !rc && r < n; r\+\+\)/for (int r = 0; !rc \&\& r < 0; r++)/
 src/models/acestep_te.c|s/out\[nt\] = \(uint32_t\)te->end_id;/out[nt] = 0;/
 src/models/acestep_te.c|s/nt = max - 1;/nt = max;/

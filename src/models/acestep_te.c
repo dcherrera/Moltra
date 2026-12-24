@@ -23,7 +23,7 @@
 
 #define TE_CTX_SLACK 64  /* KV positions beyond the prompt cap */
 
-int pn_ace_te_load(pn_ace_te *te, pn_gguf_file *f, int max_tokens)
+int pn_ace_te_load(pn_ace_te *te, pn_gguf_file *f, int max_tokens, pn_llama_view_format fmt)
 {
     memset(te, 0, sizeof(*te));
     const char *arch = pn_gguf_get_str(f, "general.architecture");
@@ -46,7 +46,7 @@ int pn_ace_te_load(pn_ace_te *te, pn_gguf_file *f, int max_tokens)
     }
     for (int i = 0; i < te->hidden; i++)
         te->out_norm[i] = pn_ace_w_elem(ti, g, (size_t)i);
-    const pn_llama_view_opts o = { "qwen3.", "qwen3", NULL, NULL, PN_LLAMA_VIEW_F32, max_tokens + TE_CTX_SLACK,
+    const pn_llama_view_opts o = { "qwen3.", "qwen3", NULL, NULL, fmt, max_tokens + TE_CTX_SLACK,
                                    NULL, NULL, NULL };
     te->model = pn_llama_view_model(pn_llama_view(f, &o), PN_ARCH_QWEN3);
     if (!te->model || te->model->config.n_embd != te->hidden) {

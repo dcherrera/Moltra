@@ -145,6 +145,24 @@ static void test_plan_fills(void)
     pn_ace_lm_meta_free(&m);
 }
 
+/* The same LM with its matrices kept BF16: the codes prompt's logits match the f32 view. */
+static void test_bf16_view(pn_gguf_file *f, const pn_ace_lm_meta *m)
+{
+    pn_ace_lm b;
+    CHECK(pn_ace_lm_load(&b, f, 1024, PN_LLAMA_VIEW_BF16) == 0, "load (bf16)");
+    int *ids = NULL, n = 0;
+    pn_ace_lm_prompt(LM.tok, m, PN_ACE_LM_CODES, &ids, &n);
+    float *x = malloc(sizeof(float) * TINY_VOCAB), *y = malloc(sizeof(float) * TINY_VOCAB);
+    CHECK(pn_ace_lm_prompt_logits(&LM, ids, n, x) == 0 && pn_ace_lm_prompt_logits(&b, ids, n, y) == 0, "logits");
+    double e = 0, mag = 0;
+    for (int v = 0; v < TINY_VOCAB; v++)
+        e = fmax(e, fabs(x[v] - y[v])), mag = fmax(mag, fabs(x[v]));
+    CHECK(e <= 1e-6 * fmax(1.0, mag), "bf16 matrices vs f32: %.3g (magnitude %.3g)", e, mag);
+    printf("test_acestep_lm: bf16 view vs f32 max diff %.3g\n", e);
+    free(x), free(y), free(ids);
+    pn_ace_lm_free(&b);
+}
+
 int main(void)
 {
     const char *dir = "build/test_acestep_lm";
@@ -155,7 +173,7 @@ int main(void)
     char path[256];
     snprintf(path, sizeof(path), "%s/lm.gguf", dir);
     pn_gguf_file *f = tiny_write(path, "qwen3", 1) == 0 ? pn_gguf_open(path) : NULL;
-    if (!f || pn_ace_lm_load(&LM, f, 1024) != 0) {
+    if (!f || pn_ace_lm_load(&LM, f, 1024, PN_LLAMA_VIEW_F32) != 0) {
         printf("test_acestep_lm: the tiny LM does not load\n");
         return 1;
     }
@@ -163,6 +181,7 @@ int main(void)
     pn_ace_lm_meta m;
     pn_ace_lm_meta_from(&m, &in);
     test_head(&m);
+    test_bf16_view(f, &m);
     test_codes(&m);
     pn_ace_lm_meta_free(&m);
     test_plan_fills();
@@ -171,7 +190,7 @@ int main(void)
     /* refusal: not a qwen3 file */
     snprintf(path, sizeof(path), "%s/wrong.gguf", dir);
     f = tiny_write(path, "llama", 1) == 0 ? pn_gguf_open(path) : NULL;
-    CHECK(f && pn_ace_lm_load(&LM, f, 1024) == -1, "a non-qwen3 file loaded");
+    CHECK(f && pn_ace_lm_load(&LM, f, 1024, PN_LLAMA_VIEW_F32) == -1, "a non-qwen3 file loaded");
     if (f)
         pn_gguf_close(f);
     if (failures) {

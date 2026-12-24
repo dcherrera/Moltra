@@ -67,7 +67,8 @@ pn_model *pn_acestep_engine_load(const char *path, int threads)
 {
     pn_model *model = calloc(1, sizeof(*model));
     ace_engine *e = calloc(1, sizeof(*e));
-    if (!model || !e || !(model->path = strdup(path)) || pn_acestep_model_open(&e->m, path, 1, threads) != 0) {
+    if (!model || !e || !(model->path = strdup(path)) ||
+        pn_acestep_model_open(&e->m, path, 1, threads, PN_LLAMA_VIEW_BF16) != 0) {
         if (model)
             free(model->path);
         free(model);
