@@ -119,6 +119,16 @@ int main(int argc, char **argv)
         printf("\n");
         chunks++;
         same_len += (long)out.samples == ref_n;
+        if ((long)out.samples != ref_n) { /* the ids whose rounding sat near .5: where a frame can flip */
+            printf("  %s: %+ld frames vs the reference; near-.5 durations:", line,
+                   ((long)out.samples - ref_n) / PN_KOKORO_SAMPLES_PER_FRAME);
+            for (int i = 0; i < out.n_durations; i++) {
+                float frac = out.durations_raw[i] - floorf(out.durations_raw[i]);
+                if (fabsf(frac - 0.5f) < 0.05f)
+                    printf(" id %d %.4f", i, out.durations_raw[i]);
+            }
+            printf("\n");
+        }
         cmp = compare_durations(argv[4], line, &out, &ties);
         same_dur += cmp == 1;
         with_dur += cmp >= 0;
