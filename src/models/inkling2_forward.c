@@ -28,6 +28,11 @@
 static pn_ik_trace_fn g_trace;
 static void *g_trace_user;
 
+void pn_ik_trace_emit(const char *name, int slot, const float *v, int n) {
+    if (g_trace)
+        g_trace(name, slot, v, n, g_trace_user);
+}
+
 void pn_ik_set_trace(pn_ik_trace_fn fn, void *user) {
     g_trace = fn;
     g_trace_user = user;
@@ -929,6 +934,12 @@ int pn_ik_step(const pn_ik_model *m, pn_ik_state *s, int token, float *logits) {
     prof_leave();
     tau = (float)(s->n_pos + 1) * (1.0f / (float)hp->log_floor);
     tau = hp->log_alpha * logf(fmaxf(tau, 1.0f)) + 1.0f;
+    if (m->token_fn) { /* every visit on the backend; the head below */
+        prof_enter(P_ATTEND);
+        rc = m->token_fn(m->token_user, s, cur, tau, out);
+        prof_leave();
+        goto head;
+    }
     for (int il = 0; il < start && rc == 0; il++)
         rc = layer_visit(m, il, il, il, s, tau, cur, &blocks, NULL);
     memcpy(prelude, cur, (size_t)E * sizeof(float));
@@ -949,10 +960,12 @@ int pn_ik_step(const pn_ik_model *m, pn_ik_state *s, int token, float *logits) {
     }
     for (int il = end; il < hp->n_layer && rc == 0; il++)
         rc = layer_visit(m, il, il, il, s, tau, cur, &blocks, NULL);
+    if (rc == 0)
+        depth_mix(m, &blocks, cur, m->out_query, 1, m->out_norm, out);
+head:
     rc |= -g_mv_failed;
     if (rc == 0) {
         prof_enter(P_HEAD);
-        depth_mix(m, &blocks, cur, m->out_query, 1, m->out_norm, out);
         TRACE("result_norm", -1, out, E);
         if (m->head_fn && m->head_topn > 0 && m->head_topn <= PN_IK_HEAD_MAX_N) {
             int ids[PN_IK_HEAD_MAX_N];

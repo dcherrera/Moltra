@@ -63,7 +63,10 @@ pn_ik_engine *pn_inkling2_engine_open(pn_gguf_file *gguf, const char *path, int 
         if (e->tt && dense && getenv("PN_IK_TT_ATTN") && strcmp(getenv("PN_IK_TT_ATTN"), "0") != 0 &&
             (pn_ik_tt_attention(e->tt, ctx, getenv("PN_IK_TT_PRE") && strcmp(getenv("PN_IK_TT_PRE"), "0") != 0) != 0 ||
              (getenv("PN_IK_TT_PROJ") && strcmp(getenv("PN_IK_TT_PROJ"), "0") != 0 &&
-              pn_ik_tt_projections(e->tt) != 0))) {
+              pn_ik_tt_projections(e->tt) != 0) ||
+             /* PN_IK_TT_STREAM=1 / 2: the residual stream on the card too (pn_ik_tt_stream) */
+             (getenv("PN_IK_TT_STREAM") && atoi(getenv("PN_IK_TT_STREAM")) > 0 &&
+              pn_ik_tt_stream(e->tt, atoi(getenv("PN_IK_TT_STREAM"))) != 0))) {
             fprintf(stderr, "inkling2: PN_IK_TT_ATTN: the card's attention did not arm\n");
             pn_ik_tt_close(e->tt);
             pn_ik_model_free(e->model);
