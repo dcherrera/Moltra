@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 #include "engine.h"
+#include "../models/qwen3_asr_load.h"
 #include "grammar_mask_shortlist.h"
 #include "sampler_topn_tail.h"
 #include "sampler_topn_surgery.h"
@@ -265,6 +266,7 @@ static pn_arch detect_arch_from_gguf(pn_gguf_file *gguf) {
     }
     if (strcmp(arch, "qwen2") == 0) return PN_ARCH_QWEN2;
     if (strcmp(arch, "qwen3") == 0) return PN_ARCH_QWEN3;
+    if (strcmp(arch, "qwen3asr") == 0) return PN_ARCH_QWEN3_ASR;
     if (strcmp(arch, "phi") == 0)   return PN_ARCH_PHI;
     if (strcmp(arch, "phi3") == 0)  return PN_ARCH_PHI;
     if (strcmp(arch, "mistral") == 0) return PN_ARCH_MISTRAL;
@@ -1253,7 +1255,13 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
     }
     /* Only the Qwen4 loader decodes a coded GGUF's tensors (layer by layer at upload); every other
      * loader reads the mapping directly, whose coded bytes fault. */
-    if (pn_gguf_is_coded(gguf) && arch != PN_ARCH_QWEN4EXP) {
+    /* Qwen3-ASR decodes every tensor once here (it computes from the decoded weights on the CPU). */
+    if (pn_gguf_is_coded(gguf) && arch == PN_ARCH_QWEN3_ASR && pn_gguf_acquire(gguf, NULL, NULL, 4) != 0) {
+        pn_load_guard_refuse(path, "the .ingot weights did not decode");
+        pn_gguf_close(gguf);
+        return NULL;
+    }
+    if (pn_gguf_is_coded(gguf) && arch != PN_ARCH_QWEN4EXP && arch != PN_ARCH_QWEN3_ASR) {
         pn_load_guard_refuse(path, "a .ingot weights file loads only for Qwen4 (decoded at load)");
         pn_gguf_close(gguf);
         return NULL;
@@ -1468,7 +1476,8 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
             pn_gguf_close(gguf);
             return NULL;
         }
-    } else if (arch == PN_ARCH_LLAMA || arch == PN_ARCH_QWEN2 || arch == PN_ARCH_QWEN3 || arch == PN_ARCH_MISTRAL || arch == PN_ARCH_MIXTRAL) {
+    } else if (arch == PN_ARCH_LLAMA || arch == PN_ARCH_QWEN2 || arch == PN_ARCH_QWEN3 || arch == PN_ARCH_MISTRAL || arch == PN_ARCH_MIXTRAL ||
+               arch == PN_ARCH_QWEN3_ASR) {
         /* Try quantized loader first */
         pn_llama_qweights *qw = pn_llama_load_gguf_quantized(gguf, &model->config);
         if (qw) {
@@ -1526,6 +1535,16 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         return NULL;
     }
 
+    /* Qwen3-ASR: the decoder runs as plain Qwen3 (NEOX RoPE, qk-norm); the audio tower rides along. */
+    if (arch == PN_ARCH_QWEN3_ASR) {
+        model->config.arch = PN_ARCH_QWEN3;
+        char asr_err[256];
+        if (!(model->asr = pn_qwen3_asr_attach(gguf, asr_err, sizeof(asr_err)))) {
+            fprintf(stderr, "engine: qwen3asr: %s\n", asr_err);
+            pn_model_free(model);
+            return NULL;
+        }
+    }
     model->tokenizer = pn_tokenizer_from_gguf(gguf);
     if (!model->tokenizer) {
         fprintf(stderr, "pn_load: failed to build tokenizer\n");
@@ -1600,6 +1619,7 @@ void pn_model_free(pn_model *model) {
     if (!model) return;
 
     if (model->vision) pn_vision_free((pn_vision_model *)model->vision);
+    if (model->asr) pn_qwen3_asr_free(model->asr);
 
 #ifdef USE_TT
     /* Tenstorrent residency shares the `gpu` slot, so it is claimed FIRST and by the

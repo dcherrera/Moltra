@@ -35,6 +35,7 @@ typedef enum {
     PN_ARCH_BONSAI,       /* PrismML Bonsai-27B: qwen35-family hybrid, dense SwiGLU FFN + native ternary (own forward entry, shares qwen35moe blocks) */
     PN_ARCH_QWEN4EXP,     /* Qwen4 (GGUF arch "qwen4exp"): hyper-connection streams, sparse attention, n-gram engram */
     PN_ARCH_INKLING2,     /* Inkling 2 Mini (GGUF arch "inkling2_loop"): looped core, attention residuals, sigmoid MoE */
+    PN_ARCH_QWEN3_ASR,    /* Qwen3-ASR (GGUF arch "qwen3asr"): audio encoder + a Qwen3 dense decoder (loaded as qwen3) */
     PN_ARCH_UNKNOWN,
 } pn_arch;
 
@@ -126,6 +127,7 @@ struct pn_model {
     int chat_add_bos;           /* template prepends bos_token (e.g. MiniCPM5) */
     int chat_trim_content;      /* template |trims message content (Qwen3.5+) */
     void *vision;               /* pn_vision_model* for VLMs (NULL otherwise) */
+    void *asr;                  /* pn_qwen3_asr_model* for a speech-recognition model (NULL otherwise) */
     uint64_t host_admitted;     /* host bytes admitted while loading (anonymous
                                  * weight copies; pn_host_admission.h), released
                                  * by pn_model_free */

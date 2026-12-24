@@ -273,7 +273,7 @@ static int cpu_attn_window_bidir(void *ctx, pn_asr_buf *out, const pn_asr_buf *q
         for (int hh = 0; hh < n_head; hh++) {
             for (int t = win[w]; t < win[w + 1]; t++) {
                 const float *qt = qs + (size_t)t * (size_t)d + (size_t)hh * (size_t)head_dim;
-                float mx = -INFINITY, sum = 0.0f;
+                float mx = -1e30f, sum = 0.0f;
                 for (int s = win[w]; s < win[w + 1]; s++) {
                     const float *ksv = ks + (size_t)s * (size_t)d + (size_t)hh * (size_t)head_dim;
                     float dot = 0.0f;
