@@ -46,6 +46,7 @@ run() {
 note "moltra $(git rev-parse --short HEAD 2>/dev/null) model $(basename "$MODEL")"
 build "" || { tail -30 "$OUT/make.txt" >> "$OUT/summary.txt"; fail "build"; }
 if grep -q 'warning:' "$OUT/make.txt"; then note "compiler warnings: $(grep -c 'warning:' "$OUT/make.txt")"; fi
+grep -E '(llama_cuda_|llama_forward_cuda|test_llama_cuda_dense)[a-z_]*\.c:[0-9]+:[0-9]+: warning' "$OUT/make.txt" | sort -u >> "$OUT/summary.txt"
 if [ "$MODE" = build ]; then echo BUILT > "$OUT/BUILT"; exit 0; fi
 note "die CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-unset}"
 
