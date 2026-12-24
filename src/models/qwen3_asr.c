@@ -239,7 +239,7 @@ static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr
     mel = malloc((size_t)hp->n_mels * (size_t)frames * sizeof(float));
     emb = malloc((size_t)chunks * PN_ASR_CHUNK_TOKENS * (size_t)hp->out_dim * sizeof(float));
     if (!raw.raw || !mel || !emb || pn_log_mel(x, m, hp->sample_rate, hp->n_fft, hp->hop, hp->n_mels, mel) != 0 ||
-        pn_asr_encode(pn_asr_ops_cpu(), hp, &a->enc, mel, frames, emb, &n_audio) != 0 ||
+        pn_asr_encode(a->ops ? a->ops : pn_asr_ops_cpu(), hp, &a->enc, mel, frames, emb, &n_audio) != 0 ||
         model->config.n_embd != hp->out_dim)
         goto out;
     dump_stage("mel.f32", mel, (size_t)hp->n_mels * (size_t)frames);

@@ -23,7 +23,14 @@ typedef struct pn_qwen3_asr_model {
     pn_asr_encoder_weights enc;
     float **owned;   /* f32 copies of the vectors */
     int n_owned, cap_owned;
+    const pn_asr_ops *ops;                              /* the encoder's backend; NULL = the CPU reference */
+    void (*ops_free)(struct pn_qwen3_asr_model *m);     /* releases what `ops` holds; NULL on the CPU */
 } pn_qwen3_asr_model;
+
+#if defined(USE_CUDA) && defined(PN_HAVE_ASR_CUDA)
+/* The K80 encoder (qwen3_asr_ops_cuda.c): sets m->ops when the decoder loaded on the die, else does nothing. 0, -1. */
+int pn_qwen3_asr_cuda_attach(void *model, pn_qwen3_asr_model *m, char *err, size_t err_cap);
+#endif
 
 /** Read the audio tower of `gguf` (which must outlive the result). NULL with a reason in err. */
 pn_qwen3_asr_model *pn_qwen3_asr_attach(pn_gguf_file *gguf, char *err, size_t err_cap);
