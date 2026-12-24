@@ -4,7 +4,8 @@
  * @file   inkling2_engine.c
  * @brief  Inkling 2 Mini in the engine (see inkling2_engine.h).
  * @status New 2026-12-17. 2026-12-18: PN_IK_CARD runs the MoE (moe) or the MoE and the dense matmuls
- *         (dense) on a Tenstorrent card (inkling2_tt.h), weights from PN_FTTW_ORACLE.
+ *         (dense) on a Tenstorrent card (inkling2_tt.h), weights from PN_FTTW_ORACLE. 2026-12-24: with dense the
+ *         attention, projections and pre-ops on the card by default.
  * @issues None
  * @todo   None
  */
@@ -35,6 +36,15 @@ typedef struct {
     float *logits; /* [vocab]: pn_ik_step's softcapped row */
 } ik_cache;
 
+#ifdef USE_TT
+/* A card stage switch: on unless the variable is "0". */
+static int ik_on(const char *name) {
+    const char *v = getenv(name);
+
+    return !v || strcmp(v, "0") != 0;
+}
+#endif
+
 pn_ik_engine *pn_inkling2_engine_open(pn_gguf_file *gguf, const char *path, int ctx, pn_config *config) {
     pn_ik_engine *e = calloc(1, sizeof(*e));
 
@@ -59,11 +69,11 @@ pn_ik_engine *pn_inkling2_engine_open(pn_gguf_file *gguf, const char *path, int 
             return NULL;
         }
         e->head = e->tt && (flags & PN_IK_TT_HEAD);
-        /* PN_IK_TT_ATTN=1: every visit's attention on the card too */
-        if (e->tt && dense && getenv("PN_IK_TT_ATTN") && strcmp(getenv("PN_IK_TT_ATTN"), "0") != 0 &&
-            (pn_ik_tt_attention(e->tt, ctx, getenv("PN_IK_TT_PRE") && strcmp(getenv("PN_IK_TT_PRE"), "0") != 0) != 0 ||
-             (getenv("PN_IK_TT_PROJ") && strcmp(getenv("PN_IK_TT_PROJ"), "0") != 0 &&
-              pn_ik_tt_projections(e->tt) != 0))) {
+        /* With PN_IK_CARD=dense every visit's attention, projections and pre-ops are on the card too, unless
+         * PN_IK_TT_ATTN / PN_IK_TT_PROJ / PN_IK_TT_PRE=0 */
+        if (e->tt && dense && ik_on("PN_IK_TT_ATTN") &&
+            (pn_ik_tt_attention(e->tt, ctx, ik_on("PN_IK_TT_PRE") && ik_on("PN_IK_TT_PROJ")) != 0 ||
+             (ik_on("PN_IK_TT_PROJ") && pn_ik_tt_projections(e->tt) != 0))) {
             fprintf(stderr, "inkling2: PN_IK_TT_ATTN: the card's attention did not arm\n");
             pn_ik_tt_close(e->tt);
             pn_ik_model_free(e->model);
