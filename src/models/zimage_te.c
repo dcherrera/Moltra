@@ -22,7 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../../foundry/tokenizer/tokenizer.h"
+#include "tokenizer/tokenizer.h"
 #include "../core/bpe_specials.h"
 #include "../core/engine.h"
 #include "llama.h"

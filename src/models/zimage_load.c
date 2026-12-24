@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../../foundry/tokenizer/tokenizer.h"
+#include "tokenizer/tokenizer.h"
 #include "../core/engine.h"
 #include "../formats/gguf_encode.h"
 #include "../formats/gguf_ingot.h"
