@@ -292,6 +292,7 @@ PN_SRC = \
 	src/core/sampler_topn_surgery.c \
 	src/core/chat.c \
 	src/core/bpe_pretokenize.c \
+	src/core/bpe_specials.c \
 	src/core/ngram_draft.c \
 	src/core/spec_sampling_rule.c \
 	src/core/spec_sampling_chooser.c \
@@ -401,6 +402,7 @@ PN_SRC = \
 	src/formats/gguf_kv_write.c \
 	src/formats/gguf_encode.c \
 	src/models/llama.c \
+	src/models/llama_view.c \
 	src/models/llama_state_snapshot.c \
 	src/models/llama_attention_trace.c \
 	src/models/llama_residual_trace.c \
