@@ -261,6 +261,13 @@ int main(int argc, char **argv) {
                flips(vindex("fix3"), k, -1, 0, MAX_POS, 0), flips(vindex("fix"), k, -1, 0, MAX_POS, 0), fmin, fmax);
     }
 
+    /* what is left in fix3 (three bf16 at every point): one point exact, the carry fp32, the card's lo x lo dropped */
+    printf("\nwhat is left in fix3: fix3 %d; fix3-KV %d, fix3-IN %d, fix3-S %d, fix3-P %d, fix3-CY %d; fix3card %d\n",
+           flips(vindex("fix3"), k, -1, 0, MAX_POS, 0), flips(vindex("fix3-KV"), k, -1, 0, MAX_POS, 0),
+           flips(vindex("fix3-IN"), k, -1, 0, MAX_POS, 0), flips(vindex("fix3-S"), k, -1, 0, MAX_POS, 0),
+           flips(vindex("fix3-P"), k, -1, 0, MAX_POS, 0), flips(vindex("fix3-CY"), k, -1, 0, MAX_POS, 0),
+           flips(vindex("fix3card"), k, -1, 0, MAX_POS, 0));
+
     /* the FFN depth mix (+ norm) perturbed alone, on ref64's attention; then the card stream (card attention + mix) */
     {
         static const char *const mixes[] = {"mixself", "mix64", "mixrev", "mixtree", "mixblk32", "mixcard"};
