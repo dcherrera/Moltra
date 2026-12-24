@@ -1,0 +1,107 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   inkling2_attnprobe.h
+ * @brief  One attention head under a chosen arithmetic: fp64, the fp32 flash form, or the card's ikattn
+ *         model with each of its rounding points at bf16, at hi / lo precision, or exact.
+ * @status New 2026-12-22 (where the card attention loses routing agreement).
+ * @issues None
+ * @todo None
+ *
+ * The card model follows resident_ikattn_compute.c: Qs = Q x scale, S = Qs . K^T + R . B^T accumulated in
+ * fp32 and packed, m = max(sink, rowmax S), P = exp(S - m) packed, l and O carried (hi / lo, 2^-17) and
+ * merged in fp32, out = O / l. The exp is fp32-accurate there, so libm's expf stands in for it. The output's
+ * own rounding is the caller's (the W_o input).
+ *
+ * A point named in `flags` (KV, IN, S, P) is rounded to bf16 nearest-even, or, with its PN_IK_PROBE_HL_*
+ * bit too, to hi + lo (two bf16, about 2^-17 relative), or, with its PN_IK_PROBE_H3_* bit, to three bf16 (about
+ * fp32). IN is q, the scale, r, the bias table and the sink.
+ * PN_IK_PROBE_SINKX seeds the sum with exp(sink - bf16(sink)), so a rounded sink seed costs nothing.
+ *
+ */
+#ifndef PN_INKLING2_ATTNPROBE_H
+#define PN_INKLING2_ATTNPROBE_H
+
+enum {
+    PN_IK_PROBE_KV = 1u,         /* K and V */
+    PN_IK_PROBE_IN = 2u,         /* q, scale, r, bias table, sink */
+    PN_IK_PROBE_S = 4u,          /* scores (and so the max) */
+    PN_IK_PROBE_P = 8u,          /* exp(S - m) */
+    PN_IK_PROBE_POINTS = 15u,
+    PN_IK_PROBE_SINKX = 32u,     /* the sum seeded with exp(sink - seed max) */
+    PN_IK_PROBE_CARRY = 64u,     /* l and O carried as hi / lo between steps (the card) */
+    PN_IK_PROBE_F64 = 128u,      /* everything in double, the sink one more logit (the reference) */
+    PN_IK_PROBE_TREE_DOT = 256u, /* the dots as balanced pairwise trees */
+    PN_IK_PROBE_TREE_SUM = 512u, /* the exp-sum and P . V as trees */
+    PN_IK_PROBE_BIAS_SEQ = 1024u, /* the bias terms added one by one onto the dot (the --bf16-attn floor's form) */
+    PN_IK_PROBE_HL_KV = 2048u,    /* point << 11: that point at hi / lo */
+    PN_IK_PROBE_HL_IN = 4096u,
+    PN_IK_PROBE_HL_S = 8192u,
+    PN_IK_PROBE_HL_P = 16384u,
+    PN_IK_PROBE_HILO = 30720u,
+    PN_IK_PROBE_H3_KV = 32768u,   /* point << 15: that point as three bf16 */
+    PN_IK_PROBE_H3_IN = 65536u,
+    PN_IK_PROBE_H3_S = 131072u,
+    PN_IK_PROBE_H3_P = 262144u,
+    PN_IK_PROBE_H3 = 491520u
+};
+
+/* The shadow probe's variants (inkling2_fwd_dump --shadow), in record order. kind 0: this probe with
+ * `flags` and `block`; 1: pn_ik_flash_order order `flags` (the online orders); 2: variant 0's attention with
+ * the post-attention path unrounded (the floor's own rounding, measured at the visit); 3: the trajectory's own
+ * attention (its set must equal the trajectory's routing: the replayed post path is the forward's). ord0 and ord2-6 are
+ * the flash orders' shapes in this probe (bit for bit, test_ik_attn_probe); ord8 is the --bf16-attn floor's form. */
+typedef struct {
+    const char *name;
+    int kind;
+    unsigned flags;
+    int block;
+} pn_ik_probe_variant;
+
+#define PN_IK_CARD (PN_IK_PROBE_POINTS | PN_IK_PROBE_CARRY)
+#define PN_IK_FIX (PN_IK_CARD | PN_IK_PROBE_HILO | PN_IK_PROBE_SINKX)
+#define PN_IK_FIX3 (PN_IK_CARD | PN_IK_PROBE_H3 | PN_IK_PROBE_SINKX)
+static const pn_ik_probe_variant pn_ik_probe_variants[] = {
+    {"ref64", 0, PN_IK_PROBE_F64, 256},
+    {"nodense", 2, PN_IK_PROBE_F64, 256},
+    {"ord0", 0, 0, 256}, {"ord1", 1, 1, 0}, {"ord2", 0, PN_IK_PROBE_TREE_DOT, 256},
+    {"ord3", 0, PN_IK_PROBE_TREE_SUM, 256}, {"ord4", 0, 0, 8}, {"ord5", 0, 0, 16}, {"ord6", 0, 0, 32},
+    {"ord7", 1, 7, 0}, {"ord8", 0, PN_IK_PROBE_BIAS_SEQ, 256},
+    {"card", 0, PN_IK_CARD, 256},
+    {"card-KV", 0, PN_IK_CARD & ~PN_IK_PROBE_KV, 256},
+    {"card-IN", 0, PN_IK_CARD & ~PN_IK_PROBE_IN, 256},
+    {"card-S", 0, PN_IK_CARD & ~PN_IK_PROBE_S, 256},
+    {"card-P", 0, PN_IK_CARD & ~PN_IK_PROBE_P, 256},
+    {"only-KV", 0, PN_IK_PROBE_KV, 256},
+    {"only-IN", 0, PN_IK_PROBE_IN, 256},
+    {"only-S", 0, PN_IK_PROBE_S, 256},
+    {"only-P", 0, PN_IK_PROBE_P, 256},
+    {"fix", 0, PN_IK_FIX, 256},
+    {"fix+KV16", 0, PN_IK_FIX & ~PN_IK_PROBE_HL_KV, 256},
+    {"fix+IN16", 0, PN_IK_FIX & ~PN_IK_PROBE_HL_IN, 256},
+    {"fix+S16", 0, PN_IK_FIX & ~PN_IK_PROBE_HL_S, 256},
+    {"fix+P16", 0, PN_IK_FIX & ~PN_IK_PROBE_HL_P, 256},
+    {"fix-KV", 0, PN_IK_FIX & ~PN_IK_PROBE_KV, 256},
+    {"fix-IN", 0, PN_IK_FIX & ~PN_IK_PROBE_IN, 256},
+    {"fix-S", 0, PN_IK_FIX & ~PN_IK_PROBE_S, 256},
+    {"fix-P", 0, PN_IK_FIX & ~PN_IK_PROBE_P, 256},
+    {"fix-CY", 0, PN_IK_FIX & ~PN_IK_PROBE_CARRY, 256},
+    {"fix3", 0, PN_IK_FIX3, 256},
+    {"base", 3, 0, 0},
+};
+#define PN_IK_PROBE_NV ((int)(sizeof pn_ik_probe_variants / sizeof pn_ik_probe_variants[0]))
+
+typedef struct {
+    const float *q;     /* [hd] after clip / tau, unscaled */
+    const float *r;     /* [n_rel] after clip / tau */
+    const float *k, *v; /* row j at k + j * kd: this head's group */
+    const float *bias;  /* [rel_rows][n_rel], or NULL */
+    int n, hd, kd, n_rel, rel_rows, swa;
+    float sink, scale;
+} pn_ik_probe;
+
+/* One head. out [hd]. s [n] (the unshifted scores; masked rows 0) and w [n + 1] (the normalised weights,
+ * the sink's last) may be NULL. block: positions a flash step (256 the card's at these lengths). */
+void pn_ik_probe_attend(const pn_ik_probe *pb, unsigned flags, int block, float *out, double *s, double *w);
+
+#endif

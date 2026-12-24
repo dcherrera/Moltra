@@ -1,0 +1,281 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/*
+ * Inkling 2 Mini: the shadow probe's report (inkling2_fwd_dump --shadow, inkling2_attnprobe.h). One visit's
+ * attention perturbed at a time on the trajectory the dump ran, so no flip cascades.
+ *
+ *   inkling2_shadow_report [--k 8] SHADOW:ROUTING ...
+ *
+ * ROUTING is the same dump's OUT.routing.bin: the "base" variant (the trajectory's own attention replayed
+ * through the shadow's post path) must pick the same set at every visit, or the report says FAIL.
+ * Per variant: local flips (top-k set != ref64's), at visit 0, and the median / p90 of the score RMS, the
+ * weight L1, the attention output's and the attention contribution's relative errors, the key RMS (vs
+ * ref64). Then the ensemble's spread (ord0-ord8), where the card model leaves it step by step, each point's
+ * share of the card's flips, and flips by layer and by position.
+ * Exit 0 when the replay check holds, 1 when it does not, 2 on bad input.
+ */
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../src/models/inkling2_attnprobe.h"
+
+#define NV PN_IK_PROBE_NV
+#define NM 5 /* score RMS, weight L1, output error, contribution error, key RMS */
+#define MAX_REC 20000
+#define MAX_LAYERS 64
+#define MAX_POS 4096
+
+typedef struct {
+    int32_t pos, visit, layer, ip;
+    int16_t ids[NV][16];
+    float rec[NV][7];
+} record;
+
+static record *g_rec;
+static int g_n;
+
+static int cmp_i16(const void *a, const void *b) {
+    return *(const int16_t *)a - *(const int16_t *)b;
+}
+
+static int cmp_f(const void *a, const void *b) {
+    const float x = *(const float *)a, y = *(const float *)b;
+    return (x > y) - (x < y);
+}
+
+static int same_set(const int16_t *a, const int16_t *b, int k) {
+    int16_t x[16], y[16];
+
+    memcpy(x, a, (size_t)k * sizeof(int16_t));
+    memcpy(y, b, (size_t)k * sizeof(int16_t));
+    qsort(x, (size_t)k, sizeof(int16_t), cmp_i16);
+    qsort(y, (size_t)k, sizeof(int16_t), cmp_i16);
+    return memcmp(x, y, (size_t)k * sizeof(int16_t)) == 0;
+}
+
+static int vindex(const char *name) {
+    for (int v = 0; v < NV; v++)
+        if (strcmp(pn_ik_probe_variants[v].name, name) == 0)
+            return v;
+    fprintf(stderr, "no variant %s\n", name);
+    exit(2);
+}
+
+/* quantile q of metric mi of variant v over every record (NaN when the variant has none) */
+static float quant(int v, int mi, double q) {
+    float *x = malloc((size_t)g_n * sizeof(float));
+    int n = 0;
+    float r;
+
+    for (int i = 0; i < g_n; i++)
+        if (!isnan(g_rec[i].rec[v][2 + mi]))
+            x[n++] = g_rec[i].rec[v][2 + mi];
+    if (!n) {
+        free(x);
+        return NAN;
+    }
+    qsort(x, (size_t)n, sizeof(float), cmp_f);
+    r = x[(int)(q * (n - 1))];
+    free(x);
+    return r;
+}
+
+static int flips(int v, int k, int layer, int pos_lo, int pos_hi, int visit0) {
+    int f = 0;
+
+    for (int i = 0; i < g_n; i++) {
+        const record *R = &g_rec[i];
+
+        if ((layer >= 0 && R->layer != layer) || R->pos < pos_lo || R->pos > pos_hi || (visit0 && R->visit != 0))
+            continue;
+        f += !same_set(R->ids[v], R->ids[0], k);
+    }
+    return f;
+}
+
+static int count(int layer, int pos_lo, int pos_hi, int visit0) {
+    int c = 0;
+
+    for (int i = 0; i < g_n; i++) {
+        const record *R = &g_rec[i];
+
+        c += !((layer >= 0 && R->layer != layer) || R->pos < pos_lo || R->pos > pos_hi || (visit0 && R->visit != 0));
+    }
+    return c;
+}
+
+int main(int argc, char **argv) {
+    static const char *const mname[NM] = {"score RMS", "weight L1", "out err", "contrib err", "key RMS"};
+    static const char *const pts[4] = {"KV", "IN", "S", "P"};
+    int k = 8, bad = 0, nlayers = 0, maxpos = 0, a = 1;
+    int ord[9], card, base, nodense;
+
+    if (argc > 2 && strcmp(argv[1], "--k") == 0)
+        k = atoi(argv[2]), a = 3;
+    if (a >= argc || k < 1 || k > 16)
+        return fprintf(stderr, "usage: %s [--k 8] SHADOW:ROUTING ...\n", argv[0]), 2;
+    g_rec = calloc(MAX_REC, sizeof(record));
+    for (; a < argc; a++) {
+        char *colon = strchr(argv[a], ':');
+        FILE *fs, *fr;
+        int nd = 0;
+
+        if (!colon)
+            return fprintf(stderr, "bad pair %s\n", argv[a]), 2;
+        *colon = 0;
+        fs = fopen(argv[a], "rb"), fr = fopen(colon + 1, "rb");
+        if (!fs || !fr)
+            return fprintf(stderr, "cannot read %s / %s\n", argv[a], colon + 1), 2;
+        for (;;) {
+            record *R = &g_rec[g_n];
+            int32_t head[4], rid[16];
+            float rk[17];
+
+            if (fread(head, sizeof head, 1, fs) != 1)
+                break;
+            if (g_n >= MAX_REC)
+                return fprintf(stderr, "too many records\n"), 2;
+            R->pos = head[0], R->visit = head[1], R->layer = head[2], R->ip = head[3];
+            for (int v = 0; v < NV; v++)
+                if (fread(R->ids[v], sizeof(int16_t), (size_t)k, fs) != (size_t)k ||
+                    fread(R->rec[v], sizeof(float), 7, fs) != 7)
+                    return fprintf(stderr, "short shadow record in %s\n", argv[a]), 2;
+            if (fread(rid, sizeof(int32_t), (size_t)k, fr) != (size_t)k || fread(rk, sizeof(float), (size_t)k + 1, fr) != (size_t)k + 1)
+                return fprintf(stderr, "%s: fewer routing records than shadow records\n", colon + 1), 2;
+            {
+                int16_t r16[16];
+
+                for (int t = 0; t < k; t++)
+                    r16[t] = (int16_t)rid[t];
+                bad += !same_set(R->ids[NV - 1], r16, k);
+            }
+            if (R->layer + 1 > nlayers)
+                nlayers = R->layer + 1;
+            if (R->pos > maxpos)
+                maxpos = R->pos;
+            g_n++, nd++;
+        }
+        {
+            int32_t extra;
+
+            if (fread(&extra, sizeof extra, 1, fr) == 1)
+                return fprintf(stderr, "%s: more routing records than shadow records\n", colon + 1), 2;
+        }
+        fclose(fs), fclose(fr);
+        printf("%s: %d visit records\n", argv[a], nd);
+    }
+    if (!g_n)
+        return fprintf(stderr, "no records\n"), 2;
+    printf("replay check (base variant's set == the trajectory's routing): %d of %d differ: %s\n", bad, g_n,
+           bad ? "FAIL" : "ok");
+    for (int i = 0; i < 9; i++) {
+        char nm[8];
+
+        snprintf(nm, sizeof nm, "ord%d", i);
+        ord[i] = vindex(nm);
+    }
+    card = vindex("card"), base = vindex("base"), nodense = vindex("nodense");
+    (void)base;
+
+    printf("\n%-10s %7s %7s %6s", "variant", "flips", "share", "v0");
+    for (int m = 0; m < NM; m++)
+        printf("  %11s p50/p90", mname[m]);
+    printf("\n");
+    for (int v = 1; v < NV; v++) {
+        const int f = flips(v, k, -1, 0, MAX_POS, 0);
+
+        printf("%-10s %7d %7.4f %6d", pn_ik_probe_variants[v].name, f, (double)f / g_n, flips(v, k, -1, 0, MAX_POS, 1));
+        for (int m = 0; m < NM; m++)
+            printf("  %9.3g/%-9.3g", quant(v, m, 0.5), quant(v, m, 0.9));
+        printf("\n");
+    }
+
+    /* the ensemble's spread and where the card leaves it */
+    {
+        int fmin = g_n, fmax = 0;
+        float emax[NM][2];
+
+        for (int i = 0; i < 9; i++) {
+            const int f = flips(ord[i], k, -1, 0, MAX_POS, 0);
+
+            fmin = f < fmin ? f : fmin, fmax = f > fmax ? f : fmax;
+        }
+        for (int m = 0; m < NM; m++) {
+            emax[m][0] = emax[m][1] = -1.0f;
+            for (int i = 0; i < 9; i++) {
+                const float p50 = quant(ord[i], m, 0.5), p90 = quant(ord[i], m, 0.9);
+
+                if (!isnan(p50) && p50 > emax[m][0])
+                    emax[m][0] = p50;
+                if (!isnan(p90) && p90 > emax[m][1])
+                    emax[m][1] = p90;
+            }
+        }
+        printf("\nensemble (ord0-ord8) local flips: %d..%d of %d\n", fmin, fmax, g_n);
+        printf("the card model, step by step (leaves = its p90 above the ensemble's largest p90):\n");
+        for (int m = 0; m < NM; m++) {
+            const float c90 = quant(card, m, 0.9);
+
+            printf("  %-12s ensemble max p90 %9.3g, card p90 %9.3g (x%.0f): %s\n", mname[m], emax[m][1], c90,
+                   emax[m][1] > 0 ? c90 / emax[m][1] : 0.0, c90 > emax[m][1] ? "LEAVES" : "inside");
+        }
+        {
+            const int fc = flips(card, k, -1, 0, MAX_POS, 0);
+
+            printf("  %-12s ensemble max %d, card %d: %s\n", "flips", fmax, fc, fc > fmax ? "LEAVES" : "inside");
+        }
+        printf("\nthe floor's own rounding at the visit (nodense): %d flips; card %d; fix %d\n",
+               flips(nodense, k, -1, 0, MAX_POS, 0), flips(card, k, -1, 0, MAX_POS, 0),
+               flips(vindex("fix"), k, -1, 0, MAX_POS, 0));
+        printf("\neach point: card flips with it exact (card-X), it alone at bf16 (only-X), fix with it bf16 (fix+X16)\n");
+        for (int p = 0; p < 4; p++) {
+            char n1[16], n2[16], n3[16];
+
+            snprintf(n1, sizeof n1, "card-%s", pts[p]);
+            snprintf(n2, sizeof n2, "only-%s", pts[p]);
+            snprintf(n3, sizeof n3, "fix+%s16", pts[p]);
+            printf("  %-3s card-X %5d  only-X %5d  fix+X16 %5d\n", pts[p], flips(vindex(n1), k, -1, 0, MAX_POS, 0),
+                   flips(vindex(n2), k, -1, 0, MAX_POS, 0), flips(vindex(n3), k, -1, 0, MAX_POS, 0));
+        }
+        printf("\nwhat is left in the fix: fix with one point exact (fix-X), without the hi / lo carry, all three bf16\n");
+        for (int p = 0; p < 4; p++) {
+            char n1[16];
+
+            snprintf(n1, sizeof n1, "fix-%s", pts[p]);
+            printf("  %-3s fix-X %5d\n", pts[p], flips(vindex(n1), k, -1, 0, MAX_POS, 0));
+        }
+        printf("  fix-CY %d, fix3 %d (fix %d, orders %d..%d)\n", flips(vindex("fix-CY"), k, -1, 0, MAX_POS, 0),
+               flips(vindex("fix3"), k, -1, 0, MAX_POS, 0), flips(vindex("fix"), k, -1, 0, MAX_POS, 0), fmin, fmax);
+    }
+
+    printf("\nflips by stored layer (records, ensemble max, nodense, card, fix):\n");
+    for (int l = 0; l < nlayers && l < MAX_LAYERS; l++) {
+        int em = 0;
+        const int c = count(l, 0, MAX_POS, 0);
+
+        if (!c)
+            continue;
+        for (int i = 0; i < 9; i++) {
+            const int f = flips(ord[i], k, l, 0, MAX_POS, 0);
+            em = f > em ? f : em;
+        }
+        printf("  layer %2d  %5d  %4d  %4d  %4d  %4d\n", l, c, em, flips(nodense, k, l, 0, MAX_POS, 0),
+               flips(card, k, l, 0, MAX_POS, 0), flips(vindex("fix"), k, l, 0, MAX_POS, 0));
+    }
+    printf("\nflips by position (records, ensemble max, nodense, card, fix):\n");
+    for (int p0 = 0; p0 <= maxpos; p0 += 16) {
+        int em = 0;
+
+        for (int i = 0; i < 9; i++) {
+            const int f = flips(ord[i], k, -1, p0, p0 + 15, 0);
+            em = f > em ? f : em;
+        }
+        printf("  pos %2d-%2d  %5d  %4d  %4d  %4d  %4d\n", p0, p0 + 15, count(-1, p0, p0 + 15, 0), em,
+               flips(nodense, k, -1, p0, p0 + 15, 0), flips(card, k, -1, p0, p0 + 15, 0),
+               flips(vindex("fix"), k, -1, p0, p0 + 15, 0));
+    }
+    return bad ? 1 : 0;
+}

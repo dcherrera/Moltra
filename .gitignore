@@ -282,4 +282,5 @@ tests/inkling2_release_gate
 tests/inkling2_route_dump
 tests/inkling2_fwd_dump
 tests/inkling2_fwd_gate
+tests/inkling2_shadow_report
 tests/test_tt_inkling_dense
