@@ -150,6 +150,10 @@ fail:
     return NULL;
 }
 
+const pn_tt_residency *pn_tt_ikres_residency(const pn_tt_ikres *r) {
+    return r ? &r->member : NULL;
+}
+
 void pn_tt_ikres_release(pn_tt_ikres *r) {
     if (!r)
         return;

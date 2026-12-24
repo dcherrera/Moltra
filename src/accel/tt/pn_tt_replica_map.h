@@ -231,6 +231,15 @@ void pn_tt_replica_map_set_span(uint32_t span);
 void pn_tt_replica_map_set_superband(uint32_t bands);
 
 /**
+ * Write the last pn_tt_publish_replica_map()'s unsliced table (the reduce residency's: an exact key at each mirrored
+ * strip's primary) to one more residency whose writer looks it up (e.g. Inkling's `ikres`, which writes the MoE's
+ * input). Before any publish the table is empty. A residency that is not running is a no-op.
+ * @return 0, or -1 with the reason on stderr
+ * Thread-safe: no    Reentrant: no    Signal-safe: no
+ */
+int pn_tt_publish_replica_map_to(pn_tt_device *device, const pn_tt_residency *residency, const char *label);
+
+/**
  * Write an EMPTY table to one residency that runs `resident_vector_writer.c` and was armed
  * AFTER `pn_tt_publish_replica_map()` had already run.
  *

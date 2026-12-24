@@ -603,6 +603,16 @@ int pn_tt_publish_replica_map(pn_tt_device *device, const pn_tt_activation *cons
     return pn_tt_replica_map_publish_fused(device);
 }
 
+int pn_tt_publish_replica_map_to(pn_tt_device *device, const pn_tt_residency *residency, const char *label)
+{
+    ft_tt_op_replica_table table;
+
+    if (!device || !residency ||
+        replica_map_build(device, g_saved_strips, g_saved_count, g_saved_split, -1, &table) != 0)
+        return -1;
+    return replica_map_publish_to(device, residency, &table, label);
+}
+
 int pn_tt_publish_empty_replica_map(pn_tt_device *device, const pn_tt_residency *residency,
                                     const char *label)
 {
