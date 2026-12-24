@@ -48,13 +48,13 @@ const pn_tts_backend *pn_tts_backend_of(pn_tts *t)
     return t ? t->b : NULL;
 }
 
-int pn_tts_synthesize(pn_tts *t, const char *text, const pn_tts_opts *o, pn_tts_chunk_fn on_chunk, void *user,
-                      pn_tts_result *out, char *err, size_t cap)
+int pn_tts_run(pn_tts *t, const char *text, const pn_tts_opts *o, pn_tts_chunk_fn on_chunk, void *user,
+               pn_tts_result *out, char *err, size_t cap)
 {
     return pn_tts_drive(t->b, text, o, on_chunk, user, out, err, cap);
 }
 
-int pn_tts_voices(const pn_tts *t, const char ***ids, size_t *n)
+int pn_tts_presets(const pn_tts *t, const char ***ids, size_t *n)
 {
     *ids = NULL;
     *n = 0;

@@ -8,7 +8,6 @@
  * @status None
  * @issues None
  * @todo   - [ ] Chatterbox half (one sentence per chunk + packing target, token cap, retries)
- *         - [ ] Move pn_tts_opts / pn_tts_result into include/moltra.h with pn_model wiring
  *
  * Chunks (Kokoro): whole sentences of one paragraph packed while the phoneme count stays
  * <= the model's limit (510); an overlong sentence is cut at the last "!.?..." that fits,
@@ -25,6 +24,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../../include/moltra.h"
+
 #define PN_TTS_PAUSE_SENTENCE_MS 300
 #define PN_TTS_PAUSE_PARAGRAPH_MS 700
 #define PN_TTS_PAUSE_SPLIT_MS 120
@@ -33,35 +34,7 @@
 #define PN_TTS_SILENCE_DBFS (-50.0)
 #define PN_TTS_MAX_CHARS 100000
 
-enum { PN_TTS_NORM_DEFAULT = 0, PN_TTS_NORM_ON = 1, PN_TTS_NORM_OFF = 2 };
-
-typedef struct {
-    const char *voice;          /* preset id ("af_heart", "af_bella,af_jessica" = mean); NULL = default */
-    const void *voice_data;     /* a voice file (Chatterbox clones); unused by Kokoro */
-    size_t voice_len;
-    float speed;                /* Kokoro duration scale 0.5-2.0; 0 = 1.0 */
-    float exaggeration, cfg_weight, temperature;  /* Chatterbox; 0 = model default */
-    uint64_t seed;              /* 0 = random; chunk k uses splitmix64(seed + k) */
-    int pause_sentence_ms, pause_paragraph_ms;    /* 0 = defaults; < 0 = no pause */
-    int normalize_text;         /* PN_TTS_NORM_* */
-    const char *lang;           /* "en-us" (default), "en-gb" */
-} pn_tts_opts;
-
-typedef struct {
-    int k, n;            /* chunk k of n */
-    const char *stage;   /* text | voice | synth | encode */
-} pn_tts_progress;
-
-/** One finished piece of audio (the pause before chunk k, then chunk k). Nonzero stops. */
-typedef int (*pn_tts_chunk_fn)(const float *pcm, size_t n, int rate, const pn_tts_progress *p, void *user);
-
-typedef struct {
-    float *pcm;          /* mono */
-    size_t n;
-    int rate;
-    int chunks, oov_words, retries;
-    double text_s, synth_s, audio_s;   /* RTF = synth_s / audio_s */
-} pn_tts_result;
+/* pn_tts_opts, pn_tts_progress, pn_tts_chunk_fn, pn_tts_result, PN_TTS_NORM_*: include/moltra.h */
 
 /* ---- the model half the driver calls ------------------------------------------------------ */
 
@@ -101,7 +74,6 @@ void pn_tts_chunks_free(pn_tts_chunk *c, int n);
  *  reason. on_chunk may be NULL. */
 int pn_tts_drive(const pn_tts_backend *b, const char *text, const pn_tts_opts *o, pn_tts_chunk_fn on_chunk,
                  void *user, pn_tts_result *out, char *err, size_t cap);
-void pn_tts_result_free(pn_tts_result *r);
 
 /* ---- a loaded speech model ---------------------------------------------------------------- */
 
@@ -111,10 +83,10 @@ typedef struct pn_tts pn_tts;
 pn_tts *pn_tts_open(const char *path, char *err, size_t cap);
 void pn_tts_close(pn_tts *t);
 const pn_tts_backend *pn_tts_backend_of(pn_tts *t);
-int pn_tts_synthesize(pn_tts *t, const char *text, const pn_tts_opts *o, pn_tts_chunk_fn on_chunk, void *user,
-                      pn_tts_result *out, char *err, size_t cap);
+int pn_tts_run(pn_tts *t, const char *text, const pn_tts_opts *o, pn_tts_chunk_fn on_chunk, void *user,
+               pn_tts_result *out, char *err, size_t cap);
 /** Preset voice ids (borrowed strings, valid while t is open). */
-int pn_tts_voices(const pn_tts *t, const char ***ids, size_t *n);
+int pn_tts_presets(const pn_tts *t, const char ***ids, size_t *n);
 
 /** Kokoro backend over a loaded model file (tts_kokoro.c). NULL with a reason. */
 pn_tts_backend *pn_tts_kokoro_backend(const char *path, char *err, size_t cap);

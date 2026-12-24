@@ -432,6 +432,57 @@ int pn_synthesize(pn_model *model, pn_state *state,
                   const char *text, float **out_samples,
                   int *out_sample_rate);
 
+/* ============================================================
+ * Narration (text-to-speech models: Kokoro). Load with pn_load; pn_synthesize above is the
+ * one-call form (default voice, options and seed).
+ * ============================================================ */
+
+enum { PN_TTS_NORM_DEFAULT = 0, PN_TTS_NORM_ON = 1, PN_TTS_NORM_OFF = 2 };
+
+typedef struct {
+    const char *voice;          /* preset id ("af_heart", "af_bella,af_jessica" = mean); NULL = default */
+    const void *voice_data;     /* a voice file (cloned voices); unused by Kokoro */
+    size_t voice_len;
+    float speed;                /* Kokoro duration scale 0.5-2.0; 0 = 1.0 */
+    float exaggeration, cfg_weight, temperature;  /* cloning models; 0 = model default */
+    uint64_t seed;              /* 0 = random; chunk k uses splitmix64(seed + k) */
+    int pause_sentence_ms, pause_paragraph_ms;    /* 0 = defaults (300 / 700); < 0 = no pause */
+    int normalize_text;         /* PN_TTS_NORM_*: numbers etc. to words */
+    const char *lang;           /* "en-us" (default), "en-gb" */
+} pn_tts_opts;
+
+typedef struct {
+    int k, n;            /* chunk k of n */
+    const char *stage;   /* text | voice | synth | encode */
+} pn_tts_progress;
+
+/** One finished piece of audio (the pause before chunk k, then chunk k). Nonzero stops. */
+typedef int (*pn_tts_chunk_fn)(const float *pcm, size_t n, int rate, const pn_tts_progress *p, void *user);
+
+typedef struct {
+    float *pcm;          /* mono */
+    size_t n;
+    int rate;            /* 24000 */
+    int chunks, oov_words, retries;
+    double text_s, synth_s, audio_s;   /* RTF = synth_s / audio_s */
+} pn_tts_result;
+
+/**
+ * Narrate text with a loaded speech model: 0; 1 if on_chunk stopped it (out holds the audio so
+ * far); -1 with the reason in err (also for a model that is not a speech model). on_chunk may be
+ * NULL; o may be NULL (defaults). Free out with pn_tts_result_free.
+ * Thread-safe: one request per model at a time. Reentrant: no. Signal-safe: no
+ */
+int pn_tts_synthesize(pn_model *m, const char *text, const pn_tts_opts *o, pn_tts_chunk_fn on_chunk, void *user,
+                      pn_tts_result *out, char *err, size_t err_cap);
+void pn_tts_result_free(pn_tts_result *r);
+
+/**
+ * The model's preset voice ids: *ids malloc'd, each id malloc'd (free each, then the array).
+ * 0 (with *n = 0 for a model with no presets), or -1 for a model that is not a speech model.
+ */
+int pn_tts_voices(const pn_model *m, char ***ids, size_t *n);
+
 /*
  * Attach a vision encoder (an llama.cpp-style "clip" mmproj GGUF) to a loaded
  * text model so pn_describe() can run. Returns 0 on success, negative on error.

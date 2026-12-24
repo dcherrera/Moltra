@@ -132,13 +132,13 @@ int pn_speak_main(int argc, char **argv)
     if (list) {
         const char **ids;
         size_t n;
-        pn_tts_voices(t, &ids, &n);
+        pn_tts_presets(t, &ids, &n);
         for (size_t i = 0; i < n; i++)
             printf("%s\n", ids[i]);
         pn_tts_close(t);
         return 0;
     }
-    rc = pn_tts_synthesize(t, text, &o, NULL, NULL, &r, err, sizeof(err));
+    rc = pn_tts_run(t, text, &o, NULL, NULL, &r, err, sizeof(err));
     free(owned);
     if (rc != 0) {
         fprintf(stderr, "speak: %s\n", err);

@@ -494,7 +494,7 @@ TTS_SRC = $(AUDIO_SRC) $(TEXT_SRC) src/models/vocoder_ops_cpu.c src/models/vocod
 	src/models/tts.c
 KOKORO_SRC = src/models/kokoro_load.c src/models/kokoro_blocks.c src/models/kokoro_text.c \
 	src/models/kokoro_decoder.c src/models/tts_kokoro.c src/models/tts_open.c \
-	src/models/speak_command.c
+	src/models/speak_command.c src/models/tts_model.c
 TTS_HDR = $(wildcard src/audio/*.h src/text/*.h) src/models/vocoder_ops.h tests/audio_check.h
 PN_SRC += $(TTS_SRC) $(KOKORO_SRC) $(G2P_SRC)
 
@@ -2990,6 +2990,11 @@ build/tests-out/fake_espeak.so: tests/fake_espeak.c
 	$(CC) -shared -fPIC -O1 -o $@ tests/fake_espeak.c
 tests/test_g2p_en: tests/test_g2p_en.c build/tests-out/fake_espeak.so $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_g2p_en.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The public narration calls on pn_load models (PN_KOKORO_GGUF=<gguf> adds the real-model checks).
+tests/test_tts_model: tests/test_tts_model.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_tts_model.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # A text set -> phoneme-id chunks as the driver plans them (by hand: needs the model).
