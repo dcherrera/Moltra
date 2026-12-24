@@ -7,9 +7,12 @@
  *           kokoro_cuda_check <kokoro.gguf|.ingot> <voice> <ids.txt> [seed] [out_dir]
  *         Loads the model on the die first (load time, host RSS peak, device bytes), then on the
  *         CPU. For every "<id>\t<ids>" line, both synthesise with the same seed (the same injected
- *         noise): durations must be identical and the waveforms within 1e-4 (max |d|). Prints die
+ *         noise): durations must be identical and the waveform SNR vs the CPU at least 35 dB per
+ *         line (the harmonic source integrates F0, so builds that are not bit-identical differ
+ *         by more than float rounding; max |d| is reported). Prints die
  *         time per audio second and kernel launches per audio second; @assay metric lines.
- *         out_dir: the die's waveforms as <id>.cuda.f32. Exit 0 only when every line passes.
+ *         out_dir: the die's waveforms as <id>.cuda.f32. KOKORO_MIN_SNR_DB sets the bound. Exit 0
+ *         only when every line passes.
  *
  * @status None
  * @issues None
@@ -26,7 +29,7 @@
 #include "../src/models/kokoro.h"
 #include "../src/models/vocoder_ops_cuda.h"
 
-#define DIE_MAX_ABS 1e-4
+#define DIE_MIN_SNR_DB 35.0   /* per line; KOKORO_MIN_SNR_DB overrides (the gate's red run) */
 
 static double now_s(void)
 {
@@ -70,6 +73,7 @@ static int parse_ids(char *s, int *ids)
 
 int main(int argc, char **argv)
 {
+    setvbuf(stdout, NULL, _IOLBF, 0);   /* one line per sentence as it finishes */
     char err[512], line[8192];
     static float pack[PN_KOKORO_VOICE_ROWS * PN_KOKORO_STYLE];
     uint64_t seed = argc > 4 ? strtoull(argv[4], NULL, 10) : 1;
@@ -109,6 +113,7 @@ int main(int argc, char **argv)
     }
     int lines = 0, bad = 0;
     double worst = 0.0, audio_total = 0.0, die_total = 0.0, cpu_total = 0.0;
+    double worst_snr = 1e30, min_snr = getenv("KOKORO_MIN_SNR_DB") ? atof(getenv("KOKORO_MIN_SNR_DB")) : DIE_MIN_SNR_DB;
     unsigned long long launches_total = 0;
     while (fgets(line, sizeof(line), in)) {
         char *tab = strchr(line, '\t');
@@ -145,31 +150,38 @@ int main(int argc, char **argv)
         lines++;
         int same_dur = oc.n_durations == og.n_durations && oc.samples == og.samples &&
                        memcmp(oc.durations, og.durations, sizeof(int) * (size_t)oc.n_durations) == 0;
-        double d = 0.0;
-        if (same_dur)
+        double d = 0.0, sig = 0.0, err2 = 0.0, snr = -1e30;
+        if (same_dur) {
             for (size_t i = 0; i < oc.samples; i++) {
                 if (nonfinite(oc.pcm[i]) || nonfinite(og.pcm[i])) {
                     d = 1e30;
+                    err2 = 1e30;
                     break;
                 }
-                double e = fabs((double)oc.pcm[i] - (double)og.pcm[i]);
-                if (e > d)
-                    d = e;
+                double e = (double)og.pcm[i] - (double)oc.pcm[i];
+                if (fabs(e) > d)
+                    d = fabs(e);
+                err2 += e * e;
+                sig += (double)oc.pcm[i] * oc.pcm[i];
             }
+            snr = 10.0 * log10((sig + 1e-30) / (err2 + 1e-30));
+        }
         double audio_s = (double)oc.samples / PN_KOKORO_RATE;
-        printf("  %s: %d ids, %.2f s audio, durations %s, max |d| %.3g, die %.1f ms (%.1f ms/audio s), "
+        printf("  %s: %d ids, %.2f s audio, durations %s, SNR %.1f dB, max |d| %.3g, die %.1f ms (%.1f ms/audio s), "
                "CPU %.1f ms, %llu launches (%.0f / audio s)\n", line, n, audio_s,
-               same_dur ? "identical" : "DIFFER", same_dur ? d : -1.0, tg * 1e3, tg * 1e3 / audio_s,
+               same_dur ? "identical" : "DIFFER", snr, same_dur ? d : -1.0, tg * 1e3, tg * 1e3 / audio_s,
                tc * 1e3, launches, (double)launches / audio_s);
         if (!same_dur)
             for (int i = 0; i < oc.n_durations && i < og.n_durations; i++)
                 if (oc.durations[i] != og.durations[i])
                     printf("    id %d: CPU %d (%.4f) die %d (%.4f)\n", i, oc.durations[i],
                            oc.durations_raw[i], og.durations[i], og.durations_raw[i]);
-        if (!same_dur || d > DIE_MAX_ABS)
+        if (!same_dur || !(snr >= min_snr))
             bad++;
         if (same_dur && d > worst)
             worst = d;
+        if (snr < worst_snr)
+            worst_snr = snr;
         audio_total += audio_s;
         die_total += tg;
         cpu_total += tc;
@@ -189,6 +201,7 @@ int main(int argc, char **argv)
     fclose(in);
     pn_voc_cuda_bytes(&dev_peak);
     if (audio_total > 0) {
+        printf("@assay metric step=0 die_vs_cpu_min_snr_db=%.2f\n", worst_snr);
         printf("@assay metric step=0 die_vs_cpu_max_abs=%.6g\n@assay metric step=0 die_ms_per_audio_s=%.3f\n"
                "@assay metric step=0 cpu_ms_per_audio_s=%.3f\n@assay metric step=0 rtf_die=%.5f\n"
                "@assay metric step=0 launches_per_audio_s=%.1f\n@assay metric step=0 dev_peak_mb=%.1f\n"
@@ -197,8 +210,8 @@ int main(int argc, char **argv)
                die_total / audio_total, (double)launches_total / audio_total,
                (double)dev_peak / 1048576.0, bad);
     }
-    printf("kokoro_cuda_check: %d lines, %d failing, worst max |d| %.3g (bound %.0e), %.2f s audio\n",
-           lines, bad, worst, DIE_MAX_ABS, audio_total);
+    printf("kokoro_cuda_check: %d lines, %d failing, worst SNR %.1f dB (bound %.1f), worst max |d| %.3g, "
+           "%.2f s audio\n", lines, bad, worst_snr, min_snr, worst, audio_total);
     pn_kokoro_free(c);
     pn_kokoro_free(g);
     return bad == 0 && lines > 0 ? 0 : 1;
