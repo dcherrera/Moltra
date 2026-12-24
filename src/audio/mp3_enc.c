@@ -6,6 +6,10 @@
  *         polyphase analysis, 36-point MDCT with the sine window (long blocks only), alias
  *         butterflies, global-gain rate control (mp3_huff.c), no bit reservoir, no
  *         psychoacoustic model. Stereo is coded as two independent channels.
+ * @status None
+ * @issues - No psychoacoustic model: noise is spread evenly over the spectrum, so quality per
+ *           bit is below a tuned encoder's; adequate for speech at >= 96 kbit/s.
+ * @todo   None
  *
  * Rates: 32 / 44.1 / 48 kHz natively; 16 / 22.05 / 24 kHz input is upsampled x2 first (a
  * 64-tap windowed-sinc half-band filter), since MPEG-1 has no lower rates.
@@ -17,11 +21,6 @@
  * 480 zeros so the first samples are reconstructed fully; decoders therefore return the signal
  * after 480 + 576 samples of lead-in (plus their own decoder delay), and the tail is flushed
  * with zeros to a whole frame.
- *
- * @status None
- * @issues - No psychoacoustic model: noise is spread evenly over the spectrum, so quality per
- *           bit is below a tuned encoder's; adequate for speech at >= 96 kbit/s.
- * @todo   None
  */
 #include "audio_encode.h"
 

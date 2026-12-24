@@ -2948,7 +2948,7 @@ TTS_CORE_TESTS = tests/test_audio_fft tests/test_audio_stft tests/test_audio_mel
 	tests/test_audio_encode tests/test_audio_mp3 tests/test_audio_post tests/test_text_norm \
 	tests/test_text_sentences tests/test_vocoder_ops
 $(TTS_CORE_TESTS): tests/%: tests/%.c $(TTS_SRC) $(TTS_HDR)
-	$(CC) $(CFLAGS) -o $@ $< $(TTS_SRC) -lm
+	$(CC) $(CFLAGS) -o $@ $< $(TTS_SRC) -lm $(LDFLAGS_BLAS)
 
 # Regenerate src/audio/mp3_tables.c from an independent decoder (MINIMP3=dir holding minimp3.h,
 # github.com/lieff/minimp3, CC0; not vendored).
