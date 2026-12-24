@@ -37,6 +37,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static int g_failed = 0;
@@ -67,11 +68,20 @@ static struct pn_state g_states[N_SEATS];
 
 static pthread_mutex_t g_trace_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_trace[N_TRACE];
+static double g_trace_ms[N_TRACE];   /* when each chunk finished */
 static int g_trace_n;
+
+static double now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+}
 
 static void trace_chunk(int seat)
 {
     pthread_mutex_lock(&g_trace_mu);
+    g_trace_ms[g_trace_n] = now_ms();
     g_trace[g_trace_n++] = seat;
     pthread_mutex_unlock(&g_trace_mu);
 }
@@ -250,12 +260,26 @@ static void test_seats_advance_together(int quantum_ms, bool shortest)
     if (shortest)
         CHECK(g_trace_n > 1 && g_trace[1] == SHORT,
               "the short turn takes the first hand-over");
-    /* With shortest-first, seat 0 hands over at once (the short turn waits);
-     * seat 1's first run is the one the quantum alone decides. */
-    const int min_run = quantum_ms * 1000 / CHUNK_US;
-    const int run = run_at(first_chunk_at(shortest ? 1 : 0));
-    CHECK(run >= min_run && run < N_CHUNKS,
+    /* A run that ends in a hand-over (the seat still has chunks) took the turn
+     * right after the previous chunk, so it must span at least the quantum;
+     * counted in wall time, not chunks: a slow runner stretches a chunk. The
+     * first run is skipped (its turn began before the trace did). */
+    int handed = 0, short_held = 0;
+    for (int i = 0; i < g_trace_n;) {
+        const int seat = g_trace[i];
+        const int len = run_at(i);
+        const int end = i + len - 1;
+        if (i > 0 && seat != SHORT && last_chunk_at(seat) != end) {
+            handed++;
+            if (g_trace_ms[end] - g_trace_ms[i - 1] < (double)quantum_ms)
+                short_held++;
+        }
+        i += len;
+    }
+    CHECK(handed > 0 && short_held == 0,
           "a long seat keeps the turn for the quantum, then hands it over");
+    CHECK(run_at(first_chunk_at(shortest ? 1 : 0)) < N_CHUNKS,
+          "and no seat prefills its whole range in one run");
     CHECK(prefills_waiting() == 0, "no prefill left counted as waiting");
     CHECK(turn_waiters() == -1, "turnstile drained");
 }
