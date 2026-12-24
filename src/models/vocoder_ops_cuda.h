@@ -20,6 +20,7 @@
 #define PN_MODELS_VOCODER_OPS_CUDA_H
 
 #include <stddef.h>
+#include <stdio.h>
 
 #include "vocoder_ops.h"
 
@@ -38,5 +39,9 @@ size_t pn_voc_cuda_bytes(size_t *peak);
 
 /** Wait for every launch on the die. */
 void pn_voc_cuda_sync(void);
+
+/** PN_VOC_CUDA_PROFILE=1 at the first pn_voc_ops_cuda call: every launch is synced and its wall time
+ *  (with the host work before it) is credited to its op. Prints the ops, largest first, and resets. */
+void pn_voc_cuda_profile_report(FILE *f);
 
 #endif /* PN_MODELS_VOCODER_OPS_CUDA_H */

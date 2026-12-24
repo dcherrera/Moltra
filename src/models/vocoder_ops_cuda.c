@@ -28,6 +28,7 @@ const pn_voc_ops *pn_voc_ops_cuda(int device, char *err, size_t cap)
     return NULL;
 }
 int pn_voc_cuda_take_error(char *err, size_t cap) { (void)err; (void)cap; return 0; }
+void pn_voc_cuda_profile_report(FILE *f) { (void)f; }
 unsigned long long pn_voc_cuda_launches(void) { return 0; }
 size_t pn_voc_cuda_bytes(size_t *peak) { if (peak) *peak = 0; return 0; }
 void pn_voc_cuda_sync(void) {}
@@ -37,6 +38,7 @@ void pn_voc_cuda_sync(void) {}
 #include <math.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <time.h>
 
 #include "vocoder_ops_cuda_internal.h"
 
@@ -58,9 +60,35 @@ void vc_fail(const char *fmt, ...)
     vc_g.failed = 1;
 }
 
+static double vc_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+/* Profile: the time since the previous launch ended (host work + this launch) goes to what. */
+static void vc_prof(const char *what)
+{
+    fc_sync_ctx(vc_g.fc);
+    double t = vc_now();
+    int i = 0;
+    while (i < vc_g.n_prof && vc_g.prof_ops[i].what != what)
+        i++;
+    if (i == vc_g.n_prof && vc_g.n_prof < 64)
+        vc_g.prof_ops[vc_g.n_prof++].what = what;
+    if (i < 64) {
+        vc_g.prof_ops[i].calls++;
+        vc_g.prof_ops[i].s += vc_g.prof_last > 0 ? t - vc_g.prof_last : 0.0;
+    }
+    vc_g.prof_last = t;
+}
+
 void vc_rc(int rc, const char *what)
 {
     vc_g.launches++;
+    if (vc_g.prof)
+        vc_prof(what);
     if (rc != 0)
         vc_fail("%s: the kernel refused its arguments", what);
 }
@@ -420,6 +448,7 @@ const pn_voc_ops *pn_voc_ops_cuda(int device, char *err, size_t cap)
     }
     vc_g.fc = fc;
     vc_g.next_base = VC_BASE;
+    vc_g.prof = getenv("PN_VOC_CUDA_PROFILE") && atoi(getenv("PN_VOC_CUDA_PROFILE"));
     vc_ops = (pn_voc_ops){
         .name = "cuda",
         .alloc = vc_alloc_fn, .release = vc_release_fn,
@@ -457,6 +486,25 @@ size_t pn_voc_cuda_bytes(size_t *peak)
     if (peak)
         *peak = vc_g.peak;
     return vc_g.bytes;
+}
+
+void pn_voc_cuda_profile_report(FILE *f)
+{
+    double total = 0.0;
+    for (int i = 0; i < vc_g.n_prof; i++)
+        total += vc_g.prof_ops[i].s;
+    for (int pass = 0; pass < vc_g.n_prof; pass++) {   /* largest first */
+        int best = -1;
+        for (int i = 0; i < vc_g.n_prof; i++)
+            if (vc_g.prof_ops[i].calls && (best < 0 || vc_g.prof_ops[i].s > vc_g.prof_ops[best].s))
+                best = i;
+        if (best < 0)
+            break;
+        fprintf(f, "  %-22s %8llu launches %9.1f ms %5.1f%%\n", vc_g.prof_ops[best].what,
+                vc_g.prof_ops[best].calls, vc_g.prof_ops[best].s * 1e3,
+                total > 0 ? 100.0 * vc_g.prof_ops[best].s / total : 0.0);
+        vc_g.prof_ops[best].calls = 0;
+    }
 }
 
 void pn_voc_cuda_sync(void)
