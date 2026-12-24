@@ -521,6 +521,16 @@ DIFFUSION_LIB    = $(DIFFUSION_OBJDIR)/libpn_diffusion.a
 DIFFUSION_SRC    = $(wildcard src/diffusion/*.c) $(wildcard src/image/*.c)
 DIFFUSION_OBJS   = $(addprefix $(DIFFUSION_OBJDIR)/,$(notdir $(DIFFUSION_SRC:.c=.o)))
 DIFFUSION_CFLAGS = $(ORACLE_CFLAGS) $(ARCH_FLAGS) $(filter -DUSE_BLAS -DACCELERATE_NEW_LAPACK -DUSE_OPENBLAS,$(CFLAGS))
+# Z-Image (src/models/zimage*.c, CPU parts): the image model's orchestration and CPU VAE ops, with the
+# diffusion core's strict FP flags (results comparable with the reference and the kernels' C
+# references) and the build's feature flags (struct layouts match the engine's). Ahead of
+# DIFFUSION_LIB, whose symbols it uses.
+ZIMAGE_OBJDIR = build/zimage
+ZIMAGE_LIB    = $(ZIMAGE_OBJDIR)/libpn_zimage.a
+ZIMAGE_SRC    = $(filter-out %_cuda.c %_metal.c,$(wildcard src/models/zimage*.c))
+ZIMAGE_OBJS   = $(addprefix $(ZIMAGE_OBJDIR)/,$(notdir $(ZIMAGE_SRC:.c=.o)))
+ZIMAGE_CFLAGS = $(filter-out -ffast-math -Ofast -O3,$(CFLAGS)) -O2 -fno-fast-math -ffp-contract=off
+PN_SRC += $(ZIMAGE_LIB)
 PN_SRC += $(DIFFUSION_LIB)
 # The qwen4exp engram may be an .ingot (row access rows decoded at use): the Ingot archive
 # (INGOT_LIB, below) last in PN_SRC too; safetensors.c comes from FOUNDRY_SRC.
@@ -795,7 +805,7 @@ ifdef USE_METAL
 LIB_OBJS  += $(patsubst %,$(LIB_OBJDIR)/%.o,$(METAL_SRC))
 endif
 # The Ingot objects (safetensors comes from FOUNDRY_SRC), and the oracle objects.
-LIB_OBJS  += $(INGOT_OBJS) $(ORACLE_OBJS) $(DIFFUSION_OBJS)
+LIB_OBJS  += $(INGOT_OBJS) $(ORACLE_OBJS) $(DIFFUSION_OBJS) $(ZIMAGE_OBJS)
 LIB_DEPS   = $(LIB_OBJS:.o=.d)
 
 # Real depfiles: these are the only separately-compiled objects in the build,
@@ -865,6 +875,19 @@ $(foreach s,$(DIFFUSION_SRC),$(eval $(call DIFFUSION_OBJ_RULE,$(s))))
 $(DIFFUSION_LIB): $(DIFFUSION_OBJS)
 	@rm -f $@
 	ar rcs $@ $(DIFFUSION_OBJS)
+
+# The Z-Image archive (ZIMAGE_SRC above).
+define ZIMAGE_OBJ_RULE
+$(ZIMAGE_OBJDIR)/$(notdir $(1:.c=.o)): $(1) $(ALL_HDR)
+	@mkdir -p $(ZIMAGE_OBJDIR)
+	$$(CC) $$(ZIMAGE_CFLAGS) -c $(1) -o $$@
+endef
+$(foreach s,$(ZIMAGE_SRC),$(eval $(call ZIMAGE_OBJ_RULE,$(s))))
+
+$(ZIMAGE_LIB): $(ZIMAGE_OBJS)
+	@mkdir -p $(ZIMAGE_OBJDIR)
+	@rm -f $@
+	ar rcs $@ $(ZIMAGE_OBJS)
 
 # Pantheon Local tests that link the whole serve (their link rule is below); the suite finds them by
 # pattern like every other test.
@@ -1002,6 +1025,11 @@ tests/test_pn_dit_ops: tests/test_pn_dit_ops.c $(DIFFUSION_LIB) $(ALL_HDR)
 
 tests/test_pn_image: tests/test_pn_image.c $(DIFFUSION_LIB) $(ALL_HDR)
 	$(CC) $(DIFFUSION_CFLAGS) -o $@ tests/test_pn_image.c $(DIFFUSION_LIB) -lm
+
+# Strict FP (no contraction): the test re-runs the sampler's Euler loop by hand and compares bytes.
+tests/test_zimage_model: tests/test_zimage_model.c tests/zimage_tiny.h $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tests/test_zimage_model.c $(PN_SRC) $(FOUNDRY_SRC) $(FOUNDRY)/tt/convert/ft_gguf_write.c \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 tests/test_llama_hidden_rows: tests/test_llama_hidden_rows.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_llama_hidden_rows.c $(PN_SRC) $(FOUNDRY_SRC) $(FOUNDRY)/tt/convert/ft_gguf_write.c \
