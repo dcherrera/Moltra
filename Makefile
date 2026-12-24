@@ -401,6 +401,9 @@ PN_SRC = \
 	src/models/llama_attention_trace.c \
 	src/models/llama_residual_trace.c \
 	src/models/llama_forward_cuda.c \
+	src/models/llama_cuda_weights.c \
+	src/models/llama_cuda_attn.c \
+	src/models/llama_cuda_prefill.c \
 	src/models/llama_forward_tt.c \
 	src/models/pixtral_vision.c \
 	src/models/phi3.c \
@@ -834,6 +837,7 @@ LOCAL_TESTS_FULL += tests/test_local_loads_by_person tests/test_local_serve_prin
 # test needs only its build rule. A test run with flags or env (selftests, red runs) lists its
 # commands in TEST_RUNS_<name>, in order, joined with &&.
 TESTS_NOT_IN_SUITE = \
+	test_llama_cuda_dense \
 	test_2die_swap \
 	test_batch_decode_correct \
 	test_batch_decoder \
@@ -1723,6 +1727,12 @@ tests/test_cuda_spec_step: tests/test_cuda_spec_step.c $(PN_SRC) $(FOUNDRY_SRC) 
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Dense-FFN qwen35 (Ornith/Bonsai): batched prefill + decode-slots vs single-token, greedy.
+# The single-die CUDA dense forward vs the CPU forward (ONE die, a model file): tokens, the
+# on-die prefill, override rows, snapshot through the die. Not in the suite (GPU + model).
+tests/test_llama_cuda_dense: tests/test_llama_cuda_dense.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_llama_cuda_dense.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 tests/test_cuda_dense_slots: tests/test_cuda_dense_slots.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_cuda_dense_slots.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)

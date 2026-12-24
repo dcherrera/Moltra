@@ -1356,6 +1356,8 @@ pn_llama_kv_cache* pn_llama_kv_cache_new(int n_layers, int n_kv_head, int max_se
 
 void pn_llama_kv_cache_free(pn_llama_kv_cache *cache) {
     if (!cache) return;
+    if (cache->kv_device && cache->kv_forget)
+        cache->kv_forget(cache->kv_device, cache);
     if (cache->k_cache) {
         for (int i = 0; i < cache->n_layers; i++) {
             if (cache->k_cache[i]) tm_free(cache->k_cache[i]);
@@ -2393,6 +2395,11 @@ static int llama_batch_forward_seq(pn_model *model, const uint32_t *tokens,
 tm_tensor* pn_llama_prefill(pn_model *model, const uint32_t *tokens,
                             const float *const *embd_rows, int n_tokens,
                             pn_state *state) {
+#ifdef USE_CUDA
+    /* The CUDA dense forward prefills on the die when its attention runs there. */
+    if (model && model->forward == pn_llama_forward_cuda)
+        return state ? pn_llama_prefill_cuda(model, tokens, embd_rows, n_tokens, state) : NULL;
+#endif
     tm_tensor *last = NULL;
     if (llama_batch_forward_seq(model, tokens, embd_rows, n_tokens, state,
                                 &last, NULL, NULL, /*commit_pos=*/1) != 0)
