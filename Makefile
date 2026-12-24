@@ -2781,13 +2781,17 @@ golden: tests/gen_golden_qwen35
 	./tests/gen_golden_qwen35
 
 # Converter CLI (pantheon-convert: the old name, a symlink). `moltra-convert qwen3-asr` is the
-# Qwen3-ASR HF -> GGUF converter (src/convert/qwen3asr_*.c).
+# Qwen3-ASR HF -> GGUF converter (src/convert/qwen3asr_*.c), `moltra-convert acestep` the ACE-Step 1.5
+# one (src/convert/acestep_convert*.c: DiT, LM, text encoder, VAE). -fno-fast-math -ffp-contract=off: the
+# VAE weight-norm fold must round the same on every machine.
 QWEN3ASR_CONVERT_SRC = $(wildcard src/convert/qwen3asr_*.c) src/convert/hf_bpe_tokenizer.c src/formats/gguf_stream_write.c \
 	src/formats/gguf_kv_write.c src/formats/gguf.c src/formats/gguf_dequant.c $(TILED_SRC) $(HOST_ADMIT_SRC) \
 	src/serve/json_reader.c src/serve/json_writer.c \
 	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
-moltra-convert: cli/convert.c $(FOUNDRY)/pth/pth.c $(QWEN3ASR_CONVERT_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ cli/convert.c $(FOUNDRY)/pth/pth.c $(QWEN3ASR_CONVERT_SRC) -lm
+ACESTEP_CONVERT_SRC = $(wildcard src/convert/acestep_convert*.c)
+moltra-convert: cli/convert.c $(FOUNDRY)/pth/pth.c $(QWEN3ASR_CONVERT_SRC) $(ACESTEP_CONVERT_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cli/convert.c $(FOUNDRY)/pth/pth.c \
+		$(QWEN3ASR_CONVERT_SRC) $(ACESTEP_CONVERT_SRC) -lm
 	@rm -f pantheon-convert
 	@ln -s moltra-convert pantheon-convert
 
@@ -2802,6 +2806,13 @@ tests/test_qwen3_asr_parse: tests/test_qwen3_asr_parse.c src/models/qwen3_asr_pa
 # The Qwen3-ASR converter on a tiny synthetic checkpoint the test writes under build/
 tests/test_qwen3asr_convert: tests/test_qwen3asr_convert.c $(QWEN3ASR_CONVERT_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3asr_convert.c $(QWEN3ASR_CONVERT_SRC) -lm
+
+# The ACE-Step converter on a tiny synthetic checkpoint the test writes under build/
+# (red proof: tests/host/acestep_convert_red.sh)
+tests/test_acestep_convert: tests/test_acestep_convert.c tests/acestep_convert_fixtures.inc \
+		tests/acestep_convert_checks.inc $(FOUNDRY)/pth/pth.c $(QWEN3ASR_CONVERT_SRC) $(ACESTEP_CONVERT_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tests/test_acestep_convert.c $(FOUNDRY)/pth/pth.c \
+		$(QWEN3ASR_CONVERT_SRC) $(ACESTEP_CONVERT_SRC) -lm
 
 pantheon-convert: moltra-convert
 

@@ -5,6 +5,7 @@
  *
  * Usage: pantheon-convert <input.pth> -o <output.safetensors> [--inspect]
  *        moltra-convert qwen3-asr <hf_dir> <out.gguf> [...]   (Qwen3-ASR HF checkpoint -> BF16 GGUF)
+ *        moltra-convert acestep <hf_dir> <out_dir> [...]     (ACE-Step 1.5 HF checkpoint -> four GGUFs)
  */
 
 #include <stdio.h>
@@ -14,6 +15,7 @@
 #include "pth/pth.h"
 #include "safetensors/safetensors.h"
 
+#include "../src/convert/acestep_convert.h"
 #include "../src/convert/qwen3asr_convert.h"
 
 static void print_usage(const char *prog) {
@@ -25,6 +27,8 @@ static void print_usage(const char *prog) {
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "qwen3-asr") == 0)
         return pn_qwen3asr_convert_main(argc - 1, argv + 1);
+    if (argc >= 2 && strcmp(argv[1], "acestep") == 0)
+        return pn_acestep_convert_main(argc - 1, argv + 1);
     const char *input = NULL;
     const char *output = NULL;
     int inspect = 0;
