@@ -78,11 +78,13 @@ int pn_transcribe_main(int argc, char **argv)
         fprintf(stderr, "moltra transcribe: cannot read %s as WAV\n", audio);
         return 1;
     }
-    pn_model *m = pn_load(model_path);
+    char err[256];
+    pn_open_opts oo = { "cpu", 0, NULL, NULL, NULL };
+    pn_model *m = pn_open(model_path, &oo, err, sizeof(err));
     pn_state *st = m ? pn_state_new(m) : NULL;
     pn_asr_result r;
     if (!st) {
-        fprintf(stderr, "moltra transcribe: %s\n", m ? "cannot make a state" : "cannot load the model");
+        fprintf(stderr, "moltra transcribe: %s\n", m ? "cannot make a state" : err);
     } else if (pn_asr_transcribe(m, st, pcm, n, rate, &o, stream ? print_piece : NULL, NULL, &r) == 0) {
         if (stream)
             putchar('\n');
