@@ -2853,6 +2853,10 @@ tests/test_acestep_prompt: tests/test_acestep_prompt.c src/models/acestep_prompt
 		src/models/acestep_prompt.h src/models/acestep_fsq.h
 	$(CC) $(CFLAGS) -o $@ tests/test_acestep_prompt.c src/models/acestep_prompt.c src/models/acestep_fsq.c -lm
 
+# ACE-Step DCW sampler correction (self-contained).
+tests/test_acestep_dcw: tests/test_acestep_dcw.c src/models/acestep_dcw.c src/models/acestep_dcw.h
+	$(CC) $(CFLAGS) -o $@ tests/test_acestep_dcw.c src/models/acestep_dcw.c -lm
+
 # Converter CLI (pantheon-convert: the old name, a symlink)
 moltra-convert: cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c
 	$(CC) $(CFLAGS) -o $@ cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c -lm
