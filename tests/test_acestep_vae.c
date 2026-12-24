@@ -6,7 +6,8 @@
  *         channels 8 -> 4 -> 2 -> 2) against a plain double-precision reference of the decoder math (Snake with
  *         log alpha / beta and the 1e-9 eps, ConvTranspose1d k = 2s pad s/2, dilated residual units, conv2 without
  *         bias); tiled decode bit-identical to one window when the overlap covers the receptive field, and different
- *         when it does not; the loader's refusals.
+ *         when it does not; the loader's refusals. The song side (acestep_audio.c): decode through the model, the
+ *         vae_audio dump, the latent-width check, the -1 dBFS post-process.
  *
  * @status Done.
  * @issues None
@@ -21,6 +22,7 @@
 #include "tt/convert/ft_gguf_write.h"
 
 #include "../src/formats/gguf_kv_write.h"
+#include "../src/models/acestep.h"
 #include "../src/models/acestep_vae.h"
 
 #define LAT 3
@@ -183,6 +185,54 @@ static void test_tiles(pn_ace_vae *v)
     free(tiled);
 }
 
+static int saw_audio;
+static void on_dump(const char *name, const float *d, int rows, int cols, void *user)
+{
+    (void)d, (void)user;
+    saw_audio += strcmp(name, "vae_audio") == 0 && rows == AUD && cols == 50 * 16;
+}
+
+/* The song side through the model: tiled decode as the VAE does it, the dump, the latent-width check. */
+static void test_song(const char *path, pn_ace_vae *v)
+{
+    enum { T = 50, N = T * 16 };
+    pn_acestep a;
+    memset(&a, 0, sizeof(a));
+    a.cond.latent_ch = LAT;
+    CHECK(pn_acestep_open_vae(&a, path, 1) == 0, "open vae");
+    CHECK(pn_acestep_samples(&a, T) == N, "samples %zu", pn_acestep_samples(&a, T));
+    static float lat[T * LAT], got[AUD * N], want[AUD * N];
+    for (int i = 0; i < T * LAT; i++)
+        lat[i] = rnd(1.0f);
+    CHECK(pn_acestep_decode(&a, lat, T, 20, 4, got, NULL, NULL, on_dump, NULL) == 0 && saw_audio == 1, "decode");
+    CHECK(pn_ace_vae_decode_tiled(v, lat, T, 20, 4, want, NULL, NULL) == 0 && memcmp(got, want, sizeof(got)) == 0,
+          "decode differs from the VAE's tiles");
+    CHECK(pn_acestep_decode(&a, lat, T, 0, 0, got, NULL, NULL, NULL, NULL) == 0 &&
+          pn_ace_vae_decode(v, lat, T, want) == 0 && memcmp(got, want, sizeof(got)) == 0,
+          "default tiles: T within one chunk is not one window");
+    pn_acestep_close_vae(&a);
+    CHECK(a.vae_f == NULL, "close");
+    a.cond.latent_ch = LAT + 1;
+    CHECK(pn_acestep_open_vae(&a, path, 1) == -1 && a.vae_f == NULL, "a VAE of another latent width accepted");
+    CHECK(pn_acestep_decode(&a, lat, T, 0, 0, got, NULL, NULL, NULL, NULL) == -1, "decode without a VAE");
+}
+
+/* Planar -> interleaved, peak at -1 dBFS; silence left alone. */
+static void test_post(void)
+{
+    const float planar[2 * 3] = { 0.5f, -0.25f, 0.1f, 0.2f, -2.0f, 0.0f };
+    float pcm[6];
+    const double g = pn_acestep_post(planar, 2, 3, pcm), peak = pow(10.0, -1.0 / 20.0);
+    CHECK(fabs(g - peak / 2.0) < 1e-6, "gain %.6f", g);
+    const float order[6] = { 0.5f, 0.2f, -0.25f, -2.0f, 0.1f, 0.0f };
+    double e = 0;
+    for (int i = 0; i < 6; i++)
+        e = fmax(e, fabs(pcm[i] - order[i] * g));
+    CHECK(e < 1e-6 && fabs(fabs(pcm[3]) - peak) < 1e-6, "interleave / peak (error %.3g)", e);
+    const float zero[4] = { 0 };
+    CHECK(pn_acestep_post(zero, 2, 2, pcm) == 1.0 && pcm[0] == 0.0f && pcm[3] == 0.0f, "silence changed");
+}
+
 static int stop_now(void *u)
 {
     (void)u;
@@ -212,6 +262,8 @@ int main(void)
     float lat[200 * LAT] = { 0 }, *a = malloc(sizeof(float) * AUD * 200 * 16);
     CHECK(pn_ace_vae_decode_tiled(&v, lat, 200, 20, 4, a, stop_now, NULL) == -2, "cancel");
     free(a);
+    test_song(path, &v);
+    test_post();
     pn_ace_vae_free(&v);
 
     snprintf(path, sizeof(path), "%s/bad_hop.gguf", dir);

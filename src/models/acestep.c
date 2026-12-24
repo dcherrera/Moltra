@@ -40,6 +40,7 @@ void pn_acestep_close(pn_acestep *a)
         pn_gguf_close(a->dit_f);
     if (a->te_f)
         pn_gguf_close(a->te_f);
+    pn_acestep_close_vae(a);
     memset(a, 0, sizeof(*a));
 }
 

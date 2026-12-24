@@ -2,10 +2,11 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   acestep.h
- * @brief  ACE-Step 1.5 turbo, the DiT side of a song on the CPU op table: the caption and lyric prompts, the text
+ * @brief  ACE-Step 1.5 turbo, a song on the CPU op tables: the caption and lyric prompts, the text
  *         encoder, the condition encoder, the context (LM codes detokenized, or silence), the turbo sampler -> the
  *         clean latent x0 [T][64] at 25 Hz. T = 5 per code, else int(duration * 25), rounded up to the DiT patch
- *         (the C reference's rule), so an odd length runs one more frame.
+ *         (the C reference's rule), so an odd length runs one more frame. Then the Oobleck VAE (x1920: 48 kHz
+ *         stereo) and the song post-process (peak at -1 dBFS) in acestep_audio.c.
  *
  * @status Done.
  * @issues None
@@ -19,6 +20,7 @@
 #include "acestep_prompt.h"
 #include "acestep_sample.h"
 #include "acestep_te.h"
+#include "acestep_vae.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -28,6 +30,10 @@ extern "C" {
 #define PN_ACE_LYRIC_MAX_TOKENS 2048
 #define PN_ACE_FRAMES_PER_SECOND 25
 #define PN_ACE_FRAMES_PER_CODE 5
+#define PN_ACE_VAE_CHUNK 1024     /* latent frames per VAE tile (the C reference's CLI default) */
+#define PN_ACE_VAE_OVERLAP 64     /* frames decoded and discarded on each side of a tile */
+#define PN_ACE_PEAK_DBFS (-1.0)   /* the song's peak after the post-process */
+#define PN_ACE_SAMPLE_RATE 48000
 
 /** One song request (DiT side). */
 typedef struct {
@@ -38,10 +44,11 @@ typedef struct {
 } pn_acestep_req;
 
 typedef struct pn_acestep {
-    pn_gguf_file *dit_f, *te_f;
+    pn_gguf_file *dit_f, *te_f, *vae_f;  /* vae_f: NULL until pn_acestep_open_vae */
     pn_ace_dit dit;
     pn_ace_cond cond;
     pn_ace_te te;
+    pn_ace_vae vae;
 } pn_acestep;
 
 /** Open the DiT GGUF (acestep-dit) and the text encoder GGUF (qwen3) on the CPU (threads 0 = all). 0 or -1. */
@@ -58,6 +65,27 @@ int pn_acestep_frames(const pn_acestep *a, const pn_acestep_req *r);
  */
 int pn_acestep_latents(pn_acestep *a, const pn_acestep_req *r, float *x0, pn_diff_step_fn on_step, void *user,
                        pn_ace_dump_fn dump, void *duser);
+
+/** Add the Oobleck VAE (`oobleck-vae` GGUF or its .ingot) to an opened model; its latent width must match. 0 or -1. */
+int pn_acestep_open_vae(pn_acestep *a, const char *vae_path, int threads);
+
+/** Drop the VAE (pn_acestep_close does it too). */
+void pn_acestep_close_vae(pn_acestep *a);
+
+/** Audio frames (per channel) the VAE makes from T latent frames (0 without a VAE). */
+size_t pn_acestep_samples(const pn_acestep *a, int T);
+
+/**
+ * Decode x0[T][64] into planar audio[audio_ch][pn_acestep_samples] in overlap-discard tiles (chunk / overlap 0 =
+ * PN_ACE_VAE_CHUNK / PN_ACE_VAE_OVERLAP); `dump` gets "vae_audio" (the raw decoder output). `cancel` is asked
+ * before each tile. 0, -1 or -2 (cancelled).
+ */
+int pn_acestep_decode(pn_acestep *a, const float *x0, int T, int chunk, int overlap, float *audio,
+                      int (*cancel)(void *), void *user, pn_ace_dump_fn dump, void *duser);
+
+/** The song post-process: planar audio -> interleaved pcm[frames * channels], peak at PN_ACE_PEAK_DBFS (silence
+ *  left alone). Returns the gain applied. */
+double pn_acestep_post(const float *audio, int channels, size_t frames, float *pcm);
 
 #ifdef __cplusplus
 }

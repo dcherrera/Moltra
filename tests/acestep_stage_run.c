@@ -8,6 +8,7 @@
  *         stages [cols, rows] (a single row: [cols]), host stages [rows, cols]. For the G1a comparison (ace_cmp).
  *
  * Usage: acestep_stage_run <dit.gguf> <text-encoder.gguf> <request.json> <out_dir> [--dcw off|double] [--threads N]
+ *        [--vae <oobleck-vae.gguf> [--wav song.wav]]   (--vae: decode, dump vae_audio; --wav: the post-processed song)
  *
  * @status Done.
  * @issues None
@@ -19,6 +20,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "../src/audio/audio_encode.h"
 #include "../src/models/acestep.h"
 #include "../src/serve/json_reader.h"
 
@@ -94,21 +96,48 @@ static const char *str(const jr_value *o, const char *k)
     return jr_as_string(jr_object_get(o, k));
 }
 
+/* Decode x0 (dumping vae_audio) and, with `wav`, write the post-processed song as 16-bit WAV. 0 or 1. */
+static int song(pn_acestep *a, const float *x0, int T, const char *wav)
+{
+    const size_t n = pn_acestep_samples(a, T);
+    const int ch = a->vae.audio_ch;
+    float *audio = malloc(sizeof(float) * n * (size_t)ch), *pcm = wav ? malloc(sizeof(float) * n * (size_t)ch) : NULL;
+    pn_bytes b = { 0 };
+    int rc = !audio || (wav && !pcm) || pn_acestep_decode(a, x0, T, 0, 0, audio, NULL, NULL, write_stage, NULL) != 0;
+    if (!rc && wav) {
+        const double g = pn_acestep_post(audio, ch, n, pcm);
+        FILE *f = pn_audio_encode(pcm, n, ch, PN_ACE_SAMPLE_RATE, PN_AUDIO_WAV, NULL, &b) == 0 ? fopen(wav, "wb") : NULL;
+        rc = !f || fwrite(b.data, 1, b.len, f) != b.len;
+        if (f)
+            rc |= fclose(f) != 0;
+        printf("acestep_stage_run: %zu samples x %d, gain %.4f -> %s\n", n, ch, g, wav);
+    }
+    pn_bytes_free(&b);
+    free(audio);
+    free(pcm);
+    return rc;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 5) {
         fprintf(stderr, "usage: %s <dit.gguf> <text-encoder.gguf> <request.json> <out_dir> [--dcw off|double] "
-                        "[--threads N]\n", argv[0]);
+                        "[--threads N] [--vae <oobleck-vae.gguf> [--wav song.wav]]\n", argv[0]);
         return 2;
     }
     out_dir = argv[4];
     mkdir(out_dir, 0755);
     int threads = 0, dcw_off = 1;
+    const char *vae = NULL, *wav = NULL;
     for (int i = 5; i + 1 < argc; i += 2) {
         if (strcmp(argv[i], "--threads") == 0)
             threads = atoi(argv[i + 1]);
         else if (strcmp(argv[i], "--dcw") == 0)
             dcw_off = strcmp(argv[i + 1], "double") != 0;
+        else if (strcmp(argv[i], "--vae") == 0)
+            vae = argv[i + 1];
+        else if (strcmp(argv[i], "--wav") == 0)
+            wav = argv[i + 1];
     }
     char *json = slurp(argv[3]);
     jr_value *j = json ? jr_parse(json) : NULL;
@@ -136,10 +165,12 @@ int main(int argc, char **argv)
 
     pn_acestep a;
     int rc = 1;
-    if (pn_acestep_open(&a, argv[1], argv[2], threads) == 0) {
+    if (pn_acestep_open(&a, argv[1], argv[2], threads) == 0 && (!vae || pn_acestep_open_vae(&a, vae, threads) == 0)) {
         const int T = pn_acestep_frames(&a, &r);
         float *x0 = T > 0 ? malloc(sizeof(float) * (size_t)T * a.dit.out_ch) : NULL;
         rc = x0 && pn_acestep_latents(&a, &r, x0, NULL, NULL, write_stage, NULL) == PN_DIFF_OK ? 0 : 1;
+        if (!rc && vae)
+            rc = song(&a, x0, T, wav);
         printf("acestep_stage_run: T %d codes %d %s\n", T, r.n_codes, rc ? "FAILED" : "ok");
         free(x0);
         pn_acestep_close(&a);

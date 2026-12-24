@@ -20,6 +20,13 @@ src/models/acestep_vae.c|s/in\[\(size_t\)c \* T \+ i\] = latent\[\(size_t\)i \* 
 src/models/acestep_vae.c|s/reach \+= 3\.0 \* \(1 \+ 3 \+ 9\) \/ rate;/reach += (1 + 3 + 9) \/ rate;/
 src/models/acestep_vae.c|s/snake\(v, ch, len, &v->alpha, &v->beta, &x, &y\);/o->axpbz((size_t)ch * len, 1.0f, \&x, 0.0f, NULL, \&y);/
 src/models/acestep_vae.c|s/b->c_out = dc \* \(i == n - 1 \? 1 : m\[n - 2 - i\]\);/b->c_out = dc * (i == n - 1 ? 2 : m[n - 2 - i]);/
+src/models/acestep_audio.c|s/a->vae.audio_ch, \(int\)pn_acestep_samples\(a, T\)/(int)pn_acestep_samples(a, T), a->vae.audio_ch/
+src/models/acestep_audio.c|s/chunk : PN_ACE_VAE_CHUNK,/chunk : 8,/
+src/models/acestep_audio.c|s/ \|\| a->vae.latent_ch != a->cond.latent_ch//
+src/models/acestep_audio.c|s/= audio\[\(size_t\)c \* frames \+ i\]/= audio[i * (size_t)channels + (size_t)c]/
+src/models/acestep_audio.c|s/frames \* \(size_t\)channels, PN_ACE_PEAK_DBFS/frames * (size_t)channels, 0.0/
+src/models/acestep_audio.c|s/\(size_t\)T \* \(size_t\)a->vae.hop/(size_t)T * (size_t)a->vae.hop \/ 2/
+src/models/acestep_audio.c|s/    a->vae_f = NULL;\n    memset/    memset/
 '
 copy_tree() {
     rm -rf "$D" && mkdir -p "$D"
