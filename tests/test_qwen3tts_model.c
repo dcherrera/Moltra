@@ -285,6 +285,35 @@ static void write_codec(void)
     fs_writer_free(w);
 }
 
+typedef struct {
+    int steps, last_null, n;
+    float l0[4096], l1[4096];
+} trace_t;
+
+static void on_step(void *user, int step, const float *logits, int n, const int *codes)
+{
+    trace_t *t = user;
+    if (n <= 4096 && step < 2)
+        memcpy(step ? t->l1 : t->l0, logits, sizeof(float) * (size_t)n);
+    t->n = n;
+    t->steps++;
+    t->last_null = codes == NULL;
+}
+
+/* A forced run of 3 frames; codes = our picks under the forcing. */
+static int forced_run(pn_model *m, const int *force, int *codes, trace_t *t, char *err, size_t cap)
+{
+    int *c = NULL, f = 0;
+    memset(t, 0, sizeof(*t));
+    pn_q3tts_gen_opts o = { .text = "hello", .lang = "english", .max_frames = 4, .greedy = 1, .force = force,
+                            .n_force = 3, .trace = on_step, .trace_user = t };
+    int rc = pn_q3tts_generate(m, &o, &c, &f, err, cap);
+    if (rc == 0 && f == 3)
+        memcpy(codes, c, sizeof(int) * 16 * 3);
+    free(c);
+    return rc == 0 && f == 3 ? 0 : -1;
+}
+
 static int codes_ok(const int *codes, int frames)
 {
     for (int i = 0; i < frames * 16; i++)
@@ -325,6 +354,33 @@ int main(void)
     CHECK(pn_q3tts_generate(m, &o, &b, &fb, err, sizeof(err)) == 0 && fa == fb &&
               memcmp(a, b, sizeof(int) * 16 * (size_t)fa) == 0,
           "greedy repeats");
+
+    /* Teacher forcing: F2 differs from F1 only in frame 0's codebook 15 (never a code predictor input), F3 only in
+     * its codebook 1. */
+    static trace_t t1, t2, t3;
+    int f1[48], f2[48], f3[48], p1[48], p2[48], p3[48];
+    for (int i = 0; i < 48; i++)
+        f1[i] = f2[i] = f3[i] = (i * 5 + 1) % CVOC;
+    f2[15] = (f1[15] + 7) % CVOC;
+    f3[1] = (f1[1] + 7) % CVOC;
+    CHECK(forced_run(m, f1, p1, &t1, err, sizeof(err)) == 0 && forced_run(m, f2, p2, &t2, err, sizeof(err)) == 0 &&
+              forced_run(m, f3, p3, &t3, err, sizeof(err)) == 0,
+          "forced runs: %s", err);
+    CHECK(t1.steps == 4 && t1.last_null, "trace: 3 forced frames + the closing step (%d steps)", t1.steps);
+    CHECK(p1[0] == a[0] && memcmp(t1.l0, t2.l0, sizeof(float) * (size_t)t1.n) == 0,
+          "step 0 is the prompt's: same logits, the free run's pick");
+    CHECK(memcmp(t1.l1, t2.l1, sizeof(float) * (size_t)t1.n) != 0, "the forced frame 0 is what step 1 reads");
+    int cp_moved = 0;
+    for (int k = 2; k < 16; k++)
+        cp_moved |= p1[k] != p3[k];
+    CHECK(p1[1] == p3[1] && cp_moved, "the code predictor reads the forced codes, not its picks");
+    int bad_force[48] = { CVOC };
+    int *x0 = NULL, fx = 0;
+    pn_q3tts_gen_opts bo = { .text = "hello", .lang = "english", .max_frames = 4, .greedy = 1, .force = bad_force,
+                             .n_force = 3 };
+    CHECK(pn_q3tts_generate(m, &bo, &x0, &fx, err, sizeof(err)) != 0 && strstr(err, "codebook entry"),
+          "a forced code outside the codebook is refused: %s", err);
+
     pn_q3tts_gen_opts ns = { .text = "hello", .lang = "english", .max_frames = 4, .greedy = 1, .non_streaming = 1,
                              .repetition_penalty = 1.0f };
     int *nb = NULL, fn = 0;

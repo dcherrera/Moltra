@@ -201,8 +201,10 @@ static void cp_forward(cp_run *r, int n)
     r->pos += n;
 }
 
-/* Codebooks 1-15 of one frame from the talker's hidden state and codebook 0. */
-static int cp_frame(cp_run *r, const float *hidden, int c0, const pn_q3t_sampling *s, uint64_t *rng, int *codes)
+/* Codebooks 1-15 of one frame from the talker's hidden state and codebook 0 (into codes[1..15]); each step is fed
+ * the previous pick, or forced[] when given. */
+static int cp_frame(cp_run *r, const float *hidden, int c0, const pn_q3t_sampling *s, uint64_t *rng, int *codes,
+                    const int *forced)
 {
     const pn_q3tts_model *m = r->m;
     const q3t_code_predictor *c = &m->cp;
@@ -216,7 +218,7 @@ static int cp_frame(cp_run *r, const float *hidden, int c0, const pn_q3t_samplin
     for (int k = 0; k < Q3T_CODEBOOKS - 1; k++) {
         int n = k == 0 ? 2 : 1;
         if (k > 0)
-            pn_q3tts_bf16_row(c->emb[k - 1] + (size_t)codes[k] * m->d, m->d, rows);
+            pn_q3tts_bf16_row(c->emb[k - 1] + (size_t)(forced ? forced[k] : codes[k]) * m->d, m->d, rows);
         ops->upload(&r->in, rows, (size_t)n * m->d);
         ops->linear(n, m->d, c->d, &r->in, &c->proj_w, &c->proj_b, &r->proj);
         cp_forward(r, n);
@@ -342,6 +344,11 @@ int pn_q3tts_generate(pn_model *model, const pn_q3tts_gen_opts *o, int **codes_o
         snprintf(err, err_cap, "the text did not tokenize");
         goto out;
     }
+    for (int i = 0; o->force && i < o->n_force * Q3T_CODEBOOKS; i++)
+        if (o->force[i] < 0 || o->force[i] >= m->cp.vocab) {
+            snprintf(err, err_cap, "forced code %d (frame %d) is not a codebook entry", o->force[i], i / Q3T_CODEBOOKS);
+            goto out;
+        }
     const int ring = model->config.ctx_cap;
     if (ring > 0 && p.n + max_frames > ring) {
         snprintf(err, err_cap, "prompt (%d rows) + %d frames exceed the KV ring (%d positions)", p.n, max_frames, ring);
@@ -368,27 +375,38 @@ int pn_q3tts_generate(pn_model *model, const pn_q3tts_gen_opts *o, int **codes_o
         goto out;
     }
     const float *tts_pad = p.rows + (size_t)p.n * d;
-    for (int f = 0; f < max_frames; f++) {
+    const int n_steps = o->force ? (o->n_force < max_frames ? o->n_force : max_frames) : max_frames;
+    for (int f = 0; f <= n_steps; f++) {
         int codes[Q3T_CODEBOOKS];
+        const int *forced = o->force && f < n_steps ? o->force + (size_t)f * Q3T_CODEBOOKS : NULL;
+        if (f == n_steps) {   /* past the last frame: the forced run's closing step (its eos logit) */
+            if (o->force && o->trace)
+                o->trace(o->trace_user, f, logits, m->codec_vocab, NULL);
+            break;
+        }
         if ((codes[0] = pn_q3t_sample(logits, m->codec_vocab, &ts, hist.v, hist.n, &rng)) < 0) {
             snprintf(err, err_cap, "every codec id was masked");
             goto out;
         }
-        if (codes[0] == m->codec_eos)
+        if (codes[0] == m->codec_eos && !forced)
             break;
-        if (cp_frame(&cp, hidden, codes[0], &cs, &rng, codes) != 0 || push_id(&hist, codes[0])) {
+        const int c0 = forced ? forced[0] : codes[0];
+        if (cp_frame(&cp, hidden, c0, &cs, &rng, codes, forced) != 0 || push_id(&hist, c0)) {
             snprintf(err, err_cap, "the code predictor failed");
             goto out;
         }
+        if (o->trace)
+            o->trace(o->trace_user, f, logits, m->codec_vocab, codes);
         for (int k = 0; k < Q3T_CODEBOOKS; k++)
             if (push_id(&all, codes[k])) {
                 snprintf(err, err_cap, "out of memory");
                 goto out;
             }
-        codec_row(m, codes[0], row);   /* next input: the frame's 16 codebook embeddings + its text row */
+        const int *in = forced ? forced : codes;
+        codec_row(m, in[0], row);   /* next input: the frame's 16 codebook embeddings + its text row */
         for (int k = 1; k < Q3T_CODEBOOKS; k++) {
             float e[4096];
-            pn_q3tts_bf16_row(m->cp.emb[k - 1] + (size_t)codes[k] * d, d, e);
+            pn_q3tts_bf16_row(m->cp.emb[k - 1] + (size_t)in[k] * d, d, e);
             add_row(row, e, d);
         }
         add_row(row, f < p.n_trail ? p.trail + (size_t)f * d : tts_pad, d);
