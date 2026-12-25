@@ -126,7 +126,8 @@ static void write_json(void)
     put("merges.txt", "#version: 0.2\n");
     put("tokenizer_config.json",
         "{\"eos_token\":\"<|im_end|>\",\"pad_token\":\"<|endoftext|>\",\"added_tokens_decoder\":{"
-        "\"29\":{\"content\":\"<|endoftext|>\",\"special\":true},\"30\":{\"content\":\"<|im_start|>\",\"special\":true},"
+        "\"29\":{\"content\":\"<|endoftext|>\",\"special\":true},"
+        "\"30\":{\"content\":\"<|im_start|>\",\"special\":true},"
         "\"31\":{\"content\":\"<|im_end|>\",\"special\":true},\"32\":{\"content\":\"<tts_pad>\",\"special\":true},"
         "\"33\":{\"content\":\"<tts_text_bos>\",\"special\":true},"
         "\"34\":{\"content\":\"<tts_text_eod>\",\"special\":true}}}");
