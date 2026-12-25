@@ -2096,7 +2096,7 @@ static int llama_batch_forward_seq(pn_model *model, const uint32_t *tokens,
                             &qw->layers[0].w_down };
     for (size_t i = 0; i < sizeof(probe) / sizeof(probe[0]); i++) {
         switch (probe[i]->type) {
-            case GGUF_QUANT_F32: case GGUF_QUANT_F16:
+            case GGUF_QUANT_F32: case GGUF_QUANT_F16: case GGUF_QUANT_BF16:
             case GGUF_QUANT_Q4_0: case GGUF_QUANT_Q8_0:
             case GGUF_QUANT_Q3_K: case GGUF_QUANT_Q4_K:
             case GGUF_QUANT_Q5_K: case GGUF_QUANT_Q6_K:
@@ -2463,7 +2463,7 @@ int pn_llama_forward_batch(pn_model *model, const uint32_t *tokens,
                             &qw->layers[0].w_down };
     for (size_t i = 0; i < sizeof(probe) / sizeof(probe[0]); i++) {
         switch (probe[i]->type) {
-            case GGUF_QUANT_F32: case GGUF_QUANT_F16:
+            case GGUF_QUANT_F32: case GGUF_QUANT_F16: case GGUF_QUANT_BF16:
             case GGUF_QUANT_Q4_0: case GGUF_QUANT_Q8_0:
             case GGUF_QUANT_Q3_K: case GGUF_QUANT_Q4_K:
             case GGUF_QUANT_Q5_K: case GGUF_QUANT_Q6_K:
@@ -2731,7 +2731,7 @@ int pn_llama_verify_batch(pn_model *model, const uint32_t *tokens,
                             &qw->layers[0].w_down };
     for (size_t i = 0; i < sizeof(probe) / sizeof(probe[0]); i++) {
         switch (probe[i]->type) {
-            case GGUF_QUANT_F32: case GGUF_QUANT_F16:
+            case GGUF_QUANT_F32: case GGUF_QUANT_F16: case GGUF_QUANT_BF16:
             case GGUF_QUANT_Q4_0: case GGUF_QUANT_Q8_0:
             case GGUF_QUANT_Q3_K: case GGUF_QUANT_Q4_K:
             case GGUF_QUANT_Q5_K: case GGUF_QUANT_Q6_K:
