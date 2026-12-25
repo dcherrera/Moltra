@@ -11,7 +11,8 @@
  *   3. a load answers 200; its loaded row has capabilities ["chat"], mem_bytes > 0 and serving ["chat"];
  *      /local/models/serving names it for chat; a second model loads beside it (the mac-cpu unit is shared
  *      while models fit the budget); Serve switches chat to it; unloads free both and chat goes back to null;
- *   4. a 1 GB budget: the second model is refused 507 while the first holds 0.64 GB;
+ *   4. a 1 GB budget: a profile needing 900 GB is greyed out in the catalog and refused 507 for its memory
+ *      (not "unit in use"); the second model is refused 507 while the first holds 0.64 GB;
  *   5. SIGTERM stops the serve with exit 0 and the socket file is gone.
  *         Uses models/qwen3-0.6b-Q8_0.gguf (PN_TEST_MODEL), skipped when absent. Run model loads on a Mac under
  *         foundry's metal/run_guarded.sh. The test signals only the serve child it forked.
@@ -32,6 +33,7 @@
 #define ID_B  ID "-b"   /* a second catalog model (the same file) */
 #define LOAD  "{\"catalog_id\":\"" ID "\",\"profile_id\":\"mac\"}"
 #define LOAD_B "{\"catalog_id\":\"" ID_B "\",\"profile_id\":\"mac\"}"
+#define ID_HUGE ID "-huge"   /* its profile needs 900 GB */
 
 /* METHOD PATH (JSON `data`, may be NULL) over the socket; the body into out, the HTTP status, or -1. */
 static int body_of(const char *method, const char *path, const char *data, char *out, size_t cap)
@@ -242,6 +244,10 @@ static void test_budget_shared(void)
     printf("second_model_past_the_budget:\n");
     pid_t pid = start_desktop(1000000000ull, DIR "/serve3.log");   /* 1 GB: one 0.64 GB model, not two */
     CHECK(pid > 0, "desktop serve up with a 1 GB budget");
+    CHECK(body_of("GET", "/local/catalog", NULL, b, sizeof(b)) == 200 && strstr(b, "needs 900.0 GB, the Mac has "),
+          "the catalog greys the 900 GB profile out for its memory");
+    CHECK(body_of("POST", "/local/models/load", "{\"catalog_id\":\"" ID_HUGE "\",\"profile_id\":\"mac\"}", b,
+                  sizeof(b)) == 507 && strstr(b, "needs 900.0 GB, the Mac has "), b);
     CHECK(body_of("POST", "/local/models/load", LOAD, b, sizeof(b)) == 200, b);
     int st = body_of("POST", "/local/models/load", LOAD_B, b, sizeof(b));
     CHECK(st == 507 && strstr(b, "needs 0.6 GB, the Mac has 0.") && strstr(b, " GB free"), b);
@@ -272,7 +278,8 @@ int main(void)
           "cached signed catalog");
     /* Installed: the store's name for the catalog file (id-sha12.gguf), linked to the model. */
     if (symlink(abs_model, STORE "/" ID "-9465e63a22ad.gguf") != 0 ||
-        symlink(abs_model, STORE "/" ID_B "-9465e63a22ad.gguf") != 0)
+        symlink(abs_model, STORE "/" ID_B "-9465e63a22ad.gguf") != 0 ||
+        symlink(abs_model, STORE "/" ID_HUGE "-9465e63a22ad.gguf") != 0)
         perror("symlink");
     test_refused();
     test_cancel_then_load();

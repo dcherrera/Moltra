@@ -13,7 +13,7 @@ on-hardware e2e scripts do that; nothing shipped does).
 | `test_untrusted.{pub,key}` | a key nobody trusts (wrong-key test) |
 | `people_registry/keys_v1.json` | a v1 `keys.json` (admin + inference) for the v2 migration; its TEST secrets are `pnk_` + 64 × `1` (admin) and `pnk_` + 64 × `2` (inference) |
 | `catalog_*.json` + `.minisig` | signed test manifests (see `make_fixtures.sh`); `catalog_e2e.json` lists the real qwen3-0.6b-Q8_0.gguf (sha256-pinned) with placeholder measured numbers, for the e2e flows; `catalog_unit_types.json` has small generated files, two tagged `"unit_types": ["p150"]`, and a second model with one weights file per unit type (`test_local_unit_types`) |
-| `catalog_desktop.json` | the same qwen3-0.6b-Q8_0.gguf with one `mac-cpu` profile, for desktop mode with a real model (`test_local_desktop_load`) |
+| `catalog_desktop.json` | the same qwen3-0.6b-Q8_0.gguf as three models with a `mac-cpu` profile (the third needs 900 GB), for desktop mode with a real model (`test_local_desktop_load`) |
 | `catalog_p2p.json` | one model, two generated files with `root` (TensorSwarm), for the two-box P2P gate (`test_local_p2p`) |
 | `catalog_shipped.minisig` | `catalog/catalog.json` signed with the TEST key, so the K80 product-path jobs (`tests/host/qwen4exp_catalog_k80.sh`) load the shipped catalog on a `LOCAL_TEST_CATALOG_KEY=1` build; stale after any catalog change (re-run `make_fixtures.sh`) |
 | `catalog_q38_tier.json` | staging for the Qwen3.8 256k tier: the real `qwen3.8-27b-q8` model plus `qwen3.8-27b-tier256k` (GPTQ Bfp4-FFN trunk, profile `p150-one-256k`, ctx 262,144, K8V4, MTP k1), placeholder measured numbers; `test_tt_q38_mixw_fit` checks its memory model against the fit budget |

@@ -16,6 +16,7 @@
 
 #include "../src/local/local_load.h"
 #include "../src/local/local_routes.h"
+#include "../src/local/unit_place.h"
 
 #define GB(n) ((uint64_t)((n) * 1e9))
 #define DIR "build/test_local/desktop_fit"
@@ -116,6 +117,20 @@ static void test_shared_unit(void)
     CHECK(!pn_hw_unit_available(&u), "a cpu unit with a model on it is taken");
     snprintf(u.type, sizeof(u.type), "k80-gpu");
     CHECK(!pn_hw_unit_available(&u), "a die with a model on it is taken");
+
+    /* Placement on an open mac-cpu unit short of memory names the memory, not a busy unit. */
+    pn_hw_report hw;
+    pn_unit_request rq;
+    int units[4], n = 0;
+    char why[160];
+    cpu_report(&hw, GB(16), GB(3.2));
+    snprintf(hw.units[0].type, sizeof(hw.units[0].type), "mac-cpu");
+    memset(&rq, 0, sizeof(rq));
+    snprintf(rq.unit_type, sizeof(rq.unit_type), "mac-cpu");
+    rq.count = 1;
+    rq.min_mem_per_unit = GB(6.1);
+    CHECK(pn_unit_place(&hw, &rq, units, &n, why, sizeof(why)) != 0 &&
+          strcmp(why, "needs 6.1 GB, the Mac has 3.2 GB free") == 0, why);
 }
 
 static void test_cancel_idle(void)

@@ -263,12 +263,18 @@ int pn_local_resolve_load(pn_local_ctx *ctx, const pn_local_load_request *rq,
     if (rq->loaded_by)
         snprintf(out->loaded_by, sizeof(out->loaded_by), "%s", rq->loaded_by);
     out->replica = ctx->loaded ? pn_loaded_set_next_replica(ctx->loaded, model->id) : 1;
+    /* Desktop: memory first at the profile's defaults, so a profile too big for the Mac is refused for its memory
+     * (placement would call the unit busy), then again at the ctx x users chosen. */
+    bool desktop = ctx->desktop && pn_unit_type_is_cpu(p->hardware.unit_type);
+    if (desktop && pn_local_desktop_fits(p, out, &hw, why, sizeof(why)) != 0) {
+        refuse(status, 507, err, errlen, why);
+        goto done;
+    }
     if (choose_and_place(p, rq, &hw, host.ram_total, out, why, sizeof(why)) != 0) {
         refuse(status, 409, err, errlen, why);
         goto done;
     }
-    if (ctx->desktop && pn_unit_type_is_cpu(p->hardware.unit_type) &&
-        pn_local_desktop_fits(p, out, &hw, why, sizeof(why)) != 0) {
+    if (desktop && pn_local_desktop_fits(p, out, &hw, why, sizeof(why)) != 0) {
         refuse(status, 507, err, errlen, why);
         goto done;
     }
