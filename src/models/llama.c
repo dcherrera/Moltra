@@ -160,6 +160,7 @@ static int is_supported_quant(pn_gguf_quant type) {
     switch (type) {
         case GGUF_QUANT_F32:
         case GGUF_QUANT_F16:
+        case GGUF_QUANT_BF16:
         case GGUF_QUANT_Q4_0:
         case GGUF_QUANT_Q8_0:
         case GGUF_QUANT_Q4_K:
@@ -175,6 +176,7 @@ static const char* arch_prefix(pn_arch arch) {
     switch (arch) {
         case PN_ARCH_QWEN2:   return "qwen2";
         case PN_ARCH_QWEN3:   return "qwen3";
+        case PN_ARCH_QWEN3_ASR: return "qwen3asr";
         case PN_ARCH_PHI:     return "phi3";
         case PN_ARCH_MIXTRAL: return "llama";
         default:              return "llama";
@@ -1353,6 +1355,8 @@ pn_llama_kv_cache* pn_llama_kv_cache_new(int n_layers, int n_kv_head, int max_se
 
 void pn_llama_kv_cache_free(pn_llama_kv_cache *cache) {
     if (!cache) return;
+    if (cache->kv_device && cache->kv_forget)
+        cache->kv_forget(cache->kv_device, cache);
     if (cache->k_cache) {
         for (int i = 0; i < cache->n_layers; i++) {
             if (cache->k_cache[i]) tm_free(cache->k_cache[i]);
@@ -1850,6 +1854,8 @@ tm_tensor* pn_llama_forward(pn_model *model, uint32_t token, pn_state *state) {
     if (!final_normed) return NULL;
     pn_vrms_norm_f32(hidden, qw->output_norm, final_normed, n_embd, cfg->rms_norm_eps);
     pn_residual_trace_record(cfg->n_layer, final_normed, n_embd);
+    if (state->hidden_out)
+        memcpy(state->hidden_out, final_normed, (size_t)n_embd * sizeof(float));
 
     /* 4. LM head: output @ normed -> logits */
     float *logits_raw = pn_arena_alloc_f32(arena, cfg->n_vocab);
@@ -2090,7 +2096,7 @@ static int llama_batch_forward_seq(pn_model *model, const uint32_t *tokens,
                             &qw->layers[0].w_down };
     for (size_t i = 0; i < sizeof(probe) / sizeof(probe[0]); i++) {
         switch (probe[i]->type) {
-            case GGUF_QUANT_F32: case GGUF_QUANT_F16:
+            case GGUF_QUANT_F32: case GGUF_QUANT_F16: case GGUF_QUANT_BF16:
             case GGUF_QUANT_Q4_0: case GGUF_QUANT_Q8_0:
             case GGUF_QUANT_Q3_K: case GGUF_QUANT_Q4_K:
             case GGUF_QUANT_Q5_K: case GGUF_QUANT_Q6_K:
@@ -2397,9 +2403,14 @@ static int llama_batch_forward_seq(pn_model *model, const uint32_t *tokens,
 tm_tensor* pn_llama_prefill(pn_model *model, const uint32_t *tokens,
                             const float *const *embd_rows, int n_tokens,
                             pn_state *state) {
+#ifdef USE_CUDA
+    /* The CUDA dense forward prefills on the die when its attention runs there. */
+    if (model && model->forward == pn_llama_forward_cuda)
+        return state ? pn_llama_prefill_cuda(model, tokens, embd_rows, n_tokens, state) : NULL;
+#endif
     tm_tensor *last = NULL;
     if (llama_batch_forward_seq(model, tokens, embd_rows, n_tokens, state,
-                                &last, NULL, NULL, /*commit_pos=*/1, 0, NULL) != 0)
+                                &last, NULL, state ? state->hidden_out : NULL, /*commit_pos=*/1, 0, NULL) != 0)
         return NULL;
     return last;
 }
@@ -2452,7 +2463,7 @@ int pn_llama_forward_batch(pn_model *model, const uint32_t *tokens,
                             &qw->layers[0].w_down };
     for (size_t i = 0; i < sizeof(probe) / sizeof(probe[0]); i++) {
         switch (probe[i]->type) {
-            case GGUF_QUANT_F32: case GGUF_QUANT_F16:
+            case GGUF_QUANT_F32: case GGUF_QUANT_F16: case GGUF_QUANT_BF16:
             case GGUF_QUANT_Q4_0: case GGUF_QUANT_Q8_0:
             case GGUF_QUANT_Q3_K: case GGUF_QUANT_Q4_K:
             case GGUF_QUANT_Q5_K: case GGUF_QUANT_Q6_K:
@@ -2720,7 +2731,7 @@ int pn_llama_verify_batch(pn_model *model, const uint32_t *tokens,
                             &qw->layers[0].w_down };
     for (size_t i = 0; i < sizeof(probe) / sizeof(probe[0]); i++) {
         switch (probe[i]->type) {
-            case GGUF_QUANT_F32: case GGUF_QUANT_F16:
+            case GGUF_QUANT_F32: case GGUF_QUANT_F16: case GGUF_QUANT_BF16:
             case GGUF_QUANT_Q4_0: case GGUF_QUANT_Q8_0:
             case GGUF_QUANT_Q3_K: case GGUF_QUANT_Q4_K:
             case GGUF_QUANT_Q5_K: case GGUF_QUANT_Q6_K:
@@ -2970,16 +2981,23 @@ tm_tensor* pn_llama_forward_f32(pn_model *model, uint32_t token, pn_state *state
     int head_dim = cfg->n_embd / cfg->n_head;
     int n_kv_groups = cfg->n_head / cfg->n_kv_head;
 
-    /* 1. Token embedding lookup */
-    int64_t tok_shape[] = { 1 };
-    int32_t tok_val = (int32_t)token;
-    tm_tensor *tok_idx = tm_from_data(&tok_val, tok_shape, 1, TM_I32);
-    tm_tensor *hidden = tm_embedding(w->tok_embd, tok_idx);
-    tm_free(tok_idx);
-
-    tm_tensor *h = tm_squeeze(hidden, 0);
-    tm_free(hidden);
-    hidden = h;
+    /* 1. Token embedding lookup, or the caller's embedding row (state->embd_override) */
+    tm_tensor *hidden;
+    if (state->embd_override) {
+        int64_t row_shape[] = { cfg->n_embd };
+        tm_tensor *row = tm_from_data((void *)state->embd_override, row_shape, 1, TM_F32);
+        hidden = row ? tm_clone(row) : NULL;
+        tm_free(row);
+    } else {
+        int64_t tok_shape[] = { 1 };
+        int32_t tok_val = (int32_t)token;
+        tm_tensor *tok_idx = tm_from_data(&tok_val, tok_shape, 1, TM_I32);
+        tm_tensor *looked_up = tm_embedding(w->tok_embd, tok_idx);
+        tm_free(tok_idx);
+        hidden = tm_squeeze(looked_up, 0);
+        tm_free(looked_up);
+    }
+    if (!hidden) return NULL;
 
     /* 2. Transformer layers */
     for (int layer = 0; layer < cfg->n_layer; layer++) {
@@ -3108,6 +3126,8 @@ tm_tensor* pn_llama_forward_f32(pn_model *model, uint32_t token, pn_state *state
     /* 3. Final RMSNorm */
     tm_tensor *normed = tm_rms_norm(hidden, w->output_norm, cfg->rms_norm_eps);
     tm_free(hidden);
+    if (state->hidden_out && normed)
+        memcpy(state->hidden_out, normed->data, (size_t)cfg->n_embd * sizeof(float));
 
     /* 4. LM head */
     tm_tensor *logits = tm_mv(w->output, normed);

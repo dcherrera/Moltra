@@ -160,9 +160,10 @@ A program on the same machine can run Moltra Local itself, on a unix socket inst
   - `POST /local/models/load/cancel` `{"catalog_id"}`: stop the running load (it ends unloaded when the
     loaders return; the load answers 409).
 - Hardware is one unit of type `mac-cpu` (the option `unit_type`) holding the budget (`mem_budget_bytes`); its
-  free memory is the budget left after loaded models, never more than the machine has free. A load whose need
-  (the profile's load options, never less than its weights file) does not fit is refused before it starts:
-  `507 "needs 6.1 GB, the Mac has 3.2 GB free"`.
+  free memory is the budget left after loaded models (each one's `mem_bytes`), never more than the machine has
+  free. Several models load on it while they fit; catalog profiles for it use `"unit_type": "mac-cpu"`. A load
+  whose need (the profile's load options, never less than its weights file) does not fit is refused before it
+  starts: `507 "needs 6.1 GB, the Mac has 3.2 GB free"`.
 - Loaded rows add `capabilities`, `mem_bytes`, `decode_tok_s`, `rtf_p50`, `rtf_last` and `serving`.
 
 Example: `curl --unix-socket /path/to/moltra.sock http://localhost/local/models/serving`.
