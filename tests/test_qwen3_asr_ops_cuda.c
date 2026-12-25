@@ -4,7 +4,8 @@
  * test_qwen3_asr_ops_cuda.c — the CUDA encoder op table against the CPU reference op table, at
  * the model's shapes with random weights, on ONE die (no model file)
  *
- *   A. gemm_bias for F32, BF16, F16 and Q8_0 weights (104 rows, 1024 -> 1024 and 1024 -> 4096);
+ *   A. gemm_bias for F32, BF16, F16 and Q8_0 weights (104 rows, 1024 -> 1024 and 1024 -> 4096), on
+ *      both GEMM arms (the default SGEMM, PN_ASR_CUDA_GEMM=nx);
  *   B. layer_norm_bias, gelu_erf, add;
  *   C. the stem on 3 chunks (128 mels x 100 frames, 480 channels, conv_out 7680 -> 1024);
  *   D. windowed attention, 16 heads x 64, windows 104 + 39;
@@ -37,6 +38,7 @@
 static int g_failed;
 static const pn_asr_ops *g_cpu;
 static pn_asr_ops *g_cu;
+static const char *g_arm = "default";   /* the GEMM arm the linear cases run on */
 
 static void check(int ok, const char *what)
 {
@@ -139,20 +141,35 @@ static void gemm_case(pn_asr_wtype t, const char *name, int out, int in)
     int rc = g_cu->upload_weight(g_cu->ctx, &wg) | g_cu->gemm_bias(g_cu->ctx, &yg, &xg, &wg, &bg, rows);
     float *ygh = back(&yg);
     char what[80];
-    snprintf(what, sizeof what, "A: gemm_bias %s %dx%d", name, out, in);
+    snprintf(what, sizeof what, "A: gemm_bias %s %s %dx%d", g_arm, name, out, in);
     report(what, ygh, ycpu, yc.n, TOL_LINEAR);
     check(rc == 0, "A: launches");
     g_cu->release(g_cu->ctx, &xg); g_cu->release(g_cu->ctx, &bg); g_cu->release(g_cu->ctx, &yg);
     free(wf); free(x); free(bias); free(ycpu); free(wb); free(ygh);
 }
 
+/* Both GEMM arms: the table's default (cuBLAS SGEMM on f32 copies) and PN_ASR_CUDA_GEMM=nx (the
+ * weight type's batched matvec), a second table on the same die. */
 static void test_linear(void)
 {
-    gemm_case(PN_ASR_W_F32, "f32", 1024, 1024);
-    gemm_case(PN_ASR_W_BF16, "bf16", 1024, 1024);
-    gemm_case(PN_ASR_W_F16, "f16", 1024, 1024);
-    gemm_case(PN_ASR_W_Q8_0, "q8_0", 1024, 1024);
-    gemm_case(PN_ASR_W_BF16, "bf16", 4096, 1024);
+    char err[160] = "";
+    setenv("PN_ASR_CUDA_GEMM", "nx", 1);
+    pn_asr_ops *nx = pn_asr_ops_cuda_new(0, err, sizeof err);
+    unsetenv("PN_ASR_CUDA_GEMM");
+    check(nx != NULL, "A: a batched-matvec table");
+    pn_asr_ops *dflt = g_cu;
+    for (int arm = 0; arm < 2 && (arm == 0 || nx); arm++) {
+        g_cu = arm ? nx : dflt;
+        g_arm = arm ? "nx" : "default";
+        gemm_case(PN_ASR_W_F32, "f32", 1024, 1024);
+        gemm_case(PN_ASR_W_BF16, "bf16", 1024, 1024);
+        gemm_case(PN_ASR_W_F16, "f16", 1024, 1024);
+        gemm_case(PN_ASR_W_Q8_0, "q8_0", 1024, 1024);
+        gemm_case(PN_ASR_W_BF16, "bf16", 4096, 1024);
+    }
+    g_cu = dflt;
+    g_arm = "default";
+    pn_asr_ops_cuda_free(nx);
 }
 
 /* ---- B: norm and elementwise ---- */

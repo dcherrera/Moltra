@@ -12,10 +12,14 @@
 #   die <out> <model> <wav dir>     ONE die (CUDA_VISIBLE_DEVICES from the caller), GATE_BIN_DIR and
 #                                   GATE_ORACLE=<oracle out>/cpu: each arm loads the model once, runs every
 #                                   clip and is compared with the oracle:
-#                                     k80-f32 (decoder f32, encoder BF16 batched matvec) must PASS;
-#                                     k80-f16 (decoder f16, a tensor f16 cannot hold stays f32) must PASS;
-#                                     f32-sgemm / f16-sgemm (encoder GEMMs through cuBLAS SGEMM): reported;
-#                                     red (the red build, f32) must FAIL.
+#                                     k80-bf16, the default (decoder BF16 kernels, encoder SGEMM on
+#                                       f32 copies) must PASS;
+#                                     k80-f32 (decoder f32, encoder BF16 batched matvec: every
+#                                       weight exact) must PASS;
+#                                     bf16-nx (decoder BF16, encoder batched matvec): reported;
+#                                     k80-f16 (decoder f16; a tensor f16 cannot hold exactly stays
+#                                       f32, which on Qwen3-ASR is every matmul weight): reported;
+#                                     red (the red build, the default) must FAIL.
 #
 # Writes <out>/DONE (BUILT for bins) or <out>/FAILED; <out>/summary.txt.
 set -uo pipefail
@@ -84,9 +88,9 @@ gate() {
         fail) [ $rc = 1 ] || fail "$name (red) did not fail" ;;
     esac
 }
-gate k80-f32 pass "$BIN/asr_g1c" PN_LLAMA_GPU_WEIGHTS=f32
-gate k80-f16 pass "$BIN/asr_g1c" PN_LLAMA_GPU_WEIGHTS=f16
-gate f32-sgemm report "$BIN/asr_g1c" PN_LLAMA_GPU_WEIGHTS=f32 PN_ASR_CUDA_GEMM=sgemm
-gate f16-sgemm report "$BIN/asr_g1c" PN_LLAMA_GPU_WEIGHTS=f16 PN_ASR_CUDA_GEMM=sgemm
-gate red fail "$BIN/asr_g1c.red1" PN_LLAMA_GPU_WEIGHTS=f32
+gate k80-bf16 pass "$BIN/asr_g1c"
+gate k80-f32 pass "$BIN/asr_g1c" PN_LLAMA_GPU_WEIGHTS=f32 PN_ASR_CUDA_GEMM=nx
+gate bf16-nx report "$BIN/asr_g1c" PN_ASR_CUDA_GEMM=nx
+gate k80-f16 report "$BIN/asr_g1c" PN_LLAMA_GPU_WEIGHTS=f16
+gate red fail "$BIN/asr_g1c.red1"
 echo DONE > "$OUT/DONE"

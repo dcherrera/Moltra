@@ -8,8 +8,8 @@
  *   encode <s> s: <ms> ms, <ms per audio s> ms/audio s, <tokens> tokens
  *   @assay metric step=<s> ms_per_audio_s=<v> ms=<v>
  *   @assay done status=ok (or status=fail when an encode fails)
- * The GEMM arm comes from PN_ASR_CUDA_GEMM (default: the weight type's batched matvec; sgemm: f32
- * weights through cuBLAS). After each timed encode an untimed one counts driver calls (fc_call_census):
+ * The GEMM arm comes from PN_ASR_CUDA_GEMM (default: f32 weights through cuBLAS SGEMM; nx: the
+ * weight type's batched matvec). After each timed encode an untimed one counts driver calls (fc_call_census):
  *   census: <n> launches (<per audio s>), <syncs>, <h2d>, <d2h>
  *
  * Usage: bench_qwen3_asr_encoder_cuda [seconds ...]   (default 10 30 120)
@@ -113,7 +113,7 @@ int main(int argc, char **argv)
         return 1;
     }
     const char *gemm = getenv("PN_ASR_CUDA_GEMM");
-    printf("bench_qwen3_asr_encoder_cuda: gemm %s, 24 layers, bf16 weights\n", gemm ? gemm : "nx");
+    printf("bench_qwen3_asr_encoder_cuda: gemm %s, 24 layers, bf16 weights\n", gemm ? gemm : "sgemm");
 
     int lens[16] = { 10, 30, 120 }, n_len = 3;
     if (argc > 1) {

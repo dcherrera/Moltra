@@ -68,7 +68,7 @@ typedef struct {
     fc_buffer *vecs[ASR_WEIGHTS_MAX];             /* a loaded model's vectors on the die (attach) */
     int n_vecs;
     int own_fc;                                  /* fc is this table's own context */
-    int sgemm;                                   /* PN_ASR_CUDA_GEMM=sgemm: f32 weights, cuBLAS */
+    int sgemm;                                   /* f32 weights, cuBLAS (default); 0: PN_ASR_CUDA_GEMM=nx */
 } asr_cuda;
 
 static fc_buffer *B(const pn_asr_buf *b) { return (fc_buffer *)b->p; }
@@ -447,7 +447,7 @@ static pn_asr_ops *ops_new(fc_cuda_ctx *fc, int own_fc, char *err, size_t err_ca
     c->fc = fc;
     c->own_fc = own_fc;
     const char *gemm = getenv("PN_ASR_CUDA_GEMM");
-    c->sgemm = gemm && strcmp(gemm, "sgemm") == 0;
+    c->sgemm = !(gemm && strcmp(gemm, "nx") == 0);   /* G1c: SGEMM keeps token parity and is faster */
     pn_asr_ops o = { "cuda", c, cu_alloc, cu_release, cu_upload, cu_download, cu_upload_weight,
                      cu_gemm_bias, cu_layer_norm_bias, cu_gelu_erf, cu_add, cu_stem,
                      cu_attn_window_bidir, cu_sinusoid_pe_add };

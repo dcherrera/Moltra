@@ -4,12 +4,12 @@
  * @file   qwen3_asr_ops_cuda.h
  * @brief  The Qwen3-ASR encoder op table on one CUDA die (qwen3_asr_ops_cuda.c), USE_CUDA builds.
  *
- * pn_asr_buf.p is an fc_buffer * on the die. Weights: gemm_bias runs the batched matvec of the
- * weight's own type (F32, BF16, F16, Q8_0) — every token row gets the bits of a one-row call;
+ * pn_asr_buf.p is an fc_buffer * on the die. Weights: every linear layer keeps an f32 copy and
+ * gemm_bias runs cuBLAS SGEMM (ULP-bounded against the C reference, not bit for bit);
+ * PN_ASR_CUDA_GEMM=nx runs the batched matvec of the weight's own type instead (F32, BF16, F16,
+ * Q8_0: every token row gets the bits of a one-row call, no f32 copies);
  * the stem keeps fp32 copies of the conv weights (conv_out's columns permuted to the stem's
  * internal (time, freq, channel) layout) and runs each conv as im2col + one cuBLAS GEMM.
- * PN_ASR_CUDA_GEMM=sgemm: every linear layer keeps an f32 copy and runs cuBLAS SGEMM instead
- * (ULP-bounded against the C reference, not bit for bit).
  *
  * @status complete
  * @issues None
