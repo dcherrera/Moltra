@@ -354,8 +354,23 @@ binary has no backend for. To serve on the CPU deliberately, simply do not pass 
 
 Moltra is a library first and a CLI second. The public API is
 [`include/moltra.h`](include/moltra.h) — opaque types, explicit ownership, error codes
-rather than exceptions, no global state. Link `libmoltra.a` from C or any language with
-a C FFI.
+rather than exceptions. Link `libmoltra.a` from C or any language with a C FFI.
+
+```c
+pn_set_log_fn(my_log, my_ctx);                 // log lines to you (default: stderr)
+volatile int cancel = 0;
+pn_open_opts o = { .profile = "cpu", .threads = 4, .progress = on_progress, .user = ui, .cancel = &cancel };
+char err[256];
+pn_model *m = pn_open("model.gguf", &o, err, sizeof err);   // NULL + reason on failure or cancel
+unsigned caps = pn_model_caps(m);              // PN_CAP_CHAT | PN_CAP_EMBED | PN_CAP_TRANSCRIBE
+pn_model_status st; pn_model_status_get(m, &st);
+pn_model_free(m);
+```
+
+The load and inference paths of the dense models never call `exit()` or `abort()` and print nothing
+to stdout; log lines go through `pn_set_log_fn`. Several models may be loaded in one process; they
+share one CPU thread pool, freed with the last model. `include/moltra.h` lists the process-wide state.
+`tests/test_lib_embed.c` is a working example.
 
 ## What Moltra is not
 

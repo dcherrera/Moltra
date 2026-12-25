@@ -131,6 +131,7 @@ struct pn_model {
     uint64_t host_admitted;     /* host bytes admitted while loading (anonymous
                                  * weight copies; pn_host_admission.h), released
                                  * by pn_model_free */
+    char profile[32];           /* the precision / placement profile pn_open loaded (status) */
 #ifdef USE_THREADS
     struct fw_pool *pool;       /* Thread pool for parallel ops */
 #endif

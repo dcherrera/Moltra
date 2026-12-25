@@ -79,6 +79,7 @@ static void real_model(const char *path)
     CHECK(m != NULL, "loaded %s (%s)", path, pn_load_refusal_last());
     if (!m)
         return;
+    CHECK(pn_model_caps(m) == PN_CAP_SPEECH, "capabilities %u = speech", pn_model_caps(m));
     CHECK(pn_tts_voices(m, &ids, &n) == 0 && n == 54, "54 presets (%zu)", n);
     CHECK(n > 0 && strcmp(ids[0], "af_alloy") == 0, "first preset %s", n ? ids[0] : "-");
     for (size_t i = 0; i < n; i++)

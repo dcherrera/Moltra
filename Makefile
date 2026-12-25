@@ -219,6 +219,7 @@ ifdef USE_TT
 	$(FOUNDRY)/tt/ft_tt_op_norm_role.c \
 	$(FOUNDRY)/tt/ft_tt_op_attention.c \
 	$(FOUNDRY)/tt/ft_tt_op_ikattn.c \
+	$(FOUNDRY)/tt/ft_tt_op_ikres.c \
 	$(FOUNDRY)/tt/ft_tt_op_gdn.c \
 	$(FOUNDRY)/tt/ft_tt_op_gdnc.c \
 	$(FOUNDRY)/tt/ft_tt_op_replicas.c \
@@ -265,6 +266,8 @@ TILED_SRC = src/formats/gguf_tiled.c $(FOUNDRY)/tt/convert/ft_bfp.c
 
 PN_SRC = \
 	src/core/engine.c \
+	src/core/lib_api.c \
+	src/core/pn_log.c \
 	src/core/embed.c \
 	src/core/load_guard.c \
 	src/core/load_progress.c \
@@ -327,6 +330,7 @@ PN_SRC = \
 	src/accel/tt/pn_tt_reader.c \
 	src/accel/tt/pn_tt_attention.c \
 	src/accel/tt/pn_tt_ikattn.c \
+	src/accel/tt/pn_tt_ikres.c \
 	src/accel/tt/pn_tt_attention_lanes.c \
 	src/accel/tt/pn_tt_attention_splitk.c \
 	src/accel/tt/pn_tt_attention_grid.c \
@@ -403,6 +407,9 @@ PN_SRC = \
 	src/models/llama_attention_trace.c \
 	src/models/llama_residual_trace.c \
 	src/models/llama_forward_cuda.c \
+	src/models/llama_cuda_weights.c \
+	src/models/llama_cuda_attn.c \
+	src/models/llama_cuda_prefill.c \
 	src/models/llama_forward_tt.c \
 	src/models/pixtral_vision.c \
 	src/models/phi3.c \
@@ -486,19 +493,25 @@ PN_SRC = \
 # Audio + text core shared by the speech and music models: FFT / STFT / mel, WAV / FLAC / MP3 out,
 # post-processing, text normalisation and sentence splitting, the 1-D vocoder op table (CPU).
 AUDIO_SRC = src/audio/fft.c src/audio/stft.c src/audio/mel_fb.c src/audio/md5.c \
+	src/audio/resample.c \
 	src/audio/wav_write.c src/audio/flac_enc.c src/audio/mp3_enc.c src/audio/mp3_huff.c \
 	src/audio/mp3_tables.c src/audio/audio_encode.c src/audio/audio_post.c
 TEXT_SRC = src/text/text_num.c src/text/text_norm.c src/text/text_norm_words.c src/text/sentences.c
 # English G2P (reads its lexicons from a kokoro GGUF, so it links the GGUF reader).
 G2P_SRC = src/text/g2p_en.c src/text/g2p_lex.c src/text/g2p_fallback.c src/text/g2p_nrl.c \
 	src/text/g2p_nrl_rules.c
-TTS_SRC = $(AUDIO_SRC) $(TEXT_SRC) src/models/vocoder_ops_cpu.c src/models/vocoder_ops_cpu_dsp.c \
+TTS_SRC = $(AUDIO_SRC) $(TEXT_SRC) src/models/vocoder_ops_cpu.c src/models/vocoder_ops_cpu_dsp.c src/models/vocoder_ops_cpu_seq.c \
 	src/models/tts.c
 KOKORO_SRC = src/models/kokoro_load.c src/models/kokoro_blocks.c src/models/kokoro_text.c \
 	src/models/kokoro_decoder.c src/models/tts_kokoro.c src/models/tts_open.c \
 	src/models/speak_command.c src/models/tts_model.c
+QWEN3TTS_SRC = src/models/qwen3tts_codec.c src/models/qwen3tts_voice.c src/models/qwen3tts_sample.c
+QWEN3TTS_TEST_SRC = $(QWEN3TTS_SRC) src/core/sampling_modifiers.c
 TTS_HDR = $(wildcard src/audio/*.h src/text/*.h) src/models/vocoder_ops.h tests/audio_check.h
-PN_SRC += $(TTS_SRC) $(KOKORO_SRC) $(G2P_SRC)
+# The vocoder table on a CUDA die (stubs without USE_CUDA); links fc_cuda through FOUNDRY_SRC.
+VOC_CUDA_SRC = src/models/vocoder_ops_cuda.c src/models/vocoder_ops_cuda_dsp.c src/models/vocoder_ops_cuda_conv.c
+PN_SRC += $(TTS_SRC) $(KOKORO_SRC) $(QWEN3TTS_SRC) $(G2P_SRC)
+PN_SRC += $(VOC_CUDA_SRC)
 
 # Oracle numerics (src/oracle/, the qwen4exp oracle blocks): llama.cpp's CPU rounding, bit for
 # bit. An archive with its own flags — never -ffast-math, no FP contraction (a fused multiply-add
@@ -516,7 +529,7 @@ PN_SRC += $(ORACLE_LIB)
 # archive listed last in PN_SRC.
 DIFFUSION_OBJDIR = build/diffusion
 DIFFUSION_LIB    = $(DIFFUSION_OBJDIR)/libpn_diffusion.a
-DIFFUSION_SRC    = $(wildcard src/diffusion/*.c) $(wildcard src/image/*.c)
+DIFFUSION_SRC    = $(filter-out %_cuda.c,$(wildcard src/diffusion/*.c)) $(wildcard src/image/*.c)
 DIFFUSION_OBJS   = $(addprefix $(DIFFUSION_OBJDIR)/,$(notdir $(DIFFUSION_SRC:.c=.o)))
 DIFFUSION_CFLAGS = $(ORACLE_CFLAGS) $(ARCH_FLAGS) $(filter -DUSE_BLAS -DACCELERATE_NEW_LAPACK -DUSE_OPENBLAS,$(CFLAGS))
 # Z-Image (src/models/zimage*.c, CPU parts): the image model's orchestration and CPU VAE ops, with the
@@ -528,6 +541,9 @@ ZIMAGE_LIB    = $(ZIMAGE_OBJDIR)/libpn_zimage.a
 ZIMAGE_SRC    = $(filter-out %_cuda.c %_metal.c,$(wildcard src/models/zimage*.c))
 ZIMAGE_OBJS   = $(addprefix $(ZIMAGE_OBJDIR)/,$(notdir $(ZIMAGE_SRC:.c=.o)))
 ZIMAGE_CFLAGS = $(filter-out -ffast-math -Ofast -O3,$(CFLAGS)) -O2 -fno-fast-math -ffp-contract=off
+# The DiT op table and Z-Image's VAE ops on a CUDA die (stubs without USE_CUDA); fc_cuda through FOUNDRY_SRC.
+ZIMAGE_CUDA_SRC = src/diffusion/pn_dit_ops_cuda.c src/models/zimage_ops_cuda.c
+PN_SRC += $(ZIMAGE_CUDA_SRC)
 PN_SRC += $(ZIMAGE_LIB)
 PN_SRC += $(DIFFUSION_LIB)
 # The qwen4exp engram may be an .ingot (row access rows decoded at use): the Ingot archive
@@ -544,7 +560,7 @@ SERVE_SRC = \
 	src/serve/json_writer.c \
 	src/serve/attn_residency_json.c \
 	src/serve/graph_residency_json.c \
-	src/serve/http_server.c \
+	src/serve/http_server.c src/serve/http_body.c \
 	src/serve/json_value_grammar.c \
 	src/serve/tool_calling.c src/serve/request_id.c \
 	src/serve/tool_grammar.c \
@@ -635,12 +651,30 @@ QWEN3_ASR_SERVE_SRC = src/serve/multipart.c src/serve/transcription_request.c sr
 SERVE_SRC += $(QWEN3_ASR_SERVE_SRC)
 # POST /v1/audio/generations (songs): request / response bodies, the route.
 ACESTEP_SERVE_SRC = src/serve/music_backend.c src/serve/music_request.c src/serve/openai_music.c
+# Narration: POST /v1/audio/speech, GET /v1/audio/voices, POST /v1/audio/voices/encode (the engine
+# backend calls pn_tts_*).
+TTS_SERVE_SRC = src/serve/speech_backend.c src/serve/speech_engine.c src/serve/speech_request.c src/serve/openai_speech.c \
+                src/serve/openai_voice_encode.c
+SERVE_SRC += $(TTS_SERVE_SRC)
+# POST /v1/frames/interpolations (in-betweens of two keyframes): request / reply pieces, the route.
+# FRAMES_*_SRC: a mutated copy in their place (tests/frames_route_mutants.sh, the red proof).
+FRAMES_REQUEST_SRC ?= src/serve/frames_request.c
+FRAMES_ROUTE_SRC ?= src/serve/openai_frames.c
+VIDEO_SERVE_SRC = src/serve/frames_backend.c $(FRAMES_REQUEST_SRC) $(FRAMES_ROUTE_SRC)
+SERVE_SRC += $(VIDEO_SERVE_SRC)
 SERVE_SRC += $(ACESTEP_SERVE_SRC)
 SERVE_SRC += $(LOCAL_SRC) $(MONOCYPHER_SRC) $(INGOT_LIB)
+# The frames route calls pn_png_* (src/image/, in DIFFUSION_LIB): listed again after the serve sources for GNU ld.
+SERVE_SRC += $(DIFFUSION_LIB)
 # make LOCAL_TEST_CATALOG_KEY=1: also trust tests/local/fixtures/test_catalog.pub.
 # TEST ONLY — for the on-hardware e2e scripts; never for a shipped build.
 ifdef LOCAL_TEST_CATALOG_KEY
   CFLAGS += -DPN_LOCAL_TEST_CATALOG_KEY
+endif
+# make LOCAL_TEST_LOAD_HOLD=1: a load waits while <state>/load_hold exists, so a test can stop it midway.
+# TEST ONLY, like the key above.
+ifdef LOCAL_TEST_LOAD_HOLD
+  CFLAGS += -DPN_LOCAL_TEST_LOAD_HOLD
 endif
 
 # ============================================================
@@ -827,6 +861,11 @@ libmoltra.a: $(LIB_OBJS)
 	@rm -f libpantheon.a
 	@ln -s libmoltra.a libpantheon.a
 	@echo "built $@ (public header: include/moltra.h)"
+
+# A program embedding libmoltra.a (moltra.h only, plus the GGUF writer to make its tiny model).
+tests/test_lib_embed: tests/test_lib_embed.c libmoltra.a $(FOUNDRY)/tt/convert/ft_gguf_write.c
+	$(CC) $(CFLAGS) -o $@ tests/test_lib_embed.c $(FOUNDRY)/tt/convert/ft_gguf_write.c libmoltra.a \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 	@echo "link with: -lmoltra $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA) -lm"
 
 libpantheon.a: libmoltra.a
@@ -898,12 +937,15 @@ LOCAL_TESTS_FULL += tests/test_local_box_identity
 # People registry P5: loads, keys and seats by person.
 LOCAL_TESTS_FULL += tests/test_local_loads_by_person tests/test_local_serve_principal \
 	tests/test_local_seats
+# Desktop mode: the mac-cpu budget, the fit refusal, load cancel.
+LOCAL_TESTS_FULL += tests/test_local_desktop_fit
 
 # Build + run tests. Every tests/test_*.c is a host test that `make test` builds and runs, except
 # TESTS_NOT_IN_SUITE (run by hand: GPU, TT card, model file or long runs) and TESTS_BUILD_ONLY. A new
 # test needs only its build rule. A test run with flags or env (selftests, red runs) lists its
 # commands in TEST_RUNS_<name>, in order, joined with &&.
 TESTS_NOT_IN_SUITE = \
+	test_llama_cuda_dense \
 	test_2die_swap \
 	test_batch_decode_correct \
 	test_batch_decoder \
@@ -1077,9 +1119,9 @@ tests/test_simd: tests/test_simd.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 
 # Clean-room property tests for the CPU vector kernels (spec-derived, flag-independent).
 tests/test_simd_props: tests/test_simd_props.c src/accel/simd.c src/accel/simd.h \
-		src/formats/gguf_dequant.c src/formats/gguf.c src/formats/gguf_dequant.h src/formats/gguf.h
+		src/formats/gguf_dequant.c src/formats/gguf.c src/core/pn_log.c src/formats/gguf_dequant.h src/formats/gguf.h
 	$(CC) $(CFLAGS) -o $@ tests/test_simd_props.c src/accel/simd.c \
-		src/formats/gguf_dequant.c src/formats/gguf.c $(TILED_SRC) $(HOST_ADMIT_SRC) -lm
+		src/formats/gguf_dequant.c src/formats/gguf.c src/core/pn_log.c $(TILED_SRC) $(HOST_ADMIT_SRC) -lm
 
 tests/test_chat: tests/test_chat.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_chat.c $(PN_SRC) $(FOUNDRY_SRC) \
@@ -1294,7 +1336,7 @@ tests/test_registry: tests/test_registry.c src/serve/registry.c src/serve/json_r
 # Gateway mode's pure pieces (route allow-list, key, tenant session keys, ids,
 # the [usage] line). libc only.
 GATEWAY_TEST_SRC = src/serve/gateway_mode.c src/serve/gateway_auth.c src/serve/request_id.c \
-	src/serve/gateway_request_gate.c src/serve/http_server.c \
+	src/serve/gateway_request_gate.c src/serve/http_server.c src/serve/http_body.c \
 	src/serve/usage_record.c src/serve/usage_timings.c src/serve/tool_calling.c src/serve/json_value_grammar.c \
 	src/serve/json_reader.c src/serve/json_writer.c
 tests/test_gateway_mode: tests/test_gateway_mode.c $(GATEWAY_TEST_SRC) $(ALL_HDR)
@@ -1313,6 +1355,11 @@ tests/test_music_request: tests/test_music_request.c src/serve/music_request.c \
 		src/serve/json_reader.c src/serve/json_writer.c src/serve/base64.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_music_request.c src/serve/music_request.c \
 		src/serve/json_reader.c src/serve/json_writer.c src/serve/base64.c -lm $(LDFLAGS)
+
+tests/test_frames_request: tests/test_frames_request.c tests/frames_test_form.h $(FRAMES_REQUEST_SRC) \
+		src/serve/multipart.c src/serve/json_reader.c src/serve/json_writer.c src/serve/base64.c $(DIFFUSION_LIB) $(ALL_HDR)
+	$(CC) $(CFLAGS) -iquote src/serve -o $@ tests/test_frames_request.c $(FRAMES_REQUEST_SRC) src/serve/multipart.c \
+		src/serve/json_reader.c src/serve/json_writer.c src/serve/base64.c $(DIFFUSION_LIB) -lm $(LDFLAGS)
 
 tests/test_base64: tests/test_base64.c src/serve/base64.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_base64.c src/serve/base64.c \
@@ -1354,9 +1401,9 @@ tests/test_attn_ring_retry: tests/test_attn_ring_retry.c \
 # -fno-fast-math: the reference attention must propagate NaN/inf the way the device does,
 # or isfinite() folds to 1 and the gate is vacuous.
 tests/test_mtp_ring_clear: tests/test_mtp_ring_clear.c src/models/qwen35moe_mtp_ring.c \
-		src/formats/gguf_dequant.c src/formats/gguf.c $(ALL_HDR)
+		src/formats/gguf_dequant.c src/formats/gguf.c src/core/pn_log.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -fno-fast-math -o $@ tests/test_mtp_ring_clear.c \
-		src/models/qwen35moe_mtp_ring.c src/formats/gguf_dequant.c src/formats/gguf.c \
+		src/models/qwen35moe_mtp_ring.c src/formats/gguf_dequant.c src/formats/gguf.c src/core/pn_log.c \
 		$(TILED_SRC) $(HOST_ADMIT_SRC) -lm $(LDFLAGS)
 
 # Llama-family session snapshot (the primitive session export/restore rides on
@@ -1399,11 +1446,11 @@ tests/test_think_history_drop_last: tests/test_think_history_drop_last.c \
 # + snapshot machinery + http_server (hs_client_alive); mr_acquire/mr_release +
 # pn_state_* are test stubs. Host-side, deterministic (manual manager + sweep
 # hooks), no engine/model/CUDA.
-tests/test_session_watch: tests/test_session_watch.c tests/tt_prefix_cache_link_stubs.c src/models/qwen4exp_snapshot.c tests/qwen4exp_snapshot_link_stubs.c src/serve/session_watch.c src/core/prefix_cache.c src/core/session_snapshot.c src/models/qwen35moe_state_snapshot.c src/models/llama_state_snapshot.c src/serve/http_server.c src/serve/model_session.c src/serve/replica_affinity.c $(ALL_HDR)
+tests/test_session_watch: tests/test_session_watch.c tests/tt_prefix_cache_link_stubs.c src/models/qwen4exp_snapshot.c tests/qwen4exp_snapshot_link_stubs.c src/serve/session_watch.c src/core/prefix_cache.c src/core/session_snapshot.c src/models/qwen35moe_state_snapshot.c src/models/llama_state_snapshot.c src/serve/http_server.c src/serve/http_body.c src/serve/model_session.c src/serve/replica_affinity.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_session_watch.c tests/tt_prefix_cache_link_stubs.c src/models/qwen4exp_snapshot.c tests/qwen4exp_snapshot_link_stubs.c src/serve/replica_affinity.c \
 		src/serve/session_watch.c src/core/prefix_cache.c src/core/session_snapshot.c \
 		src/models/qwen35moe_state_snapshot.c src/models/llama_state_snapshot.c \
-		src/serve/http_server.c \
+		src/serve/http_server.c src/serve/http_body.c \
 		src/serve/model_session.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/request_profile.c \
 		$(HOST_ADMIT_SRC) -lm $(LDFLAGS)
 
@@ -1823,6 +1870,17 @@ tests/test_cuda_spec_step: tests/test_cuda_spec_step.c $(PN_SRC) $(FOUNDRY_SRC) 
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Dense-FFN qwen35 (Ornith/Bonsai): batched prefill + decode-slots vs single-token, greedy.
+# A BF16 dense Qwen3 GGUF on the quantized llama path (tiny synthetic model, CPU).
+tests/test_llama_bf16_load: tests/test_llama_bf16_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_llama_bf16_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The single-die CUDA dense forward vs the CPU forward (ONE die, a model file): tokens, the
+# on-die prefill, override rows, snapshot through the die. Not in the suite (GPU + model).
+tests/test_llama_cuda_dense: tests/test_llama_cuda_dense.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_llama_cuda_dense.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 tests/test_cuda_dense_slots: tests/test_cuda_dense_slots.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_cuda_dense_slots.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
@@ -1959,9 +2017,9 @@ tests/test_pretok_props: tests/test_pretok_props.c $(PN_SRC) $(FOUNDRY_SRC) $(AL
 	$(CC) $(CFLAGS) -o $@ tests/test_pretok_props.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
-tests/test_dequant_props: tests/test_dequant_props.c src/formats/gguf_dequant.c src/formats/gguf.c \
+tests/test_dequant_props: tests/test_dequant_props.c src/formats/gguf_dequant.c src/formats/gguf.c src/core/pn_log.c \
 		src/formats/gguf_dequant.h src/formats/gguf.h
-	$(CC) $(CFLAGS) -o $@ tests/test_dequant_props.c src/formats/gguf_dequant.c src/formats/gguf.c \
+	$(CC) $(CFLAGS) -o $@ tests/test_dequant_props.c src/formats/gguf_dequant.c src/formats/gguf.c src/core/pn_log.c \
 		$(TILED_SRC) $(HOST_ADMIT_SRC) -lm
 
 tests/test_rwkvx: tests/test_rwkvx.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
@@ -1974,8 +2032,9 @@ tests/test_qwen35moe: tests/test_qwen35moe.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 
 # Qwen4 HF BF16 checkpoint -> GGUF converter. Standalone: the converter, the GGUF
 # writers / dequant, the JSON reader and foundry's safetensors reader + sha256.
-QWEN4EXP_CONVERT_SRC = $(wildcard src/convert/*.c) src/formats/gguf_stream_write.c \
-	src/formats/gguf_kv_write.c src/formats/gguf_encode.c src/formats/gguf.c src/formats/gguf_dequant.c \
+QWEN4EXP_CONVERT_SRC = $(filter-out src/convert/qwen3asr_% src/convert/qwen3tts_% src/convert/hf_bpe_tokenizer.c,$(wildcard src/convert/*.c)) \
+	src/formats/gguf_stream_write.c src/formats/gguf_kv_write.c src/formats/gguf_encode.c src/formats/gguf.c \
+	src/core/pn_log.c src/formats/gguf_dequant.c \
 	$(TILED_SRC) $(HOST_ADMIT_SRC) src/serve/json_reader.c src/serve/json_writer.c \
 	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c \
 	$(FOUNDRY)/tt/convert/ft_gguf_write.c
@@ -1998,12 +2057,12 @@ tests/qwen4exp_load_check: tests/qwen4exp_load_check.c $(QWEN4EXP_LOAD_TEST_SRC)
 # Hparams, name map in both layouts, engram shard. The tiny model is
 # written by tests/qwen4exp_tiny*.c under build/test_qwen4exp/.
 QWEN4EXP_TINY_SRC = tests/qwen4exp_tiny.c tests/qwen4exp_tiny_meta.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
-QWEN4EXP_LOAD_TEST_SRC = $(QWEN4EXP_TINY_SRC) src/models/qwen4exp_load.c src/formats/gguf.c \
+QWEN4EXP_LOAD_TEST_SRC = $(QWEN4EXP_TINY_SRC) src/models/qwen4exp_load.c src/formats/gguf.c src/core/pn_log.c \
 	src/formats/gguf_dequant.c src/formats/gguf_kv_write.c src/formats/gguf_encode.c \
 	$(TILED_SRC) $(HOST_ADMIT_SRC) $(INGOT_LIB) $(FOUNDRY)/safetensors/safetensors.c
 # Inkling 2 Mini CPU reference: the tiny inkling2_loop model (tests/inkling2_tiny.h).
 INKLING2_TINY_SRC = tests/inkling2_tiny.c tests/qwen4exp_tiny_meta.c $(FOUNDRY)/tt/convert/ft_gguf_write.c \
-	src/formats/gguf_kv_write.c src/formats/gguf_encode.c src/formats/gguf_dequant.c src/formats/gguf.c \
+	src/formats/gguf_kv_write.c src/formats/gguf_encode.c src/formats/gguf_dequant.c src/formats/gguf.c src/core/pn_log.c \
 	$(TILED_SRC) $(HOST_ADMIT_SRC) $(INGOT_LIB) $(FOUNDRY)/safetensors/safetensors.c
 tests/gen_inkling2_tiny: tests/gen_inkling2_tiny.c $(INKLING2_TINY_SRC) tests/inkling2_tiny.h $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/gen_inkling2_tiny.c $(INKLING2_TINY_SRC) -lm
@@ -2061,6 +2120,11 @@ tests/test_ik_attn_probe: tests/test_ik_attn_probe.c src/models/inkling2_attnpro
 		src/models/inkling2_sumorder.c src/models/inkling2_sumorder.h
 	$(CC) $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -ffp-contract=off -o $@ tests/test_ik_attn_probe.c \
 		src/models/inkling2_attnprobe.c src/models/inkling2_sumorder.c -lm
+# The card stream's mix and conv (foundry tt/tests/ft_tt_ikres_model.h) against the CPU reference's.
+tests/test_ik_mix_card: tests/test_ik_mix_card.c src/models/inkling2_ops.c src/models/inkling2.h \
+		$(FOUNDRY)/tt/tests/ft_tt_ikres_model.h
+	$(CC) $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -ffp-contract=off -o $@ tests/test_ik_mix_card.c \
+		src/models/inkling2_ops.c -lm
 test-inkling2-release: tests/inkling2_release_gate
 	./tests/inkling2_release_gate
 	! PN_TILED_RED=1 ./tests/inkling2_release_gate
@@ -2406,8 +2470,8 @@ tests/test_die_manager: tests/test_die_manager.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_
 # run everywhere; the model-backed part (two names resident, generation,
 # unload-drain) uses models/qwen3-0.6b-Q8_0.gguf and skips if it is absent
 # (override with PN_TEST_MODEL).
-tests/test_model_registry: tests/test_model_registry.c src/serve/model_registry.c src/serve/music_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_model_registry.c src/serve/model_registry.c src/serve/music_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
+tests/test_model_registry: tests/test_model_registry.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_model_registry.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
 		$(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
@@ -2416,8 +2480,8 @@ tests/test_model_registry: tests/test_model_registry.c src/serve/model_registry.
 # process, on a die sized to fit exactly one — and that an unload which cannot
 # drain REFUSES instead of reporting success and stranding the dies. Same link
 # set as test_model_registry; logical dies only, so it runs on the Mac.
-tests/test_model_unload_reclaim: tests/test_model_unload_reclaim.c src/serve/model_registry.c src/serve/music_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_model_unload_reclaim.c src/serve/model_registry.c src/serve/music_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
+tests/test_model_unload_reclaim: tests/test_model_unload_reclaim.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_model_unload_reclaim.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
 		$(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
@@ -2425,8 +2489,8 @@ tests/test_model_unload_reclaim: tests/test_model_unload_reclaim.c src/serve/mod
 # open). Real registry + real watch manager + poll thread over a socketpair: an
 # idle or in-grace watch never blocks an unload and gets `model_unloaded`; a
 # live turn is waited for, then cancelled; a turn that will not stop refuses.
-tests/test_unload_closes_watch: tests/test_unload_closes_watch.c src/serve/model_registry.c src/serve/music_backend.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/session_watch.c src/serve/model_session.c src/serve/http_server.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_unload_closes_watch.c src/serve/model_registry.c src/serve/music_backend.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/session_watch.c src/serve/model_session.c src/serve/http_server.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
+tests/test_unload_closes_watch: tests/test_unload_closes_watch.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/session_watch.c src/serve/model_session.c src/serve/http_server.c src/serve/http_body.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_unload_closes_watch.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/session_watch.c src/serve/model_session.c src/serve/http_server.c src/serve/http_body.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
 		$(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
@@ -2446,6 +2510,20 @@ tests/test_openai_audio: tests/test_openai_audio.c $(PN_SRC) $(SERVE_SRC) $(FOUN
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # POST /v1/audio/generations through the real handler with a fake music backend (no model).
+tests/test_openai_speech: tests/test_openai_speech.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_openai_speech.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# POST /v1/frames/interpolations through the real handler with a fake frames backend (no model).
+tests/test_openai_frames: tests/test_openai_frames.c tests/frames_test_form.h $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -iquote src/serve -o $@ tests/test_openai_frames.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# POST /v1/audio/voices/encode on a fake speech backend (no model).
+tests/test_openai_voice_encode: tests/test_openai_voice_encode.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_openai_voice_encode.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 tests/test_openai_music: tests/test_openai_music.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_openai_music.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
@@ -2503,13 +2581,13 @@ tests/test_bs_prefill_share: tests/test_bs_prefill_share.c src/serve/batch_sched
 tests/test_bs_pd_budget: tests/test_bs_pd_budget.c src/serve/batch_sched_pd_budget.h
 	$(CC) $(CFLAGS) -o $@ tests/test_bs_pd_budget.c -lm
 
-tests/test_decode_watchdog: tests/test_decode_watchdog.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/http_server.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_decode_watchdog.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/http_server.c \
+tests/test_decode_watchdog: tests/test_decode_watchdog.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/http_server.c src/serve/http_body.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_decode_watchdog.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/http_server.c src/serve/http_body.c \
 		$(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
-tests/test_think_flip_backlog: tests/test_think_flip_backlog.c src/serve/serve_emitter.c $(TEST_GRP_SRC) src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/http_server.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_think_flip_backlog.c src/serve/serve_emitter.c $(TEST_GRP_SRC) src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/http_server.c \
+tests/test_think_flip_backlog: tests/test_think_flip_backlog.c src/serve/serve_emitter.c $(TEST_GRP_SRC) src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/http_server.c src/serve/http_body.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_think_flip_backlog.c src/serve/serve_emitter.c $(TEST_GRP_SRC) src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/http_server.c src/serve/http_body.c \
 		$(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
@@ -2520,7 +2598,7 @@ tests/test_think_flip_backlog: tests/test_think_flip_backlog.c src/serve/serve_e
 # PN_MIXW_BFP4 repack in gguf_fttw_repack), with
 # fixtures built by foundry's own converter. Green run, then the red run (one tile per column
 # decoded with its exponent off by one) which must FAIL.
-FTTW_ORACLE_TEST_SRC = tests/test_fttw_oracle.c src/formats/gguf.c src/formats/gguf_dequant.c \
+FTTW_ORACLE_TEST_SRC = tests/test_fttw_oracle.c src/formats/gguf.c src/core/pn_log.c src/formats/gguf_dequant.c \
 	src/formats/gguf_tiled.c src/formats/gguf_fttw_overlay.c src/formats/gguf_fttw_repack.c \
 	src/core/qweight.c src/core/qweight_tiled.c \
 	src/accel/simd.c $(HOST_ADMIT_SRC) $(THREADPOOL_SRC) \
@@ -2532,9 +2610,9 @@ FTTW_ORACLE_TEST_SRC = tests/test_fttw_oracle.c src/formats/gguf.c src/formats/g
 # The oracle's tile-column decode (NEON fast path) vs foundry's codec + the scalar transpose, and the
 # fused one-row matvec vs pn_dot_f32 over that reference.
 tests/test_tiled_fast_decode: tests/test_tiled_fast_decode.c src/formats/gguf_tiled.c src/formats/gguf_tiled.h \
-	src/accel/simd.c src/formats/gguf_dequant.c src/formats/gguf.c $(HOST_ADMIT_SRC) $(FOUNDRY)/tt/convert/ft_bfp.c
+	src/accel/simd.c src/formats/gguf_dequant.c src/formats/gguf.c src/core/pn_log.c $(HOST_ADMIT_SRC) $(FOUNDRY)/tt/convert/ft_bfp.c
 	$(CC) $(CFLAGS) -o $@ tests/test_tiled_fast_decode.c src/formats/gguf_tiled.c src/accel/simd.c \
-		src/formats/gguf_dequant.c src/formats/gguf.c $(HOST_ADMIT_SRC) $(FOUNDRY)/tt/convert/ft_bfp.c -lm
+		src/formats/gguf_dequant.c src/formats/gguf.c src/core/pn_log.c $(HOST_ADMIT_SRC) $(FOUNDRY)/tt/convert/ft_bfp.c -lm
 
 tests/test_fttw_oracle: $(FTTW_ORACLE_TEST_SRC)
 	$(CC) $(CFLAGS) -o $@ $(FTTW_ORACLE_TEST_SRC) -lm $(LDFLAGS) $(LDFLAGS_BLAS)
@@ -2898,7 +2976,7 @@ tests/test_acestep_prompt: tests/test_acestep_prompt.c src/models/acestep_prompt
 # The ACE-Step DiT on a tiny synthetic GGUF vs a double-precision reference (red proof: tests/host/acestep_dit_red.sh)
 ACESTEP_DIT_SRC = src/models/acestep_dit.c src/models/acestep_dit_load.c src/models/acestep_wload.c
 tests/test_acestep_dit: tests/test_acestep_dit.c tests/acestep_dit_ref.inc tests/acestep_ref_ops.inc $(ACESTEP_DIT_SRC) $(DIFFUSION_LIB) $(INGOT_LIB) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_acestep_dit.c $(ACESTEP_DIT_SRC) src/formats/gguf.c src/formats/gguf_ingot.c src/formats/gguf_kv_write.c \
+	$(CC) $(CFLAGS) -o $@ tests/test_acestep_dit.c $(ACESTEP_DIT_SRC) src/formats/gguf.c src/core/pn_log.c src/formats/gguf_ingot.c src/formats/gguf_kv_write.c \
 		$(FOUNDRY)/tt/convert/ft_gguf_write.c $(FOUNDRY)/safetensors/safetensors.c $(DIFFUSION_LIB) $(INGOT_LIB) -lm $(LDFLAGS) $(LDFLAGS_BLAS)
 
 # The ACE-Step condition encoder on a tiny synthetic GGUF vs a double-precision reference
@@ -2906,7 +2984,7 @@ tests/test_acestep_dit: tests/test_acestep_dit.c tests/acestep_dit_ref.inc tests
 tests/test_acestep_cond: tests/test_acestep_cond.c tests/acestep_ref_ops.inc src/models/acestep_cond.c src/models/acestep_detok.c \
 		src/models/acestep_wload.c $(DIFFUSION_LIB) $(INGOT_LIB) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_acestep_cond.c src/models/acestep_cond.c src/models/acestep_detok.c src/models/acestep_fsq.c \
-		src/models/acestep_wload.c src/formats/gguf.c src/formats/gguf_ingot.c \
+		src/models/acestep_wload.c src/formats/gguf.c src/core/pn_log.c src/formats/gguf_ingot.c \
 		src/formats/gguf_kv_write.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(FOUNDRY)/safetensors/safetensors.c \
 		$(DIFFUSION_LIB) $(INGOT_LIB) -lm $(LDFLAGS) $(LDFLAGS_BLAS)
 
@@ -2934,16 +3012,49 @@ tests/test_acestep_sample: tests/test_acestep_sample.c src/models/acestep_sample
 tests/test_acestep_dcw: tests/test_acestep_dcw.c src/models/acestep_dcw.c src/models/acestep_dcw.h
 	$(CC) $(CFLAGS) -o $@ tests/test_acestep_dcw.c src/models/acestep_dcw.c -lm
 
-# Converter CLI (pantheon-convert: the old name, a symlink)
+# Converter CLI (pantheon-convert: the old name, a symlink). `moltra-convert qwen3-asr` is the
+# Qwen3-ASR HF -> GGUF converter (src/convert/qwen3asr_*.c); `moltra-convert rife` the RIFE 4.25
+# torch checkpoint -> GGUF converter (src/convert/rife_convert.c).
 # Narration converters: torch .pt reader, GGUF writer, JSON reader, sha256.
 TTS_CONVERT_SRC = cli/convert_tts.c src/convert/kokoro_convert.c src/convert/torch_zip.c \
 	src/convert/torch_pickle.c src/formats/gguf_kv_write.c src/serve/json_reader.c \
 	src/serve/json_writer.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(FOUNDRY)/tt/convert/ft_sha256.c
-moltra-convert: cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c $(TTS_CONVERT_SRC)
-	$(CC) $(CFLAGS) -o $@ cli/convert.c $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c \
-		$(TTS_CONVERT_SRC) -lm
+RIFE_CONVERT_OWN = src/convert/rife_convert.c src/models/rife_arch.c src/formats/gguf_stream_write.c \
+	src/formats/gguf.c src/formats/gguf_dequant.c $(TILED_SRC) $(HOST_ADMIT_SRC) src/core/pn_log.c
+RIFE_CONVERT_SRC = $(RIFE_CONVERT_OWN) src/formats/gguf_kv_write.c $(FOUNDRY)/pth/pth.c \
+	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
+QWEN3ASR_CONVERT_SRC = $(wildcard src/convert/qwen3asr_*.c) src/convert/hf_bpe_tokenizer.c src/formats/gguf_stream_write.c \
+	src/formats/gguf_kv_write.c src/formats/gguf.c src/formats/gguf_dequant.c src/core/pn_log.c $(TILED_SRC) \
+	$(HOST_ADMIT_SRC) src/serve/json_reader.c src/serve/json_writer.c \
+	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
+# Qwen3-TTS HF -> GGUF converter (src/convert/qwen3tts_*.c): reuses the ASR converter's name map, sha256 and BPE writer.
+QWEN3TTS_CONVERT_SRC = $(wildcard src/convert/qwen3tts_*.c) $(QWEN3ASR_CONVERT_SRC)
+CONVERT_CLI_SRC = $(sort $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c $(TTS_CONVERT_SRC) $(QWEN3ASR_CONVERT_SRC) $(wildcard src/convert/qwen3tts_*.c) \
+	$(RIFE_CONVERT_OWN))
+moltra-convert: cli/convert.c $(CONVERT_CLI_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ cli/convert.c $(CONVERT_CLI_SRC) -lm
 	@rm -f pantheon-convert
 	@ln -s moltra-convert pantheon-convert
+
+# The shared HF byte-BPE tokenizer -> GGUF keys unit.
+tests/test_hf_bpe_tokenizer: tests/test_hf_bpe_tokenizer.c $(QWEN3ASR_CONVERT_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_hf_bpe_tokenizer.c $(QWEN3ASR_CONVERT_SRC) -lm
+
+# Qwen3-ASR output parse + repetition fix (self-contained).
+tests/test_qwen3_asr_parse: tests/test_qwen3_asr_parse.c src/models/qwen3_asr_parse.c src/models/qwen3_asr_parse.h
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_parse.c src/models/qwen3_asr_parse.c
+
+# The Qwen3-TTS converter on a tiny synthetic checkpoint the test writes under build/
+tests/test_qwen3tts_convert: tests/test_qwen3tts_convert.c $(QWEN3TTS_CONVERT_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3tts_convert.c $(QWEN3TTS_CONVERT_SRC) -lm
+
+# The Qwen3-ASR converter on a tiny synthetic checkpoint the test writes under build/
+tests/test_qwen3asr_convert: tests/test_qwen3asr_convert.c $(QWEN3ASR_CONVERT_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3asr_convert.c $(QWEN3ASR_CONVERT_SRC) -lm
+
+# The RIFE converter on synthetic torch checkpoints the test writes under build/scratch/
+tests/test_rife_convert: tests/test_rife_convert.c $(RIFE_CONVERT_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_rife_convert.c $(RIFE_CONVERT_SRC) -lm
 
 pantheon-convert: moltra-convert
 
@@ -3028,10 +3139,14 @@ LOCAL_OPTIONS_TEST_SRC = src/local/load_options.c src/local/unit_place.c src/loc
 tests/test_local_load_options: tests/test_local_load_options.c $(LOCAL_OPTIONS_TEST_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_load_options.c $(LOCAL_OPTIONS_TEST_SRC) -lm $(LDFLAGS)
 
+# Request bodies: chunked decoding, the body cap, read timeouts (socketpair, threads only).
+tests/test_http_chunked: tests/test_http_chunked.c src/serve/http_server.c src/serve/http_body.c $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_http_chunked.c src/serve/http_server.c src/serve/http_body.c $(LDFLAGS)
+
 # L4: one served name on several replicas (session routing; hand-built registry).
-tests/test_replica_route: tests/test_replica_route.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/replica_pin.c src/serve/http_server.c src/serve/json_reader.c src/serve/json_writer.c $(ALL_HDR)
+tests/test_replica_route: tests/test_replica_route.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/replica_pin.c src/serve/http_server.c src/serve/http_body.c src/serve/json_reader.c src/serve/json_writer.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_replica_route.c src/serve/model_replica_route.c \
-		src/serve/replica_affinity.c src/serve/replica_pin.c src/serve/http_server.c \
+		src/serve/replica_affinity.c src/serve/replica_pin.c src/serve/http_server.c src/serve/http_body.c \
 		src/serve/json_reader.c src/serve/json_writer.c -lm $(LDFLAGS)
 
 tests/test_local_loaded_set: tests/test_local_loaded_set.c src/local/loaded_set.c src/local/local_file_io.c src/serve/json_reader.c src/serve/json_writer.c $(ALL_HDR)
@@ -3051,7 +3166,7 @@ tests/test_local_key_migration: tests/test_local_key_migration.c $(LOCAL_KEYS_TE
 
 # People registry: route classes x callers through the real auth hook.
 LOCAL_AUTH_TEST_SRC = $(LOCAL_KEYS_TEST_SRC) src/local/local_auth.c src/local/local_caller.c \
-	src/local/rate_limit.c src/serve/http_server.c
+	src/local/rate_limit.c src/serve/http_server.c src/serve/http_body.c
 tests/test_local_route_classes: tests/test_local_route_classes.c $(LOCAL_AUTH_TEST_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_route_classes.c $(LOCAL_AUTH_TEST_SRC) -lm $(LDFLAGS)
 
@@ -3063,7 +3178,7 @@ tests/test_local_session_registry: tests/test_local_session_registry.c $(LOCAL_R
 
 # People registry: the hub's held waits over socketpairs.
 LOCAL_HUB_TEST_SRC = $(LOCAL_REGISTRY_TEST_SRC) src/local/hosts_hub.c src/local/hub_relays.c \
-	src/local/used_nonces.c src/local/local_random.c src/local/sha256.c src/serve/http_server.c
+	src/local/used_nonces.c src/local/local_random.c src/local/sha256.c src/serve/http_server.c src/serve/http_body.c
 tests/test_local_hosts_hub: tests/test_local_hosts_hub.c $(LOCAL_HUB_TEST_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_hosts_hub.c $(LOCAL_HUB_TEST_SRC) -lm $(LDFLAGS)
 
@@ -3104,8 +3219,20 @@ $(TTS_CORE_TESTS): tests/%: tests/%.c $(TTS_SRC) $(TTS_HDR)
 tests/test_acestep_vae: tests/test_acestep_vae.c tests/acestep_vae_ref.inc src/models/acestep_vae.c src/models/acestep_vae.h \
 		src/models/acestep_audio.c src/models/acestep_wload.c $(TTS_SRC) $(TTS_HDR) $(INGOT_LIB) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_acestep_vae.c src/models/acestep_vae.c src/models/acestep_audio.c src/models/acestep_wload.c \
-		src/formats/gguf.c src/formats/gguf_ingot.c src/formats/gguf_kv_write.c $(FOUNDRY)/tt/convert/ft_gguf_write.c \
+		src/formats/gguf.c src/core/pn_log.c src/formats/gguf_ingot.c src/formats/gguf_kv_write.c $(FOUNDRY)/tt/convert/ft_gguf_write.c \
 		$(FOUNDRY)/safetensors/safetensors.c $(TTS_SRC) $(INGOT_LIB) -lm $(LDFLAGS) $(LDFLAGS_BLAS)
+
+# Qwen3-TTS sampling chain (penalty, masks, temperature, top-k / top-p, seeded draw).
+tests/test_qwen3tts_sample: tests/test_qwen3tts_sample.c src/models/qwen3tts_sample.c src/models/qwen3tts_sample.h src/core/sampling_modifiers.c
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3tts_sample.c src/models/qwen3tts_sample.c src/core/sampling_modifiers.c -lm
+
+# The Qwen3-TTS speaker encoder: mel vs a direct DFT, ECAPA vs a double reference.
+tests/test_qwen3tts_voice: tests/test_qwen3tts_voice.c $(QWEN3TTS_SRC) $(TTS_SRC) $(TTS_HDR) src/models/qwen3tts_voice.h
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3tts_voice.c $(QWEN3TTS_TEST_SRC) $(TTS_SRC) -lm $(LDFLAGS_BLAS)
+
+# The Qwen3-TTS codec decoder on a tiny random codec (op table only, no model file).
+tests/test_qwen3tts_codec: tests/test_qwen3tts_codec.c $(QWEN3TTS_SRC) $(TTS_SRC) $(TTS_HDR) src/models/qwen3tts_codec.h
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3tts_codec.c $(QWEN3TTS_TEST_SRC) $(TTS_SRC) -lm $(LDFLAGS_BLAS)
 
 # Regenerate src/audio/mp3_tables.c from an independent decoder (MINIMP3=dir holding minimp3.h,
 # github.com/lieff/minimp3, CC0; not vendored).
@@ -3113,6 +3240,12 @@ mp3-tables:
 	$(CC) -O2 -w -I$(MINIMP3) -o build/gen_mp3_tables tools/gen_mp3_tables.c -lm
 	build/gen_mp3_tables $(MINIMP3)/minimp3.h > src/audio/mp3_tables.c
 .PHONY: mp3-tables
+
+# Resampler unit tests (self-contained: the resampler only).
+tests/test_audio_resample: tests/test_audio_resample.c src/audio/resample.c src/audio/resample.h
+	$(CC) $(CFLAGS) -o $@ tests/test_audio_resample.c src/audio/resample.c -lm
+tests/test_audio_resample_any: tests/test_audio_resample_any.c src/audio/resample.c include/moltra.h
+	$(CC) $(CFLAGS) -o $@ tests/test_audio_resample_any.c src/audio/resample.c -lm
 
 # PyTorch .pt reader (zip + whitelisted pickle) on archives the test builds.
 tests/test_torch_zip: tests/test_torch_zip.c src/convert/torch_zip.c src/convert/torch_pickle.c \
@@ -3156,3 +3289,36 @@ tests/test_acestep_lm_fsm: tests/test_acestep_lm_fsm.c tests/acestep_lm_tiny.inc
 tests/test_acestep_lm: tests/test_acestep_lm.c tests/acestep_lm_tiny.inc $(ACESTEP_LM_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_acestep_lm.c $(ACESTEP_LM_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
 		$(FOUNDRY)/tt/convert/ft_gguf_write.c -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Desktop mode with a real model over the socket: refusal, cancel (held open by the test-only hook), serving.
+tests/test_local_desktop_load: CFLAGS += -DPN_LOCAL_TEST_CATALOG_KEY -DPN_LOCAL_TEST_LOAD_HOLD
+tests/test_local_desktop_load: tests/test_local_desktop_load.c tests/local_test_support.h $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_local_desktop_load.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The serve's sockets are close-on-exec (children never hold them).
+tests/test_http_cloexec: tests/test_http_cloexec.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_http_cloexec.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# Z-Image on one CUDA die vs the CPU, op by op and stage by stage on a tiny model (needs one die and
+# USE_CUDA=1; SKIP without CUDA; not in `test`). Links libmoltra.a, so a red build (ZC_RED=N) recompiles only
+# the two CUDA files.
+tests/test_zimage_cuda: tests/test_zimage_cuda.c tests/zimage_tiny.h libmoltra.a $(ZIMAGE_CUDA_SRC) $(ALL_HDR)
+	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off $(if $(ZC_RED),-DZC_RED=$(ZC_RED)) -o $@ $< \
+		$(ZIMAGE_CUDA_SRC) $(FOUNDRY)/tt/convert/ft_gguf_write.c libmoltra.a -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Moltra Local desktop mode over a unix socket (curl --unix-socket).
+tests/test_local_desktop: tests/test_local_desktop.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_local_desktop.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The CUDA vocoder table vs the CPU table, op by op at Kokoro shapes (needs one die; USE_CUDA=1).
+# VC_RED=N builds a red mutation of the table (the test must then fail).
+tests/test_vocoder_ops_cuda: tests/test_vocoder_ops_cuda.c $(TTS_SRC) $(VOC_CUDA_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) $(if $(VC_RED),-DVC_RED=$(VC_RED)) -o $@ $< $(TTS_SRC) $(VOC_CUDA_SRC) \
+		$(if $(USE_CUDA),$(FOUNDRY)/cuda/fc_cuda.c) -lm $(LDFLAGS_BLAS) $(LDFLAGS_CUDA)
+
+# Kokoro on one die vs the CPU oracle (by hand or as a job: needs the model and a die).
+tests/kokoro_cuda_check: tests/kokoro_cuda_check.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/kokoro_cuda_check.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
