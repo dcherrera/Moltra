@@ -342,6 +342,11 @@ int pn_q3tts_generate(pn_model *model, const pn_q3tts_gen_opts *o, int **codes_o
         snprintf(err, err_cap, "the text did not tokenize");
         goto out;
     }
+    const int ring = model->config.ctx_cap;
+    if (ring > 0 && p.n + max_frames > ring) {
+        snprintf(err, err_cap, "prompt (%d rows) + %d frames exceed the KV ring (%d positions)", p.n, max_frames, ring);
+        goto out;
+    }
     logits = malloc(sizeof(float) * (size_t)m->codec_vocab);
     hidden = malloc(sizeof(float) * (size_t)d);
     row = malloc(sizeof(float) * (size_t)d);

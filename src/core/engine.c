@@ -1614,6 +1614,8 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
             pn_gguf_close(gguf);
             return NULL;
         }
+        /* The KV ring is eager f32: size it to one utterance, not the session default. */
+        model->config.ctx_cap = pn_q3tts_ring_cap(model->config.ctx_cap, model->tts);
     }
     model->tokenizer = pn_tokenizer_from_gguf(gguf);
     if (!model->tokenizer) {

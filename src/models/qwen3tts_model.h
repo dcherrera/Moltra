@@ -66,6 +66,12 @@ typedef struct pn_q3tts_model {
 /** Read everything beside the talker stack from `gguf`. NULL with a reason in err. */
 pn_q3tts_model *pn_q3tts_attach(pn_gguf_file *gguf, const pn_voc_ops *ops, char *err, size_t err_cap);
 
+/** Prompt rows one generate call may hold: role rows, the codec prefix and (non-streaming) the whole text. */
+#define Q3T_PROMPT_ROWS 1024
+
+/** The talker's KV ring for one utterance: the operator's ctx_cap (0 = none) lowered to prompt rows + max_frames. */
+int pn_q3tts_ring_cap(int ctx_cap, const pn_q3tts_model *m);
+
 /** Free what attach made (NULL-safe; takes the engine's void *). */
 void pn_q3tts_free(void *model);
 

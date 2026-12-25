@@ -310,8 +310,15 @@ int main(void)
         return 1;
     CHECK(m->tts != NULL && m->config.arch == PN_ARCH_QWEN3, "attached, talker runs as qwen3");
     CHECK(pn_model_caps(m) == PN_CAP_SPEECH, "speech capability (%u)", pn_model_caps(m));
+    const int max_frames = ((pn_q3tts_model *)m->tts)->max_frames;
+    CHECK(max_frames > 0 && m->config.ctx_cap == Q3T_PROMPT_ROWS + max_frames,
+          "KV ring %d = %d prompt rows + %d frames, not the session default", m->config.ctx_cap, Q3T_PROMPT_ROWS,
+          max_frames);
 
     int *a = NULL, *b = NULL, fa = 0, fb = 0;
+    pn_q3tts_gen_opts big = { .text = "hello", .lang = "english", .max_frames = m->config.ctx_cap, .greedy = 1 };
+    CHECK(pn_q3tts_generate(m, &big, &a, &fa, err, sizeof(err)) != 0 && !a && strstr(err, "KV ring"),
+          "more frames than the ring holds is refused: %s", err);
     pn_q3tts_gen_opts o = { .text = "hello", .lang = "english", .max_frames = 4, .greedy = 1 };
     CHECK(pn_q3tts_generate(m, &o, &a, &fa, err, sizeof(err)) == 0, "greedy generate: %s", err);
     CHECK(fa >= 1 && fa <= 4 && a && codes_ok(a, fa), "greedy frames %d in range", fa);

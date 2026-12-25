@@ -418,6 +418,14 @@ pn_q3tts_model *pn_q3tts_attach(pn_gguf_file *gguf, const pn_voc_ops *ops, char 
     return m;
 }
 
+int pn_q3tts_ring_cap(int ctx_cap, const pn_q3tts_model *m)
+{
+    if (!m || m->max_frames <= 0)
+        return ctx_cap;
+    int need = Q3T_PROMPT_ROWS + m->max_frames;
+    return ctx_cap > 0 && ctx_cap < need ? ctx_cap : need;
+}
+
 void pn_q3tts_free(void *model)
 {
     pn_q3tts_model *m = model;
