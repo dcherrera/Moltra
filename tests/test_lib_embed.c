@@ -144,7 +144,7 @@ static void test_two_models(const char *path)
 {
     char err[256];
     progress_seen seen = { 0, 0, 0 };
-    pn_open_opts o = { "cpu", 2, on_progress, &seen, &seen.cancel };
+    pn_open_opts o = { "cpu", 2, on_progress, &seen, &seen.cancel, 0 };
     pn_model *a = pn_open(path, &o, err, sizeof(err)), *b = pn_open(path, &o, err, sizeof(err));
     CHECK(a && b);
     CHECK(seen.calls >= 4 && seen.last == 1.0);
@@ -177,9 +177,9 @@ static void test_cancel_and_errors(const char *path)
 {
     char err[256];
     progress_seen pre = { 1, 0, 0 }, mid = { 0, 0, 0 };
-    pn_open_opts o = { "cpu", 0, on_progress, &pre, &pre.cancel };
+    pn_open_opts o = { "cpu", 0, on_progress, &pre, &pre.cancel, 0 };
     CHECK(pn_open(path, &o, err, sizeof(err)) == NULL && strstr(err, "cancel") != NULL && pre.calls == 0);
-    pn_open_opts m = { "cpu", 0, cancel_at_first_layer, &mid, &mid.cancel };
+    pn_open_opts m = { "cpu", 0, cancel_at_first_layer, &mid, &mid.cancel, 0 };
     CHECK(pn_open(path, &m, err, sizeof(err)) == NULL && strstr(err, "cancel") != NULL && mid.calls > 0);
     CHECK(pn_open(DIR "/missing.gguf", NULL, err, sizeof(err)) == NULL && strstr(err, "missing.gguf") != NULL);
     FILE *f = fopen(DIR "/garbage.gguf", "wb");

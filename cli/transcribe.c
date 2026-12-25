@@ -3,7 +3,9 @@
 /**
  * @file   transcribe.c
  * @brief  `moltra transcribe --model <gguf|.ingot> (--audio x.wav | --batch list.tsv) [--language L] [--context C]
- *         [--raw] [--stream]`: WAVs through a speech-recognition model; the transcript on stdout, timings on stderr.
+ *         [--profile P] [--ctx N] [--raw] [--stream]`: WAVs through a speech-recognition model; the transcript
+ *         on stdout, timings on stderr. --profile picks the load profile (default cpu; mac-q8 / cpu-q8 = Q8_0
+ *         weights); --ctx N caps the context to N rows (audio is then cut into passes that fit).
  *         --batch reads "id<TAB>wav" lines and prints "id<TAB>transcript" lines, with one model load for all.
  *
  * @status Done.
@@ -104,7 +106,8 @@ static int transcribe_batch(pn_model *m, pn_state *st, const char *list, const p
 
 int pn_transcribe_main(int argc, char **argv)
 {
-    const char *model_path = NULL, *audio = NULL, *batch = NULL;
+    const char *model_path = NULL, *audio = NULL, *batch = NULL, *profile = "cpu";
+    int ctx_cap = 0;
     pn_asr_opts o = { NULL, NULL, 0, 0 };
     int stream = 0;
     for (int i = 1; i < argc; i++) {
@@ -115,6 +118,10 @@ int pn_transcribe_main(int argc, char **argv)
             audio = argv[++i];
         else if (strcmp(a, "--batch") == 0 && v)
             batch = argv[++i];
+        else if (strcmp(a, "--profile") == 0 && v)
+            profile = argv[++i];
+        else if (strcmp(a, "--ctx") == 0 && v)
+            ctx_cap = atoi(argv[++i]);
         else if (strcmp(a, "--language") == 0 && v)
             o.language = argv[++i];
         else if (strcmp(a, "--context") == 0 && v)
@@ -130,11 +137,12 @@ int pn_transcribe_main(int argc, char **argv)
     }
     if (!model_path || !audio == !batch) {
         fprintf(stderr, "usage: moltra transcribe --model <gguf|.ingot> (--audio x.wav | --batch list.tsv) [--language L]\n"
-                        "                         [--context C] [--max-tokens N] [--raw] [--stream]\n");
+                        "                         [--context C] [--max-tokens N] [--profile P] [--ctx N] [--raw]\n"
+                        "                         [--stream]\n");
         return 2;
     }
     char err[256];
-    pn_open_opts oo = { "cpu", 0, NULL, NULL, NULL };
+    pn_open_opts oo = { profile, 0, NULL, NULL, NULL, ctx_cap };
     pn_model *m = pn_open(model_path, &oo, err, sizeof(err));
     pn_state *st = m ? pn_state_new(m) : NULL;
     int rc = 1;
