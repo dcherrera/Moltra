@@ -192,6 +192,10 @@ int pn_llama_model_gpu_loaded(const pn_model *model);
 /* 1 if the model's attention runs on the die (the on-die arm), 0 on the host arm. */
 int pn_llama_cuda_attention_on_die(const pn_model *model);
 
+/* The decoder's CUDA context (an fc_cuda_ctx *), NULL when not loaded: other parts of the model
+ * (the Qwen3-ASR encoder) run on the same die and stream. */
+void *pn_llama_cuda_ctx(const pn_model *model);
+
 /* Free the GPU handle + all its device buffers (detaches from the model). */
 void pn_llama_gpu_free(pn_model *model);
 
