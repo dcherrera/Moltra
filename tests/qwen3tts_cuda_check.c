@@ -11,7 +11,8 @@
  *         --dump writes per line NNN.codes int32 [frames][16], NNN.logits f32 [frames + 1][3072] (talker, raw; the
  *         last row is the eos step), NNN.cplogits f32 [frames][15][2048], NNN.steps (frame k pick margin; talker
  *         margins over the ids our sampler can pick: codes 0-2047 and eos), NNN.pcm f32 24 kHz (the codes through
- *         the model's codec, chunked as the reference: the codec gate's oracle).
+ *         the model's codec, chunked as the reference: the codec gate's oracle), NNN.xvec (the speaker encoder
+ *         on that waveform).
  *         --ref runs, per line: FREE, greedy on the die vs the dump's picks: identical, or identical up to the first
  *         step whose top-2 margin (either side) is < 1e-4 (a near tie: reported), else a failure; FORCED, the dump's
  *         codes fed in: argmax agreement of every step (talker over the pickable ids, code predictor over its
@@ -190,6 +191,16 @@ static int dump_line(pn_model *m, const char *text, int max_frames, const char *
                                                   pcm) == 0) {
             snprintf(path, sizeof(path), "%s/%03d.pcm", dir, n);
             rc |= spit(path, pcm, sizeof(float) * ns);
+            /* the speaker encoder on that waveform: the x-vector gate's oracle */
+            size_t nf = pn_q3tts_spk_mel_frames(ns);
+            float *mel = nf ? malloc(sizeof(float) * 128 * nf) : NULL, *xv = malloc(sizeof(float) * (size_t)tm->spk.dim);
+            if (mel && xv && pn_q3tts_spk_mel(pcm, ns, mel) == 0 &&
+                pn_q3tts_spk_embed(tm->ops, &tm->spk, mel, (int)nf, xv) == 0) {
+                snprintf(path, sizeof(path), "%s/%03d.xvec", dir, n);
+                rc |= spit(path, xv, sizeof(float) * (size_t)tm->spk.dim);
+            }
+            free(mel);
+            free(xv);
             printf("%03d: codec %.2f s for %.2f s of audio\n", n, now_s() - t0, (double)ns / 24000.0);
         } else if (frames > 0) {
             printf("%03d: codec decode failed\n", n);
