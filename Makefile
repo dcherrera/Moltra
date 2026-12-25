@@ -529,7 +529,7 @@ PN_SRC += $(ORACLE_LIB)
 # archive listed last in PN_SRC.
 DIFFUSION_OBJDIR = build/diffusion
 DIFFUSION_LIB    = $(DIFFUSION_OBJDIR)/libpn_diffusion.a
-DIFFUSION_SRC    = $(wildcard src/diffusion/*.c) $(wildcard src/image/*.c)
+DIFFUSION_SRC    = $(filter-out %_cuda.c,$(wildcard src/diffusion/*.c)) $(wildcard src/image/*.c)
 DIFFUSION_OBJS   = $(addprefix $(DIFFUSION_OBJDIR)/,$(notdir $(DIFFUSION_SRC:.c=.o)))
 DIFFUSION_CFLAGS = $(ORACLE_CFLAGS) $(ARCH_FLAGS) $(filter -DUSE_BLAS -DACCELERATE_NEW_LAPACK -DUSE_OPENBLAS,$(CFLAGS))
 # Z-Image (src/models/zimage*.c, CPU parts): the image model's orchestration and CPU VAE ops, with the
@@ -541,6 +541,9 @@ ZIMAGE_LIB    = $(ZIMAGE_OBJDIR)/libpn_zimage.a
 ZIMAGE_SRC    = $(filter-out %_cuda.c %_metal.c,$(wildcard src/models/zimage*.c))
 ZIMAGE_OBJS   = $(addprefix $(ZIMAGE_OBJDIR)/,$(notdir $(ZIMAGE_SRC:.c=.o)))
 ZIMAGE_CFLAGS = $(filter-out -ffast-math -Ofast -O3,$(CFLAGS)) -O2 -fno-fast-math -ffp-contract=off
+# The DiT op table and Z-Image's VAE ops on a CUDA die (stubs without USE_CUDA); fc_cuda through FOUNDRY_SRC.
+ZIMAGE_CUDA_SRC = src/diffusion/pn_dit_ops_cuda.c src/models/zimage_ops_cuda.c
+PN_SRC += $(ZIMAGE_CUDA_SRC)
 PN_SRC += $(ZIMAGE_LIB)
 PN_SRC += $(DIFFUSION_LIB)
 # The qwen4exp engram may be an .ingot (row access rows decoded at use): the Ingot archive
@@ -3225,6 +3228,13 @@ tests/test_local_desktop_load: tests/test_local_desktop_load.c tests/local_test_
 tests/test_http_cloexec: tests/test_http_cloexec.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_http_cloexec.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# Z-Image on one CUDA die vs the CPU, op by op and stage by stage on a tiny model (needs one die and
+# USE_CUDA=1; SKIP without CUDA; not in `test`). Links libmoltra.a, so a red build (ZC_RED=N) recompiles only
+# the two CUDA files.
+tests/test_zimage_cuda: tests/test_zimage_cuda.c tests/zimage_tiny.h libmoltra.a $(ZIMAGE_CUDA_SRC) $(ALL_HDR)
+	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off $(if $(ZC_RED),-DZC_RED=$(ZC_RED)) -o $@ $< \
+		$(ZIMAGE_CUDA_SRC) $(FOUNDRY)/tt/convert/ft_gguf_write.c libmoltra.a -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # Moltra Local desktop mode over a unix socket (curl --unix-socket).
 tests/test_local_desktop: tests/test_local_desktop.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_desktop.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
