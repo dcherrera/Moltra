@@ -543,6 +543,14 @@ void pn_tts_result_free(pn_tts_result *r);
 int pn_tts_voices(const pn_model *m, char ***ids, size_t *n);
 
 /*
+ * Resample mono float PCM from rate_in to rate_out (any pair; Kaiser-windowed sinc, src/audio/resample.h).
+ * *out is new (caller frees), *n_out = round(n * rate_out / rate_in). 0, or -1 on bad rates / no memory.
+ *
+ * Thread-safe: yes  Reentrant: yes  Signal-safe: no
+ */
+int pn_resample(const float *in, size_t n, int rate_in, int rate_out, float **out, size_t *n_out);
+
+/*
  * Attach a vision encoder (an llama.cpp-style "clip" mmproj GGUF) to a loaded
  * text model so pn_describe() can run. Returns 0 on success, negative on error.
  */

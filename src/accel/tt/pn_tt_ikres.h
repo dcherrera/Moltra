@@ -16,6 +16,7 @@
 #include <stdint.h>
 
 #include "pn_tt_device.h"
+#include "pn_tt_residency.h"
 
 typedef struct pn_tt_ikres pn_tt_ikres;
 
@@ -32,6 +33,8 @@ typedef struct {
 pn_tt_ikres *pn_tt_ikres_arm(pn_tt_device *device, uint32_t strip_tiles, uint32_t vectors, float eps_norm,
                              float conv_scale);
 void pn_tt_ikres_release(pn_tt_ikres *r);
+/* The ikres core's residency (for its replica table, pn_tt_publish_replica_map_to). */
+const pn_tt_residency *pn_tt_ikres_residency(const pn_tt_ikres *r);
 
 /** Pool vector `v` from / to host fp32 (E values). */
 int pn_tt_ikres_put(pn_tt_ikres *r, uint32_t v, const float *x);

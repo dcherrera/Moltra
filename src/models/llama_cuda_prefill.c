@@ -1,0 +1,178 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file llama_cuda_prefill.c
+ * @brief Batched prompt prefill on the die for the single-die CUDA dense forward (the
+ *        on-die arm): pn_llama_prefill routes here.
+ * @status complete
+ * @issues None
+ * @todo None
+ *
+ * A chunk of n rows at positions pos0 .. pos0+n-1 (each row a token's embedding, or the
+ * caller's embedding-override row, e.g. audio or image features) runs every layer at once:
+ * batched RMSNorm, batched q/k/v matvecs, per-head q/k RMSNorm, batched NEOX RoPE, KV
+ * append, causal flash prefill, batched o projection, residual, batched SwiGLU FFN. Only
+ * the last row goes through the final norm and the LM head. Chunks of
+ * PN_LLAMA_CUDA_PREFILL_CHUNK rows (default 256) bound the scratch.
+ */
+#include "llama_cuda_internal.h"
+
+#ifdef USE_CUDA
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define LLAMA_CUDA_PREFILL_CHUNK 256
+#if defined(PN_LLAMA_CUDA_RED) && PN_LLAMA_CUDA_RED == 2   /* red: prefill RoPE one position off */
+#define LLAMA_CUDA_ROPE_POS0(p) ((p) + 1)
+#else
+#define LLAMA_CUDA_ROPE_POS0(p) (p)
+#endif
+
+static int prefill_chunk_rows(void)
+{
+    const char *v = getenv("PN_LLAMA_CUDA_PREFILL_CHUNK");
+    int n = v ? atoi(v) : LLAMA_CUDA_PREFILL_CHUNK;
+    return n > 0 ? n : LLAMA_CUDA_PREFILL_CHUNK;
+}
+
+void llama_cuda_batch_free(llama_gpu_batch *b)
+{
+    fc_buffer *all[] = { b->x, b->normed, b->q, b->k, b->v, b->attn, b->proj, b->gate, b->up };
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++)
+        fc_buffer_free(all[i]);
+    memset(b, 0, sizeof *b);
+}
+
+/* Scratch for `rows` rows (kept, grown on demand). */
+static int batch_reserve(pn_llama_gpu *g, int rows)
+{
+    llama_gpu_batch *b = &g->batch;
+    if (b->rows >= rows)
+        return 0;
+    llama_cuda_batch_free(b);
+    size_t r = (size_t)rows * sizeof(float);
+    b->x = fc_buffer_alloc_ctx(g->ctx, r * g->n_embd);
+    b->normed = fc_buffer_alloc_ctx(g->ctx, r * g->n_embd);
+    b->q = fc_buffer_alloc_ctx(g->ctx, r * g->q_rows);
+    b->k = fc_buffer_alloc_ctx(g->ctx, r * g->k_rows);
+    b->v = fc_buffer_alloc_ctx(g->ctx, r * g->v_rows);
+    b->attn = fc_buffer_alloc_ctx(g->ctx, r * g->q_rows);
+    b->proj = fc_buffer_alloc_ctx(g->ctx, r * g->n_embd);
+    b->gate = fc_buffer_alloc_ctx(g->ctx, r * g->n_ff);
+    b->up = fc_buffer_alloc_ctx(g->ctx, r * g->n_ff);
+    if (!b->x || !b->normed || !b->q || !b->k || !b->v || !b->attn || !b->proj || !b->gate || !b->up) {
+        llama_cuda_batch_free(b);
+        return -1;
+    }
+    b->rows = rows;
+    if (g->h_rows_cap < rows) {
+        free(g->h_rows);
+        g->h_rows = malloc(r * g->n_embd);
+        g->h_rows_cap = g->h_rows ? rows : 0;
+    }
+    return g->h_rows ? 0 : -1;
+}
+
+/* Every projection has a batched device kernel. */
+static int all_have_nx(const pn_llama_gpu *g)
+{
+    for (int i = 0; i < g->n_layers; i++) {
+        const llama_gpu_layer *d = &g->layers[i];
+        if (!llama_gpu_weight_has_nx(&d->wq) || !llama_gpu_weight_has_nx(&d->wk) ||
+            !llama_gpu_weight_has_nx(&d->wv) || !llama_gpu_weight_has_nx(&d->wo) ||
+            !llama_gpu_weight_has_nx(&d->w_gate) || !llama_gpu_weight_has_nx(&d->w_up) ||
+            !llama_gpu_weight_has_nx(&d->w_down))
+            return 0;
+    }
+    return 1;
+}
+
+/* One layer over n rows at pos0. 0, or -1 when flash prefill refused the shape. */
+static int prefill_layer(pn_model *model, pn_llama_gpu *g, int layer, int pos0, int n)
+{
+    const pn_config *cfg = &model->config;
+    llama_gpu_layer *d = &g->layers[layer];
+    llama_gpu_batch *b = &g->batch;
+    fc_cuda_ctx *ctx = g->ctx;
+    float eps = cfg->rms_norm_eps;
+
+    fc_rms_norm_nx_ctx(ctx, b->x, d->attn_norm, b->normed, g->n_embd, eps, n);
+    llama_gpu_matvec_nx(ctx, &d->wq, b->normed, b->q, n);
+    llama_gpu_matvec_nx(ctx, &d->wk, b->normed, b->k, n);
+    llama_gpu_matvec_nx(ctx, &d->wv, b->normed, b->v, n);
+    fc_qk_rms_norm_ctx(ctx, b->q, d->q_norm, n * g->n_head, g->head_dim, eps);
+    fc_qk_rms_norm_ctx(ctx, b->k, d->k_norm, n * g->n_kv_head, g->head_dim, eps);
+    int rope_pos0 = LLAMA_CUDA_ROPE_POS0(pos0);
+    fc_rope_neox_partial_nx_ctx(ctx, b->q, g->n_head, g->head_dim, cfg->rope_dim, rope_pos0,
+                                cfg->rope_theta, n);
+    fc_rope_neox_partial_nx_ctx(ctx, b->k, g->n_kv_head, g->head_dim, cfg->rope_dim, rope_pos0,
+                                cfg->rope_theta, n);
+    fc_attn_kv_append_ctx(ctx, b->k, b->v, d->k_cache, d->v_cache, g->n_kv_head, g->head_dim,
+                          g->kv_cap, pos0, n);
+    if (fc_attn_flash_prefill_ctx(ctx, b->q, d->k_cache, d->v_cache, b->attn, g->n_head,
+                                  g->n_kv_head, g->head_dim, g->kv_cap, pos0, n, 0, 0,
+                                  1.0f / sqrtf((float)g->head_dim)) != 0)
+        return -1;
+    llama_gpu_matvec_nx(ctx, &d->wo, b->attn, b->proj, n);
+    fc_add_ctx(ctx, b->x, b->proj, b->x, n * g->n_embd);
+
+    fc_rms_norm_nx_ctx(ctx, b->x, d->ffn_norm, b->normed, g->n_embd, eps, n);
+    llama_gpu_matvec_nx(ctx, &d->w_gate, b->normed, b->gate, n);
+    llama_gpu_matvec_nx(ctx, &d->w_up, b->normed, b->up, n);
+    fc_moe_silu_mul_ctx(ctx, b->gate, b->up, b->gate, n * g->n_ff);
+    llama_gpu_matvec_nx(ctx, &d->w_down, b->gate, b->proj, n);
+    fc_add_ctx(ctx, b->x, b->proj, b->x, n * g->n_embd);
+    return 0;
+}
+
+/* Rows [i0, i0+n) of the prompt into the batch input. */
+static void stage_rows(pn_model *model, pn_llama_gpu *g, const uint32_t *tokens,
+                       const float *const *embd_rows, int i0, int n)
+{
+    const pn_llama_qweights *qw = (const pn_llama_qweights *)model->weights;
+    size_t row = (size_t)g->n_embd * sizeof(float);
+    for (int i = 0; i < n; i++) {
+        const float *src = (embd_rows && embd_rows[i0 + i]) ? embd_rows[i0 + i]
+                         : qw->tok_embd + (size_t)tokens[i0 + i] * g->n_embd;
+        memcpy(g->h_rows + (size_t)i * g->n_embd, src, row);
+    }
+    fc_buffer_from_cpu_n(g->batch.x, g->h_rows, (size_t)n * row);
+}
+
+tm_tensor *pn_llama_prefill_cuda(pn_model *model, const uint32_t *tokens,
+                                 const float *const *embd_rows, int n_tokens, pn_state *state)
+{
+    pn_llama_gpu *g = (pn_llama_gpu *)model->gpu;
+    if (!g || !g->on_die || n_tokens <= 0 || !all_have_nx(g))
+        return NULL;
+    int chunk = prefill_chunk_rows(), pos0 = state->pos;
+    if (chunk > n_tokens)
+        chunk = n_tokens;
+    if (batch_reserve(g, chunk) != 0 ||
+        llama_cuda_kv_bind(model, g, state, pos0 + n_tokens) != 0)
+        return NULL;
+    for (int i0 = 0; i0 < n_tokens; i0 += chunk) {
+        int n = n_tokens - i0 < chunk ? n_tokens - i0 : chunk;
+        stage_rows(model, g, tokens, embd_rows, i0, n);
+        for (int layer = 0; layer < g->n_layers; layer++)
+            if (prefill_layer(model, g, layer, pos0 + i0, n) != 0) {
+                fprintf(stderr, "llama: flash prefill refused (pos %d, %d rows)\n", pos0 + i0, n);
+                return NULL;   /* device rows past kv_valid are unused; state unchanged */
+            }
+        g->kv_valid = pos0 + i0 + n;
+        if (i0 + n == n_tokens)   /* the last row: final norm + LM head */
+            fc_buffer_copy_d2d_ctx(g->ctx, g->d_hidden, 0, g->batch.x,
+                                   (size_t)(n - 1) * g->n_embd * sizeof(float),
+                                   (size_t)g->n_embd * sizeof(float));
+    }
+    fc_rms_norm_ctx(g->ctx, g->d_hidden, g->output_norm, g->d_normed, g->n_embd,
+                    model->config.rms_norm_eps);
+    llama_gpu_matvec(g->ctx, &g->output, g->d_normed, g->d_logits, g->h_q, g->h_q);
+    state->pos = pos0 + n_tokens;
+    return llama_cuda_logits_out(g);
+}
+
+#endif /* USE_CUDA */
