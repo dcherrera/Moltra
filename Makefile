@@ -264,9 +264,10 @@ HOST_ADMIT_SRC = src/core/mem/pn_host_admission.c src/core/mem/pn_host_signals.c
 # gguf_dequant.c links these too. foundry's ft_bfp.c is the one block-float codec.
 TILED_SRC = src/formats/gguf_tiled.c $(FOUNDRY)/tt/convert/ft_bfp.c
 
-# Qwen3-ASR shared core (CPU reference; the CUDA op table is QWEN3_ASR_CUDA_SRC).
-QWEN3_ASR_SRC = src/models/qwen3_asr_ops_cpu.c src/models/qwen3_asr_encoder.c src/models/qwen3_asr_load.c \
-	src/models/qwen3_asr.c src/models/qwen3_asr_decoder.c src/models/qwen3_asr_parse.c src/models/qwen3_asr_split.c
+# Qwen3-ASR shared core (CPU reference + the BLAS fast path; the CUDA op table is QWEN3_ASR_CUDA_SRC).
+QWEN3_ASR_SRC = src/models/qwen3_asr_ops_cpu.c src/models/qwen3_asr_ops_blas.c src/models/qwen3_asr_encoder.c \
+	src/models/qwen3_asr_load.c src/models/qwen3_asr.c src/models/qwen3_asr_decoder.c src/models/qwen3_asr_parse.c \
+	src/models/qwen3_asr_split.c src/models/llama_q8_load.c
 # The CUDA op table (Lane K; compiled in every build, empty without USE_CUDA).
 QWEN3_ASR_CUDA_SRC = src/models/qwen3_asr_ops_cuda.c
 # engine.c calls pn_qwen3_asr_cuda_attach only when the CUDA op table is in the build.
@@ -1912,6 +1913,16 @@ tests/test_llama_bf16_load: tests/test_llama_bf16_load.c $(FOUNDRY)/tt/convert/f
 	$(CC) $(CFLAGS) -o $@ tests/test_llama_bf16_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# Q8_0 at load (llama_q8_load.c) on a synthetic Qwen3: every row the reference quantizer, qmv within the bound.
+tests/test_llama_q8_load: tests/test_llama_q8_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_llama_q8_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# BF16 matvec GB/s vs F32 of the same bytes, 1..N threads (not in the suite: a timing).
+tests/bench_qmv_bf16: tests/bench_qmv_bf16.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/bench_qmv_bf16.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # The single-die CUDA dense forward vs the CPU forward (ONE die, a model file): tokens, the
 # on-die prefill, override rows, snapshot through the die. Not in the suite (GPU + model).
 tests/test_llama_cuda_dense: tests/test_llama_cuda_dense.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
@@ -3293,6 +3304,13 @@ tests/test_qwen3_asr_ingot: tests/test_qwen3_asr_ingot.c $(QWEN3_ASR_TINY_SRC) $
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # The reference op table keeps its sum order: no fast-math reassociation, no fused multiply-add.
 $(LIB_OBJDIR)/src/models/qwen3_asr_ops_cpu.c.o $(LIB_OBJDIR)/src/models/qwen3_asr_encoder.c.o: CFLAGS += -fno-fast-math -ffp-contract=off
+# The fast CPU op table against the reference: with BLAS on macOS (Accelerate is always there), else as built.
+ASR_BLAS_TEST_FLAGS = $(if $(filter Darwin,$(shell uname -s)),-DUSE_BLAS -DACCELERATE_NEW_LAPACK,)
+ASR_BLAS_TEST_LIBS = $(if $(filter Darwin,$(shell uname -s)),-framework Accelerate,$(LDFLAGS_BLAS))
+tests/test_qwen3_asr_ops_blas: tests/test_qwen3_asr_ops_blas.c src/models/qwen3_asr_ops_blas.c src/models/qwen3_asr_ops_cpu.c \
+		src/models/qwen3_asr.h
+	$(CC) $(CFLAGS) $(ASR_BLAS_TEST_FLAGS) -fno-fast-math -ffp-contract=off -o $@ tests/test_qwen3_asr_ops_blas.c \
+		src/models/qwen3_asr_ops_blas.c src/models/qwen3_asr_ops_cpu.c -lm -lpthread $(ASR_BLAS_TEST_LIBS)
 tests/test_qwen3_asr_split: tests/test_qwen3_asr_split.c src/models/qwen3_asr_split.c src/models/qwen3_asr.h
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_split.c src/models/qwen3_asr_split.c -lm
 # The CPU pn_asr_decoder (prefill / step / reset, hidden_out) on a tiny model the test writes.

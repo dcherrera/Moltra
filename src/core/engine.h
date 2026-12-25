@@ -267,6 +267,8 @@ typedef struct {
                                * in the model file. */
     const char *mtp_path;     /* qwen4exp: the MTP block's GGUF or .ingot (serve --mtp-file):
                                * the K80 forward drafts with it. NULL = no head. */
+    bool q8_weights;          /* dense llama-family GGUF: matrices to Q8_0 at load (the *-q8
+                               * profiles, llama_q8_load.h) */
 } pn_load_opts;
 
 /* Extended model loading with options (safetensors + GGUF) */

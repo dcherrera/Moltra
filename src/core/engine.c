@@ -2,6 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 #include "engine.h"
 #include "../models/qwen3_asr_load.h"
+#include "../models/llama_q8_load.h"
 #include "engine_pool.h"
 #include "pn_log.h"
 #include "grammar_mask_shortlist.h"
@@ -1553,6 +1554,18 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
             model->weights = qw;
             model->forward = pn_llama_forward;
             pn_logf("engine: using quantized weights (zero-copy mmap)\n");
+            if (opts && opts->q8_weights) {
+                int n_q8 = pn_llama_qweights_to_q8(qw);
+                if (n_q8 < 0) {
+                    pn_logf("engine: out of memory making the Q8_0 weights\n");
+                    model->weights = NULL;
+                    pn_llama_qweights_free(qw);
+                    pn_model_free(model);
+                    pn_gguf_close(gguf);
+                    return NULL;
+                }
+                pn_logf("engine: %d matrices to Q8_0 at load\n", n_q8);
+            }
 #ifdef USE_CUDA
             /* Plain-Llama GPU forward: upload the (non-MoE) weights to a single
              * die and select the CUDA forward. No GPU or a failed upload is
