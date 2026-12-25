@@ -1,6 +1,13 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/* RIFE 4.25 tensor list (rife_arch.h). */
+/**
+ * @file   rife_arch.c
+ * @brief  RIFE 4.25 tensor list (rife_arch.h).
+ *
+ * @status Done.
+ * @issues None
+ * @todo   None
+ */
 
 #include "rife_arch.h"
 
