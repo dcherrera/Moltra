@@ -6,7 +6,8 @@
  *         equal the LM head applied to the hidden_out they return, and that hidden state is RMS-normed; reset
  *         replays bit-identically; an embedding-override row equals the token it copies, and a row unlike every
  *         token changes the answer on the batched, per-token and all-F32 forwards alike; a Qwen3 model on the
- *         all-F32 forward is refused; state->hidden_out is cleared.
+ *         all-F32 forward is refused; state->hidden_out is cleared. BF16 layer matrices take the batched prefill.
+ *         A speech-recognition model's KV ring holds one piece, not the session default.
  *
  * @status Done.
  * @issues None
@@ -23,6 +24,7 @@
 #include "../src/formats/gguf_kv_write.h"
 #include "../src/models/llama.h"
 #include "../src/models/qwen3_asr.h"
+#include "../src/models/qwen3_asr_load.h"
 #include "tt/convert/ft_gguf_write.h"
 
 #define DIR "build/test_qwen3_asr_decoder"
@@ -59,8 +61,21 @@ static float *ones(size_t n)
     return v;
 }
 
-/* A two-layer llama-style model, F32 weights, an 8-token vocab; token_embd = noise(seed 1), output = noise(seed 2). */
-static int write_tiny(const char *path)
+/* The top half of each fp32 (the converter's BF16, truncated), in place: n floats become n uint16 at the front. */
+static float *to_bf16(float *v, size_t n)
+{
+    uint16_t *h = (uint16_t *)v;
+    for (size_t i = 0; v && i < n; i++) {
+        uint32_t u;
+        memcpy(&u, &v[i], sizeof(u));
+        h[i] = (uint16_t)(u >> 16);
+    }
+    return v;
+}
+
+/* A two-layer llama-style model, an 8-token vocab; token_embd = noise(seed 1), output = noise(seed 2), both F32;
+ * the layer matrices F32, or BF16 when bf16 (the type the converted checkpoint ships in). */
+static int write_tiny(const char *path, int bf16)
 {
     static const char *const tok[V] = { "a", "b", "c", "d", " ", "<|endoftext|>", "x", "y" };
     int32_t type[V] = { 1, 1, 1, 1, 1, 3, 1, 1 };
@@ -83,13 +98,14 @@ static int write_tiny(const char *path)
     float *bufs[3 + 9 * L];
     char names[9 * L][48];
     int n = 0;
-#define TENSOR(nm, a, b, data)                                                                                   \
+#define TENSOR_T(nm, a, b, data, half)                                                                           \
     do {                                                                                                         \
         bufs[n] = (data);                                                                                        \
-        t[n] = (ft_gguf_write_tensor){ (nm), (b) > 1 ? 2u : 1u, { (a), (b), 1, 1 }, 0u /* F32 */, bufs[n],     \
-                                       (uint64_t)(a) * (b) * 4, NULL, NULL };                                    \
+        t[n] = (ft_gguf_write_tensor){ (nm), (b) > 1 ? 2u : 1u, { (a), (b), 1, 1 }, (half) ? 30u : 0u, bufs[n], \
+                                       (uint64_t)(a) * (b) * ((half) ? 2 : 4), NULL, NULL };                     \
         n++;                                                                                                     \
     } while (0)
+#define TENSOR(nm, a, b, data) TENSOR_T(nm, a, b, data, 0)   /* F32 */
     TENSOR("token_embd.weight", D, V, noise((size_t)D * V, 1, 0.5f));
     TENSOR("output_norm.weight", D, 1, ones(D));
     TENSOR("output.weight", D, V, noise((size_t)D * V, 2, 0.5f));
@@ -100,7 +116,12 @@ static int write_tiny(const char *path)
             char *nm = names[l * 9 + k];
             snprintf(nm, 48, "blk.%d.%s.weight", l, per[k]);
             uint64_t a = k == 8 ? FF : D, b = k == 0 || k == 5 ? 1 : k >= 6 && k <= 7 ? FF : D;
-            TENSOR(nm, a, b, k == 0 || k == 5 ? ones(D) : noise((size_t)(a * b), (unsigned)(10 + l * 9 + k), 0.2f));
+            if (k == 0 || k == 5) {
+                TENSOR(nm, a, b, ones(D));
+            } else {
+                float *w = noise((size_t)(a * b), (unsigned)(10 + l * 9 + k), 0.2f);
+                TENSOR_T(nm, a, b, bf16 ? to_bf16(w, (size_t)(a * b)) : w, bf16);
+            }
         }
     }
     int rc = ft_gguf_write_file(path, kv.bytes, kv.used, kv.count, t, (uint32_t)n, 32);
@@ -154,7 +175,7 @@ int main(void)
     const char *path = DIR "/tiny.gguf";
     g_head = noise((size_t)D * V, 2, 0.5f);
     float *embd = noise((size_t)D * V, 1, 0.5f);
-    CHECK(g_head && embd && write_tiny(path) == 0);
+    CHECK(g_head && embd && write_tiny(path, 0) == 0);
     char err[256];
     pn_open_opts o = { "cpu", 1, NULL, NULL, NULL };
     pn_model *m = pn_open(path, &o, err, sizeof(err));
@@ -232,6 +253,47 @@ int main(void)
     if (g)
         pn_gguf_close(g);
     free(fresh);
+
+    /* BF16 layer matrices: the batched prefill takes them (one pass, not a forward per row) and agrees with the
+     * per-token path. */
+    const char *path16 = DIR "/tiny_bf16.gguf";
+    CHECK(write_tiny(path16, 1) == 0);
+    pn_model *m16 = pn_open(path16, &o, err, sizeof(err));
+    pn_state *st16 = m16 ? pn_state_new(m16) : NULL;
+    pn_asr_decoder dec16;
+    CHECK(st16 && pn_asr_decoder_cpu(&dec16, m16, st16) == 0);
+    if (st16) {
+        CHECK(((pn_llama_qweights *)m16->weights)->layers[0].wq.type == GGUF_QUANT_BF16);
+        float l16[V], l16_slow[V];
+        tm_tensor *b16 = pn_llama_prefill(m16, toks, NULL, 3, st16);
+        CHECK(b16 != NULL);
+        if (b16)
+            memcpy(l16, b16->data, sizeof(l16));
+        tm_free(b16);
+        pn_forward_fn fast16 = m16->forward;
+        m16->forward = counting_forward;
+        g_forward_calls = 0;
+        CHECK(dec16.reset(dec16.ctx) == 0 && dec16.prefill(dec16.ctx, toks, NULL, NULL, 3, l16_slow, NULL) == 0);
+        CHECK(g_forward_calls == 3);
+        m16->forward = fast16;
+        CHECK(b16 && max_diff(l16, l16_slow, V) < 1e-4f);
+        pn_asr_decoder_close(&dec16);
+    }
+    pn_state_free(st16);
+    pn_model_free(m16);
+
+    /* The KV ring of a speech-recognition model holds the longest piece, far below the 40k session default, and
+     * an operator's smaller cap stays. */
+    pn_asr_hparams hp = { 0 };
+    hp.sample_rate = 16000;
+    hp.hop = 160;
+    pn_config c = { 0 };
+    c.n_ctx = 65536;
+    c.ctx_cap = pn_asr_ring_cap(0, &hp);
+    int ring = pn_dense_session_max_seq(&c);
+    CHECK(ring >= pn_asr_encoder_tokens(1210 * 100) + 1024 && ring <= 20000);
+    c.ctx_cap = pn_asr_ring_cap(4096, &hp);
+    CHECK(pn_dense_session_max_seq(&c) == 4096);
 
     pn_asr_decoder_close(&dec);
     CHECK(dec.ctx == NULL);

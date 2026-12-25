@@ -45,4 +45,8 @@ struct ft_tokenizer;
  * mapped back to the bytes they stand for. New string (caller frees), or NULL. */
 char *pn_asr_token_bytes(struct ft_tokenizer *tok, int id);
 
+/** The decoder's KV ring for one transcription piece (qwen3_asr.c): the operator's ctx_cap (0 = none) lowered to
+ * what the longest piece needs (its audio rows, the prompt, the default new tokens), never raised. */
+int pn_asr_ring_cap(int ctx_cap, const pn_asr_hparams *hp);
+
 #endif /* PN_QWEN3_ASR_LOAD_H */

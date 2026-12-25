@@ -1588,6 +1588,8 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
             pn_gguf_close(gguf);
             return NULL;
         }
+        /* The KV ring is eager f32: size it to one piece, not the session default. */
+        model->config.ctx_cap = pn_asr_ring_cap(model->config.ctx_cap, &((pn_qwen3_asr_model *)model->asr)->hp);
 #if defined(USE_CUDA) && defined(PN_HAVE_ASR_CUDA)
         if (pn_qwen3_asr_cuda_attach(model, model->asr, asr_err, sizeof(asr_err)) != 0) {
             pn_logf("engine: qwen3asr: %s", asr_err);
