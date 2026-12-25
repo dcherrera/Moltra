@@ -2990,6 +2990,11 @@ tests/test_rife_interp: tests/test_rife_interp.c libmoltra.a $(FOUNDRY)/tt/conve
 	$(CC) $(CFLAGS) -o $@ tests/test_rife_interp.c $(RIFE_INTERP_MUT_O) $(FOUNDRY)/tt/convert/ft_gguf_write.c libmoltra.a \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# Seconds per in-between through pn_interp_frames on a converted model (R-G3): build/rife_bench --help
+build/rife_bench: tests/rife_bench.c libmoltra.a
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ tests/rife_bench.c libmoltra.a -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # The RIFE converter on synthetic torch checkpoints the test writes under build/scratch/
 tests/test_rife_convert: tests/test_rife_convert.c $(RIFE_CONVERT_SRC) src/models/rife_load.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_rife_convert.c $(RIFE_CONVERT_SRC) src/models/rife_load.c -lm
