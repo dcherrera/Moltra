@@ -49,6 +49,12 @@ static float *rnd(size_t n, float s)
         p[i] = frand() * s;
     return p;
 }
+static int cmp_double(const void *a, const void *b)
+{
+    const double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
 static double now(void)
 {
     struct timespec t;
@@ -258,13 +264,15 @@ static void net_case(int h, int w, int check)
     CHECK(nc != NULL, "cuda net: %s", err);
     if (nc) {
         CHECK(pn_rife_net_set_image(nc, 0, da) == 0 && pn_rife_net_set_image(nc, 1, db) == 0, "cuda images");
-        double best = 1e9;
-        for (int k = 0; k < (check ? 1 : 5); k++) {
+        double best = 1e9, ts[9];
+        const int reps = check ? 1 : 9;
+        for (int k = 0; k < reps; k++) {
             pn_rife_ops_cuda_sync(g_cu);
             double t0 = now();
             CHECK(pn_rife_net_interp(nc, 0.5f, dout, NULL, NULL) == 0, "cuda interp");
             pn_rife_ops_cuda_sync(g_cu);
-            best = fmin(best, now() - t0);
+            ts[k] = now() - t0;
+            best = fmin(best, ts[k]);
         }
         if (check) {
             pn_rife_net *nr = pn_rife_net_new(g_ref, (const float *const *)t, h, w, 64, 1.0f, err, sizeof(err));
@@ -280,7 +288,29 @@ static void net_case(int h, int w, int check)
             printf("net %dx%d: cuda vs reference max |delta| %.3g\n", w, h, m);
             free(g);
         } else {
-            printf("@assay metric step=0 rife_k80_inbetween_%dx%d_s=%.4f\n", w, h, best);
+            /* where an in-between's wall time goes besides the net: the f32 frame back over PCIe and
+             * the host's round to RGB8 (pn_interp_frames does both per frame) */
+            qsort(ts, (size_t)reps, sizeof(ts[0]), cmp_double);
+            float *host = malloc(ni * sizeof(float));
+            uint8_t *rgb = malloc(ni);
+            double dl = 1e9, rd = 1e9;
+            for (int k = 0; host && rgb && k < 5; k++) {
+                double t0 = now();
+                g_cu->download(g_cu->backend, host, dout, ni);
+                dl = fmin(dl, now() - t0);
+                t0 = now();
+                for (size_t p = 0; p < ni; p++) {
+                    const float v = host[p] * 255.0f + 0.5f;
+                    rgb[p] = v <= 0.0f ? 0 : v >= 255.0f ? 255 : (uint8_t)v;
+                }
+                rd = fmin(rd, now() - t0);
+            }
+            printf("net %dx%d: interp best %.4f p50 %.4f s; f32 download %.4f s; host round %.4f s (rgb[0] %u)\n",
+                   w, h, best, ts[reps / 2], dl, rd, rgb ? rgb[0] : 0u);
+            printf("@assay metric step=0 rife_k80_inbetween_%dx%d_s=%.4f interp_p50_s=%.4f download_f32_s=%.4f "
+                   "host_round_s=%.4f\n", w, h, best, ts[reps / 2], dl, rd);
+            free(host);
+            free(rgb);
         }
         pn_rife_net_free(nc);
     }
