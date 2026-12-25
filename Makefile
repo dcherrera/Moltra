@@ -654,6 +654,11 @@ SERVE_SRC += $(LOCAL_SRC) $(MONOCYPHER_SRC) $(INGOT_LIB)
 ifdef LOCAL_TEST_CATALOG_KEY
   CFLAGS += -DPN_LOCAL_TEST_CATALOG_KEY
 endif
+# make LOCAL_TEST_LOAD_HOLD=1: a load waits while <state>/load_hold exists, so a test can stop it midway.
+# TEST ONLY, like the key above.
+ifdef LOCAL_TEST_LOAD_HOLD
+  CFLAGS += -DPN_LOCAL_TEST_LOAD_HOLD
+endif
 
 # ============================================================
 # Header dependencies — DISCOVERED, never hand-listed
