@@ -5,16 +5,16 @@
  * @brief  The RIFE 4.25 IFNet forward (rife.h) over the op table: Head per image, five IFBlocks
  *         coarse to fine, warp + sigmoid blend.
  *
+ * @status None
+ * @issues None
+ * @todo   None
+ *
  * Per block i at s = scale_list[i] / scale, all at the padded size P = hp x wp unless noted:
  *   cat [28][P] = warp(img0), warp(img1), warp(f0), warp(f1), t, mask, feat, flow  (block 0: the first
  *   15 channels with the unwarped images and features); x = resize(cat, 1/s), its flow channels / s;
  *   conv0 (two stride-2 convs + LeakyReLU) -> 8 ResConv -> ConvTranspose -> PixelShuffle(2) -> 13
  *   channels at 1/s; resize back x s, flow x s. Flow is added to the previous flow (block 0: set);
  *   mask and feat replace theirs. The output is warp(img0)·σ(mask) + warp(img1)·(1 − σ(mask)).
- *
- * @status None
- * @issues None
- * @todo   None
  */
 
 #include "rife.h"
