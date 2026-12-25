@@ -1,4 +1,3 @@
-| `reference_text` | text | What `reference` says (4,096 bytes at most); optional: without it the voice is x-vector only || `POST` | `/v1/audio/voices/encode` | a cloned voice file from a reference clip | client |
 # Moltra — HTTP API Reference
 
 The server speaks HTTP/1.1 over TCP. Every response carries
