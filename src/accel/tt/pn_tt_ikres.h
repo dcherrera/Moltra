@@ -1,0 +1,66 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   pn_tt_ikres.h
+ * @brief  Inkling 2's residual stream on the card (foundry ft_tt_op_ikres.h, program `ikres`): one residency, a pool
+ *         of stream vectors (three exact bf16 pieces each: the host's fp32), the short convs with their residual adds
+ *         (bit for bit the CPU's), and the depth mixes with their RMS norms (the card's arithmetic, not host-exact).
+ * One call is one descriptor, awaited. The caller owns the pool's vector numbers and the history rings' order.
+ * @status New 2026-12-24.
+ * @issues None
+ * @todo   None
+ */
+#ifndef PN_TT_IKRES_H
+#define PN_TT_IKRES_H
+
+#include <stdint.h>
+
+#include "pn_tt_device.h"
+#include "pn_tt_residency.h"
+
+typedef struct pn_tt_ikres pn_tt_ikres;
+
+/** A constant operand or a history ring in card DRAM. */
+typedef struct {
+    uint32_t bank, address;
+} pn_tt_ikres_buffer;
+
+/**
+ * Arm the program on one core (PN_IK_TT_STREAM_CORE, default 63), a pool of `vectors` stream vectors of
+ * 32 * strip_tiles values, the constants (eps_mix 1e-6, `eps_norm`, `conv_scale`).
+ * @return the handle, or NULL with the reason on stderr
+ */
+pn_tt_ikres *pn_tt_ikres_arm(pn_tt_device *device, uint32_t strip_tiles, uint32_t vectors, float eps_norm,
+                             float conv_scale);
+void pn_tt_ikres_release(pn_tt_ikres *r);
+/* The ikres core's residency (for its replica table, pn_tt_publish_replica_map_to). */
+const pn_tt_residency *pn_tt_ikres_residency(const pn_tt_ikres *r);
+
+/** Pool vector `v` from / to host fp32 (E values). */
+int pn_tt_ikres_put(pn_tt_ikres *r, uint32_t v, const float *x);
+int pn_tt_ikres_get(pn_tt_ikres *r, uint32_t v, float *x);
+
+/** Constant operands, built and uploaded once: conv taps w [E][4], `nq` queries [nq][E], gamma [E]. A history ring:
+ *  three zeroed rows (pn_tt_ikres_zero_history clears one again). */
+int pn_tt_ikres_taps(pn_tt_ikres *r, const float *w, pn_tt_ikres_buffer *out);
+int pn_tt_ikres_queries(pn_tt_ikres *r, const float *q, uint32_t nq, pn_tt_ikres_buffer *out);
+int pn_tt_ikres_gamma(pn_tt_ikres *r, const float *gamma, pn_tt_ikres_buffer *out);
+int pn_tt_ikres_history(pn_tt_ikres *r, pn_tt_ikres_buffer *out);
+int pn_tt_ikres_zero_history(pn_tt_ikres *r, const pn_tt_ikres_buffer *h);
+
+/** pool[out] = conv(x; hist; taps) [+ pool[cur] when `residual`]; x then over the oldest row (`order` oldest first). */
+int pn_tt_ikres_conv(pn_tt_ikres *r, uint32_t cur, uint32_t out, int residual, const pn_tt_activation *x,
+                     const pn_tt_ikres_buffer *taps, const pn_tt_ikres_buffer *hist, const uint32_t order[3]);
+
+/** pool[out] = pool[cur] + v, v uploaded from host fp32 (E values). */
+int pn_tt_ikres_add(pn_tt_ikres *r, uint32_t cur, uint32_t out, const float *v);
+
+/** The mix of `nr` pool vectors under `nq` queries into row 0 of `outputs` (output j at tile j * strip_tiles: one strip
+ *  of nq * strip_tiles tiles); `gamma` NULL or the outputs' RMS norm. */
+int pn_tt_ikres_mix(pn_tt_ikres *r, const uint32_t *rows, uint32_t nr, uint32_t nq, const pn_tt_ikres_buffer *queries,
+                    const pn_tt_ikres_buffer *gamma, const pn_tt_activation *outputs);
+
+/** Descriptors run and their host wall (issue + await). */
+void pn_tt_ikres_stats(const pn_tt_ikres *r, uint64_t *runs, double *seconds);
+
+#endif /* PN_TT_IKRES_H */

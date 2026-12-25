@@ -23,6 +23,10 @@
 #include "../src/core/engine.h"
 #include "../src/models/llama.h"
 #include "../src/models/zimage.h"
+#include "../src/formats/gguf_ingot.h"
+#include "../src/image/png.h"
+#include "../src/image/rgb.h"
+#include "ingot/container/ingot_writer.h"
 #include "zimage_tiny.h"
 
 #define DIR "build/test_zimage_model"
@@ -302,6 +306,8 @@ static float *r_resnet(const char *pre, const float *x, int cin, int cout, int h
     return y;
 }
 
+static void r_mid_attn(const char *A, float *x, int c, int hw);
+
 static void r_vae(const float *lat, int lh, int lw, float *rgb) {
     const int top = TZ_VAE_CH[3];
     int h = lh, w = lw, c = top;
@@ -310,28 +316,7 @@ static void r_vae(const float *lat, int lh, int lw, float *rgb) {
         z[i] = lat[i] / 0.3611f + 0.1159f;
     r_conv(z, TZ_IN, h, w, "vae.decoder.conv_in", top, 3, x);
     y = r_resnet("vae.decoder.mid_block.resnets.0", x, c, c, h, w), free(x), x = y;
-    {   /* mid attention */
-        const int hw = h * w;
-        const char *A = "vae.decoder.mid_block.attentions.0";
-        char n[128];
-        float *t = malloc((size_t)c * hw * 4), *tt = malloc((size_t)c * hw * 4), *q = malloc((size_t)c * hw * 4),
-              *k = malloc((size_t)c * hw * 4), *v = malloc((size_t)c * hw * 4), *a = malloc((size_t)c * hw * 4);
-        snprintf(n, sizeof(n), "%s.group_norm", A), r_gn(t, x, n, c, hw, 0);
-        for (int ch = 0; ch < c; ch++)
-            for (int p = 0; p < hw; p++)
-                tt[(size_t)p * c + ch] = t[(size_t)ch * hw + p];
-#define AW(s) (snprintf(n, sizeof(n), "%s.%s", A, s), G(n))
-        r_lin(tt, hw, AW("to_q.weight"), AW("to_q.bias"), c, c, q);
-        r_lin(tt, hw, AW("to_k.weight"), AW("to_k.bias"), c, c, k);
-        r_lin(tt, hw, AW("to_v.weight"), AW("to_v.bias"), c, c, v);
-        r_attn(q, k, v, hw, 1, c, a);
-        r_lin(a, hw, AW("to_out.0.weight"), AW("to_out.0.bias"), c, c, tt);
-#undef AW
-        for (int ch = 0; ch < c; ch++)
-            for (int p = 0; p < hw; p++)
-                x[(size_t)ch * hw + p] += tt[(size_t)p * c + ch];
-        free(t), free(tt), free(q), free(k), free(v), free(a);
-    }
+    r_mid_attn("vae.decoder.mid_block.attentions.0", x, c, h * w);
     y = r_resnet("vae.decoder.mid_block.resnets.1", x, c, c, h, w), free(x), x = y;
     char n[128];
     for (int lvl = 0; lvl < 4; lvl++) {
@@ -359,6 +344,167 @@ static void r_vae(const float *lat, int lh, int lw, float *rgb) {
     free(t), free(x), free(z);
 }
 
+/* Single-head attention over the hw pixels of x[c][hw], residual. */
+static void r_mid_attn(const char *A, float *x, int c, int hw) {
+    char n[128];
+    float *t = malloc((size_t)c * hw * 4), *tt = malloc((size_t)c * hw * 4), *q = malloc((size_t)c * hw * 4),
+          *k = malloc((size_t)c * hw * 4), *v = malloc((size_t)c * hw * 4), *a = malloc((size_t)c * hw * 4);
+    snprintf(n, sizeof(n), "%s.group_norm", A), r_gn(t, x, n, c, hw, 0);
+    for (int ch = 0; ch < c; ch++)
+        for (int p = 0; p < hw; p++)
+            tt[(size_t)p * c + ch] = t[(size_t)ch * hw + p];
+#define AW(s) (snprintf(n, sizeof(n), "%s.%s", A, s), G(n))
+    r_lin(tt, hw, AW("to_q.weight"), AW("to_q.bias"), c, c, q);
+    r_lin(tt, hw, AW("to_k.weight"), AW("to_k.bias"), c, c, k);
+    r_lin(tt, hw, AW("to_v.weight"), AW("to_v.bias"), c, c, v);
+    r_attn(q, k, v, hw, 1, c, a);
+    r_lin(a, hw, AW("to_out.0.weight"), AW("to_out.0.bias"), c, c, tt);
+#undef AW
+    for (int ch = 0; ch < c; ch++)
+        for (int p = 0; p < hw; p++)
+            x[(size_t)ch * hw + p] += tt[(size_t)p * c + ch];
+    free(t), free(tt), free(q), free(k), free(v), free(a);
+}
+
+/* The encoder's downsample: 3x3, stride 2, zero pad right / bottom by 1 (none left / top). */
+static void r_down(const float *x, int c, int h, int w, const char *base, float *y) {
+    char n[128];
+    snprintf(n, sizeof(n), "%s.weight", base);
+    const float *wt = G(n);
+    snprintf(n, sizeof(n), "%s.bias", base);
+    const float *b = G(n);
+    for (int o = 0; o < c; o++)
+        for (int oy = 0; oy < h / 2; oy++)
+            for (int ox = 0; ox < w / 2; ox++) {
+                double acc = b[o];
+                for (int ci = 0; ci < c; ci++)
+                    for (int ky = 0; ky < 3; ky++)
+                        for (int kx = 0; kx < 3; kx++) {
+                            const int iy = 2 * oy + ky, ix = 2 * ox + kx;
+                            if (iy < h && ix < w)
+                                acc += (double)wt[((size_t)(o * c + ci) * 3 + ky) * 3 + kx] * x[((size_t)ci * h + iy) * w + ix];
+                        }
+                y[((size_t)o * (h / 2) + oy) * (w / 2) + ox] = (float)acc;
+            }
+}
+
+static void r_vae_enc(const float *rgb, int h, int w, float *lat) {
+    const int top = TZ_VAE_CH[3];
+    float *x = malloc((size_t)TZ_VAE_CH[0] * h * w * 4), *y;
+    r_conv(rgb, 3, h, w, "vae.encoder.conv_in", TZ_VAE_CH[0], 3, x);
+    char n[128];
+    for (int lvl = 0; lvl < 4; lvl++) {
+        const int ci = TZ_VAE_CH[lvl > 0 ? lvl - 1 : 0], co = TZ_VAE_CH[lvl];
+        snprintf(n, sizeof(n), "vae.encoder.down_blocks.%d.resnets.0", lvl);
+        y = r_resnet(n, x, ci, co, h, w), free(x), x = y;
+        if (lvl < 3) {
+            y = malloc((size_t)co * (h / 2) * (w / 2) * 4);
+            snprintf(n, sizeof(n), "vae.encoder.down_blocks.%d.downsamplers.0.conv", lvl), r_down(x, co, h, w, n, y);
+            free(x), x = y, h /= 2, w /= 2;
+        }
+    }
+    y = r_resnet("vae.encoder.mid_block.resnets.0", x, top, top, h, w), free(x), x = y;
+    r_mid_attn("vae.encoder.mid_block.attentions.0", x, top, h * w);
+    y = r_resnet("vae.encoder.mid_block.resnets.1", x, top, top, h, w), free(x), x = y;
+    float *t = malloc((size_t)top * h * w * 4), *o = malloc((size_t)2 * TZ_IN * h * w * 4);
+    r_gn(t, x, "vae.encoder.conv_norm_out", top, h * w, 1);
+    r_conv(t, top, h, w, "vae.encoder.conv_out", 2 * TZ_IN, 3, o);
+    for (int i = 0; i < TZ_IN * h * w; i++)
+        lat[i] = (o[i] - 0.1159f) * 0.3611f;
+    free(t), free(o), free(x);
+}
+
+static void test_encoder_matches_reference(void) {
+    zim_model *m = zim_open(ZPATH, ZIM_TE_F32);
+    ASSERT_TRUE(m && m->vae.has_encoder);
+    enum { H = 32, W = 48 };
+    float rgb[3 * H * W], ours[TZ_IN * (H / 8) * (W / 8)], ref[TZ_IN * (H / 8) * (W / 8)];
+    fill(rgb, sizeof(rgb) / 4, 41);
+    ASSERT_INT_EQ(0, zim_vae_encode(m, rgb, H, W, ours));
+    r_vae_enc(rgb, H, W, ref);
+    const float e = rel_err(ours, ref, sizeof(ours) / 4);
+    printf("    VAE encoder rel err %.3g\n", (double)e);
+    ASSERT_TRUE(e < 2e-5f);
+    ASSERT_INT_EQ(-1, zim_vae_encode(m, rgb, 30, W, ours));   /* not a multiple of 8 */
+    zim_close(m);
+}
+
+/* Image-to-image: the start table, strength 1 == text-to-image, and strength 0.6 == the loop by hand. */
+static void test_img2img(void) {
+    zim_model *m = zim_open(ZPATH, ZIM_TE_F32);
+    ASSERT_NOT_NULL(m);
+    ASSERT_INT_EQ(6, zim_img2img_start(m, 0.3f));
+    ASSERT_INT_EQ(3, zim_img2img_start(m, 0.6f));
+    ASSERT_INT_EQ(0, zim_img2img_start(m, 1.0f));
+    ASSERT_INT_EQ(-1, zim_img2img_start(m, 0.0f));
+    /* diffusers parses strength as a double: 1/3 gives 6; a float 1/3 (0.33333334) would give 5 */
+    ASSERT_INT_EQ(6, zim_img2img_start(m, 0.3333333333));
+    ASSERT_INT_EQ(6, zim_img2img_start(m, 1.0 / 3.0));
+    enum { W = 32, H = 32, N = TZ_IN * (H / 8) * (W / 8), NC = 5 };
+    float cap[NC * TZ_CAP], noise[N], init[N], t2i[N], got[N], x[N], v[N];
+    fill(cap, sizeof(cap) / 4, 51), fill(noise, N, 52), fill(init, N, 53);
+    zim_sample_req req = { .cap = cap, .n_cap = NC, .width = W, .height = H, .noise = noise };
+    ASSERT_INT_EQ(0, zim_sample(m, &req, t2i, NULL));
+    req.init = init, req.strength = 1.0f;
+    ASSERT_INT_EQ(0, zim_sample(m, &req, got, NULL));
+    ASSERT_TRUE(memcmp(t2i, got, sizeof(got)) == 0);
+    req.strength = 0.6f;
+    ASSERT_INT_EQ(0, zim_sample(m, &req, got, NULL));
+    pn_diff_sigmas sg;
+    zim_sigmas(m, &sg);
+    for (int i = 0; i < N; i++)
+        x[i] = sg.sigma[3] * noise[i] + (1.0f - sg.sigma[3]) * init[i];
+    for (int s = 3; s < 8; s++) {
+        ASSERT_INT_EQ(0, zim_dit_forward(m, x, H / 8, W / 8, sg.sigma[s], cap, NC, v));
+        for (int i = 0; i < N; i++)
+            x[i] = x[i] + (sg.sigma[s + 1] - sg.sigma[s]) * -v[i];
+    }
+    ASSERT_TRUE(memcmp(x, got, sizeof(x)) == 0);
+    zim_close(m);
+}
+
+/* Inpaint: kept latents end as the init exactly; paste-back keeps unmasked pixels byte for byte. */
+static void test_inpaint(void) {
+    zim_model *m = zim_open(ZPATH, ZIM_TE_F32);
+    ASSERT_NOT_NULL(m);
+    enum { W = 32, H = 32, LW = W / 8, LH = H / 8, N = TZ_IN * LH * LW, NC = 5 };
+    float cap[NC * TZ_CAP], noise[N], init[N], got[N], mask[LH * LW];
+    fill(cap, sizeof(cap) / 4, 61), fill(noise, N, 62), fill(init, N, 63);
+    for (int i = 0; i < LH * LW; i++)
+        mask[i] = (i % LW) >= LW / 2;   /* repaint the right half */
+    zim_sample_req req = { .cap = cap, .n_cap = NC, .width = W, .height = H, .noise = noise, .init = init,
+                           .strength = 1.0f, .mask = mask };
+    ASSERT_INT_EQ(0, zim_sample(m, &req, got, NULL));
+    int kept_equal = 1, repainted_differ = 0;
+    for (int i = 0; i < N; i++) {
+        if (mask[i % (LH * LW)] == 0.0f)
+            kept_equal &= got[i] == init[i];
+        else
+            repainted_differ |= got[i] != init[i];
+    }
+    ASSERT_TRUE(kept_equal);
+    ASSERT_TRUE(repainted_differ);
+    /* pixels: a 20 x 12 image, the mask a 10 x 6 box */
+    enum { PW = 20, PH = 12 };
+    uint8_t out[PW * PH * 3], in[PW * PH * 3], mk[PW * PH];
+    for (int i = 0; i < PW * PH; i++) {
+        mk[i] = (i % PW) >= 5 && (i % PW) < 15 && (i / PW) >= 3 && (i / PW) < 9;
+        for (int c = 0; c < 3; c++)
+            in[3 * i + c] = (uint8_t)(i * 7 + c), out[3 * i + c] = 200;
+    }
+    zim_inpaint_paste(out, in, mk, PW, PH, 2);
+    for (int i = 0; i < PW * PH; i++) {
+        const int x = i % PW, y = i / PW, inner = x >= 7 && x <= 12 && y >= 5 && y <= 6;
+        if (!mk[i])
+            ASSERT_TRUE(memcmp(out + 3 * i, in + 3 * i, 3) == 0);
+        if (inner)
+            ASSERT_INT_EQ(200, out[3 * i]);
+    }
+    ASSERT_INT_EQ(200, out[3 * (5 * PW + 10)]);    /* distance 3 from a kept pixel: generated */
+    ASSERT_TRUE(out[3 * (3 * PW + 5)] != 200);     /* distance 1: blended */
+    zim_close(m);
+}
+
 static void test_vae_matches_reference(void) {
     zim_model *m = zim_open(ZPATH, ZIM_TE_F32);
     ASSERT_NOT_NULL(m);
@@ -370,12 +516,19 @@ static void test_vae_matches_reference(void) {
     const float e = rel_err(ours, ref, (size_t)3 * 64 * LH * LW);
     printf("    VAE rel err %.3g\n", (double)e);
     ASSERT_TRUE(e < 2e-5f);
-    /* conv row chunks of one output row: the same bytes */
+    /* conv row chunks of one output row: the same bytes with Accelerate (its sum order does not depend on the
+     * GEMM's N); other BLAS (OpenBLAS) pick kernels by shape, so there the chunked decode meets the same bar */
     float *chunked = malloc(3 * 64 * LH * LW * 4);
     zim_vae_cpu_set_chunk_floats(1);
     ASSERT_INT_EQ(0, zim_vae_decode(m, lat, LH, LW, chunked));
     zim_vae_cpu_set_chunk_floats(0);
+#ifdef __APPLE__
     ASSERT_TRUE(memcmp(ours, chunked, (size_t)3 * 64 * LH * LW * 4) == 0);
+#else
+    const float ec = rel_err(chunked, ref, (size_t)3 * 64 * LH * LW);
+    printf("    chunked VAE rel err %.3g\n", (double)ec);
+    ASSERT_TRUE(ec < 2e-5f);
+#endif
     free(chunked);
     free(ours), free(ref);
     zim_close(m);
@@ -443,7 +596,7 @@ static void test_sample_deterministic_and_cancel(void) {
     ASSERT_INT_EQ(0, zim_te_encode(m, "a red cube", &cap, &nc));
     enum { W = 48, H = 32 };
     uint8_t a[W * H * 3], b[W * H * 3], c[W * H * 3];
-    zim_sample_req req = { cap, nc, W, H, 42, NULL, on_step, NULL };
+    zim_sample_req req = { .cap = cap, .n_cap = nc, .width = W, .height = H, .seed = 42, .on_step = on_step };
     calls = 0;
     ASSERT_INT_EQ(0, zim_sample(m, &req, NULL, a));
     ASSERT_INT_EQ(8, calls);
@@ -475,7 +628,7 @@ static void test_sigmas_and_manual_euler(void) {
     enum { W = 32, H = 32, N = TZ_IN * (H / 8) * (W / 8), NC = 5 };
     float cap[NC * TZ_CAP], noise[N], x[N], v[N], got[N];
     fill(cap, sizeof(cap) / 4, 31), fill(noise, N, 32);
-    zim_sample_req req = { cap, NC, W, H, 0, noise, NULL, NULL };
+    zim_sample_req req = { .cap = cap, .n_cap = NC, .width = W, .height = H, .noise = noise };
     ASSERT_INT_EQ(0, zim_sample(m, &req, got, NULL));
     memcpy(x, noise, sizeof(x));
     for (int s = 0; s < 8; s++) {
@@ -486,6 +639,54 @@ static void test_sigmas_and_manual_euler(void) {
     }
     ASSERT_TRUE(memcmp(x, got, sizeof(x)) == 0);
     zim_close(m);
+}
+
+/* The q8 profile: DiT matrices (rows a multiple of 32) and the text encoder in Q8_0; close to the oracle. */
+static void test_q8_profile(void) {
+    zim_model *o = zim_open(ZPATH, ZIM_TE_F32), *q = zim_open_q8(ZPATH);
+    ASSERT_TRUE(o && q);
+    ASSERT_INT_EQ(PN_DIT_W_Q8_0, (int)q->layers[0].q.type);
+    ASSERT_INT_EQ(PN_DIT_W_Q8_0, (int)q->cap_lin.type);
+    ASSERT_INT_EQ(PN_DIT_W_BF16, (int)q->x_emb.type);      /* 16 inputs: not a Q8_0 row */
+    ASSERT_INT_EQ(PN_DIT_W_BF16, (int)q->vae.conv_in.type);
+    ASSERT_INT_EQ(ZIM_TE_Q8_0, (int)q->te_format);
+    enum { LH = 8, LW = 8, NC = 6 };
+    float x[TZ_IN * LH * LW], cap[NC * TZ_CAP], a[TZ_IN * LH * LW], b[TZ_IN * LH * LW];
+    fill(x, sizeof(x) / 4, 71), fill(cap, sizeof(cap) / 4, 72);
+    ASSERT_INT_EQ(0, zim_dit_forward(o, x, LH, LW, 0.5f, cap, NC, a));
+    ASSERT_INT_EQ(0, zim_dit_forward(q, x, LH, LW, 0.5f, cap, NC, b));
+    const float e = rel_err(b, a, sizeof(a) / 4);
+    printf("    q8 DiT vs oracle rel err %.3g\n", (double)e);
+    ASSERT_TRUE(e > 0.0f && e < 0.05f);
+    zim_close(o), zim_close(q);
+}
+
+/* The kept .ingot of the same file: every profile gives the plain file's bytes; the engine takes it. */
+static void test_ingot_loads_like_gguf(void) {
+    ingot_encode_options opt = { .threads = 2 };
+    ingot_encode_stats st;
+    ASSERT_INT_EQ(0, ingot_encode_file(ZPATH, DIR "/tiny_zimage.ingot", &opt, &st));
+    enum { LH = 8, LW = 8, NC = 6, N = TZ_IN * LH * LW };
+    float x[N], cap[NC * TZ_CAP], a[N], b[N];
+    fill(x, N, 81), fill(cap, sizeof(cap) / 4, 82);
+    for (int q8 = 0; q8 < 2; q8++) {
+        zim_model *g = q8 ? zim_open_q8(ZPATH) : zim_open(ZPATH, ZIM_TE_F32);
+        zim_model *c = q8 ? zim_open_q8(DIR "/tiny_zimage.ingot") : zim_open(DIR "/tiny_zimage.ingot", ZIM_TE_F32);
+        ASSERT_TRUE(g && c && pn_gguf_is_coded(c->gguf));
+        ASSERT_INT_EQ(0, zim_dit_forward(g, x, LH, LW, 0.5f, cap, NC, a));
+        ASSERT_INT_EQ(0, zim_dit_forward(c, x, LH, LW, 0.5f, cap, NC, b));
+        ASSERT_TRUE(memcmp(a, b, sizeof(a)) == 0);
+        float *fg = NULL, *fc = NULL;
+        int ng = 0, nc = 0;
+        ASSERT_INT_EQ(0, zim_te_encode(g, "abc", &fg, &ng));
+        ASSERT_INT_EQ(0, zim_te_encode(c, "abc", &fc, &nc));
+        ASSERT_TRUE(ng == nc && memcmp(fg, fc, (size_t)ng * TZ_CAP * 4) == 0);
+        free(fg), free(fc);
+        zim_close(g), zim_close(c);
+    }
+    pn_model *pm = pn_load(DIR "/tiny_zimage.ingot");
+    ASSERT_TRUE(pm && pm->config.arch == PN_ARCH_ZIMAGE);
+    pn_model_free(pm);
 }
 
 static void test_missing_tensor_refused(void) {
@@ -507,6 +708,145 @@ static void test_engine_arch_hook(void) {
     pn_model_free(pm);
 }
 
+/* ---- `moltra image` with an init image not at the output size ---- */
+
+static int put_png(const char *path, const uint8_t *rgb, int w, int h) {
+    unsigned char *png = NULL;
+    size_t n = 0;
+    FILE *f = pn_png_encode(rgb, w, h, &png, &n) == 0 ? fopen(path, "wb") : NULL;
+    int ok = f && fwrite(png, 1, n, f) == n;
+    if (f)
+        ok = fclose(f) == 0 && ok;
+    free(png);
+    return ok ? 0 : -1;
+}
+
+static uint8_t *get_png(const char *path, int *w, int *h) {
+    static unsigned char buf[1 << 16];
+    FILE *f = fopen(path, "rb");
+    size_t n = f ? fread(buf, 1, sizeof(buf), f) : 0;
+    if (f)
+        fclose(f);
+    uint8_t *rgb = NULL;
+    return n && pn_png_decode(buf, n, &rgb, w, h, NULL) == 0 ? rgb : NULL;
+}
+
+/* No --size: the 40 x 37 init sets 32 x 32 (floored to 16), resized with Lanczos; the mask (left half
+ * white) too. Pixels well right of the mask edge come back as the resized init, byte for byte. */
+static void test_cli_init_resize(void) {
+    enum { SW = 40, SH = 37, W = 32, H = 32 };
+    static uint8_t init[SW * SH * 3], mask[SW * SH * 3], want[W * H * 3];
+    for (int i = 0; i < SW * SH; i++)
+        for (int c = 0; c < 3; c++) {
+            init[3 * i + c] = (uint8_t)((i * 37 + c * 91) ^ (i >> 3));
+            mask[3 * i + c] = (i % SW) < SW / 2 ? 255 : 0;
+        }
+    ASSERT_INT_EQ(0, put_png(DIR "/init.png", init, SW, SH));
+    ASSERT_INT_EQ(0, put_png(DIR "/mask.png", mask, SW, SH));
+    char *argv[] = { "image", "--model", ZPATH, "--prompt", "a red fox", "--seed", "7", "--init", DIR "/init.png",
+                     "--mask", DIR "/mask.png", "--strength", "0.6", "-o", DIR "/cli.png" };
+    ASSERT_INT_EQ(0, pn_zimage_cli_main((int)(sizeof(argv) / sizeof(argv[0])), argv));
+    int w = 0, h = 0;
+    uint8_t *got = get_png(DIR "/cli.png", &w, &h);
+    ASSERT_NOT_NULL(got);
+    ASSERT_TRUE(w == W && h == H);
+    ASSERT_INT_EQ(0, pn_u8_resize_lanczos(init, SW, SH, 3, want, W, H));
+    int kept = 1, repainted = 0;
+    for (int y = 0; got && y < H; y++)
+        for (int x = 0; x < W; x++) {
+            const int same = memcmp(got + 3 * (y * W + x), want + 3 * (y * W + x), 3) == 0;
+            if (x >= 20)
+                kept &= same;
+            else if (x < 8)
+                repainted |= !same;
+        }
+    ASSERT_TRUE(kept);
+    ASSERT_TRUE(repainted);
+    free(got);
+    /* --size wins over the init's own size */
+    char *argv2[] = { "image", "--model", ZPATH, "--prompt", "a red fox", "--size", "48x16", "--init",
+                      DIR "/init.png", "-o", DIR "/cli2.png" };
+    ASSERT_INT_EQ(0, pn_zimage_cli_main((int)(sizeof(argv2) / sizeof(argv2[0])), argv2));
+    got = get_png(DIR "/cli2.png", &w, &h);
+    ASSERT_TRUE(got && w == 48 && h == 16);
+    free(got);
+}
+
+/* Body of a '<f4' .npy written by `moltra image --dump` (header skipped): malloc'd values, count in *n. */
+static float *get_npy(const char *path, size_t *n) {
+    unsigned char pre[10];
+    FILE *f = fopen(path, "rb");
+    float *v = NULL;
+    *n = 0;
+    if (f && fread(pre, 1, 10, f) == 10 && fseek(f, 0, SEEK_END) == 0) {
+        const long hlen = 10 + (long)(pre[8] | pre[9] << 8), end = ftell(f);
+        *n = end > hlen ? (size_t)(end - hlen) / 4 : 0;
+        v = *n && fseek(f, hlen, SEEK_SET) == 0 ? malloc(*n * 4) : NULL;
+        if (v && fread(v, 4, *n, f) != *n)
+            free(v), v = NULL, *n = 0;
+    }
+    if (f)
+        fclose(f);
+    return v;
+}
+
+static int file_exists(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+/* --dump of an inpaint run: init_lat.npy == the encoder's output and mask_lat.npy == the latent mask, byte for
+ * byte; step latents are named by schedule index (strength 0.6 starts at 3: lat_4..lat_8, no lat_1..lat_3);
+ * decode.png is written before the paste-back. */
+static void test_cli_modes_dump(void) {
+    enum { W = 32, H = 32, LH = H / 8, LW = W / 8 };
+    static uint8_t init[W * H * 3], mask[W * H * 3], m1[W * H];
+    static float planar[3 * W * H], enc[TZ_IN * LH * LW], mlat[LH * LW];
+    for (int i = 0; i < W * H; i++)
+        for (int c = 0; c < 3; c++) {
+            init[3 * i + c] = (uint8_t)((i * 53 + c * 29) ^ (i >> 2));
+            mask[3 * i + c] = m1[i] = (i / W) < H / 2 ? 255 : 0;
+        }
+    ASSERT_INT_EQ(0, put_png(DIR "/minit.png", init, W, H));
+    ASSERT_INT_EQ(0, put_png(DIR "/mmask.png", mask, W, H));
+    char p[256];
+    /* a file left by an earlier run proves nothing */
+    const char *stale[] = { "init_lat", "mask_lat", "lat_1", "lat_2", "lat_3",
+                            "lat_4", "lat_5", "lat_6", "lat_7", "lat_8" };
+    for (size_t i = 0; i < sizeof(stale) / sizeof(stale[0]); i++) {
+        snprintf(p, sizeof(p), DIR "/mdump/%s.npy", stale[i]);
+        remove(p);
+    }
+    remove(DIR "/mdump/decode.png");
+    char *argv[] = { "image", "--model", ZPATH, "--prompt", "a red fox", "--seed", "9", "--init", DIR "/minit.png",
+                     "--mask", DIR "/mmask.png", "--strength", "0.6", "--dump", DIR "/mdump", "-o", DIR "/mcli.png" };
+    ASSERT_INT_EQ(0, pn_zimage_cli_main((int)(sizeof(argv) / sizeof(argv[0])), argv));
+    zim_model *m = zim_open(ZPATH, ZIM_TE_F32);
+    ASSERT_NOT_NULL(m);
+    pn_rgb_to_planar(init, W, H, planar);
+    ASSERT_INT_EQ(0, zim_vae_encode(m, planar, H, W, enc));
+    zim_mask_to_latent(m1, W, H, mlat);
+    zim_close(m);
+    size_t n = 0;
+    float *got = get_npy(DIR "/mdump/init_lat.npy", &n);
+    ASSERT_TRUE(got && n == sizeof(enc) / 4 && memcmp(got, enc, sizeof(enc)) == 0);
+    free(got);
+    got = get_npy(DIR "/mdump/mask_lat.npy", &n);
+    ASSERT_TRUE(got && n == sizeof(mlat) / 4 && memcmp(got, mlat, sizeof(mlat)) == 0);
+    free(got);
+    for (int k = 1; k <= 8; k++) {
+        snprintf(p, sizeof(p), DIR "/mdump/lat_%d.npy", k);
+        ASSERT_INT_EQ(k > 3, file_exists(p));
+    }
+    /* decode.png is the VAE's image before the paste-back: the output differs from it where the init came back */
+    int w = 0, h = 0, w2 = 0, h2 = 0;
+    uint8_t *dec = get_png(DIR "/mdump/decode.png", &w, &h), *out = get_png(DIR "/mcli.png", &w2, &h2);
+    ASSERT_TRUE(dec && out && w == W && h == H && w2 == W && h2 == H);
+    ASSERT_TRUE(dec && out && memcmp(dec, out, sizeof(init)) != 0);
+    ASSERT_TRUE(out && memcmp(out + 3 * W * (H - 2), init + 3 * W * (H - 2), 3 * W * 2) == 0);   /* kept rows */
+    free(dec), free(out);
+}
+
 int main(void) {
     printf("Z-Image model tests (tiny synthetic GGUF)\n");
     mkdir("build", 0755);
@@ -518,12 +858,19 @@ int main(void) {
     }
     RUN_TEST(dit_matches_reference);
     RUN_TEST(vae_matches_reference);
+    RUN_TEST(encoder_matches_reference);
+    RUN_TEST(img2img);
+    RUN_TEST(inpaint);
     RUN_TEST(template_ids);
     RUN_TEST(te_view_equals_plain_qwen3);
     RUN_TEST(sample_deterministic_and_cancel);
     RUN_TEST(sigmas_and_manual_euler);
+    RUN_TEST(q8_profile);
+    RUN_TEST(ingot_loads_like_gguf);
     RUN_TEST(missing_tensor_refused);
     RUN_TEST(engine_arch_hook);
+    RUN_TEST(cli_init_resize);
+    RUN_TEST(cli_modes_dump);
     tz_free(&TZ);
     TEST_REPORT();
     return __ft_failed > 0 ? 1 : 0;

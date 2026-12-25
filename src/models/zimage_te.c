@@ -22,7 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../../foundry/tokenizer/tokenizer.h"
+#include "tokenizer/tokenizer.h"
 #include "../core/bpe_specials.h"
 #include "../core/engine.h"
 #include "llama.h"
@@ -63,6 +63,15 @@ static int is_te_tensor(const char *name, void *ctx) {
     return strncmp(name, "dit.", 4) != 0 && strncmp(name, "vae.", 4) != 0;
 }
 
+/* The view reads each tensor through the model (an .ingot decodes it) and gives it back after converting it. */
+static const void *te_acquire(const char *name, void *ctx) {
+    return zim_tensor_acquire(ctx, name);
+}
+
+static void te_release(const char *name, void *ctx) {
+    zim_tensor_release(ctx, name);
+}
+
 int zim_te_load(zim_model *m) {
     if (!m)
         return -1;
@@ -71,7 +80,7 @@ int zim_te_load(zim_model *m) {
     /* the file's `te` tensors converted, `zimage.te.*` keys as `qwen3.*`, the KV ring sized to the prompt cap */
     const pn_llama_view_opts o = { "zimage.te.", "qwen3", is_te_tensor, NULL,
                                    m->te_format == ZIM_TE_Q8_0 ? PN_LLAMA_VIEW_Q8_0 : PN_LLAMA_VIEW_F32,
-                                   m->max_prompt_tokens + TE_CTX_SLACK, NULL, NULL, NULL };
+                                   m->max_prompt_tokens + TE_CTX_SLACK, te_acquire, te_release, m };
     pn_model *te = pn_llama_view_model(pn_llama_view(m->gguf, &o), PN_ARCH_QWEN3);
     if (!te || te->config.n_layer != m->te_layers || te->config.n_embd != m->te_hidden) {
         fprintf(stderr, "zimage: the text encoder does not load as Qwen3\n");

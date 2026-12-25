@@ -56,8 +56,12 @@ typedef struct zim_vae_ops {
 
 /** The CPU VAE ops (thread count shared with pn_dit_ops_cpu). */
 const zim_vae_ops *zim_vae_ops_cpu(void);
+/** The CUDA VAE ops, on the die pn_dit_ops_cuda picked (zimage_ops_cuda.c); NULL without CUDA or before it. */
+const zim_vae_ops *zim_vae_ops_cuda(void);
 /** Test hook: im2col floats per conv chunk (0 = the default 16M); results do not depend on it. */
 void zim_vae_cpu_set_chunk_floats(size_t n);
+/** The same for the CUDA VAE ops (a no-op without CUDA). */
+void zim_vae_cuda_set_chunk_floats(size_t n);
 
 /** One transformer block (refiner or main). Norm gammas are backend buffers. */
 typedef struct {
@@ -78,12 +82,23 @@ typedef struct {
     pn_dit_weight q, k, v, o;
 } zim_vae_attn;
 
-/** The VAE decoder. */
+/** The VAE encoder (image-to-image, inpaint): conv_in, down levels (resnets, stride-2 conv), mid, out. */
+typedef struct {
+    pn_dit_weight conv_in, conv_out, down_conv[ZIM_VAE_LEVELS];
+    zim_resnet mid[2], down[ZIM_VAE_LEVELS][ZIM_VAE_MAX_RES];
+    zim_vae_attn mid_attn;
+    pn_dit_buf *norm_out_g, *norm_out_b;
+    int n_res;                /* resnets per encoder level (layers_per_block) */
+} zim_vae_enc;
+
+/** The VAE (decoder, and the encoder when the file has it). */
 typedef struct {
     pn_dit_weight conv_in, conv_out, up_conv[ZIM_VAE_LEVELS];
     zim_resnet mid[2], up[ZIM_VAE_LEVELS][ZIM_VAE_MAX_RES];
     zim_vae_attn mid_attn;
     pn_dit_buf *norm_out_g, *norm_out_b;
+    zim_vae_enc enc;
+    int has_encoder;
     int ch[ZIM_VAE_LEVELS];   /* block_out_channels */
     int n_res;                /* resnets per decoder level */
     int latent_ch, out_ch, groups;
@@ -118,12 +133,20 @@ typedef struct zim_model {
     ft_tokenizer *tok;
     pn_model *te;                /* loaded on demand (zim_te_load), NULL otherwise */
     zim_te_format te_format;
+    int dit_q8;                  /* DiT matrices quantised to Q8_0 at load (the q8 profiles) */
     /* owned host copies of every bf16 vector converted at load (freed at close) */
     void **owned;
     int n_owned, cap_owned;
     pn_dit_buf **bufs;
     int n_bufs, cap_bufs;
+    /* weights moved into the backend (ops->weight_upload), freed at close */
+    pn_dit_weight **dev_w;
+    int n_dev_w, cap_dev_w;
 } zim_model;
+
+/** A tensor's bytes (a coded file: decoded in place first), or NULL; release gives a coded tensor's memory back. */
+const void *zim_tensor_acquire(zim_model *m, const char *name);
+void zim_tensor_release(zim_model *m, const char *name);
 
 /** True when the GGUF is a Z-Image file (general.architecture "zimage"). */
 int zim_is_zimage_gguf(pn_gguf_file *gguf);
@@ -137,6 +160,18 @@ int zim_is_zimage_gguf(pn_gguf_file *gguf);
 zim_model *zim_open(const char *path, zim_te_format te_format);
 /** The same over an open GGUF; with owns_gguf, zim_close (and a failed load) closes it. */
 zim_model *zim_from_gguf(pn_gguf_file *gguf, zim_te_format te_format, int owns_gguf);
+/**
+ * The q8 profile: as zim_open, with every DiT matrix whose rows are a multiple of 32 quantised to
+ * Q8_0 at load (the reference quantiser, one tensor at a time; the bf16 pages are only read) and
+ * the text encoder as Q8_0. The VAE stays as stored (f32 math).
+ */
+zim_model *zim_open_q8(const char *path);
+/**
+ * Open on an op backend (NULL, NULL: the CPU). dit_q8 = the q8 profile's DiT. A backend with weight_upload
+ * gets every matrix as it loads (quantised first when dit_q8) and no host copy is kept.
+ */
+zim_model *zim_open_ops(const char *path, int dit_q8, zim_te_format te_format, const pn_dit_ops *ops,
+                        const zim_vae_ops *vops);
 void zim_close(zim_model *m);
 
 /** Tokenize `prompt` through the model's template: prefix + prompt + suffix, specials as single ids. */
@@ -172,6 +207,9 @@ typedef struct {
     int width, height;           /* multiples of 16 */
     uint64_t seed;
     const float *noise;          /* optional initial latent (overrides the seed), latent-sized */
+    const float *init;           /* image-to-image / inpaint: the encoded init latent (zim_vae_encode), or NULL */
+    double strength;             /* (0, 1]: the share of the schedule run from the noised init (double, as diffusers) */
+    const float *mask;           /* inpaint: latent-sized [lh][lw], 1 = repaint, 0 = keep; NULL = none */
     zim_step_fn on_step;
     void *user;
 } zim_sample_req;
@@ -182,6 +220,25 @@ typedef struct {
  * cancelled, -1 on error.
  */
 int zim_sample(zim_model *m, const zim_sample_req *req, float *latent_out, uint8_t *rgb_out);
+
+/** Encode planar RGB [3][h][w] in [-1, 1] to the latent [latent_ch][h / 8][w / 8] (the mean, scaled). 0 or -1. */
+int zim_vae_encode(zim_model *m, const float *rgb, int h, int w, float *latent);
+
+/**
+ * The first schedule step image-to-image runs, diffusers' rule over its steps + 1 timesteps:
+ * int(max(T - T * strength, 0)) with T = steps + 1, computed in double. strength 1 -> 0.
+ */
+int zim_img2img_start(const zim_model *m, double strength);
+
+/** A full-size repaint mask (h x w, nonzero = repaint) at latent size: pixel (8i, 8j) (nearest), as 1 or 0. */
+void zim_mask_to_latent(const uint8_t *mask, int w, int h, float *out);
+
+/**
+ * Paste the init image back outside the repaint mask (rgb, init: packed h x w x 3; mask: h x w, nonzero =
+ * repainted): kept pixels are the init's bytes; inside the mask, within `feather` pixels (chessboard
+ * distance) of a kept pixel, the result blends toward the init.
+ */
+void zim_inpaint_paste(uint8_t *rgb, const uint8_t *init, const uint8_t *mask, int w, int h, int feather);
 
 /** The model's sigma table (shift, steps from the file). 0 or -1. */
 int zim_sigmas(const zim_model *m, pn_diff_sigmas *out);

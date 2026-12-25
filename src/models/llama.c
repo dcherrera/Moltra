@@ -9,6 +9,8 @@
 #include "../accel/simd.h"
 #include "../formats/gguf_dequant.h"
 #include "../core/mem/pn_host_admission.h"
+#include "../core/load_progress.h"
+#include "../core/pn_log.h"
 #ifdef USE_THREADS
 #include "threadpool/threadpool.h"
 #endif
@@ -79,7 +81,7 @@ static int read_config(pn_gguf_file *gguf, pn_config *config, const char *prefix
     }
 
     if (config->n_embd == 0 || config->n_head == 0 || config->n_layer == 0) {
-        fprintf(stderr, "%s: invalid config (n_embd=%d, n_head=%d, n_layer=%d)\n",
+        pn_logf("%s: invalid config (n_embd=%d, n_head=%d, n_layer=%d)\n",
                 prefix, config->n_embd, config->n_head, config->n_layer);
         return -1;
     }
@@ -89,13 +91,14 @@ static int read_config(pn_gguf_file *gguf, pn_config *config, const char *prefix
     /* Qwen3 adds per-head RMSNorm on Q and K (detected by the norm tensors). */
     config->qk_norm = pn_gguf_find_tensor(gguf, "blk.0.attn_q_norm.weight") != NULL;
 
-    fprintf(stderr, "%s: n_vocab=%d n_embd=%d n_head=%d n_kv_head=%d head_dim=%d qk_norm=%d rope_dim=%d theta=%.0f n_layer=%d n_ff=%d sw=%d",
+    char experts[64] = "";
+    if (config->n_experts > 0)
+        snprintf(experts, sizeof(experts), " n_experts=%d n_experts_used=%d", config->n_experts,
+                 config->n_experts_used);
+    pn_logf("%s: n_vocab=%d n_embd=%d n_head=%d n_kv_head=%d head_dim=%d qk_norm=%d rope_dim=%d theta=%.0f n_layer=%d n_ff=%d sw=%d%s",
            prefix, config->n_vocab, config->n_embd, config->n_head,
            config->n_kv_head, pn_head_dim(config), config->qk_norm, config->rope_dim,
-           config->rope_theta, config->n_layer, config->n_ff, config->sliding_window);
-    if (config->n_experts > 0)
-        fprintf(stderr, " n_experts=%d n_experts_used=%d", config->n_experts, config->n_experts_used);
-    fprintf(stderr, "\n");
+           config->rope_theta, config->n_layer, config->n_ff, config->sliding_window, experts);
     return 0;
 }
 
@@ -115,7 +118,7 @@ static float* dequant_to_f32(pn_gguf_file *gguf, const char *name, size_t *numel
 static tm_tensor* gguf_to_tensor(pn_gguf_file *gguf, const char *name) {
     pn_gguf_tensor_info *info = pn_gguf_find_tensor(gguf, name);
     if (!info) {
-        fprintf(stderr, "llama: tensor '%s' not found in GGUF\n", name);
+        pn_logf("llama: tensor '%s' not found in GGUF\n", name);
         return NULL;
     }
 
@@ -157,6 +160,7 @@ static int is_supported_quant(pn_gguf_quant type) {
     switch (type) {
         case GGUF_QUANT_F32:
         case GGUF_QUANT_F16:
+        case GGUF_QUANT_BF16:
         case GGUF_QUANT_Q4_0:
         case GGUF_QUANT_Q8_0:
         case GGUF_QUANT_Q4_K:
@@ -186,7 +190,7 @@ pn_llama_qweights* pn_llama_load_gguf_quantized(pn_gguf_file *gguf, pn_config *c
     /* Check that the first layer's weight type is supported */
     pn_gguf_tensor_info *test_info = pn_gguf_find_tensor(gguf, "blk.0.attn_q.weight");
     if (!test_info || !is_supported_quant(test_info->type)) {
-        fprintf(stderr, "llama: quant type %d not supported for quantized path\n",
+        pn_logf("llama: quant type %d not supported for quantized path\n",
                 test_info ? test_info->type : -1);
         return NULL;
     }
@@ -203,7 +207,7 @@ pn_llama_qweights* pn_llama_load_gguf_quantized(pn_gguf_file *gguf, pn_config *c
     size_t embd_numel = 0;
     qw->tok_embd = dequant_to_f32(gguf, "token_embd.weight", &embd_numel);
     if (!qw->tok_embd) {
-        fprintf(stderr, "llama: failed to load token_embd.weight\n");
+        pn_logf("llama: failed to load token_embd.weight\n");
         pn_llama_qweights_free(qw);
         return NULL;
     }
@@ -218,7 +222,7 @@ pn_llama_qweights* pn_llama_load_gguf_quantized(pn_gguf_file *gguf, pn_config *c
     size_t norm_numel = 0;
     qw->output_norm = dequant_to_f32(gguf, "output_norm.weight", &norm_numel);
     if (!qw->output_norm) {
-        fprintf(stderr, "llama: failed to load output_norm.weight\n");
+        pn_logf("llama: failed to load output_norm.weight\n");
         pn_llama_qweights_free(qw);
         return NULL;
     }
@@ -260,7 +264,7 @@ pn_llama_qweights* pn_llama_load_gguf_quantized(pn_gguf_file *gguf, pn_config *c
         snprintf(name, sizeof(name), "blk.%d.attn_norm.weight", i);
         l->attn_norm = dequant_to_f32(gguf, name, NULL);
         if (!l->attn_norm) {
-            fprintf(stderr, "llama: failed to load %s\n", name);
+            pn_logf("llama: failed to load %s\n", name);
             pn_llama_qweights_free(qw);
             return NULL;
         }
@@ -268,7 +272,7 @@ pn_llama_qweights* pn_llama_load_gguf_quantized(pn_gguf_file *gguf, pn_config *c
         snprintf(name, sizeof(name), "blk.%d.ffn_norm.weight", i);
         l->ffn_norm = dequant_to_f32(gguf, name, NULL);
         if (!l->ffn_norm) {
-            fprintf(stderr, "llama: failed to load %s\n", name);
+            pn_logf("llama: failed to load %s\n", name);
             pn_llama_qweights_free(qw);
             return NULL;
         }
@@ -277,7 +281,7 @@ pn_llama_qweights* pn_llama_load_gguf_quantized(pn_gguf_file *gguf, pn_config *c
         #define LOAD_QW(field, fmt) do { \
             snprintf(name, sizeof(name), fmt, i); \
             if (pn_qweight_from_gguf(&l->field, gguf, name) < 0) { \
-                fprintf(stderr, "llama: failed to load %s\n", name); \
+                pn_logf("llama: failed to load %s\n", name); \
                 pn_llama_qweights_free(qw); \
                 return NULL; \
             } \
@@ -313,7 +317,7 @@ pn_llama_qweights* pn_llama_load_gguf_quantized(pn_gguf_file *gguf, pn_config *c
                 down_exps_info = pn_gguf_find_tensor(gguf, name);
 
                 if (!up_exps_info || !down_exps_info) {
-                    fprintf(stderr, "llama: layer %d missing merged expert tensors\n", i);
+                    pn_logf("llama: layer %d missing merged expert tensors\n", i);
                     pn_llama_qweights_free(qw);
                     return NULL;
                 }
@@ -370,19 +374,19 @@ pn_llama_qweights* pn_llama_load_gguf_quantized(pn_gguf_file *gguf, pn_config *c
 
                     snprintf(name, sizeof(name), "blk.%d.ffn_gate.%d.weight", i, e);
                     if (pn_qweight_from_gguf(&exp->w_gate, gguf, name) < 0) {
-                        fprintf(stderr, "llama: failed to load %s\n", name);
+                        pn_logf("llama: failed to load %s\n", name);
                         pn_llama_qweights_free(qw);
                         return NULL;
                     }
                     snprintf(name, sizeof(name), "blk.%d.ffn_up.%d.weight", i, e);
                     if (pn_qweight_from_gguf(&exp->w_up, gguf, name) < 0) {
-                        fprintf(stderr, "llama: failed to load %s\n", name);
+                        pn_logf("llama: failed to load %s\n", name);
                         pn_llama_qweights_free(qw);
                         return NULL;
                     }
                     snprintf(name, sizeof(name), "blk.%d.ffn_down.%d.weight", i, e);
                     if (pn_qweight_from_gguf(&exp->w_down, gguf, name) < 0) {
-                        fprintf(stderr, "llama: failed to load %s\n", name);
+                        pn_logf("llama: failed to load %s\n", name);
                         pn_llama_qweights_free(qw);
                         return NULL;
                     }
@@ -422,10 +426,8 @@ pn_llama_qweights* pn_llama_load_gguf_quantized(pn_gguf_file *gguf, pn_config *c
         if (pn_gguf_find_tensor(gguf, name))
             l->attn_k_norm = dequant_to_f32(gguf, name, NULL);
 
-        fprintf(stderr, "\r  loaded layer %d/%d", i + 1, config->n_layer);
-        fflush(stderr);
+        pn_load_progress_layer_loaded(i + 1, config->n_layer);
     }
-    fprintf(stderr, "\n");
 
     return qw;
 }
@@ -453,7 +455,7 @@ pn_llama_weights* pn_llama_load_gguf(pn_gguf_file *gguf, pn_config *config) {
     }
 
     if (!w->tok_embd || !w->output_norm || !w->output) {
-        fprintf(stderr, "llama: failed to load global tensors\n");
+        pn_logf("llama: failed to load global tensors\n");
         pn_llama_weights_free(w);
         return NULL;
     }
@@ -476,7 +478,7 @@ pn_llama_weights* pn_llama_load_gguf(pn_gguf_file *gguf, pn_config *config) {
             snprintf(name, sizeof(name), fmt, i); \
             l->field = gguf_to_tensor(gguf, name); \
             if (!l->field) { \
-                fprintf(stderr, "llama: failed to load %s\n", name); \
+                pn_logf("llama: failed to load %s\n", name); \
                 pn_llama_weights_free(w); \
                 return NULL; \
             } \
@@ -494,10 +496,8 @@ pn_llama_weights* pn_llama_load_gguf(pn_gguf_file *gguf, pn_config *config) {
 
         #undef LOAD_LAYER
 
-        fprintf(stderr, "\r  loaded layer %d/%d", i + 1, config->n_layer);
-        fflush(stderr);
+        pn_load_progress_layer_loaded(i + 1, config->n_layer);
     }
-    fprintf(stderr, "\n");
 
     return w;
 }
@@ -567,7 +567,7 @@ static pn_arch detect_arch_from_json(const char *json) {
 static int read_config_json(const char *path, pn_config *config) {
     char *json = read_file_text(path);
     if (!json) {
-        fprintf(stderr, "llama_sf: failed to read config: %s\n", path);
+        pn_logf("llama_sf: failed to read config: %s\n", path);
         return -1;
     }
 
@@ -590,12 +590,12 @@ static int read_config_json(const char *path, pn_config *config) {
     free(json);
 
     if (config->n_embd == 0 || config->n_head == 0 || config->n_layer == 0) {
-        fprintf(stderr, "llama_sf: invalid config (n_embd=%d, n_head=%d, n_layer=%d)\n",
+        pn_logf("llama_sf: invalid config (n_embd=%d, n_head=%d, n_layer=%d)\n",
                 config->n_embd, config->n_head, config->n_layer);
         return -1;
     }
 
-    fprintf(stderr, "llama_sf: n_vocab=%d n_embd=%d n_head=%d n_kv=%d n_layer=%d n_ff=%d tied=%d\n",
+    pn_logf("llama_sf: n_vocab=%d n_embd=%d n_head=%d n_kv=%d n_layer=%d n_ff=%d tied=%d\n",
             config->n_vocab, config->n_embd, config->n_head, config->n_kv_head,
             config->n_layer, config->n_ff, tied);
     return tied ? 1 : 0;  /* return tied flag */
@@ -621,7 +621,7 @@ static float* sf_load_bf16(fs_file *sf, const char *name, int expected_numel) {
     for (int d = 0; d < info->ndim; d++) numel *= (size_t)info->shape[d];
 
     if (expected_numel > 0 && (int)numel != expected_numel) {
-        fprintf(stderr, "llama_sf: %s: expected %d elements, got %zu\n", name, expected_numel, numel);
+        pn_logf("llama_sf: %s: expected %d elements, got %zu\n", name, expected_numel, numel);
         fs_free_info(info);
         return NULL;
     }
@@ -642,7 +642,7 @@ static float* sf_load_bf16(fs_file *sf, const char *name, int expected_numel) {
     } else if (info->dtype == FS_DTYPE_F32) {
         memcpy(out, raw, numel * sizeof(float));
     } else {
-        fprintf(stderr, "llama_sf: %s: unsupported dtype %s\n", name, fs_dtype_name(info->dtype));
+        pn_logf("llama_sf: %s: unsupported dtype %s\n", name, fs_dtype_name(info->dtype));
         free(out);
         fs_free_info(info);
         return NULL;
@@ -677,7 +677,7 @@ static int sf_load_weight_ternary(fs_file *sf, const char *base_name,
     /* Read shape */
     const int32_t *shape_data = fs_get_i32(sf, shape_name);
     if (!shape_data) {
-        fprintf(stderr, "llama_sf: missing %s\n", shape_name);
+        pn_logf("llama_sf: missing %s\n", shape_name);
         return -1;
     }
     int rows = shape_data[0];
@@ -686,7 +686,7 @@ static int sf_load_weight_ternary(fs_file *sf, const char *base_name,
     /* Read packed ternary data (U8) — copy to owned memory */
     const void *packed_raw = fs_get_data(sf, base_name);
     if (!packed_raw) {
-        fprintf(stderr, "llama_sf: missing %s\n", base_name);
+        pn_logf("llama_sf: missing %s\n", base_name);
         return -1;
     }
     size_t packed_bytes_per_row = ((size_t)cols + 3) / 4;
@@ -701,7 +701,7 @@ static int sf_load_weight_ternary(fs_file *sf, const char *base_name,
 
     fs_tensor_info *scale_info = fs_get_info(sf, scale_name);
     if (!scale_info) {
-        fprintf(stderr, "llama_sf: missing %s\n", scale_name);
+        pn_logf("llama_sf: missing %s\n", scale_name);
         free(packed);
         return -1;
     }
@@ -821,7 +821,7 @@ pn_llama_qweights* pn_llama_load_safetensors(const char *model_path,
     /* Open safetensors */
     fs_file *sf = fs_open(model_path);
     if (!sf) {
-        fprintf(stderr, "llama_sf: failed to open %s\n", model_path);
+        pn_logf("llama_sf: failed to open %s\n", model_path);
         return NULL;
     }
 
@@ -830,12 +830,12 @@ pn_llama_qweights* pn_llama_load_safetensors(const char *model_path,
     int is_hf = fs_has_tensor(sf, "model.layers.0.self_attn.q_proj.weight");
 
     if (!is_ternary && !is_hf) {
-        fprintf(stderr, "llama_sf: unrecognized safetensors format\n");
+        pn_logf("llama_sf: unrecognized safetensors format\n");
         fs_close(sf);
         return NULL;
     }
 
-    fprintf(stderr, "llama_sf: detected %s format\n", is_ternary ? "ternary" : "HF BF16");
+    pn_logf("llama_sf: detected %s format\n", is_ternary ? "ternary" : "HF BF16");
 
     pn_llama_qweights *qw = calloc(1, sizeof(pn_llama_qweights));
     if (!qw) { fs_close(sf); return NULL; }
@@ -858,7 +858,7 @@ pn_llama_qweights* pn_llama_load_safetensors(const char *model_path,
         qw->tok_embd = sf_load_bf16(sf, "embed_tokens.weight", config->n_vocab * n_embd);
     }
     if (!qw->tok_embd) {
-        fprintf(stderr, "llama_sf: failed to load embeddings\n");
+        pn_logf("llama_sf: failed to load embeddings\n");
         pn_llama_qweights_free(qw);
         fs_close(sf);
         return NULL;
@@ -871,7 +871,7 @@ pn_llama_qweights* pn_llama_load_safetensors(const char *model_path,
         qw->output_norm = sf_load_bf16(sf, "norm.weight", n_embd);
     }
     if (!qw->output_norm) {
-        fprintf(stderr, "llama_sf: failed to load output norm\n");
+        pn_logf("llama_sf: failed to load output norm\n");
         pn_llama_qweights_free(qw);
         fs_close(sf);
         return NULL;
@@ -1019,17 +1019,15 @@ pn_llama_qweights* pn_llama_load_safetensors(const char *model_path,
             if (fs_has_tensor(sf, name)) l->bv = sf_load_bf16(sf, name, n_kv * head_dim);
         }
 
-        fprintf(stderr, "\r  loaded layer %d/%d", i + 1, config->n_layer);
-        fflush(stderr);
+        pn_load_progress_layer_loaded(i + 1, config->n_layer);
         continue;
 
 layer_fail:
-        fprintf(stderr, "\nllama_sf: failed to load layer %d\n", i);
+        pn_logf("llama_sf: failed to load layer %d\n", i);
         pn_llama_qweights_free(qw);
         fs_close(sf);
         return NULL;
     }
-    fprintf(stderr, "\n");
 
     fs_close(sf);
     return qw;
@@ -1141,7 +1139,7 @@ ft_tokenizer* pn_llama_load_hf_tokenizer(const char *dir_path, const pn_config *
     /* Read vocab.json */
     char *vocab_json = read_file_text(vocab_path);
     if (!vocab_json) {
-        fprintf(stderr, "llama_sf: failed to read %s\n", vocab_path);
+        pn_logf("llama_sf: failed to read %s\n", vocab_path);
         return NULL;
     }
 
@@ -1189,7 +1187,7 @@ ft_tokenizer* pn_llama_load_hf_tokenizer(const char *dir_path, const pn_config *
             }
         }
     }
-    fprintf(stderr, "llama_sf: parsed %d/%d tokens from vocab.json\n", n_parsed, n_vocab);
+    pn_logf("llama_sf: parsed %d/%d tokens from vocab.json\n", n_parsed, n_vocab);
     free(vocab_json);
 
     /* Create tokenizer and add tokens in order */
@@ -1244,10 +1242,10 @@ ft_tokenizer* pn_llama_load_hf_tokenizer(const char *dir_path, const pn_config *
             if (*eol) line = eol + 1;
             else break;
         }
-        fprintf(stderr, "llama_sf: loaded %d merges\n", n_merges);
+        pn_logf("llama_sf: loaded %d merges\n", n_merges);
         free(merges);
     } else {
-        fprintf(stderr, "llama_sf: no merges.txt found, BPE disabled\n");
+        pn_logf("llama_sf: no merges.txt found, BPE disabled\n");
     }
 
     /* Set BOS/EOS from config */
@@ -1258,7 +1256,7 @@ ft_tokenizer* pn_llama_load_hf_tokenizer(const char *dir_path, const pn_config *
     const char *eos_tok = ft_id_to_token(tok, eos_id);
     if (eos_tok) ft_set_eos_token(tok, eos_tok);
 
-    fprintf(stderr, "llama_sf: tokenizer loaded (%d vocab)\n", n_vocab);
+    pn_logf("llama_sf: tokenizer loaded (%d vocab)\n", n_vocab);
     return tok;
 }
 
@@ -1356,6 +1354,8 @@ pn_llama_kv_cache* pn_llama_kv_cache_new(int n_layers, int n_kv_head, int max_se
 
 void pn_llama_kv_cache_free(pn_llama_kv_cache *cache) {
     if (!cache) return;
+    if (cache->kv_device && cache->kv_forget)
+        cache->kv_forget(cache->kv_device, cache);
     if (cache->k_cache) {
         for (int i = 0; i < cache->n_layers; i++) {
             if (cache->k_cache[i]) tm_free(cache->k_cache[i]);
@@ -2400,6 +2400,11 @@ static int llama_batch_forward_seq(pn_model *model, const uint32_t *tokens,
 tm_tensor* pn_llama_prefill(pn_model *model, const uint32_t *tokens,
                             const float *const *embd_rows, int n_tokens,
                             pn_state *state) {
+#ifdef USE_CUDA
+    /* The CUDA dense forward prefills on the die when its attention runs there. */
+    if (model && model->forward == pn_llama_forward_cuda)
+        return state ? pn_llama_prefill_cuda(model, tokens, embd_rows, n_tokens, state) : NULL;
+#endif
     tm_tensor *last = NULL;
     if (llama_batch_forward_seq(model, tokens, embd_rows, n_tokens, state,
                                 &last, NULL, NULL, /*commit_pos=*/1, 0, NULL) != 0)

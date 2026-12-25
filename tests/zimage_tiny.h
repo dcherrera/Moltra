@@ -23,10 +23,14 @@
 #include "../src/formats/gguf_kv_write.h"
 
 /* DiT */
+/* DiT shape: a test may set its own before including (the die's attention takes head dim 64, 128 or 512) */
+#ifndef TZ_DIM
 #define TZ_DIM 64
 #define TZ_HEADS 2
 #define TZ_HD 32
 #define TZ_FFN 96
+#define TZ_AXES_INIT { 8, 12, 12 }
+#endif
 #define TZ_LAYERS 2
 #define TZ_REF 2
 #define TZ_IN 4
@@ -41,7 +45,7 @@
 #define TZ_GROUPS 8
 #define TZ_MAXT 400
 
-static const int TZ_AXES[3] = { 8, 12, 12 };
+static const int TZ_AXES[3] = TZ_AXES_INIT;
 static const int TZ_VAE_CH[4] = { 32, 64, 64, 64 };
 
 typedef struct {
@@ -220,6 +224,25 @@ static void tz_build(tz_model *m) {
     tz_vec(m, "vae.decoder.conv_norm_out.weight", TZ_VAE_CH[0], 1.0f, 0.2f);
     tz_vec(m, "vae.decoder.conv_norm_out.bias", TZ_VAE_CH[0], 0.0f, 0.1f);
     tz_conv(m, "vae.decoder.conv_out", 3, TZ_VAE_CH[0], 3);
+    /* VAE encoder: conv_in, 4 down levels of 1 resnet (+ stride-2 conv), mid, out (mean + logvar) */
+    tz_conv(m, "vae.encoder.conv_in", TZ_VAE_CH[0], 3, 3);
+    for (int lvl = 0; lvl < 4; lvl++) {
+        const int ci = TZ_VAE_CH[lvl > 0 ? lvl - 1 : 0], co = TZ_VAE_CH[lvl];
+        snprintf(n, sizeof(n), "vae.encoder.down_blocks.%d.resnets.0", lvl), tz_resnet(m, n, ci, co);
+        if (lvl < 3)
+            snprintf(n, sizeof(n), "vae.encoder.down_blocks.%d.downsamplers.0.conv", lvl), tz_conv(m, n, co, co, 3);
+    }
+    tz_resnet(m, "vae.encoder.mid_block.resnets.0", top, top);
+    tz_vec(m, "vae.encoder.mid_block.attentions.0.group_norm.weight", top, 1.0f, 0.2f);
+    tz_vec(m, "vae.encoder.mid_block.attentions.0.group_norm.bias", top, 0.0f, 0.1f);
+    tz_lin(m, "vae.encoder.mid_block.attentions.0.to_q", top, top, 1);
+    tz_lin(m, "vae.encoder.mid_block.attentions.0.to_k", top, top, 1);
+    tz_lin(m, "vae.encoder.mid_block.attentions.0.to_v", top, top, 1);
+    tz_lin(m, "vae.encoder.mid_block.attentions.0.to_out.0", top, top, 1);
+    tz_resnet(m, "vae.encoder.mid_block.resnets.1", top, top);
+    tz_vec(m, "vae.encoder.conv_norm_out.weight", top, 1.0f, 0.2f);
+    tz_vec(m, "vae.encoder.conv_norm_out.bias", top, 0.0f, 0.1f);
+    tz_conv(m, "vae.encoder.conv_out", 2 * TZ_IN, top, 3);
 }
 
 static void tz_free(tz_model *m) {
@@ -253,7 +276,7 @@ static void tz_te_kv(ft_gguf_kv_buffer *kv, const char *pre) {
 
 /* Write the Z-Image GGUF (all BF16). skip: a tensor name to leave out (NULL: none). */
 static int tz_write(const tz_model *m, const char *path, const char *skip) {
-    static const int32_t axes[3] = { 8, 12, 12 }, ch[4] = { 32, 64, 64, 64 };
+    static const int32_t axes[3] = TZ_AXES_INIT, ch[4] = { 32, 64, 64, 64 };
     ft_gguf_kv_buffer kv = { 0 };
     ft_gguf_kv_add_string(&kv, "general.architecture", "zimage");
     ft_gguf_kv_add_u32(&kv, "zimage.dit.embedding_length", TZ_DIM);

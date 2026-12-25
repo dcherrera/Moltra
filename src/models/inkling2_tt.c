@@ -19,7 +19,10 @@
 
 #include "../accel/tt/pn_tt_device.h"
 #include "../accel/tt/pn_tt_ikattn.h"
+#include "../accel/tt/pn_tt_ikres.h"
+#include "../accel/tt/pn_tt_late_mirrors.h"
 #include "../accel/tt/pn_tt_moe.h"
+#include "../accel/tt/pn_tt_replica_map.h"
 
 #define IK_TT_TILE 32
 #define IK_TT_TILE_BYTES 2048u
@@ -46,6 +49,9 @@ struct pn_ik_tt {
     uint64_t chk_n, chk_eq, chk_dn, chk_up, chk_other, chk_w_eq, chk_w_n;
     uint64_t chk_ties, chk_up_tie, chk_eq_tie; /* exact fp32 products halfway between two bf16 */
     uint64_t visits;
+    int moe_mirrors;       /* PN_IK_TT_MOE_MIRRORS: copies of the experts' A strips (1 off) */
+    int mirror_check;      /* PN_IK_TT_MOE_MIRRORS_CHECK: every mirror read back against its primary, every visit */
+    uint64_t mirror_checked, mirror_bad; /* strips compared, strips with a mirror unequal to the primary */
     double link_s, card_s; /* host wall: transfers + host staging, and the awaited card descriptors */
     double slot_s, act_s, stage_s, out_s; /* link_s by step: slot read, act down, host A + upload, out down */
     ik_tt_dense *dense;    /* PN_IK_TT_DENSE */
@@ -70,7 +76,7 @@ struct pn_ik_tt {
     pn_tt_weight w_gate[PN_IK_MAX_LAYERS], w_o[PN_IK_MAX_LAYERS];
     pn_tt_activation qa, q_view, aux_view, att_out, gin, gate, scratch, gated, wo_out;
     int gate_fuse;            /* sigmoid(gate) x attention in ikattn's last step (PN_IK_TT_GATE_FUSE=0: two eltwise) */
-    float *aux_host, *aux_logical, *q_host; /* the plain attention's uploads, hi / lo (ft_tt_op_ikattn.h) */
+    float *aux_host, *aux_logical, *q_host; /* the plain attention's uploads, three pieces (ft_tt_op_ikattn.h) */
     uint64_t attn_calls;
     double attn_s;
     /* pn_ik_tt_projections: the controllers, attention norms, projections and the FFN controller on the card */
@@ -87,7 +93,29 @@ struct pn_ik_tt {
     pn_tt_ikattn_raw raw_layout;
     uint64_t proj_calls, ffn_calls;
     double proj_s, ffn_s;
+    double vis_proj_s, vis_attn_s, vis_wo_s, vis_down_s; /* attn_s by step: controllers / norms / projections (+ uploads),
+                                                          * gate + ikattn_pre, W_o, its row down */
+    /* pn_ik_tt_stream: the residual stream on the card (1: the MoE's output through the host's conv; 2: on the card) */
+    int stream;
+    pn_tt_ikres *ikr;
+    const void *stream_seq;
+    pn_tt_ikres_buffer taps_a[PN_IK_MAX_LAYERS], taps_f[PN_IK_MAX_LAYERS], q_attn[PN_IK_MAX_LAYERS],
+        q_ffn[PN_IK_MAX_LAYERS], q_msg[PN_IK_MAX_LAYERS], g_ffn[PN_IK_MAX_LAYERS], q_out, g_out;
+    pn_tt_ikres_buffer hist_a[PN_IK_MAX_SLOTS], hist_f[PN_IK_MAX_SLOTS];
+    uint8_t ring_a[PN_IK_MAX_SLOTS], ring_f[PN_IK_MAX_SLOTS]; /* each ring's oldest row */
+    pn_tt_activation in3s, msg4, msg_v[PN_IK_CTRL], head_x;
+    int keep_out;                                             /* the MoE leaves its output on the card */
+    int head_in_ready;                                        /* the head's input is on the card (head_in) */
+    float *host_e;                                            /* [n_embd] */
+    double st_s[12];
 };
+
+/* pn_ik_tt_report's stream families (ms a token). */
+enum { IK_ST_EMBED, IK_ST_MSG, IK_ST_AMIX, IK_ST_VISIT, IK_ST_CONVA, IK_ST_FMIX, IK_ST_FCTL, IK_ST_MOE, IK_ST_CONVF,
+       IK_ST_HEADMIX, IK_ST_N };
+static const char *const ik_st_name[IK_ST_N] = {"embed up", "message mix", "attention mix", "visit (proj + attn + W_o)",
+                                                "post-attention conv", "FFN mix (+ norm)", "FFN controller",
+                                                "MoE", "post-MLP conv (+ add)", "head mix + norm"};
 
 static double ik_now(void) {
     struct timespec ts;
@@ -158,6 +186,17 @@ static const char *ik_tt_scale_check(pn_ik_tt *t, const float *weight) {
     return NULL;
 }
 
+/* PN_IK_TT_MOE_MIRRORS_CHECK: every mirror of `a` read back and compared with its primary, byte for byte. */
+static const char *ik_tt_mirror_check(pn_ik_tt *t, const pn_tt_activation *a) {
+    const int equal = pn_tt_activation_mirrors_equal(t->device, a);
+
+    if (equal < 0)
+        return "mirror check read";
+    t->mirror_checked++;
+    t->mirror_bad += equal == 0;
+    return NULL;
+}
+
 static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int *sel) {
     pn_ik_tt *t = user;
     const pn_ik_hparams *hp = &t->m->hp;
@@ -169,6 +208,7 @@ static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int
 
     (void)slot;
     if ((step = "upload", t->normed_ready ? 0 : pn_tt_activation_upload(t->device, &t->normed, x, (uint32_t)E)) != 0 ||
+        (t->mirror_check && t->normed.replica_count > 1u && (step = ik_tt_mirror_check(t, &t->normed)) != NULL) ||
         (step = "route", pn_tt_moe_route(t->device, &t->router[il], &t->normed)) != 0 ||
         (step = "gate/up", pn_tt_moe_gate_up_act(t->device, &t->gate_up[il], &t->normed, &t->act)) != 0 ||
         (step = "gate/up await", pn_tt_moe_await(t->device)) != 0)
@@ -214,11 +254,12 @@ static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int
         goto fail;
     t2 = ik_now();
 down:
-    if ((step = "down", pn_tt_moe_down(t->device, &t->down[il], &t->scaled, &t->out)) != 0 ||
+    if ((t->mirror_check && t->scaled.replica_count > 1u && (step = ik_tt_mirror_check(t, &t->scaled)) != NULL) ||
+        (step = "down", pn_tt_moe_down(t->device, &t->down[il], &t->scaled, &t->out)) != 0 ||
         (step = "down await", pn_tt_moe_await(t->device)) != 0)
         goto fail;
     t3 = ik_now();
-    if ((step = "download out", pn_tt_activation_download(t->device, &t->out, y, (uint32_t)E)) != 0)
+    if ((step = "download out", t->keep_out ? 0 : pn_tt_activation_download(t->device, &t->out, y, (uint32_t)E)) != 0)
         goto fail;
     t->visits++;
     t->card_s += (t1 - t0) + (t3 - t2);
@@ -296,12 +337,13 @@ static int ik_tt_head(void *user, const float *x, int n, int *ids, float *vals) 
     int kept = 0;
 
     if (n <= 0 || ask > PN_IK_HEAD_MAX_N ||
-        pn_tt_activation_upload(t->device, &t->head_in, x, (uint32_t)t->m->hp.n_embd) != 0 ||
+        (!t->head_in_ready && pn_tt_activation_upload(t->device, &t->head_in, x, (uint32_t)t->m->hp.n_embd) != 0) ||
         pn_tt_matvec_resident(t->device, &t->head_w, &t->head_in, &t->logits) != 0 ||
         pn_tt_topk(t->device, &t->logits, ask, idx, v, &got) != 0 || got != ask) {
         fprintf(stderr, "inkling2_tt: the head's top-%d failed on the card\n", n);
         return -1;
     }
+    t->head_in_ready = 0;
     for (uint32_t i = 0; i < got && kept < n; i++)
         if (idx[i] < (uint32_t)t->m->hp.vocab) {
             ids[kept] = (int)idx[i];
@@ -365,21 +407,25 @@ static const char *ik_tt_control(pn_ik_tt *t, int il, int c, const pn_tt_activat
  * projections' rows come back. nrm[0] stays as the gate's input. */
 /* The controllers, the attention norms and the projections of one visit into `dst` [7] (q, k, v, rel, sink,
  * k_dyn, v_dyn), all on the card, flushed. NULL, or the failed step. */
-static const char *ik_tt_project(pn_ik_tt *t, int il, const float *in3, const float *msgs, const pn_tt_activation *dst) {
+/* in3 NULL: the inputs are on the card already (the stream's mix: in_s[j], or in_s[0] for every role of a
+ * sliding-window layer, whose mix has one query); msgs NULL with has_msgs: the messages too (msg_v). */
+static const char *ik_tt_project(pn_ik_tt *t, int il, const float *in3, const float *msgs, int has_msgs,
+                                 const pn_tt_activation *dst) {
     const pn_ik_hparams *hp = &t->m->hp;
-    const int E = hp->n_embd, swa = hp->is_swa[il], roles = (swa && !msgs) ? 1 : 3;
+    const int E = hp->n_embd, swa = hp->is_swa[il], roles = (swa && !has_msgs) ? 1 : 3;
     static const int input_of[7] = {0, 1, 2, 0, 0, 1, 2};
     const char *step = NULL;
 
     for (int j = 0; j < roles && !step; j++) {
-        const pn_tt_activation *src = &t->in_s[j];
+        const pn_tt_activation *in = &t->in_s[in3 || !swa ? j : 0], *src = in;
+        const pn_tt_activation *msg = msgs ? &t->msg_s : &t->msg_v[j];
 
-        if (pn_tt_activation_upload(t->device, &t->in_s[j], in3 + (size_t)j * (size_t)E, (uint32_t)E) != 0)
+        if (in3 && pn_tt_activation_upload(t->device, &t->in_s[j], in3 + (size_t)j * (size_t)E, (uint32_t)E) != 0)
             step = "input up";
-        else if (msgs) {
-            if (pn_tt_activation_upload(t->device, &t->msg_s, msgs + (size_t)j * (size_t)E, (uint32_t)E) != 0)
+        else if (has_msgs) {
+            if (msgs && pn_tt_activation_upload(t->device, &t->msg_s, msgs + (size_t)j * (size_t)E, (uint32_t)E) != 0)
                 step = "message up";
-            else if ((step = ik_tt_control(t, il, j, &t->in_s[j], &t->msg_s, &t->ctl)) == NULL)
+            else if ((step = ik_tt_control(t, il, j, in, msg, &t->ctl)) == NULL)
                 src = &t->ctl;
         }
         if (!step && pn_tt_rms_norm(t->device, &t->n_attn[il][swa ? 0 : j], src, &t->nrm[j]) != 0)
@@ -404,7 +450,7 @@ static int ik_tt_qkv(void *user, int il, const float *in3, const float *msgs, fl
     const int rows[7] = {hp->n_head * hp->head_dim, hp->n_head_kv * hp->head_dim, hp->n_head_kv * hp->head_dim,
                          hp->n_head * hp->n_rel, hp->n_head, hp->conv * hp->n_head_kv, hp->conv * hp->n_head_kv};
     const double t0 = ik_now();
-    const char *step = ik_tt_project(t, il, in3, msgs, t->o_s);
+    const char *step = ik_tt_project(t, il, in3, msgs, msgs != NULL, t->o_s);
 
     for (int w = 0; w < 7 && !step; w++)
         if (t->w_proj[il][w].tile_cols &&
@@ -422,16 +468,18 @@ static int ik_tt_qkv(void *user, int il, const float *in3, const float *msgs, fl
 }
 
 /* pn_ik_tt_projections, a loop visit's FFN side: the controller and the FFN norm, into the MoE's input strip. */
+/* x NULL: the input (in_s[0]) and the message (msg_v[3]) are on the card already (the stream). */
 static int ik_tt_ffn(void *user, int il, const float *x, const float *msg) {
     pn_ik_tt *t = user;
     const int E = t->m->hp.n_embd;
     const double t0 = ik_now();
+    const pn_tt_activation *m = x ? &t->msg_s : &t->msg_v[3];
     const char *step = NULL;
 
-    if (pn_tt_activation_upload(t->device, &t->in_s[0], x, (uint32_t)E) != 0 ||
-        pn_tt_activation_upload(t->device, &t->msg_s, msg, (uint32_t)E) != 0)
+    if (x && (pn_tt_activation_upload(t->device, &t->in_s[0], x, (uint32_t)E) != 0 ||
+              pn_tt_activation_upload(t->device, &t->msg_s, msg, (uint32_t)E) != 0))
         step = "up";
-    else if ((step = ik_tt_control(t, il, 3, &t->in_s[0], &t->msg_s, &t->ctl)) == NULL &&
+    else if ((step = ik_tt_control(t, il, 3, &t->in_s[0], m, &t->ctl)) == NULL &&
              pn_tt_rms_norm(t->device, &t->n_ffn[il], &t->ctl, &t->normed) != 0)
         step = "ffn norm";
     if (step) {
@@ -447,41 +495,54 @@ static int ik_tt_ffn(void *user, int il, const float *x, const float *msg) {
 /* pn_ik_tt_attention with pre: the whole attention side of a visit on the card. The projections land in the raw
  * strip, ikattn_pre does the convs / clips / norms / cache / ring and the attention, then the gate and W_o: only
  * W_o's row comes back. */
+/* The visit's attention side on the card up to W_o's row in wo_out (ik_tt_project's in3 / msgs / has_msgs). NULL, or
+ * the failed step. */
+static const char *ik_tt_visit_card(pn_ik_tt *t, const void *seq, int il, int slot, int pos, const float *in3,
+                                    const float *msgs, int has_msgs, float tau) {
+    double t0 = ik_now(), t1;
+    const char *step;
+
+    if (seq != t->attn_seq) {
+        if (pos != 0)
+            return "a second sequence past position 0 (the card holds one sequence's caches)";
+        t->attn_seq = seq;
+    }
+    if ((step = ik_tt_project(t, il, in3, msgs, has_msgs, t->raw_view)) != NULL)
+        return step;
+    t1 = ik_now();
+    t->vis_proj_s += t1 - t0;
+    if (t->gate_fuse && pn_tt_matvec_resident(t->device, &t->w_gate[il], &t->nrm[0], &t->gate) != 0)
+        return "gate";
+    if (pn_tt_ikattn_run_pre(t->attn, (uint32_t)slot, (uint32_t)il, (uint32_t)pos, &t->raw, &t->raw_layout,
+                             !t->m->hp.is_swa[il], tau, t->gate_fuse ? &t->gate : NULL, &t->att_out) != 0)
+        return "attention";
+    if (!t->gate_fuse && pn_tt_matvec_resident(t->device, &t->w_gate[il], &t->nrm[0], &t->gate) != 0)
+        return "gate";
+    if (!t->gate_fuse && pn_tt_sigmoid_mul(t->device, &t->gate, &t->att_out, &t->scratch, &t->gated) != 0)
+        return "sigmoid gate";
+    t0 = ik_now();
+    t->vis_attn_s += t0 - t1;
+    if (pn_tt_matvec_resident(t->device, &t->w_o[il], t->gate_fuse ? &t->att_out : &t->gated, &t->wo_out) != 0)
+        return "output projection";
+    t->vis_wo_s += ik_now() - t0;
+    return NULL;
+}
+
 static int ik_tt_visit(void *user, const void *seq, int il, int slot, int pos, const float *in3, const float *msgs,
                        float tau, float *wo) {
     pn_ik_tt *t = user;
     const int E = t->m->hp.n_embd;
     const double t0 = ik_now();
-    const char *step;
+    const char *step = ik_tt_visit_card(t, seq, il, slot, pos, in3, msgs, msgs != NULL, tau);
+    double t1 = ik_now();
 
-    if (seq != t->attn_seq) {
-        if (pos != 0) {
-            fprintf(stderr, "inkling2_tt: a second sequence at position %d: the card holds one sequence's caches\n",
-                    pos);
-            return -1;
-        }
-        t->attn_seq = seq;
-    }
-    if ((step = ik_tt_project(t, il, in3, msgs, t->raw_view)) == NULL) {
-        if (t->gate_fuse && pn_tt_matvec_resident(t->device, &t->w_gate[il], &t->nrm[0], &t->gate) != 0)
-            step = "gate";
-        else if (pn_tt_ikattn_run_pre(t->attn, (uint32_t)slot, (uint32_t)il, (uint32_t)pos, &t->raw, &t->raw_layout,
-                                      !t->m->hp.is_swa[il], tau, t->gate_fuse ? &t->gate : NULL, &t->att_out) != 0)
-            step = "attention";
-        else if (!t->gate_fuse && pn_tt_matvec_resident(t->device, &t->w_gate[il], &t->nrm[0], &t->gate) != 0)
-            step = "gate";
-        else if (!t->gate_fuse && pn_tt_sigmoid_mul(t->device, &t->gate, &t->att_out, &t->scratch, &t->gated) != 0)
-            step = "sigmoid gate";
-        else if (pn_tt_matvec_resident(t->device, &t->w_o[il], t->gate_fuse ? &t->att_out : &t->gated,
-                                       &t->wo_out) != 0)
-            step = "output projection";
-        else if (pn_tt_activation_download(t->device, &t->wo_out, wo, (uint32_t)E) != 0)
-            step = "out down";
-    }
+    if (!step && pn_tt_activation_download(t->device, &t->wo_out, wo, (uint32_t)E) != 0)
+        step = "out down";
     if (step) {
         fprintf(stderr, "inkling2_tt: layer %d slot %d position %d: visit step '%s' failed\n", il, slot, pos, step);
         return -1;
     }
+    t->vis_down_s += ik_now() - t1;
     t->attn_calls++;
     t->attn_s += ik_now() - t0;
     return 0;
@@ -541,8 +602,11 @@ int pn_ik_tt_projections(pn_ik_tt *t) {
             rc |= pn_tt_device_stage_weight_kpad(t->device, n, IK_TT_DENSE_MIN_KT, &t->w_forget[il][c]);
         }
     }
-    for (int j = 0; j < 3 && rc == 0; j++)
-        rc |= pn_tt_activation_alloc(t->device, ET, &t->in_s[j]) | pn_tt_activation_alloc(t->device, ET, &t->nrm[j]);
+    rc |= pn_tt_activation_alloc(t->device, 3u * ET, &t->in3s); /* one strip: the stream's mix writes all three */
+    for (int j = 0; j < 3 && rc == 0; j++) {
+        t->in_s[j] = ik_tt_view(&t->in3s, (uint32_t)j * ET, ET);
+        rc |= pn_tt_activation_alloc(t->device, ET, &t->nrm[j]);
+    }
     rc |= pn_tt_activation_alloc(t->device, ET, &t->msg_s) | pn_tt_activation_alloc(t->device, 2u * ET, &t->g) |
           pn_tt_activation_alloc(t->device, IK_TT_DENSE_MIN_KT, &t->d) | pn_tt_activation_alloc(t->device, ET, &t->gain) |
           pn_tt_activation_alloc(t->device, ET, &t->forget) | pn_tt_activation_alloc(t->device, ET, &t->xs) |
@@ -594,6 +658,233 @@ int pn_ik_tt_projections(pn_ik_tt *t) {
     return 0;
 }
 
+/* ===== pn_ik_tt_stream: the residual stream on the card ================================================== */
+
+#define IK_TT_POOL 128u /* stream vectors a token: the embedding, then two a visit (bump-allocated per token) */
+
+typedef struct {
+    uint32_t v[16];
+    uint32_t n;
+} ik_tt_rows;
+
+static void ik_st_add(pn_ik_tt *t, int k, double t0) {
+    t->st_s[k] += ik_now() - t0;
+}
+
+/* The mix of `rows` + `last` under `q` (nq queries) into `out`, normed with `g` when non-NULL. NULL, or the step. */
+static const char *ik_tt_mix(pn_ik_tt *t, const ik_tt_rows *rows, uint32_t last, const pn_tt_ikres_buffer *q, uint32_t nq,
+                             const pn_tt_ikres_buffer *g, const pn_tt_activation *out) {
+    uint32_t r[16], n = 0;
+
+    for (uint32_t i = 0; i < rows->n; i++) /* the oracle's order: newest first, then cur */
+        r[n++] = rows->v[rows->n - 1u - i];
+    r[n++] = last;
+    return pn_tt_ikres_mix(t->ikr, r, n, nq, q, g, out) != 0 ? "mix" : NULL;
+}
+
+/* One conv ring step: order oldest first, then the ring's oldest row moves on. */
+static void ik_tt_ring(uint8_t *head, uint32_t order[3]) {
+    for (uint32_t k = 0; k < 3u; k++)
+        order[k] = (*head + k) % 3u;
+    *head = (uint8_t)((*head + 1u) % 3u);
+}
+
+/* One visit on the card. cur / blocks are the token's; `*next` the pool's next free vector. NULL, or the step. */
+static const char *ik_tt_stream_visit(pn_ik_tt *t, pn_ik_state *st, int il, int slot, int ip, int has_msgs, float tau,
+                                      const float *x0, uint32_t *cur, ik_tt_rows *blocks, uint32_t *next) {
+    const pn_ik_hparams *hp = &t->m->hp;
+    const pn_ik_layer *L = &t->m->layers[il];
+    const int E = hp->n_embd, swa = hp->is_swa[il];
+    const uint32_t a = (*next)++, c2 = (*next)++;
+    uint32_t order[3];
+    int sel[64];
+    float ids[64];
+    double t0 = ik_now();
+    const char *step = NULL;
+
+    if (c2 >= IK_TT_POOL)
+        return "pool";
+    if (L->attn_query) {
+        step = ik_tt_mix(t, blocks, *cur, &t->q_attn[il], swa ? 1u : 3u, NULL, &t->in3s);
+    } else { /* no depth mix (layer 0): every role's input is cur itself */
+        const float *x = x0;
+
+        if (!x && pn_tt_ikres_get(t->ikr, *cur, t->host_e) == 0)
+            x = t->host_e;
+        for (int j = 0; j < 3 && x && !step; j++)
+            if (pn_tt_activation_upload(t->device, &t->in_s[j], x, (uint32_t)E) != 0)
+                step = "input up";
+        if (!x)
+            step = "cur down";
+    }
+    ik_st_add(t, IK_ST_AMIX, t0);
+    t0 = ik_now();
+    if (!step)
+        step = ik_tt_visit_card(t, st, il, slot, st->n_pos, NULL, NULL, has_msgs, tau);
+    ik_st_add(t, IK_ST_VISIT, t0);
+    t0 = ik_now();
+    if (step)
+        return step;
+    ik_tt_ring(&t->ring_a[slot], order);
+    if (ip % hp->block == 0)
+        blocks->v[blocks->n++] = *cur;
+    if (pn_tt_ikres_conv(t->ikr, *cur, a, ip % hp->block != 0, &t->wo_out, &t->taps_a[il], &t->hist_a[slot], order) != 0)
+        return "post-attention conv";
+    ik_st_add(t, IK_ST_CONVA, t0);
+    t0 = ik_now();
+    if ((step = ik_tt_mix(t, blocks, a, &t->q_ffn[il], 1u, has_msgs ? NULL : &t->g_ffn[il],
+                          has_msgs ? &t->in_s[0] : &t->normed)) != NULL)
+        return step;
+    ik_st_add(t, IK_ST_FMIX, t0);
+    t0 = ik_now();
+    if (has_msgs) {
+        if (ik_tt_ffn(t, il, NULL, NULL) != 0)
+            return "FFN controller";
+    } else {
+        t->normed_ready = 1;
+    }
+    ik_st_add(t, IK_ST_FCTL, t0);
+    t0 = ik_now();
+    t->keep_out = t->stream == 2;
+    if (ik_tt_moe(t, il, slot, NULL, t->host_e, sel) != 0)
+        return "MoE";
+    t->keep_out = 0;
+    for (int k = 0; k < hp->n_expert_used; k++)
+        ids[k] = (float)sel[k];
+    pn_ik_trace_emit("ffn_route", slot, ids, hp->n_expert_used);
+    ik_st_add(t, IK_ST_MOE, t0);
+    t0 = ik_now();
+    if (t->stream == 2) {
+        ik_tt_ring(&t->ring_f[slot], order);
+        if (pn_tt_ikres_conv(t->ikr, a, c2, 1, &t->out, &t->taps_f[il], &t->hist_f[slot], order) != 0)
+            return "post-MLP conv";
+    } else { /* the MoE's output came down: the host's conv, its sum added on the card */
+        float *yc = t->host_e + E;
+
+        pn_ik_conv(t->host_e, L->ffn_conv, st->slots[slot].hf, hp->conv, E, NULL, 0, yc);
+        if (pn_tt_ikres_add(t->ikr, a, c2, yc) != 0)
+            return "post-MLP add";
+    }
+    ik_st_add(t, IK_ST_CONVF, t0);
+    *cur = c2;
+    return NULL;
+}
+
+static int ik_tt_token(void *user, pn_ik_state_t *st, const float *x, float tau, float *out) {
+    pn_ik_tt *t = user;
+    const pn_ik_hparams *hp = &t->m->hp;
+    const int start = hp->core_start, end = hp->core_end;
+    ik_tt_rows blocks = {{0}, 0}, prelude_blocks, bank;
+    uint32_t next = 0, cur, prelude, bank_out = 0;
+    double t0 = ik_now();
+    const char *step = NULL;
+
+    if (st != t->stream_seq || st->n_pos == 0) { /* a new sequence: its rings start empty */
+        if (st->n_pos != 0) {
+            fprintf(stderr, "inkling2_tt: a second sequence at position %d: the card holds one sequence\\n", st->n_pos);
+            return -1;
+        }
+        for (int sl = 0; sl < hp->n_slot; sl++)
+            if (pn_tt_ikres_zero_history(t->ikr, &t->hist_a[sl]) != 0 ||
+                (t->stream == 2 && pn_tt_ikres_zero_history(t->ikr, &t->hist_f[sl]) != 0))
+                return -1;
+        memset(t->ring_a, 0, sizeof(t->ring_a));
+        memset(t->ring_f, 0, sizeof(t->ring_f));
+        t->stream_seq = st;
+    }
+    cur = next++;
+    if (pn_tt_ikres_put(t->ikr, cur, x) != 0)
+        return -1;
+    ik_st_add(t, IK_ST_EMBED, t0);
+    for (int il = 0; il < start && !step; il++)
+        step = ik_tt_stream_visit(t, st, il, il, il, 0, tau, il == 0 ? x : NULL, &cur, &blocks, &next);
+    prelude = cur;
+    prelude_blocks = blocks;
+    for (int pass = 0; pass < hp->passes && !step; pass++) {
+        if (pass > 0) {
+            bank.n = 0;
+            for (uint32_t i = prelude_blocks.n + 1u; i < blocks.n; i++)
+                bank.v[bank.n++] = blocks.v[i];
+            bank_out = cur;
+            cur = prelude;
+            blocks = prelude_blocks;
+        }
+        for (int ip = start; ip < end && !step; ip++) {
+            const int slot = pass == 0 ? ip : hp->n_layer + (pass - 1) * (end - start) + (ip - start);
+
+            if (pass > 0) {
+                t0 = ik_now();
+                step = ik_tt_mix(t, &bank, bank_out, &t->q_msg[ip], PN_IK_CTRL, NULL, &t->msg4);
+                ik_st_add(t, IK_ST_MSG, t0);
+            }
+            if (!step)
+                step = ik_tt_stream_visit(t, st, ip, slot, ip, pass > 0, tau, NULL, &cur, &blocks, &next);
+        }
+    }
+    for (int il = end; il < hp->n_layer && !step; il++)
+        step = ik_tt_stream_visit(t, st, il, il, il, 0, tau, NULL, &cur, &blocks, &next);
+    t0 = ik_now();
+    if (!step)
+        step = ik_tt_mix(t, &blocks, cur, &t->q_out, 1u, &t->g_out, t->head ? &t->head_in : &t->head_x);
+    if (!step && (!t->head || t->m->head_topn <= 0) &&
+        pn_tt_activation_download(t->device, t->head ? &t->head_in : &t->head_x, out, (uint32_t)hp->n_embd) != 0)
+        step = "head input down";
+    ik_st_add(t, IK_ST_HEADMIX, t0);
+    if (step) {
+        fprintf(stderr, "inkling2_tt: position %d: stream step '%s' failed\\n", st->n_pos, step);
+        return -1;
+    }
+    t->head_in_ready = t->head && t->m->head_topn > 0;
+    return 0;
+}
+
+int pn_ik_tt_stream(pn_ik_tt *t, int mode) {
+    const pn_ik_model *m = t ? t->m : NULL;
+    const pn_ik_hparams *hp = m ? &m->hp : NULL;
+    const uint32_t ET = hp ? (uint32_t)(hp->n_embd / IK_TT_TILE) : 0u;
+    int rc = 0;
+
+    if (!t || (mode != 1 && mode != 2) || !t->attn_pre || !t->proj || hp->conv != 4 || hp->n_embd % IK_TT_TILE ||
+        hp->block <= 0) {
+        fprintf(stderr, "inkling2_tt: the stream on the card needs the whole visit there (PN_IK_TT_PRE / _PROJ) and a "
+                        "4-tap conv\\n");
+        return -1;
+    }
+    t->ikr = pn_tt_ikres_arm(t->device, ET, IK_TT_POOL, hp->eps, 1.0f / sqrtf((float)(hp->conv + 1)));
+    t->host_e = calloc((size_t)2u * (size_t)hp->n_embd, sizeof(float));
+    if (!t->ikr || !t->host_e)
+        return -1;
+    /* ikres writes the MoE's input: its writes fan out to the mirrors (an empty table without them) */
+    if (pn_tt_publish_replica_map_to(t->device, pn_tt_ikres_residency(t->ikr), "the ikres residency") != 0)
+        return -1;
+    for (int il = 0; il < hp->n_layer && rc == 0; il++) {
+        const pn_ik_layer *L = &m->layers[il];
+
+        rc |= pn_tt_ikres_taps(t->ikr, L->post_conv, &t->taps_a[il]) | pn_tt_ikres_taps(t->ikr, L->ffn_conv, &t->taps_f[il]);
+        if (L->attn_query)
+            rc |= pn_tt_ikres_queries(t->ikr, L->attn_query, hp->is_swa[il] ? 1u : 3u, &t->q_attn[il]);
+        rc |= pn_tt_ikres_queries(t->ikr, L->ffn_query, 1u, &t->q_ffn[il]) | pn_tt_ikres_gamma(t->ikr, L->ffn_norm, &t->g_ffn[il]);
+        if (il >= hp->core_start && il < hp->core_end)
+            rc |= pn_tt_ikres_queries(t->ikr, L->msg_query, PN_IK_CTRL, &t->q_msg[il]);
+    }
+    rc |= pn_tt_ikres_queries(t->ikr, m->out_query, 1u, &t->q_out) | pn_tt_ikres_gamma(t->ikr, m->out_norm, &t->g_out);
+    for (int sl = 0; sl < hp->n_slot && rc == 0; sl++)
+        rc |= pn_tt_ikres_history(t->ikr, &t->hist_a[sl]) | (mode == 2 ? pn_tt_ikres_history(t->ikr, &t->hist_f[sl]) : 0);
+    rc |= pn_tt_activation_alloc(t->device, PN_IK_CTRL * ET, &t->msg4) | pn_tt_activation_alloc(t->device, ET, &t->head_x);
+    if (rc != 0) {
+        fprintf(stderr, "inkling2_tt: the stream's constants did not place\\n");
+        return -1;
+    }
+    for (int j = 0; j < PN_IK_CTRL; j++)
+        t->msg_v[j] = ik_tt_view(&t->msg4, (uint32_t)j * ET, ET);
+    t->stream = mode;
+    t->m->token_fn = ik_tt_token;
+    t->m->token_user = t;
+    pn_tt_device_report_dram(t->device, mode == 2 ? "inkling2 stream on the card armed (mode 2: the MoE's conv there too)"
+                                                  : "inkling2 stream on the card armed (mode 1)");
+    return 0;
+}
+
 /* PN_IK_TT_ATTN_CHECK=1: the attention output read back and its non-finite values counted (the first visit with
  * any is named). 0, or -1 (the read failed). */
 static int ik_tt_attn_check(pn_ik_tt *t, int il, int slot, int pos) {
@@ -615,9 +906,9 @@ static int ik_tt_attn_check(pn_ik_tt *t, int il, int slot, int pos) {
     return 0;
 }
 
-/* pn_ik_tt_attention: q (x 1/sqrt(head_dim) in fp32) and the aux operand (sinks, relative queries) up as hi / lo, K / V
- * rows into the slot's cache, W_gate in0, the biased + sinked attention with sigmoid(gate) fused into its last step,
- * W_o: only W_o's row comes back. */
+/* pn_ik_tt_attention: q (x 1/sqrt(head_dim) in fp32) and the aux operand (sinks, relative queries) up as three pieces,
+ * K / V rows into the slot's cache, W_gate in0, the biased + sinked attention with sigmoid(gate) fused into its last
+ * step, W_o: only W_o's row comes back. */
 static int ik_tt_attn(void *user, const void *seq, int il, int slot, int pos, const float *in0, const float *q,
                       const float *r, const float *sink, const float *k, const float *v, float *wo) {
     pn_ik_tt *t = user;
@@ -635,22 +926,30 @@ static int ik_tt_attn(void *user, const void *seq, int il, int slot, int pos, co
         t->attn_seq = seq;
     }
     {
-        const int hd = hp->head_dim, AT = (int)t->aux_view.tile_count / 2;
+        const int hd = hp->head_dim, AT = (int)t->aux_view.tile_count / 3;
         const float scale = 1.0f / sqrtf((float)hd);
 
         for (int h = 0; h < hp->n_head; h++)
-            for (int e = 0; e < hd; e++)
-                pn_tt_ikattn_hilo(q[h * hd + e] * scale, &t->q_host[(size_t)h * 2 * hd + e],
-                           &t->q_host[(size_t)h * 2 * hd + hd + e]);
+            for (int e = 0; e < hd; e++) {
+                float p[3];
+
+                pn_tt_ikattn_split3(q[h * hd + e] * scale, p);
+                for (int u = 0; u < 3; u++)
+                    t->q_host[(size_t)h * 3 * hd + (size_t)u * hd + e] = p[u];
+            }
         memset(t->aux_logical, 0, (size_t)AT * IK_TT_TILE * sizeof(float));
         memcpy(t->aux_logical, sink, (size_t)hp->n_head * sizeof(float));
         memcpy(t->aux_logical + IK_TT_TILE, r, (size_t)NR * sizeof(float));
-        for (int i = 0; i < AT; i++) /* logical tile i: tile 2i its hi, 2i + 1 its lo */
-            for (int c = 0; c < IK_TT_TILE; c++)
-                pn_tt_ikattn_hilo(t->aux_logical[i * IK_TT_TILE + c], &t->aux_host[(2 * i) * IK_TT_TILE + c],
-                           &t->aux_host[(2 * i + 1) * IK_TT_TILE + c]);
+        for (int i = 0; i < AT; i++) /* logical tile i: tiles 3i + p its pieces */
+            for (int c = 0; c < IK_TT_TILE; c++) {
+                float p[3];
+
+                pn_tt_ikattn_split3(t->aux_logical[i * IK_TT_TILE + c], p);
+                for (int u = 0; u < 3; u++)
+                    t->aux_host[(size_t)(3 * i + u) * IK_TT_TILE + c] = p[u];
+            }
     }
-    if ((step = "q up", pn_tt_activation_upload(t->device, &t->q_view, t->q_host, (uint32_t)(2 * QD))) != 0 ||
+    if ((step = "q up", pn_tt_activation_upload(t->device, &t->q_view, t->q_host, (uint32_t)(3 * QD))) != 0 ||
         (step = "aux up", pn_tt_activation_upload(t->device, &t->aux_view, t->aux_host,
                                                   t->aux_view.tile_count * IK_TT_TILE)) != 0 ||
         (step = "kv append", pn_tt_ikattn_append(t->attn, (uint32_t)slot, (uint32_t)pos, k, v)) != 0 ||
@@ -708,16 +1007,17 @@ int pn_ik_tt_attention(pn_ik_tt *t, int ctx, int pre) {
         if (pn_tt_device_find_weight(t->device, n, &t->w_o[il]) != 0)
             return fprintf(stderr, "inkling2_tt: %s is not on the card\n", n), -1;
     }
-    t->aux_host = calloc((size_t)2u * AT * IK_TT_TILE, sizeof(float));
+    t->aux_host = calloc((size_t)3u * AT * IK_TT_TILE, sizeof(float));
     t->aux_logical = calloc((size_t)AT * IK_TT_TILE, sizeof(float));
-    t->q_host = calloc((size_t)2u * QT * IK_TT_TILE, sizeof(float));
-    if (!t->aux_host || !t->aux_logical || !t->q_host || pn_tt_activation_alloc(t->device, 2u * (QT + AT), &t->qa) != 0 ||
+    t->q_host = calloc((size_t)3u * QT * IK_TT_TILE, sizeof(float));
+    if (!t->aux_host || !t->aux_logical || !t->q_host ||
+        pn_tt_activation_alloc(t->device, 3u * (QT + AT), &t->qa) != 0 ||
         pn_tt_activation_alloc(t->device, QT, &t->att_out) != 0 || pn_tt_activation_alloc(t->device, ET, &t->gin) != 0 ||
         pn_tt_activation_alloc(t->device, QT, &t->gate) != 0 || pn_tt_activation_alloc(t->device, QT, &t->scratch) != 0 ||
         pn_tt_activation_alloc(t->device, QT, &t->gated) != 0 || pn_tt_activation_alloc(t->device, ET, &t->wo_out) != 0)
         return -1;
-    t->q_view = ik_tt_view(&t->qa, 0u, 2u * QT);       /* a head: its hi tiles, then its lo */
-    t->aux_view = ik_tt_view(&t->qa, 2u * QT, 2u * AT); /* hi / lo pairs */
+    t->q_view = ik_tt_view(&t->qa, 0u, 3u * QT);       /* a head: its piece 0 tiles, then 1, then 2 */
+    t->aux_view = ik_tt_view(&t->qa, 3u * QT, 3u * AT); /* piece triples */
     t->attn = pn_tt_ikattn_arm(t->device, (uint32_t)hp->n_head, (uint32_t)hp->n_head_kv, (uint32_t)hp->head_dim,
                                (uint32_t)ctx, (uint32_t)hp->n_slot, layers, (uint32_t)hp->n_layer, pre);
     if (!t->attn)
@@ -794,6 +1094,42 @@ static int ik_tt_bind_all_dense(pn_ik_tt *t) {
 /* The on-card families this run asks for: PN_IK_TT_SCALE the elementwise one (the one width k x expert tiles,
  * the down input's scale multiply), PN_IK_TT_HEAD the top-N over the `vocab_tiles` logit row; the others stay
  * off. Asked for and not armed is a refusal. */
+/* PN_IK_TT_MOE_MIRRORS=N (default 1, off): the experts' A strips in N banks, mirrored late with 16 MiB kept free a
+ * bank, so the 48 members (member m reads copy m % N) stop reading one bank. PN_IK_TT_MOE_MIRROR_STRIPS=down|up|both
+ * (default both): down's A (`scaled`, the scale multiply's output: the elementwise members fan out) and gate/up's
+ * (`normed`: written by ikres's FFN mix, the reduce residency's FFN norm on loop visits, or a host upload, each
+ * fanning out from the replica table). */
+static int ik_tt_moe_mirrors(pn_ik_tt *t) {
+    const char *env = getenv("PN_IK_TT_MOE_MIRRORS"), *which = getenv("PN_IK_TT_MOE_MIRROR_STRIPS");
+    const uint32_t wanted = env && *env ? (uint32_t)strtoul(env, NULL, 10) : 1u;
+    const int down = !which || !*which || strcmp(which, "up") != 0, up = !which || !*which || strcmp(which, "down") != 0;
+    const pn_tt_activation *strips[2];
+    uint32_t n = 0;
+    int copies[2] = {1, 1};
+
+    t->mirror_check = getenv("PN_IK_TT_MOE_MIRRORS_CHECK") != NULL;
+    if (wanted < 2u)
+        return 0;
+    if (down && t->card_scale) {
+        copies[0] = pn_tt_activation_mirror_late(t->device, &t->scaled, wanted, 16ull * 1024ull * 1024ull);
+        strips[n++] = &t->scaled;
+    }
+    if (up) {
+        copies[1] = pn_tt_activation_mirror_late(t->device, &t->normed, wanted, 16ull * 1024ull * 1024ull);
+        strips[n++] = &t->normed;
+    }
+    if (copies[0] < 0 || copies[1] < 0 ||
+        pn_tt_publish_replica_map(t->device, strips, n, down && t->card_scale ? &t->scaled : NULL) != 0 ||
+        (t->ikr && pn_tt_publish_replica_map_to(t->device, pn_tt_ikres_residency(t->ikr), "the ikres residency") != 0)) {
+        fprintf(stderr, "inkling2_tt: PN_IK_TT_MOE_MIRRORS=%u: the experts' A was not mirrored\n", wanted);
+        return -1;
+    }
+    t->moe_mirrors = (int)wanted;
+    fprintf(stderr, "inkling2_tt: the experts' A mirrored: down's in %d banks, gate/up's in %d (%u asked)\n",
+            copies[0], copies[1], wanted);
+    return 0;
+}
+
 static int ik_tt_arm_oncard(pn_ik_tt *t, uint32_t scale_tiles, uint32_t gate_tiles, uint32_t hidden_tiles,
                             uint32_t vocab_tiles) {
     const uint32_t counts[3] = {scale_tiles, gate_tiles, hidden_tiles};
@@ -951,6 +1287,8 @@ pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags) {
         pn_tt_activation_alloc(t->device, shape.k * E_tiles, &t->scaled) != 0 ||
         pn_tt_activation_alloc(t->device, H_tiles, &t->out) != 0)
         goto fail;
+    if (t->card_scale && ik_tt_moe_mirrors(t) != 0)
+        goto fail;
     m->moe_fn = ik_tt_moe;
     m->moe_user = t;
     if (t->n_dense) {
@@ -1002,6 +1340,12 @@ void pn_ik_tt_close(pn_ik_tt *t) {
         t->m->visit_fn = NULL;
         t->m->visit_user = NULL;
     }
+    if (t->m && t->m->token_user == t) {
+        t->m->token_fn = NULL;
+        t->m->token_user = NULL;
+    }
+    pn_tt_ikres_release(t->ikr);
+    free(t->host_e);
     pn_tt_ikattn_release(t->attn);
     if (t->device) {
         pn_tt_moe_release(t->device);
@@ -1025,6 +1369,9 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
     fprintf(stderr, "inkling2_tt: %llu visits, %.4f s/token card (route + gate/up + down awaited), %.4f s/token link "
                     "(slot, act down, A up, out down)\n",
             (unsigned long long)t->visits, t->card_s / tokens, t->link_s / tokens);
+    if (t->mirror_check)
+        fprintf(stderr, "inkling2_tt: mirror check: %llu strips read back, %llu with a mirror unequal to its primary\n",
+                (unsigned long long)t->mirror_checked, (unsigned long long)t->mirror_bad);
     fprintf(stderr, "inkling2_tt: link by step, s/token: slot %.4f, act down %.4f, A %s %.4f, out down %.4f\n",
             t->slot_s / tokens, t->act_s / tokens, t->card_scale ? "card multiply" : "staged + up", t->stage_s / tokens,
             t->out_s / tokens);
@@ -1053,6 +1400,25 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
         fprintf(stderr, "inkling2_tt: projections on the card: %llu visits %.4f s/token, %llu FFN controllers %.4f "
                         "s/token\n", (unsigned long long)t->proj_calls, t->proj_s / tokens,
                 (unsigned long long)t->ffn_calls, t->ffn_s / tokens);
+    if (t->attn_calls)
+        fprintf(stderr, "inkling2_tt: attention by step, ms/token: projections (+ uploads) %.2f, gate + ikattn_pre %.2f, "
+                        "W_o %.2f, W_o row down %.2f\n", 1e3 * t->vis_proj_s / tokens, 1e3 * t->vis_attn_s / tokens,
+                1e3 * t->vis_wo_s / tokens, 1e3 * t->vis_down_s / tokens);
+    if (t->stream) {
+        uint64_t runs;
+        double secs, sum = 0.0;
+
+        pn_tt_ikres_stats(t->ikr, &runs, &secs);
+        for (int k = 0; k < IK_ST_N; k++)
+            sum += t->st_s[k];
+        fprintf(stderr, "inkling2_tt: stream on the card (%s): %.1f ms/token over the visits; ikres %llu descriptors, "
+                        "%.2f ms/token\n", t->stream == 2 ? "mode 2" : "mode 1", 1e3 * sum / tokens,
+                (unsigned long long)runs, 1e3 * secs / tokens);
+        for (int k = 0; k < IK_ST_N; k++)
+            fprintf(stderr, "inkling2_tt:   %-28s %8.2f ms/token\n", ik_st_name[k], 1e3 * t->st_s[k] / tokens);
+        fprintf(stderr, "inkling2_tt:   visit by step: projections %.2f, gate + ikattn_pre %.2f, W_o %.2f\n",
+                1e3 * t->vis_proj_s / tokens, 1e3 * t->vis_attn_s / tokens, 1e3 * t->vis_wo_s / tokens);
+    }
     pn_tt_ikattn_report(t->attn, tokens);
     pn_tt_moe_report(t->device, tokens);
 }

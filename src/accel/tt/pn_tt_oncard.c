@@ -96,6 +96,7 @@
 #include "pn_tt_eltwise_group.h"
 #include "pn_tt_group_pull.h"
 #include "pn_tt_swiglu_fuse.h"
+#include "pn_tt_replica_map.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1523,7 +1524,7 @@ static bool pn_tt_rearm_reduce_member(pn_tt_device *device, uint32_t m)
                                         pn_tt_reduce_member_core(m), PN_TT_ONCARD_TRIAD_MASK) &&
            ft_tt_op_reduce_place_cbs(&residency, placed, member->cb_buffer,
                                      sizeof(member->cb_buffer), &member->cb_mask) == FT_TT_OK &&
-           pn_tt_start_family(member);
+           pn_tt_start_family(member) && pn_tt_replica_map_republish(device) == 0;
 }
 
 /**
@@ -1798,11 +1799,13 @@ static bool pn_tt_oncard_rearm(pn_tt_device *device, pn_tt_residency *residency)
     pn_tt_residency_release(residency);
     device->oncard_restarts++;
 
+    /* a re-armed writer gets the replica table again (a mirror it misses goes stale) */
     if (residency == &device->reduce)
-        return pn_tt_arm_reduce(device, device->reduce_tile_cols);
+        return pn_tt_arm_reduce(device, device->reduce_tile_cols) && pn_tt_replica_map_republish(device) == 0;
     if (residency == &device->eltwise)
         return pn_tt_arm_eltwise(device, device->oncard_eltwise_tiles,
-                                 device->oncard_eltwise_count);
+                                 device->oncard_eltwise_count) &&
+               pn_tt_replica_map_republish(device) == 0;
     if (residency == &device->sample)
         return pn_tt_arm_sample(device, device->sample_tile_count);
     return false;

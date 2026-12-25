@@ -202,6 +202,27 @@ static void check_elementwise(void)
     OPS->snake(&sn, &x, &alpha, &beta, &y);
     CHECK(fabs(y.ptr[0] - (-2.0 + pow(sin(exp(0.5) * -2.0), 2) / (exp(-1.0) + 1e-9))) < 1e-5,
           "snake-beta, log scale");
+    {   /* long rows (past any block the op uses), several channels with their own alpha */
+        pn_voc_snake ln = { .batch = 1, .channels = 3, .t = 2500 };
+        pn_vbuf lx = buf_rand(3 * 2500, 9), ly = buf_zero(3 * 2500), la = buf_rand(3, 10);
+        double worst = 0.0;
+
+        for (int i = 0; i < 3; i++)
+            la.ptr[i] = 0.5f + fabsf(la.ptr[i]) * 4.0f;
+        for (size_t i = 0; i < lx.count; i++)
+            lx.ptr[i] *= 8.0f;
+        OPS->snake(&ln, &lx, &la, NULL, &ly);
+        for (int c = 0; c < 3; c++)
+            for (int t = 0; t < 2500; t++) {
+                double v = lx.ptr[c * 2500 + t], a = la.ptr[c], s = sin(a * v);
+                double e = fabs(ly.ptr[c * 2500 + t] - (v + s * s / a));
+                worst = e > worst ? e : worst;
+            }
+        CHECK(worst < 2e-5, "snake, 3 x 2500 vs double (max |err| %.3g)", worst);
+        OPS->release(&lx);
+        OPS->release(&ly);
+        OPS->release(&la);
+    }
     OPS->axpbz(4, 2.0f, &x, 0.5f, NULL, &y);
     CHECK(y.ptr[2] == 0.5f && y.ptr[3] == 3.5f, "a*x + b");
     OPS->release(&x);
@@ -480,6 +501,65 @@ static void check_folds(void)
           "batch norm fold (gamma / sqrt(var + eps) = 1)");
 }
 
+/* ---- sequence ops (Qwen3-TTS codec transformer) --------------------------------------------- */
+
+static void check_seq_ops(void)
+{
+    enum { R = 3, D = 64, RH = 5, H = 2, HD = 8 };
+    pn_vbuf x = buf_rand(R * D, 41), w = buf_rand(D, 42), y = buf_zero(R * D);
+    double want[R * D];
+
+    OPS->act(PN_VOC_ACT_SILU, 0.0f, 4, &x, &y);
+    CHECK(fabs(y.ptr[2] - x.ptr[2] / (1.0 + exp(-x.ptr[2]))) < 1e-6, "silu");
+    float c[3] = { -2.0f, 0.3f, 2.0f };
+    pn_vbuf cb = { c, 3 };
+    OPS->act(PN_VOC_ACT_CLAMP, 1.0f, 3, &cb, &cb);
+    CHECK(c[0] == -1.0f && c[1] == 0.3f && c[2] == 1.0f, "clamp +-1");
+
+    for (int r = 0; r < R; r++) {
+        double ss = 0.0;
+        for (int i = 0; i < D; i++)
+            ss += (double)x.ptr[r * D + i] * x.ptr[r * D + i];
+        for (int i = 0; i < D; i++)
+            want[r * D + i] = w.ptr[i] * x.ptr[r * D + i] / sqrt(ss / D + 1e-5);
+    }
+    OPS->rms_norm(R, D, 1e-5f, &x, &w, &y);
+    double err = rel_err(y.ptr, want, R * D);
+    CHECK(err < 1e-6, "rms norm rel err %.3g", err);
+
+    pn_vbuf q = buf_rand(RH * H * HD, 43);
+    double rq[RH * H * HD];
+    for (int r = 0; r < RH; r++)
+        for (int h = 0; h < H; h++)
+            for (int i = 0; i < HD / 2; i++) {
+                const float *v = q.ptr + (r * H + h) * HD;
+                double a = (3 + r) * pow(10000.0, -2.0 * i / HD), x1 = v[i], x2 = v[i + HD / 2];
+                rq[(r * H + h) * HD + i] = x1 * cos(a) - x2 * sin(a);
+                rq[(r * H + h) * HD + i + HD / 2] = x2 * cos(a) + x1 * sin(a);
+            }
+    OPS->rope_neox(RH, H, HD, 3, 10000.0f, &q);
+    err = rel_err(q.ptr, rq, RH * H * HD);
+    CHECK(err < 1e-5, "rope neox (pos 3..7, 2 heads) rel err %.3g", err);
+    pn_vbuf q0 = buf_rand(H * HD, 44);
+    float keep = q0.ptr[5];
+    OPS->rope_neox(1, H, HD, 0, 1e6f, &q0);
+    CHECK(q0.ptr[5] == keep, "rope at position 0 is the identity");
+
+    pn_vbuf tab = buf_rand(4 * D, 45), g = buf_zero(2 * D);
+    int ids[2] = { 3, 1 };
+    OPS->gather_rows(2, D, &tab, ids, 0, &g);
+    CHECK(g.ptr[0] == tab.ptr[3 * D] && g.ptr[D + 7] == tab.ptr[D + 7], "gather rows");
+    OPS->gather_rows(2, D, &tab, ids, 1, &g);
+    CHECK(g.ptr[D + 7] == 2.0f * tab.ptr[D + 7], "gather rows, accumulate");
+    OPS->release(&x);
+    OPS->release(&w);
+    OPS->release(&y);
+    OPS->release(&q);
+    OPS->release(&q0);
+    OPS->release(&tab);
+    OPS->release(&g);
+}
+
 int main(void)
 {
     OPS = pn_voc_ops_cpu();
@@ -490,9 +570,15 @@ int main(void)
     check_conv1d("depthwise k31 (FSMN)", (pn_voc_conv1d){ .batch = 1, .c_in = 12, .t_in = 50, .c_out = 12, .kernel = 31, .groups = 12, .pad_left = 15, .t_out = 50 });
     check_conv1d("noise_convs k12 s6", (pn_voc_conv1d){ .batch = 1, .c_in = 22, .t_in = 241, .c_out = 9, .kernel = 12, .stride = 6, .pad_left = 3, .t_out = 40 });
     check_conv1d("long k7 4097", (pn_voc_conv1d){ .batch = 1, .c_in = 3, .t_in = 4097, .c_out = 5, .kernel = 7, .pad_left = 3, .t_out = 4097 });
+    /* the stride-1 shifted-GEMM path (cin x cout >= 64): across time tiles, dilated, valid (t_out < t_in) */
+    check_conv1d("gemm k7 d3 4500 tiles", (pn_voc_conv1d){ .batch = 1, .c_in = 12, .t_in = 4500, .c_out = 10, .kernel = 7, .dilation = 3, .pad_left = 9, .t_out = 4500 });
+    check_conv1d("gemm k5 valid", (pn_voc_conv1d){ .batch = 2, .c_in = 8, .t_in = 100, .c_out = 9, .kernel = 5, .t_out = 96 });
     check_conv_t1d("ups k20 s10 p5", 16, 8, 30, 20, 10, 5, 0, 1);
     check_conv_t1d("ups k12 s6 p3", 8, 4, 31, 12, 6, 3, 0, 1);
     check_conv_t1d("depthwise k3 s2 p1 op1", 10, 10, 25, 3, 2, 1, 1, 10);
+    /* the GEMM + scatter path (cin x cout >= 64): across input tiles, output padding */
+    check_conv_t1d("gemm k12 s6 p3 1100 tiles", 16, 8, 1100, 12, 6, 3, 0, 1);
+    check_conv_t1d("gemm k3 s2 p1 op1", 16, 8, 40, 3, 2, 1, 1, 1);
     check_conv2d();
     check_linear();
     check_elementwise();
@@ -505,5 +591,6 @@ int main(void)
     check_sinegen(PN_VOC_SINEGEN_HIFT);
     check_istft_head();
     check_folds();
+    check_seq_ops();
     return check_report("test_vocoder_ops");
 }

@@ -59,6 +59,15 @@ int pn_ik_tt_attention(pn_ik_tt *t, int ctx, int pre);
  */
 int pn_ik_tt_projections(pn_ik_tt *t);
 
+/**
+ * With the whole visit on the card (pn_ik_tt_attention with pre, pn_ik_tt_projections): the residual stream there too
+ * (pn_tt_ikres.h): the stream vectors, the block / bank lists, the post-attention conv and its residual add, the depth
+ * mixes (attention, FFN with its norm, the loop messages, the head's with its norm): W_o's row no longer comes back.
+ * mode 1: the MoE's output still comes down, its conv runs on the host and the sum is added on the card;
+ * mode 2: its conv and add on the card too. Installs the model's token backend. 0, or -1.
+ */
+int pn_ik_tt_stream(pn_ik_tt *t, int mode);
+
 /** The last token's whole logit row from the card (PN_IK_TT_HEAD), softcapped as pn_ik_step writes it:
  *  `n` = vocab floats. 0, or -1 (no head on the card). */
 int pn_ik_tt_dense_row(pn_ik_tt *t, float *out, int n);

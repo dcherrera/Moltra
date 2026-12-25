@@ -253,6 +253,12 @@ typedef struct {
     bool     music;                     /* the installed music backend makes songs with
                                          * this model (openai_music.h): /v1/models and
                                          * the loaded rows list "music". */
+    bool     speech;                    /* the installed speech backend speaks with this
+                                         * model (openai_speech.h): listed as "speech". */
+    bool     voice_clone;               /* ... and clones voices with it (POST
+                                         * /v1/audio/voices/encode): "voice_clone". */
+    bool     interpolation;             /* the installed frames backend interpolates with
+                                         * this model (openai_frames.h): "interpolation". */
     int      refs;                      /* live (in-flight) references */
     int      watch_refs;               /* open /session/watch pins */
     int      replica;                   /* copy number among its name (mr_entry) */
