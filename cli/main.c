@@ -85,7 +85,7 @@ int main(int argc, char **argv) {
     /* `pantheon local ...` is the appliance mode of the serve (src/local/). */
     if (argc > 1 && strcmp(argv[1], "local") == 0)
         return pn_local_main(argc - 1, argv + 1);
-    /* `moltra transcribe ...`: one WAV through a speech-recognition model (cli/transcribe.c). */
+    /* `moltra transcribe ...`: WAVs through a speech-recognition model, one or a --batch list (cli/transcribe.c). */
     if (argc > 1 && strcmp(argv[1], "transcribe") == 0)
         return pn_transcribe_main(argc - 1, argv + 1);
     /* `moltra speak ...` narrates text with a speech model (src/models/tts.c). */
