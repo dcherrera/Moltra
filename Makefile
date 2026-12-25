@@ -655,6 +655,11 @@ SERVE_SRC += $(LOCAL_SRC) $(MONOCYPHER_SRC) $(INGOT_LIB)
 ifdef LOCAL_TEST_CATALOG_KEY
   CFLAGS += -DPN_LOCAL_TEST_CATALOG_KEY
 endif
+# make LOCAL_TEST_LOAD_HOLD=1: a load waits while <state>/load_hold exists, so a test can stop it midway.
+# TEST ONLY, like the key above.
+ifdef LOCAL_TEST_LOAD_HOLD
+  CFLAGS += -DPN_LOCAL_TEST_LOAD_HOLD
+endif
 
 # ============================================================
 # Header dependencies — DISCOVERED, never hand-listed
@@ -3168,6 +3173,12 @@ tests/test_tts_model: tests/test_tts_model.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 # A text set -> phoneme-id chunks as the driver plans them (by hand: needs the model).
 tests/kokoro_text_ids: tests/kokoro_text_ids.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/kokoro_text_ids.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Desktop mode with a real model over the socket: refusal, cancel (held open by the test-only hook), serving.
+tests/test_local_desktop_load: CFLAGS += -DPN_LOCAL_TEST_CATALOG_KEY -DPN_LOCAL_TEST_LOAD_HOLD
+tests/test_local_desktop_load: tests/test_local_desktop_load.c tests/local_test_support.h $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_local_desktop_load.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # The serve's sockets are close-on-exec (children never hold them).
