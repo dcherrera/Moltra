@@ -146,6 +146,11 @@ bool pn_gguf_is_coded(const pn_gguf_file *file) {
     return file && file->coded;
 }
 
+const ingot_reader *pn_gguf_coded_reader(const pn_gguf_file *file) {
+    const coded_gguf *c = file ? file->coded : NULL;
+    return c ? c->r : NULL;
+}
+
 void pn_gguf_set_decoder(pn_gguf_file *file, pn_gguf_decode_fn fn, void *ctx, int lanes) {
     coded_gguf *c = file ? file->coded : NULL;
     if (!c)
