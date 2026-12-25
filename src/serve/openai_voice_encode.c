@@ -103,7 +103,7 @@ int oai_voice_encode_parse(int fd, const hs_request *req, pn_speech_voice_req *v
     rc = text_field(fd, form, "model", VE_NAME_MAX, 0, &f->model) < 0 ||
          file_field(fd, form, "reference", &vreq->reference, &vreq->reference_len) != 0 ||
          file_field(fd, form, "consent_audio", &vreq->consent, &vreq->consent_len) != 0 ||
-         text_field(fd, form, "reference_text", VE_TEXT_MAX, 1, &f->reference_text) != 0 ||
+         text_field(fd, form, "reference_text", VE_TEXT_MAX, 0, &f->reference_text) < 0 ||
          text_field(fd, form, "speaker_name", VE_NAME_MAX, 1, &f->speaker_name) != 0 ||
          text_field(fd, form, "consent_text", VE_TEXT_MAX, 1, &f->consent_text) != 0;
     free(form);
@@ -111,7 +111,7 @@ int oai_voice_encode_parse(int fd, const hs_request *req, pn_speech_voice_req *v
         oai_voice_fields_free(f);
         return -1;
     }
-    vreq->reference_text = f->reference_text;
+    vreq->reference_text = f->reference_text ? f->reference_text : "";
     vreq->speaker_name = f->speaker_name;
     vreq->consent_text = f->consent_text;
     return 0;

@@ -7,7 +7,7 @@
  *      backend gets both clips byte for byte and the three texts, under the model's lock;
  *   B. a check that says no (other speaker, wrong consent words): 400 voice_check_failed with
  *      the backend's reason; a backend failure: 500;
- *   C. each required field missing: 400 naming it; text over its cap: 400; not multipart: 400;
+ *   C. each required field missing: 400 naming it; no reference_text: encoded with ""; text over its cap: 400; not multipart: 400;
  *      over 25 MB: 413 before any parsing;
  *   D. a preset-voice model, a model that does not speak, a backend without encode: 400, no
  *      encode run; an empty registry: 503;
@@ -45,7 +45,7 @@ static pn_model *const k_chat = (pn_model *)0x2;
 static pn_model *const k_clone = (pn_model *)0x3;
 static const uint8_t k_voice[] = { 'V', 'O', 'I', 'C', 0, 1, 2, 3 };
 
-static int g_calls, g_refuse, g_break, g_lock_was_held;
+static int g_calls, g_refuse, g_break, g_lock_was_held, g_seen_rtext_set;
 static pthread_mutex_t *g_expect_locked;
 static char g_seen_ref[64], g_seen_consent[64], g_seen_rtext[64], g_seen_name[64], g_seen_ctext[64];
 
@@ -81,7 +81,8 @@ static int fake_encode(pn_model *m, const pn_speech_voice_req *req, pn_bytes *vo
     memset(g_seen_consent, 0, sizeof(g_seen_consent));
     memcpy(g_seen_ref, req->reference, req->reference_len < 63 ? req->reference_len : 63);
     memcpy(g_seen_consent, req->consent, req->consent_len < 63 ? req->consent_len : 63);
-    snprintf(g_seen_rtext, sizeof(g_seen_rtext), "%s", req->reference_text);
+    g_seen_rtext_set = req->reference_text != NULL;
+    snprintf(g_seen_rtext, sizeof(g_seen_rtext), "%s", req->reference_text ? req->reference_text : "");
     snprintf(g_seen_name, sizeof(g_seen_name), "%s", req->speaker_name);
     snprintf(g_seen_ctext, sizeof(g_seen_ctext), "%s", req->consent_text);
     if (g_refuse) {
@@ -246,8 +247,7 @@ static void test_refused(pthread_mutex_t *lock)
 
 static void test_fields(pthread_mutex_t *lock)
 {
-    static const char *const required[] = { "reference", "consent_audio", "reference_text", "speaker_name",
-                                            "consent_text" };
+    static const char *const required[] = { "reference", "consent_audio", "speaker_name", "consent_text" };
     char want[64], msg[96];
     buf b, r;
     int calls = g_calls;
@@ -262,13 +262,19 @@ static void test_fields(pthread_mutex_t *lock)
         free(r.data);
         free(b.data);
     }
+    b = form("reference_text");
+    r = encode(k_clone, lock, &b, k_ctype);
+    CHECK(strstr(r.data, "HTTP/1.1 200") && g_seen_rtext_set && g_seen_rtext[0] == '\0',
+          "C: no reference_text -> encoded with \"\" (an x-vector-only voice)");
+    free(r.data);
+    free(b.data);
     b = form("model");
     r = encode(k_clone, lock, &b, k_ctype);
     CHECK(strstr(r.data, "HTTP/1.1 200"), "C: model is optional (one loaded model answers)");
     free(r.data);
     free(b.data);
     calls = g_calls - calls;
-    CHECK(calls == 1, "C: no encode ran for a refused form");
+    CHECK(calls == 2, "C: no encode ran for a refused form");
 
     b = (buf){ NULL, 0 };
     char *long_text = malloc(5000);

@@ -1,4 +1,4 @@
-| `POST` | `/v1/audio/voices/encode` | a cloned voice file from a reference clip | client |
+| `reference_text` | text | What `reference` says (4,096 bytes at most); optional: without it the voice is x-vector only || `POST` | `/v1/audio/voices/encode` | a cloned voice file from a reference clip | client |
 # Moltra — HTTP API Reference
 
 The server speaks HTTP/1.1 over TCP. Every response carries
@@ -825,7 +825,7 @@ A cloned voice from a reference clip, for a model that clones voices (`capabilit
 | `model` | text | Optional; routed like chat |
 | `reference` | file (WAV) | The voice to clone |
 | `consent_audio` | file (WAV) | The same speaker reading `consent_text` |
-| `reference_text` | text | What `reference` says (4,096 bytes at most) |
+| `reference_text` | text | What `reference` says (4,096 bytes at most); optional: without it the voice is x-vector only |
 | `speaker_name` | text | Who is speaking (256 bytes at most) |
 | `consent_text` | text | The words read in `consent_audio` (4,096 bytes at most) |
 

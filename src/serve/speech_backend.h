@@ -25,7 +25,7 @@ typedef struct {
     size_t      reference_len;
     const void *consent;            /* the consent clip: the speaker reading consent_text */
     size_t      consent_len;
-    const char *reference_text;     /* what the reference clip says */
+    const char *reference_text;     /* what the reference clip says; "" = not given (x-vector-only voice) */
     const char *speaker_name;
     const char *consent_text;
 } pn_speech_voice_req;
