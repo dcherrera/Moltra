@@ -7,13 +7,10 @@
  *         r = t, so time_embed_r(0) is computed once at load), 24 layers of AdaLN self-attention (bidirectional,
  *         alternating sliding +-128 / full, q/k RMSNorm, NEOX RoPE) + cross-attention on the packed condition (its
  *         K/V computed once per request) + AdaLN SwiGLU MLP, then norm_out and proj_out (ConvTranspose1d k 2 s 2).
- *
- * Latents are row-major [T][C], time-major. The DiT input is [T][192] = the context latents (128) then x_t (64) per
- * frame; the output is the velocity [T][64]. An odd T is padded with one zero frame and cropped back.
- *
- * Weights stay as the GGUF stores them (BF16, mapped); norms, biases and tables become f32. The CPU backend reads
- * weights and biases in host memory; a GPU backend uploads them (its loader's job).
- *
+ *         Latents are row-major [T][C], time-major. The DiT input is [T][192] = the context latents (128) then x_t
+ *         (64) per frame; the output is the velocity [T][64]. An odd T is padded with one zero frame and cropped back.
+ *         Weights stay as the GGUF stores them (BF16, mapped); norms, biases and tables become f32. The CPU backend
+ *         reads weights and biases in host memory; a GPU backend uploads them (its loader's job).
  * @status Done.
  * @issues None
  * @todo   None

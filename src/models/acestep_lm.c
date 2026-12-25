@@ -18,7 +18,7 @@
 #include "llama.h"
 #include "llama_view.h"
 
-#define N_ROWS2 (1 + PN_ACE_LM_CODES_ALLOWED)  /* phase 2's head rows: the end, then the codes */
+#define N_ROWS2 (1 + PN_ACE_LM_CODES_ALLOWED)  /* the codes phase's head rows: the end, then the codes */
 
 void pn_ace_lm_defaults(pn_ace_lm_opts *o)
 {
@@ -282,7 +282,7 @@ static int has_all_metas(const pn_ace_lm_meta *m)
     return m->bpm > 0 && m->duration_s > 0 && m->keyscale && *m->keyscale && m->timesig && *m->timesig;
 }
 
-/* Phase 1: the CoT, fields the user gave injected; the parse fills `meta`. 0, -1 or -2. */
+/* The plan phase: the CoT, fields the user gave injected; the parse fills `meta`. 0, -1 or -2. */
 static int plan_cot(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o, int (*cancel)(void *), void *user)
 {
     const float cfg = o->use_cot_caption ? 1.0f : o->cfg;  /* CFG bends free text: off while the caption is written */
