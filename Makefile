@@ -660,7 +660,8 @@ SERVE_SRC += $(TTS_SERVE_SRC)
 # FRAMES_*_SRC: a mutated copy in their place (tests/frames_route_mutants.sh, the red proof).
 FRAMES_REQUEST_SRC ?= src/serve/frames_request.c
 FRAMES_ROUTE_SRC ?= src/serve/openai_frames.c
-VIDEO_SERVE_SRC = src/serve/frames_backend.c $(FRAMES_REQUEST_SRC) $(FRAMES_ROUTE_SRC)
+FRAMES_ENGINE_SRC ?= src/serve/frames_engine.c
+VIDEO_SERVE_SRC = src/serve/frames_backend.c $(FRAMES_ENGINE_SRC) $(FRAMES_REQUEST_SRC) $(FRAMES_ROUTE_SRC)
 SERVE_SRC += $(VIDEO_SERVE_SRC)
 SERVE_SRC += $(ACESTEP_SERVE_SRC)
 SERVE_SRC += $(LOCAL_SRC) $(MONOCYPHER_SRC) $(INGOT_LIB)
@@ -2512,6 +2513,12 @@ tests/test_openai_speech: tests/test_openai_speech.c $(PN_SRC) $(SERVE_SRC) $(FO
 tests/test_openai_frames: tests/test_openai_frames.c tests/frames_test_form.h $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -iquote src/serve -o $@ tests/test_openai_frames.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# POST /v1/frames/interpolations end to end on the CPU core: a synthetic RIFE GGUF through the registry.
+tests/test_frames_serve_rife: tests/test_frames_serve_rife.c tests/frames_test_form.h $(PN_SRC) $(SERVE_SRC) \
+		$(FOUNDRY)/tt/convert/ft_gguf_write.c $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -iquote src/serve -o $@ tests/test_frames_serve_rife.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY)/tt/convert/ft_gguf_write.c \
+		$(FOUNDRY_SRC) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 tests/test_openai_music: tests/test_openai_music.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_openai_music.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
