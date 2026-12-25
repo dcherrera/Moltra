@@ -8,7 +8,8 @@
 #   1. binaries: tests/test_llama_cuda_dense (USE_CUDA=1), its red builds and moltra-cuda.
 #      "bins" mode builds them all on a CPU box (no GPU, no nvcc: PN_PTX_REGEN=0 uses the
 #      foundry's committed PTX header) into <out>/bin; with GATE_BIN_DIR=<that dir> the run
-#      uses them and builds nothing (a GPU box's host only drives the GPU);
+#      uses them and builds nothing. Build on a box whose glibc is not newer than the GPU box's
+#      (or on the GPU box itself): a binary built against a newer glibc does not start there;
 #   2. fp32 weights, --strict: on-die arm, on-die without the decode graph, host arm — every
 #      GPU run's greedy tokens equal the CPU's;
 #   3. reports (no pass bar) native weights (BF16 kernels), f16 and q8_0, and the second
