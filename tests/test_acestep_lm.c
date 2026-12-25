@@ -4,9 +4,9 @@
  * @file   test_acestep_lm.c
  * @brief  The ACE-Step LM planner on a tiny 1-layer BF16 Qwen3 with the real vocabulary: our head on the final
  *         hidden matches llama.c's own logits; the row-restricted head equals the full head on its rows (bit for
- *         bit); phase 2 gives exactly int(duration * 5) codes in 0 .. 63,999, the same for the same seed and not for
- *         another; teacher forcing's first row is the codes prompt's logits; phase 1 under the state machine fills
- *         the missing fields with values from their sets and keeps the given ones.
+ *         bit); the codes phase gives exactly int(duration * 5) codes in 0 .. 63,999, the same for the same seed
+ *         and not for another; teacher forcing's first row is the codes prompt's logits; the plan phase under the
+ *         state machine fills the missing fields with values from their sets and keeps the given ones.
  *
  * @status Done.
  * @issues None
@@ -120,7 +120,7 @@ static int stop_at_3(void *u) { return ++*(int *)u > 3; }
 
 static void test_plan_fills(void)
 {
-    const pn_ace_prompt_in in = { "a song", "la", "en", NULL, "3", 90, 2.0, 0 };  /* no key: phase 1 runs */
+    const pn_ace_prompt_in in = { "a song", "la", "en", NULL, "3", 90, 2.0, 0 };  /* no key: the plan phase runs */
     pn_ace_lm_meta m;
     pn_ace_lm_meta_from(&m, &in);
     pn_ace_lm_opts o;
@@ -128,7 +128,7 @@ static void test_plan_fills(void)
     o.use_cot_caption = 0;
     o.seed = 3;
     int *codes = NULL, n = 0;
-    CHECK(pn_ace_lm_plan(&LM, &m, &o, &codes, &n, NULL, NULL) == 0, "plan with phase 1");
+    CHECK(pn_ace_lm_plan(&LM, &m, &o, &codes, &n, NULL, NULL) == 0, "plan with the plan phase");
     const size_t kl = m.keyscale ? strlen(m.keyscale) : 0;
     CHECK(m.keyscale && kl >= 7 && m.keyscale[0] >= 'A' && m.keyscale[0] <= 'G' &&
           (strcmp(m.keyscale + kl - 5, "major") == 0 || strcmp(m.keyscale + kl - 5, "minor") == 0),
@@ -136,7 +136,7 @@ static void test_plan_fills(void)
     CHECK(m.bpm == 90 && m.duration_s == 2.0 && strcmp(m.timesig, "3") == 0 && strcmp(m.caption, "a song") == 0 &&
           strcmp(m.language, "en") == 0, "given fields kept: bpm %d dur %.1f ts %s cap %s lang %s", m.bpm, m.duration_s,
           m.timesig, m.caption, m.language);
-    CHECK(n == 10, "codes after phase 1: %d", n);
+    CHECK(n == 10, "codes after the plan phase: %d", n);
     free(codes);
     int calls = 0;
     pn_ace_lm_meta_free(&m);

@@ -25,6 +25,8 @@
 #include "../formats/gguf.h"
 
 #define PN_IK_MAX_LAYERS 64
+
+typedef struct pn_ik_state pn_ik_state_t;
 #define PN_IK_MAX_SLOTS  128
 #define PN_IK_CTRL       4 /* q, k, v, ffn */
 
@@ -112,6 +114,14 @@ typedef int (*pn_ik_ffn_fn)(void *user, int layer, const float *x, const float *
 typedef int (*pn_ik_visit_fn)(void *user, const void *seq, int layer, int slot, int pos, const float *in3,
                               const float *msgs, float tau, float *wo);
 
+/**
+ * A whole-token backend (the card's residual stream): from the embedded token `x` [n_embd] (the embedding normed)
+ * every visit of the token, the residual stream, the block and loop mixes and the head's mix and norm there; out
+ * [n_embd] the head's normed input (the head then runs as pn_ik_step's own). `s` the state (its position, its slots'
+ * host history when the backend keeps one there), `tau` the global layers' scale. 0, or -1.
+ */
+typedef int (*pn_ik_token_fn)(void *user, pn_ik_state_t *s, const float *x, float tau, float *out);
+
 typedef int (*pn_ik_attn_fn)(void *user, const void *seq, int layer, int slot, int pos, const float *in0,
                              const float *q, const float *r, const float *sink, const float *k, const float *v,
                              float *wo);
@@ -143,6 +153,9 @@ typedef struct {
     /* CPU only: nonzero, every head's attention is pn_ik_probe_attend under these PN_IK_PROBE_* flags (the card
      * model, inkling2_attnprobe.h); it wins over attn_bf16. */
     unsigned probe_attn;
+    /* CPU only: nonzero, every depth mix (and the FFN and head norms after one) in the card's ikres arithmetic
+     * (foundry tt/tests/ft_tt_ikres_model.h): the card stream's emulation. */
+    int mix_card;
     /* head_fn with head_topn in 1..PN_IK_HEAD_MAX_N: the head's matmul and a top-N run there, and pn_ik_step's
      * logits row is -inf outside those N ids (their softcapped values on them); 0: the whole row (mv_fn / CPU). */
     pn_ik_head_fn head_fn;
@@ -156,7 +169,12 @@ typedef struct {
     void *ffn_user;
     pn_ik_visit_fn visit_fn; /* non-NULL: the whole attention side of every visit there (the CPU's caches unused) */
     void *visit_user;
+    pn_ik_token_fn token_fn; /* non-NULL: every visit of the token there (pn_ik_step embeds and runs the head) */
+    void *token_user;
 } pn_ik_model;
+
+/** Emit one trace record through the hook pn_ik_set_trace installed (a token backend's "ffn_route"). */
+void pn_ik_trace_emit(const char *name, int slot, const float *v, int n);
 
 /** Per cache slot: K, V for every position, the conv inputs of the last conv-1 tokens. */
 typedef struct {
@@ -164,7 +182,7 @@ typedef struct {
     float *hk, *hv, *ha, *hf; /* [conv-1][channels]: K and V projections, attn out, ffn out */
 } pn_ik_slot;
 
-typedef struct {
+typedef struct pn_ik_state {
     int ctx, n_pos;
     pn_ik_slot slots[PN_IK_MAX_SLOTS];
 } pn_ik_state;

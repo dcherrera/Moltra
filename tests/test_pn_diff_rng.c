@@ -6,8 +6,9 @@
  *         seed-42 values, and stable-diffusion.cpp's `--rng cuda` output (seeds 42 and 1234, offset 0
  *         and 1; fixtures in tests/fixtures/diff_rng, first 1024 values of each call). On arm64 Apple,
  *         where the fixtures were made, every value and the sha256 of the 256x256 / 512x512 /
- *         1024x1024 latents must be byte-equal; elsewhere libm's logf/sinf may round a value
- *         differently, so values must be within 1 ulp and at most 1% may differ at all.
+ *         1024x1024 latents must be byte-equal. Elsewhere libm's logf/sinf may round differently (each
+ *         faithful to 1 ulp, so two libms can differ by 2 in each and the product s * sin v by a few): values
+ *         must be within 4 ulp and at most 1% may differ at all (glibc 2.43 x86-64: 10 of 4096, worst 2 ulp).
  *
  * @status None
  * @issues None
@@ -53,14 +54,17 @@ static int fixture_matches(const char *name, uint64_t seed, int calls_before) {
     pn_diff_rng_seed(&r, seed);
     for (int i = 0; i <= calls_before; i++)
         pn_diff_rng_randn(&r, ours, 1024, 0);
-    int differ = 0, far = 0;
+    int differ = 0, far = 0, worst = 0, wi = 0;   /* far: more than the 4-ulp libm budget */
     for (int i = 0; i < 1024; i++) {
         int u = ulp_apart(ours[i], ref[i]);
         differ += u != 0;
-        far += u > 1;
+        far += u > 4;
+        if (u > worst)
+            worst = u, wi = i;
     }
     if (differ)
-        printf("    %s: %d of 1024 differ (%d by more than 1 ulp)\n", name, differ, far);
+        printf("    %s: %d of 1024 differ (%d by more than 4 ulp; worst %d ulp at [%d]: %.9g vs %.9g)\n", name,
+               differ, far, worst, wi, (double)ours[wi], (double)ref[wi]);
     return EXACT_PLATFORM ? differ : (far || differ > 10);
 }
 

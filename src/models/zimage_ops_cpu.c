@@ -3,7 +3,8 @@
 /**
  * @file   zimage_ops_cpu.c
  * @brief  CPU backend of Z-Image's VAE ops: GroupNorm (+ SiLU), conv2d as row-chunked im2col and
- *         one GEMM per chunk (exact: no tiling of the image), nearest 2x upsample, transpose.
+ *         one GEMM per chunk (each output a full dot product over the kernel; the bytes do not depend on
+ *         the chunk with Accelerate, other BLAS pick kernels by shape), nearest 2x upsample, transpose.
  *
  * @status None
  * @issues None

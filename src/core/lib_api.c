@@ -157,6 +157,8 @@ unsigned pn_model_caps(const pn_model *model)
 {
     if (!model)
         return 0;
+    if (model->config.arch == PN_ARCH_KOKORO)
+        return PN_CAP_SPEECH;
     if (model->config.arch == PN_ARCH_ACESTEP)
         return PN_CAP_MUSIC;
     return pn_embed_dim(model) > 0 ? PN_CAP_EMBED : PN_CAP_CHAT;
@@ -165,7 +167,7 @@ unsigned pn_model_caps(const pn_model *model)
 static const char *arch_name(pn_arch arch)
 {
     static const char *const names[] = { "llama", "qwen2", "phi", "mistral", "mixtral", "rwkvx", "qwen35moe",
-                                         "qwen3", "bonsai", "qwen4exp", "inkling2" };
+                                         "qwen3", "bonsai", "qwen4exp", "inkling2", "kokoro" };
     return (int)arch >= 0 && (size_t)arch < sizeof(names) / sizeof(names[0]) ? names[arch] : "unknown";
 }
 

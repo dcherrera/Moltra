@@ -9,18 +9,41 @@
  * @issues None
  * @todo   None
  */
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
+#define _DEFAULT_SOURCE
+#endif
+
 #include "zimage.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
-#include "../../foundry/tokenizer/tokenizer.h"
+#include "tokenizer/tokenizer.h"
 #include "../core/engine.h"
+#include "../formats/gguf_encode.h"
+#include "../formats/gguf_ingot.h"
 
 int zim_is_zimage_gguf(pn_gguf_file *gguf) {
     const char *arch = gguf ? pn_gguf_get_str(gguf, "general.architecture") : NULL;
     return arch && strcmp(arch, "zimage") == 0;
+}
+
+static bool pick_name(const char *name, void *ctx) { return strcmp(name, (const char *)ctx) == 0; }
+
+const void *zim_tensor_acquire(zim_model *m, const char *name) {
+    if (pn_gguf_is_coded(m->gguf) && pn_gguf_acquire(m->gguf, pick_name, (void *)name, 0) != 0)
+        return NULL;
+    return pn_gguf_tensor_data(m->gguf, name);
+}
+
+void zim_tensor_release(zim_model *m, const char *name) {
+    if (pn_gguf_is_coded(m->gguf))
+        pn_gguf_release(m->gguf, pick_name, (void *)name);
 }
 
 static int own(zim_model *m, void *p) {
@@ -84,7 +107,7 @@ static float *vec(zim_model *m, const char *name, uint64_t n) {
         return NULL;
     }
     float *f = malloc((size_t)n * sizeof(float));
-    const void *src = pn_gguf_tensor_data(m->gguf, name);
+    const void *src = f ? zim_tensor_acquire(m, name) : NULL;
     if (!f || !src) {
         free(f);
         return NULL;
@@ -98,6 +121,7 @@ static float *vec(zim_model *m, const char *name, uint64_t n) {
             memcpy(&f[i], &x, sizeof(float));
         }
     }
+    zim_tensor_release(m, name);
     return own(m, f) == 0 ? f : NULL;
 }
 
@@ -115,6 +139,59 @@ static pn_dit_buf *vbuf(zim_model *m, const char *name, int n) {
     return b;
 }
 
+/* Quantise a stored DiT matrix to a malloc'd Q8_0 copy *out (rows of `in` values, in % 32 == 0). */
+static int to_q8(pn_dit_weight *w, uint8_t **out) {
+    const size_t blocks = (size_t)w->out * (size_t)(w->in / 32);
+    uint8_t *q = malloc(blocks * PN_Q8_0_BLOCK_BYTES);
+    float *row = malloc((size_t)w->in * sizeof(float));
+    if (!q || !row) {
+        free(q), free(row);
+        return -1;
+    }
+    for (int r = 0; r < w->out; r++) {
+        if (w->type == PN_DIT_W_F32) {
+            memcpy(row, (const float *)w->data + (size_t)r * w->in, (size_t)w->in * sizeof(float));
+        } else {
+            const uint16_t *s = (const uint16_t *)w->data + (size_t)r * w->in;
+            for (int i = 0; i < w->in; i++) {
+                const uint32_t x = (uint32_t)s[i] << 16;
+                memcpy(&row[i], &x, sizeof(float));
+            }
+        }
+        pn_encode_q8_0(row, q + (size_t)r * (w->in / 32) * PN_Q8_0_BLOCK_BYTES, (size_t)w->in);
+    }
+    free(row);
+    w->type = PN_DIT_W_Q8_0;
+    w->data = *out = q;
+    return 0;
+}
+
+/* Give back the pages a mapped tensor's bytes hold in this process: its stored copy is not read again
+ * (quantised or uploaded). The file stays mapped; only whole pages inside the tensor are dropped. */
+static void drop_pages(const zim_model *m, const void *p, size_t n) {
+    if (!p || !n || pn_gguf_is_coded(m->gguf))
+        return;
+    const uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE), a = ((uintptr_t)p + pg - 1) / pg * pg,
+                    e = ((uintptr_t)p + n) / pg * pg;
+    if (pg > 0 && e > a)
+        madvise((void *)a, e - a, MADV_DONTNEED);
+}
+
+/* Move a weight into the backend (recorded for zim_close). */
+static int upload_weight(zim_model *m, pn_dit_weight *w) {
+    if (m->n_dev_w == m->cap_dev_w) {
+        int cap = m->cap_dev_w ? m->cap_dev_w * 2 : 512;
+        pn_dit_weight **g = realloc(m->dev_w, (size_t)cap * sizeof(*g));
+        if (!g)
+            return -1;
+        m->dev_w = g, m->cap_dev_w = cap;
+    }
+    if (m->ops->weight_upload(m->ops->backend, w) != 0)
+        return -1;
+    m->dev_w[m->n_dev_w++] = w;
+    return 0;
+}
+
 /* A matrix `out` x `in` (the outermost GGUF dim is `out`, the rest multiply to `in`), with the
  * optional bias `<base>.bias`. name = base + ".weight". Returns 0 or -1. */
 static int mat(zim_model *m, const char *base, int out, int in, int has_bias, pn_dit_weight *w) {
@@ -130,15 +207,35 @@ static int mat(zim_model *m, const char *base, int out, int in, int has_bias, pn
     memset(w, 0, sizeof(*w));
     w->type = t->type == GGUF_QUANT_F32 ? PN_DIT_W_F32 : PN_DIT_W_BF16;
     w->out = out, w->in = in;
-    w->data = pn_gguf_tensor_data(m->gguf, name);
+    w->data = zim_tensor_acquire(m, name);   /* a coded file: decoded in place, kept unless quantised or uploaded */
+    const void *stored = w->data;
+    const size_t stored_bytes = (size_t)numel(t) * (t->type == GGUF_QUANT_F32 ? 4 : 2);
     if (!w->data)
         return -1;
-    if (has_bias) {
-        snprintf(name, sizeof(name), "%s.bias", base);
-        if (!(w->bias = vec(m, name, (uint64_t)out)))
+    uint8_t *q8 = NULL;
+    if (m->dit_q8 && strncmp(base, "dit.", 4) == 0 && in % 32 == 0) {
+        if (to_q8(w, &q8) != 0)
             return -1;
+        drop_pages(m, stored, stored_bytes);
+        zim_tensor_release(m, name);
     }
-    return 0;
+    if (has_bias) {
+        char bn[160];
+        snprintf(bn, sizeof(bn), "%s.bias", base);
+        if (!(w->bias = vec(m, bn, (uint64_t)out))) {
+            free(q8);
+            return -1;
+        }
+    }
+    if (m->ops->weight_upload) {   /* device weights: no host copy is kept */
+        const int rc = upload_weight(m, w);
+        if (q8)
+            free(q8);
+        else
+            drop_pages(m, stored, stored_bytes), zim_tensor_release(m, name);
+        return rc;
+    }
+    return q8 ? own(m, q8) : 0;
 }
 
 static int block(zim_model *m, const char *pre, int modulated, zim_block *b) {
@@ -242,6 +339,42 @@ static int load_vae(zim_model *m) {
     return 0;
 }
 
+/* The encoder, when the file has one (image-to-image and inpaint need it). */
+static int load_vae_encoder(zim_model *m) {
+    zim_vae *v = &m->vae;
+    zim_vae_enc *e = &v->enc;
+    if (!pn_gguf_find_tensor(m->gguf, "vae.encoder.conv_in.weight"))
+        return 0;
+    const int top = v->ch[ZIM_VAE_LEVELS - 1];
+    char n[160];
+    e->n_res = v->n_res - 1;
+    if (mat(m, "vae.encoder.conv_in", v->ch[0], v->out_ch * 9, 1, &e->conv_in))
+        return -1;
+    for (int lvl = 0; lvl < ZIM_VAE_LEVELS; lvl++) {
+        const int cin = v->ch[lvl > 0 ? lvl - 1 : 0], cout = v->ch[lvl];
+        for (int r = 0; r < e->n_res; r++) {
+            snprintf(n, sizeof(n), "vae.encoder.down_blocks.%d.resnets.%d", lvl, r);
+            if (resnet(m, n, r == 0 ? cin : cout, cout, &e->down[lvl][r]))
+                return -1;
+        }
+        if (lvl < ZIM_VAE_LEVELS - 1) {
+            snprintf(n, sizeof(n), "vae.encoder.down_blocks.%d.downsamplers.0.conv", lvl);
+            if (mat(m, n, cout, cout * 9, 1, &e->down_conv[lvl]))
+                return -1;
+        }
+    }
+    if (resnet(m, "vae.encoder.mid_block.resnets.0", top, top, &e->mid[0]) ||
+        vae_attn(m, "vae.encoder.mid_block.attentions.0", top, &e->mid_attn) ||
+        resnet(m, "vae.encoder.mid_block.resnets.1", top, top, &e->mid[1]))
+        return -1;
+    e->norm_out_g = vbuf(m, "vae.encoder.conv_norm_out.weight", top);
+    e->norm_out_b = vbuf(m, "vae.encoder.conv_norm_out.bias", top);
+    if (!e->norm_out_g || !e->norm_out_b || mat(m, "vae.encoder.conv_out", 2 * v->latent_ch, top * 9, 1, &e->conv_out))
+        return -1;
+    v->has_encoder = 1;
+    return 0;
+}
+
 static int load_config(zim_model *m) {
     pn_gguf_file *g = m->gguf;
     m->dim = (int)pn_gguf_get_u32(g, "zimage.dit.embedding_length", 0);
@@ -321,7 +454,7 @@ static int load_dit(zim_model *m) {
 }
 
 zim_model *zim_open(const char *path, zim_te_format te_format) {
-    pn_gguf_file *g = pn_gguf_open(path);
+    pn_gguf_file *g = pn_gguf_open_any(path);
     if (!g || !zim_is_zimage_gguf(g)) {
         fprintf(stderr, "zimage: %s is not a Z-Image GGUF\n", path);
         if (g)
@@ -331,19 +464,47 @@ zim_model *zim_open(const char *path, zim_te_format te_format) {
     return zim_from_gguf(g, te_format, 1);
 }
 
+static zim_model *from_gguf(pn_gguf_file *gguf, zim_te_format te_format, int owns_gguf, int dit_q8, const pn_dit_ops *ops,
+                            const zim_vae_ops *vops);
+
+zim_model *zim_open_q8(const char *path) { return zim_open_ops(path, 1, ZIM_TE_Q8_0, NULL, NULL); }
+
+zim_model *zim_open_ops(const char *path, int dit_q8, zim_te_format te_format, const pn_dit_ops *ops,
+                        const zim_vae_ops *vops) {
+    pn_gguf_file *g = pn_gguf_open_any(path);
+    if (!g || !zim_is_zimage_gguf(g)) {
+        fprintf(stderr, "zimage: %s is not a Z-Image GGUF\n", path);
+        if (g)
+            pn_gguf_close(g);
+        return NULL;
+    }
+    return from_gguf(g, te_format, 1, dit_q8, ops, vops);
+}
+
 zim_model *zim_from_gguf(pn_gguf_file *gguf, zim_te_format te_format, int owns_gguf) {
+    return from_gguf(gguf, te_format, owns_gguf, 0, NULL, NULL);
+}
+
+static zim_model *from_gguf(pn_gguf_file *gguf, zim_te_format te_format, int owns_gguf, int dit_q8, const pn_dit_ops *ops,
+                            const zim_vae_ops *vops) {
     zim_model *m = gguf ? calloc(1, sizeof(*m)) : NULL;
     if (!m) {
         if (gguf && owns_gguf)
             pn_gguf_close(gguf);
         return NULL;
     }
-    m->ops = pn_dit_ops_cpu(0);
-    m->vops = zim_vae_ops_cpu();
+    m->ops = ops ? ops : pn_dit_ops_cpu(0);
+    m->vops = vops ? vops : zim_vae_ops_cpu();
     m->te_format = te_format;
     m->gguf = gguf;
     m->owns_gguf = owns_gguf;
-    if (load_config(m) || load_dit(m) || load_vae(m) || !(m->tok = pn_tokenizer_from_gguf(m->gguf))) {
+    m->dit_q8 = dit_q8;
+    /* A coded file decodes in the backend where it can (the text encoder loads later, on the CPU). */
+    const int attached = m->ops->file_attach && m->ops->file_attach(m->ops->backend, gguf) == 0;
+    const int bad = load_config(m) || load_dit(m) || load_vae(m) || load_vae_encoder(m);
+    if (attached)
+        m->ops->file_detach(m->ops->backend, gguf);
+    if (bad || !(m->tok = pn_tokenizer_from_gguf(m->gguf))) {
         zim_close(m);
         return NULL;
     }
@@ -354,6 +515,9 @@ void zim_close(zim_model *m) {
     if (!m)
         return;
     zim_te_unload(m);
+    for (int i = 0; i < m->n_dev_w; i++)
+        m->ops->weight_free(m->ops->backend, m->dev_w[i]);
+    free(m->dev_w);
     for (int i = 0; i < m->n_bufs; i++)
         m->ops->free_buf(m->ops->backend, m->bufs[i]);
     for (int i = 0; i < m->n_owned; i++)

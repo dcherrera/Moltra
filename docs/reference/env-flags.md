@@ -101,6 +101,7 @@ read once into a static cache on first call and never re-read.
 | Flag | Values | Default | Parse | Effect | Source |
 |------|--------|---------|-------|--------|--------|
 | `PN_AUDIO_MAX_BYTES` | integer (bytes) | `26214400` (25 MB) | `strtoull`; 0 or unparseable = default | Largest audio file `POST /v1/audio/transcriptions` takes (413 past it). | `openai_audio.c` |
+| `PN_FRAMES_QUEUE_MAX` | integer 0-256 | `8` | `strtol`; negative or unparseable = default, over 256 = 256 | Requests that may wait per model on `POST /v1/frames/interpolations` beyond the one running (429 past it). | `openai_frames.c` |
 | `PN_THREADS` | integer | `0` (auto) | `atoi` | CPU thread-pool size for `USE_THREADS` builds. `0` = auto-detect. | `engine.c:772` |
 | `PN_ASYNC_POLL_US` | integer 50–20000 | `500` | `atol`, clamped `[50, 20000]` | Async step poll interval in microseconds (exponential backoff up to this cap). | `serve_generation.c:422` |
 | `PN_HOST_RESERVE_BYTES` | integer (bytes) | `max(1 GiB, 15% × MemTotal)` | `strtoull` | Override host RAM reserve held off-limits for admission. Values ≤0 or unparseable fall back to the formula. | `pn_memwatch.c:62` |
@@ -127,6 +128,8 @@ Read through `pn_env()` (`src/core/pn_env.h`): `MOLTRA_<name>` first; when it is
 | Flag | Values | Default | Effect | Source |
 |------|--------|---------|--------|--------|
 | `MOLTRA_HEAP_TUNE` | `0` | on | `0` turns off the glibc heap tuning. | `pn_host_heap.c` |
+| `MOLTRA_MAX_BODY_MB` | MiB, 1–65536 | `512` | `strtoull`; invalid = default (noted on stderr) | Largest request body, Content-Length or chunked; 413 past it. `serve --max-body-mb` wins. | `http_body.c` |
+| `MOLTRA_READ_TIMEOUT_MS` | ms, 0–86400000 | `60000` | `strtol`; invalid = default | A client that sends nothing this long while its request is read gets 408 and is dropped (0 = wait forever). | `http_body.c` |
 | `MOLTRA_NO_THINK` | `1` | off | A hybrid reasoning model gets a closed empty think block unless the request asks otherwise. Read once. | `serve_prompt_tokens.c` |
 | `MOLTRA_REGISTRY_URL` | URL | unset (off) | Dispatch registry the serve process registers its models with. | `registry_client.c` |
 | `MOLTRA_NODE_ID` | string | `node0` | Node id sent to the registry. | `serve_registry.c` |
