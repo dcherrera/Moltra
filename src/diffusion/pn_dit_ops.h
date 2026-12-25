@@ -40,8 +40,9 @@ typedef enum { PN_DIT_W_F32 = 0, PN_DIT_W_BF16 = 1, PN_DIT_W_Q8_0 = 2 } pn_dit_w
 typedef struct {
     pn_dit_wtype type;
     int out, in;
-    const void *data;   /* backend memory: out * in values (Q8_0: out * in / 32 blocks of 34 bytes) */
-    const float *bias;  /* backend memory, `out` floats, or NULL */
+    const void *data;   /* host memory: out * in values (Q8_0: out * in / 32 blocks of 34 bytes); after
+                           weight_upload, the backend's handle */
+    const float *bias;  /* host memory, `out` floats, or NULL (NULL after weight_upload) */
 } pn_dit_weight;
 
 /** Rotary layouts: pairs (2i, 2i+1) (complex view, Z-Image) or (i, i + d/2) (NEOX, Qwen / ACE-Step). */
@@ -103,6 +104,16 @@ typedef struct pn_dit_ops {
     /** out[rows_q][heads * head_dim] = softmax(scale * Q K^T + mask) V, GQA by head groups. */
     int (*attn)(void *be, pn_dit_buf *out, const pn_dit_buf *q, const pn_dit_buf *k, const pn_dit_buf *v,
                 const pn_dit_attn_shape *shape);
+
+    /**
+     * Optional (NULL: weights stay where they are, host memory, as on the CPU): move a loaded weight
+     * into the backend. On return w->data is the backend's handle (bias included, w->bias NULL) and
+     * w->type the format it keeps there (Q8_0 stays Q8_0; BF16 and F32 become F32); the caller may then
+     * free its host copy. 0 or -1.
+     */
+    int (*weight_upload)(void *be, pn_dit_weight *w);
+    /** Free an uploaded weight (set with weight_upload). */
+    void (*weight_free)(void *be, pn_dit_weight *w);
 } pn_dit_ops;
 
 /** The CPU backend (threads: 0 = all cores the process may use). Never NULL. */

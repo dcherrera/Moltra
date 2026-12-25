@@ -23,10 +23,14 @@
 #include "../src/formats/gguf_kv_write.h"
 
 /* DiT */
+/* DiT shape: a test may set its own before including (the die's attention takes head dim 64, 128 or 512) */
+#ifndef TZ_DIM
 #define TZ_DIM 64
 #define TZ_HEADS 2
 #define TZ_HD 32
 #define TZ_FFN 96
+#define TZ_AXES_INIT { 8, 12, 12 }
+#endif
 #define TZ_LAYERS 2
 #define TZ_REF 2
 #define TZ_IN 4
@@ -41,7 +45,7 @@
 #define TZ_GROUPS 8
 #define TZ_MAXT 400
 
-static const int TZ_AXES[3] = { 8, 12, 12 };
+static const int TZ_AXES[3] = TZ_AXES_INIT;
 static const int TZ_VAE_CH[4] = { 32, 64, 64, 64 };
 
 typedef struct {
@@ -272,7 +276,7 @@ static void tz_te_kv(ft_gguf_kv_buffer *kv, const char *pre) {
 
 /* Write the Z-Image GGUF (all BF16). skip: a tensor name to leave out (NULL: none). */
 static int tz_write(const tz_model *m, const char *path, const char *skip) {
-    static const int32_t axes[3] = { 8, 12, 12 }, ch[4] = { 32, 64, 64, 64 };
+    static const int32_t axes[3] = TZ_AXES_INIT, ch[4] = { 32, 64, 64, 64 };
     ft_gguf_kv_buffer kv = { 0 };
     ft_gguf_kv_add_string(&kv, "general.architecture", "zimage");
     ft_gguf_kv_add_u32(&kv, "zimage.dit.embedding_length", TZ_DIM);

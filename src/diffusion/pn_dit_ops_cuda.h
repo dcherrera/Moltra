@@ -1,0 +1,51 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   pn_dit_ops_cuda.h
+ * @brief  The DiT op table (pn_dit_ops.h) on one CUDA die, from Foundry's DiT, encoder and vocoder
+ *         kernels plus cuBLAS for the GEMMs.
+ *
+ * @status None
+ * @issues modulate without the 1 + scale form, attention windows of 0 and head dims other than 64,
+ *         128 and 512 are refused (-1): no model on the die uses them.
+ * @todo   None
+ *
+ * One instance per process: the first pn_dit_ops_cuda call picks the die, later calls return the
+ * same table. Buffers are device memory. Weights are moved to the die by weight_upload as the model
+ * loads: Q8_0 stays Q8_0 (each GEMM dequantises it into one shared f32 scratch, then SGEMM), BF16 and
+ * F32 become F32. Launches are asynchronous on the die's stream; upload and download synchronise.
+ * GEMM and attention sums are cuBLAS's and the kernel's order, the norms' statistics are f32: results
+ * agree with the CPU table to rounding, not bit for bit.
+ */
+#ifndef PN_DIT_OPS_CUDA_H
+#define PN_DIT_OPS_CUDA_H
+
+#include <stddef.h>
+
+#include "pn_dit_ops.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** The table on CUDA device `device` (0 under CUDA_VISIBLE_DEVICES), or NULL with a reason (no CUDA
+ *  build, no device, a Foundry header without the DiT, encoder or vocoder kernels). */
+const pn_dit_ops *pn_dit_ops_cuda(int device, char *err, size_t err_cap);
+
+/** 1 and the first failure since the last call (cleared), else 0. */
+int pn_dit_cuda_take_error(char *err, size_t err_cap);
+
+/** Device bytes the table holds now (buffers, cached buffers, weights, scratch), and the most it has held. */
+size_t pn_dit_cuda_bytes(size_t *peak);
+
+/** The die's free and total memory (0 when unknown). */
+void pn_dit_cuda_mem(size_t *free_bytes, size_t *total_bytes);
+
+/** Wait for every launch on the die. */
+void pn_dit_cuda_sync(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* PN_DIT_OPS_CUDA_H */

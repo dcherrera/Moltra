@@ -31,6 +31,7 @@
 #include <sys/qos.h>
 #endif
 
+#include "../diffusion/pn_dit_ops_cuda.h"
 #include "../image/png.h"
 #include "../image/rgb.h"
 
@@ -177,14 +178,16 @@ static uint8_t *load_png(const char *path, int *w, int *h, int mask) {
 static void usage(void) {
     fprintf(stderr, "usage: moltra image --model Z.gguf --prompt TEXT [--size WxH] [--seed N] [-o out.png]\n"
                     "                    [--profile oracle|q8] [--te f32|q8] [--threads N] [--dump DIR] [--cap te.npy] [--noise noise.npy]\n"
+                    "                    [--backend cpu|cuda] [--device N]\n"
                     "                    [--init base.png [--strength S] [--mask repaint.png]]\n"
-                    "  --init / --mask are resized to --size (Lanczos); without --size, the init image's size floored to 16\n");
+                    "  --init / --mask are resized to --size (Lanczos); without --size, the init image's size floored to 16\n"
+                    "  --backend cuda: the DiT and VAE on one CUDA die (the q8 profile); the text encoder stays on the CPU\n");
 }
 
 int pn_zimage_cli_main(int argc, char **argv) {
     const char *model = NULL, *prompt = NULL, *out = "out.png", *dump = NULL, *cap_in = NULL, *noise_in = NULL;
     const char *init_in = NULL, *mask_in = NULL;
-    int q8 = 0;
+    int q8 = 0, cuda = 0, device = 0;
     double strength = -1.0;
     int w = 512, h = 512, threads = 0, size_set = 0;
     unsigned long long seed = 42;
@@ -208,6 +211,9 @@ int pn_zimage_cli_main(int argc, char **argv) {
         else if (strcmp(a, "--init") == 0 && v) init_in = v;
         else if (strcmp(a, "--mask") == 0 && v) mask_in = v;
         else if (strcmp(a, "--strength") == 0 && v) strength = strtod(v, NULL);
+        else if (strcmp(a, "--backend") == 0 && v && (strcmp(v, "cpu") == 0 || strcmp(v, "cuda") == 0))
+            cuda = strcmp(v, "cuda") == 0;
+        else if (strcmp(a, "--device") == 0 && v) device = atoi(v);
         else used = 0;
         if (!used) {
             usage();
@@ -237,13 +243,33 @@ int pn_zimage_cli_main(int argc, char **argv) {
 #ifdef __APPLE__
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);   /* threads started from here inherit it */
 #endif
-    zim_model *m = q8 ? zim_open_q8(model) : zim_open(model, tef);
+    zim_model *m = NULL;
+    if (cuda) {   /* the DiT (Q8_0) and the VAE (f32) on one die; nothing of either kept on the host */
+        char why[256] = "";
+        const pn_dit_ops *ops = pn_dit_ops_cuda(device, why, sizeof(why));
+        if (!ops)
+            fprintf(stderr, "zimage: no CUDA backend: %s\n", why);
+        else if (!q8)
+            fprintf(stderr, "zimage: --backend cuda runs the q8 profile (the oracle's DiT does not fit a die)\n");
+        else
+            m = zim_open_ops(model, 1, ZIM_TE_Q8_0, ops, zim_vae_ops_cuda());
+        if (!m && pn_dit_cuda_take_error(why, sizeof(why)))
+            fprintf(stderr, "zimage: cuda: %s\n", why);
+    } else {
+        m = q8 ? zim_open_q8(model) : zim_open(model, tef);
+    }
     if (!m) {
         free(init_rgb), free(mask_full);
         return 1;
     }
     pn_dit_ops_cpu(threads);
     fprintf(stderr, "zimage: loaded in %.1f s\n", now_s() - t0);
+    if (cuda) {
+        size_t fr = 0, tot = 0;
+        pn_dit_cuda_mem(&fr, &tot);
+        fprintf(stderr, "zimage: cuda device %d: %.0f MiB held, %.0f of %.0f MiB free\n", device,
+                (double)pn_dit_cuda_bytes(NULL) / 1048576.0, (double)fr / 1048576.0, (double)tot / 1048576.0);
+    }
     float *cap = NULL, *noise = NULL, *lat = NULL;
     uint8_t *rgb = NULL;
     float *init_lat = NULL, *mask_lat = NULL;
@@ -343,6 +369,14 @@ int pn_zimage_cli_main(int argc, char **argv) {
         rc = 0;
     }
 done:
+    if (cuda) {
+        char why[256];
+        size_t peak = 0;
+        pn_dit_cuda_bytes(&peak);
+        if (pn_dit_cuda_take_error(why, sizeof(why)))
+            fprintf(stderr, "zimage: cuda: %s\n", why), rc = 1;
+        fprintf(stderr, "zimage: cuda peak %.0f MiB\n", (double)peak / 1048576.0);
+    }
     free(cap), free(noise), free(lat), free(rgb), free(init_lat), free(mask_lat), free(init_rgb), free(mask_full);
     zim_close(m);
     return rc;
