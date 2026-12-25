@@ -1,7 +1,8 @@
 #!/bin/bash
 # build/rife_g1c can pass and can fail, on a real RIFE model on the CPU: the oracle frames are `moltra interpolate
 # --cpu` of the same keyframes (identical: pass), then the t=0.25 / 0.75 frames swapped, one missing, and a floor
-# above identical's 999 dB (each must fail). Needs RIFE_GGUF (a converted model) and RIFE_A / RIFE_B (two
+# above identical's 999 dB (each must fail); a middle frame equal to the t=0.5 frame gives 999 dB ground truth.
+# Needs RIFE_GGUF (a converted model) and RIFE_A / RIFE_B (two
 # same-size PNG keyframes); skips without them. Run from the repo root after `make moltra build/rife_g1c`.
 set -u
 G1C=${G1C:-./build/rife_g1c}   # tests/rife_g1c_mutants.sh points it at a mutated build
@@ -40,4 +41,15 @@ check 1 "a missing oracle frame fails"
 mv "$D/gone.png" "$D/oracle/x_t050.png"
 g1c --min 1000; rc=$?
 check 1 "a floor above 999 dB fails"
+grep -q 'psnr_gt_db_t050=-1.0000' "$D/out.txt" || { echo "FAIL: no ground truth gives -1"; fail=1; }
+cp "$D/oracle/x_t050.png" "$D/eval/x_1.png"   # the ground truth = the t=0.5 frame: 999 dB, a small-motion case
+g1c; rc=$?
+check 0 "with a ground truth"
+grep -q 'psnr_gt_db_t050=999.0000 psnr_gt_db_small=999.0000 psnr_gt_db_large=-1.0000' "$D/out.txt" ||
+    { echo "FAIL: ground truth at t=0.5 999 dB, small"; grep '^@assay result' "$D/out.txt"; fail=1; }
+cp "$D/oracle/x_t025.png" "$D/eval/x_1.png"
+g1c; rc=$?
+grep -q 'psnr_gt_db_t050=999.0000' "$D/out.txt" && { echo "FAIL: the ground truth is not the t=0.5 frame"; fail=1; }
+"$G1C" --cpu --model "$RIFE_GGUF" --eval "$D/eval" --list "$D/list.txt" > "$D/out.txt" 2>&1; rc=$?
+check 0 "no oracle: frames back pass"
 [ "$fail" = 0 ] && echo "ok rife_g1c_check" || { echo "FAIL rife_g1c_check"; exit 1; }
