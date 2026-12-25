@@ -55,7 +55,17 @@ enum {
  * `flags` and `block`; 1: pn_ik_flash_order order `flags` (the online orders); 2: variant 0's attention with
  * the post-attention path unrounded (the floor's own rounding, measured at the visit); 3: the trajectory's own
  * attention (its set must equal the trajectory's routing: the replayed post path is the forward's). ord0 and ord2-6 are
- * the flash orders' shapes in this probe (bit for bit, test_ik_attn_probe); ord8 is the --bf16-attn floor's form. */
+ * the flash orders' shapes in this probe (bit for bit, test_ik_attn_probe); ord8 is the --bf16-attn floor's form.
+ * kind 4: ref64's attention, the FFN depth mix (+ the FFN norm) under PN_IK_MIX_* `flags` (only the mix moves);
+ * kind 5: fixcard's attention (the card's) and the mix under `flags` (the card stream at the router). */
+enum {
+    PN_IK_MIX_F64 = 1u,    /* rmsnorms, dots, softmax, the weighted sum and the FFN norm in double */
+    PN_IK_MIX_CARD = 2u,   /* the card's ikres arithmetic (ft_tt_ikres_model.h ft_ikr_mix, the norm fused) */
+    PN_IK_MIX_REV = 4u,    /* fp32, the rows oldest first (pn_ik_mix: newest block first, oldest, cur) */
+    PN_IK_MIX_TREE = 8u,   /* fp32, the dots and the weighted sum's terms as balanced pairwise trees */
+    PN_IK_MIX_BLK32 = 16u  /* fp32, the dots summed in 32-element blocks, then the blocks in order */
+};
+
 typedef struct {
     const char *name;
     int kind;
@@ -94,7 +104,21 @@ static const pn_ik_probe_variant pn_ik_probe_variants[] = {
     {"fix-CY", 0, PN_IK_FIX & ~PN_IK_PROBE_CARRY, 256},
     {"fix3", 0, PN_IK_FIX3, 256},
     {"fixcard", 0, PN_IK_FIXCARD, 256},
+    {"fix3-KV", 0, PN_IK_FIX3 & ~PN_IK_PROBE_KV, 256},
+    {"fix3-IN", 0, PN_IK_FIX3 & ~PN_IK_PROBE_IN, 256},
+    {"fix3-S", 0, PN_IK_FIX3 & ~PN_IK_PROBE_S, 256},
+    {"fix3-P", 0, PN_IK_FIX3 & ~PN_IK_PROBE_P, 256},
+    {"fix3-CY", 0, PN_IK_FIX3 & ~PN_IK_PROBE_CARRY, 256},
+    {"fix3card", 0, PN_IK_FIX3 | PN_IK_PROBE_LL, 256},
     {"base", 3, 0, 0},
+    {"mixself", 4, 0, 0},
+    {"mix64", 4, PN_IK_MIX_F64, 0},
+    {"mixcard", 4, PN_IK_MIX_CARD, 0},
+    {"mixrev", 4, PN_IK_MIX_REV, 0},
+    {"mixtree", 4, PN_IK_MIX_TREE, 0},
+    {"mixblk32", 4, PN_IK_MIX_BLK32, 0},
+    {"attncard", 5, 0, 0},
+    {"stream", 5, PN_IK_MIX_CARD, 0},
 };
 #define PN_IK_PROBE_NV ((int)(sizeof pn_ik_probe_variants / sizeof pn_ik_probe_variants[0]))
 

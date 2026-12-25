@@ -433,6 +433,8 @@ unsigned pn_cat_unit_type_bit(const char *unit_type)
         return PN_CAT_UNIT_P150;
     if (strcmp(unit_type, "cpu") == 0)
         return PN_CAT_UNIT_CPU;
+    if (strcmp(unit_type, "mac-cpu") == 0)
+        return PN_CAT_UNIT_MAC_CPU;
     return 0;
 }
 

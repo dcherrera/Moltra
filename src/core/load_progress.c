@@ -166,3 +166,19 @@ uint64_t pn_load_progress_die_bytes(int die, int *active)
         *active = hit;
     return bytes;
 }
+
+static _Thread_local pn_load_hook_fn t_hook;
+static _Thread_local void *t_hook_user;
+
+void pn_load_progress_hook(pn_load_hook_fn fn, void *user)
+{
+    t_hook = fn;
+    t_hook_user = user;
+}
+
+void pn_load_progress_layer_loaded(int layer, int n_layers)
+{
+    pn_load_progress_set_layer(layer, n_layers);
+    if (t_hook)
+        t_hook(layer, n_layers, t_hook_user);
+}

@@ -330,6 +330,21 @@ int pn_llama_last_hidden(pn_model *model, const uint32_t *tokens, int n_tokens,
                          pn_state *state, float *out_hidden);
 
 /**
+ * Hidden-rows pass (an encoder use of a decoder, e.g. a text encoder that reads an inner layer):
+ * run the batched prefill over `tokens` from state->pos through layers [0, n_layers) only
+ * (n_layers <= 0 or >= the model's: all), and write EVERY position's residual stream after the
+ * last layer run, before the final RMSNorm, to out_rows[n_tokens * n_embd] (row-major). The
+ * final norm and LM head never run. Commits state->pos like pn_llama_prefill.
+ *
+ * @return 0, or -1 (state untouched) when the model is outside the batched path's envelope
+ *
+ * Thread-safe: no (mutates state; one caller per state)  Reentrant: no
+ * Signal-safe: no
+ */
+int pn_llama_hidden_rows(pn_model *model, const uint32_t *tokens, int n_tokens, int n_layers,
+                         pn_state *state, float *out_rows);
+
+/**
  * Finish one position's q/k/v projections for layer `l`, before RoPE: add the
  * optional attention biases (Qwen2) and apply the per-head Q/K RMSNorm (Qwen3).
  * A no-op for plain Llama. Every forward (CPU, CUDA, Tenstorrent) calls THIS, so

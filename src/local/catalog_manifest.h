@@ -39,7 +39,8 @@ extern "C" {
 #define PN_CAT_UNIT_K80_GPU  1u
 #define PN_CAT_UNIT_P150     2u
 #define PN_CAT_UNIT_CPU      4u
-#define PN_CAT_UNITS_ALL     (PN_CAT_UNIT_K80_GPU | PN_CAT_UNIT_P150 | PN_CAT_UNIT_CPU)
+#define PN_CAT_UNIT_MAC_CPU  8u   /* a Mac's CPU in desktop mode (one unit, mem = the budget) */
+#define PN_CAT_UNITS_ALL     (PN_CAT_UNIT_K80_GPU | PN_CAT_UNIT_P150 | PN_CAT_UNIT_CPU | PN_CAT_UNIT_MAC_CPU)
 
 /* Optional compressed download of a file (files[].ingot): a foundry .ingot that decodes to the
  * exact file (its sha256 and size stay the file's identity). A delta .ingot names the file it
