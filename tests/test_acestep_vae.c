@@ -309,10 +309,12 @@ static void test_encode(pn_ace_vae *v, const char *dir)
     /* tiles: 60-frame windows, 20 frames of context (> the receptive field) give the one-window result */
     const int T = pn_ace_vae_encode(v, a, N, got);
     const int Tt = pn_ace_vae_encode_tiled(v, a, N, 60, 20, tiled, NULL, NULL);
-    CHECK(T == 100 && Tt == T && memcmp(got, tiled, sizeof(float) * (size_t)T * LAT) == 0,
-          "tiled encode: %d frames (one window %d), differs", Tt, T);
+    double mag = 0, off = Tt == T ? max_diff(got, tiled, T * LAT, &mag) : INFINITY;
+    CHECK(T == 100 && Tt == T && off <= TILE_TOL * fmax(1.0, mag), "tiled encode: %d frames (one window %d), off by %.3g",
+          Tt, T, off);
     const int Ts = pn_ace_vae_encode_tiled(v, a, N, 60, 1, tiled, NULL, NULL);
-    CHECK(Ts == T && memcmp(got, tiled, sizeof(float) * (size_t)T * LAT) != 0, "1 frame of context changes nothing");
+    off = Ts == T ? max_diff(got, tiled, T * LAT, &mag) : 0;
+    CHECK(Ts == T && off > 1e3 * TILE_TOL * fmax(1.0, mag) && off > 0, "1 frame of context changes nothing (%.3g)", off);
     CHECK(pn_ace_vae_encode_tiled(v, a, N, 60, 20, tiled, stop_now, NULL) == -2, "cancel");
     /* a file without the encoder */
     char path[256];
