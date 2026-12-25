@@ -4,7 +4,8 @@
  * moltra-convert rife on synthetic checkpoints written as torch.save does (stored zip + protocol-2
  * pickle, `module.` names): the GGUF holds every tensor in rife_arch.h order with reversed dims, the
  * bytes as stored and the rife.* metadata, twice byte-identical; wrong shapes, a missing tensor, f16
- * storage and pickle content that is not a state_dict are refused.
+ * storage and pickle content that is not a state_dict are refused; training-only modules (teacher, caltime)
+ * are left out and any other extra tensor is refused.
  */
 
 #include <stdint.h>
@@ -65,6 +66,8 @@ typedef struct {
     int bad_shape;    /* block2.lastconv.0.weight with in/out swapped */
     int half;         /* encode.cnn0.bias as HalfStorage */
     int extra_global; /* a torch class as a metadata value */
+    int training;     /* + teacher.* and caltime.* tensors, as the official checkpoint has */
+    int unknown;      /* + a tensor RIFE does not have */
 } opts;
 
 static float value_of(int t, int64_t e) { return (float)(t * 4096 + (e % 4093)) * 0.25f; }
@@ -81,8 +84,17 @@ static void shape_of(const pn_rife_tensor_spec *s, const opts *o, int64_t out[4]
 
 static int write_checkpoint(const opts *o)
 {
-    pn_rife_tensor_spec spec[PN_RIFE_TENSORS];
+    pn_rife_tensor_spec spec[PN_RIFE_TENSORS + 3];
     int n = pn_rife_expected(spec) - (o->drop_last ? 1 : 0);
+    const char *extra[3];
+    int nx = 0;
+    if (o->training) { extra[nx++] = "teacher.conv0.0.0.weight"; extra[nx++] = "caltime.8.bias"; }
+    if (o->unknown) extra[nx++] = "refine.conv.weight";
+    for (int x = 0; x < nx; x++, n++) {
+        snprintf(spec[n].name, sizeof(spec[n].name), "%s", extra[x]);
+        spec[n].ndim = 1;
+        spec[n].shape[0] = 4;
+    }
     buf pk = { 0 }, z = { 0 }, cd = { 0 };
     buf *store = calloc((size_t)n, sizeof(buf));
     int memo = 0;
@@ -219,6 +231,33 @@ static void test_good(void)
     pn_gguf_close(g);
 }
 
+/* The official checkpoint's training-only modules are left out: the same 158 tensors, the same bytes. */
+static void test_training_only(void)
+{
+    opts o = { 0 };
+    o.training = 1;
+    char err[512] = "";
+    CHECK(write_checkpoint(&o));
+    int rc = pn_rife_convert(PKL, OUT, err, sizeof(err));
+    if (rc) printf("  err: %s\n", err);
+    CHECK(rc == 0);
+    pn_gguf_file *g = rc == 0 ? pn_gguf_open(OUT) : NULL;
+    CHECK(g != NULL);
+    if (!g) return;
+    CHECK(g->n_tensors == PN_RIFE_TENSORS);
+    pn_rife_tensor_spec spec[PN_RIFE_TENSORS];
+    pn_rife_expected(spec);
+    for (int t = 0; t < PN_RIFE_TENSORS; t++) {
+        const float *v = pn_gguf_tensor_data(g, spec[t].name);
+        int ok = v != NULL;
+        for (int64_t e = 0; ok && e < pn_rife_numel(&spec[t]); e++)
+            ok = v[e] == value_of(t, e);
+        CHECK(ok);
+    }
+    CHECK(pn_gguf_tensor_data(g, "teacher.conv0.0.0.weight") == NULL);
+    pn_gguf_close(g);
+}
+
 static void refused(const opts *o, const char *want)
 {
     char err[512] = "";
@@ -239,6 +278,9 @@ int main(void)
     o.bad_shape = 1; refused(&o, "block2.lastconv.0.weight has the wrong shape"); o.bad_shape = 0;
     o.half = 1; refused(&o, "encode.cnn0.bias is not f32"); o.half = 0;
     o.extra_global = 1; refused(&o, "blocked GLOBAL torch.nn.Conv2d"); o.extra_global = 0;
+    test_training_only();
+    o.unknown = 1; refused(&o, "159 tensors"); o.unknown = 0;
+    o.training = o.unknown = 1; refused(&o, "159 tensors besides 2 training-only"); o.training = o.unknown = 0;
     unlink(PKL); unlink(OUT); unlink(OUT2);
     printf("%s (%d failures)\n", failures ? "FAIL test_rife_convert" : "ok test_rife_convert", failures);
     return failures ? 1 : 0;
