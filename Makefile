@@ -264,8 +264,13 @@ HOST_ADMIT_SRC = src/core/mem/pn_host_admission.c src/core/mem/pn_host_signals.c
 # gguf_dequant.c links these too. foundry's ft_bfp.c is the one block-float codec.
 TILED_SRC = src/formats/gguf_tiled.c $(FOUNDRY)/tt/convert/ft_bfp.c
 
+# Qwen3-ASR shared core (CPU reference; the CUDA op table is QWEN3_ASR_CUDA_SRC).
+QWEN3_ASR_SRC = src/models/qwen3_asr_ops_cpu.c src/models/qwen3_asr_encoder.c src/models/qwen3_asr_load.c \
+	src/models/qwen3_asr.c src/models/qwen3_asr_decoder.c src/models/qwen3_asr_parse.c src/models/qwen3_asr_split.c
+
 PN_SRC = \
 	src/core/engine.c \
+	$(QWEN3_ASR_SRC) \
 	src/core/lib_api.c \
 	src/core/pn_log.c \
 	src/core/embed.c \
@@ -493,7 +498,7 @@ PN_SRC = \
 # Audio + text core shared by the speech and music models: FFT / STFT / mel, WAV / FLAC / MP3 out,
 # post-processing, text normalisation and sentence splitting, the 1-D vocoder op table (CPU).
 AUDIO_SRC = src/audio/fft.c src/audio/stft.c src/audio/mel_fb.c src/audio/md5.c \
-	src/audio/resample.c \
+	src/audio/wav.c src/audio/resample.c src/audio/log_mel.c \
 	src/audio/wav_write.c src/audio/flac_enc.c src/audio/mp3_enc.c src/audio/mp3_huff.c \
 	src/audio/mp3_tables.c src/audio/audio_encode.c src/audio/audio_post.c
 TEXT_SRC = src/text/text_num.c src/text/text_norm.c src/text/text_norm_words.c src/text/sentences.c
@@ -799,8 +804,8 @@ all: moltra
 # CLI binary, named for its backend.  PHONY (as `pantheon` always was): make
 # cannot see a flag change, so a rebuild is the only thing that keeps
 # USE_CUDA=1 from silently reusing a CPU object graph.
-$(PN_BIN): cli/main.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(PN_PTX_HEADER)
-	$(CC) $(CFLAGS) -o $@ cli/main.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+$(PN_BIN): cli/main.c cli/transcribe.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(PN_PTX_HEADER)
+	$(CC) $(CFLAGS) -o $@ cli/main.c cli/transcribe.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 	@echo "built $@ (backend $(PN_BACKEND_SUFFIX:-%=%), commit $(PN_BUILD_COMMIT)$(PN_BUILD_DIRTY))"
 
@@ -1089,6 +1094,9 @@ tests/test_zimage_model: tests/test_zimage_model.c tests/zimage_tiny.h $(PN_SRC)
 tests/test_llama_hidden_rows: tests/test_llama_hidden_rows.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_llama_hidden_rows.c $(PN_SRC) $(FOUNDRY_SRC) $(FOUNDRY)/tt/convert/ft_gguf_write.c \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+tests/test_zimage_convert: tests/test_zimage_convert.c $(ZIMAGE_CONVERT_SRC) $(FOUNDRY)/safetensors/safetensors.c $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_zimage_convert.c $(ZIMAGE_CONVERT_SRC) $(FOUNDRY)/safetensors/safetensors.c -lm
 
 tests/test_gguf: tests/test_gguf.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_gguf.c $(PN_SRC) $(FOUNDRY_SRC) \
@@ -1889,6 +1897,11 @@ tests/test_batch_verify_exact: tests/test_batch_verify_exact.c $(PN_SRC) $(FOUND
 # One-cycle CUDA MTP step (spec_mtp_step.h) vs plain decode, token-exact; red: PN_MTP_RED=1.
 tests/test_cuda_spec_step: tests/test_cuda_spec_step.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_cuda_spec_step.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# A BF16 dense Qwen3 GGUF on the quantized llama path (tiny synthetic model, CPU).
+tests/test_llama_bf16_load: tests/test_llama_bf16_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_llama_bf16_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Dense-FFN qwen35 (Ornith/Bonsai): batched prefill + decode-slots vs single-token, greedy.
@@ -3013,8 +3026,14 @@ QWEN3ASR_CONVERT_SRC = $(wildcard src/convert/qwen3asr_*.c) src/convert/hf_bpe_t
 	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
 # Qwen3-TTS HF -> GGUF converter (src/convert/qwen3tts_*.c): reuses the ASR converter's name map, sha256 and BPE writer.
 QWEN3TTS_CONVERT_SRC = $(wildcard src/convert/qwen3tts_*.c) $(QWEN3ASR_CONVERT_SRC)
+# Z-Image HF checkpoint -> BF16 GGUF (moltra-convert z-image)
+ZIMAGE_CONVERT_SRC = $(wildcard src/convert/zimage_convert*.c) src/formats/gguf_stream_write.c \
+	src/formats/gguf_kv_write.c src/formats/gguf_encode.c src/formats/gguf.c src/formats/gguf_dequant.c src/core/pn_log.c \
+	$(TILED_SRC) $(HOST_ADMIT_SRC) src/serve/json_reader.c src/serve/json_writer.c \
+	$(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
 CONVERT_CLI_SRC = $(sort $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c $(TTS_CONVERT_SRC) $(QWEN3ASR_CONVERT_SRC) $(wildcard src/convert/qwen3tts_*.c) \
-	$(RIFE_CONVERT_OWN))
+	$(RIFE_CONVERT_OWN) \
+	$(ZIMAGE_CONVERT_SRC))
 moltra-convert: cli/convert.c $(CONVERT_CLI_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ cli/convert.c $(CONVERT_CLI_SRC) -lm
 	@rm -f pantheon-convert
@@ -3211,6 +3230,7 @@ tools/gen_bpe_unicode_classes: tools/gen_bpe_unicode_classes.c
 
 # Audio + text core tests: plain C, no engine, no model.
 TTS_CORE_TESTS = tests/test_audio_fft tests/test_audio_stft tests/test_audio_mel \
+	tests/test_audio_log_mel \
 	tests/test_audio_encode tests/test_audio_mp3 tests/test_audio_post tests/test_text_norm \
 	tests/test_text_sentences tests/test_vocoder_ops tests/test_tts_driver
 $(TTS_CORE_TESTS): tests/%: tests/%.c $(TTS_SRC) $(TTS_HDR)
@@ -3235,9 +3255,29 @@ mp3-tables:
 	build/gen_mp3_tables $(MINIMP3)/minimp3.h > src/audio/mp3_tables.c
 .PHONY: mp3-tables
 
-# Resampler unit tests (self-contained: the resampler only).
+# Qwen3-ASR shared core unit tests (self-contained: the core files only).
+tests/test_audio_wav: tests/test_audio_wav.c src/audio/wav.c src/audio/wav.h
+	$(CC) $(CFLAGS) -o $@ tests/test_audio_wav.c src/audio/wav.c -lm
 tests/test_audio_resample: tests/test_audio_resample.c src/audio/resample.c src/audio/resample.h
 	$(CC) $(CFLAGS) -o $@ tests/test_audio_resample.c src/audio/resample.c -lm
+tests/test_qwen3_asr_ops: tests/test_qwen3_asr_ops.c $(QWEN3_ASR_SRC) src/models/qwen3_asr.h
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tests/test_qwen3_asr_ops.c src/models/qwen3_asr_ops_cpu.c src/models/qwen3_asr_encoder.c -lm
+# The reference op table keeps its sum order: no fast-math reassociation, no fused multiply-add.
+$(LIB_OBJDIR)/src/models/qwen3_asr_ops_cpu.c.o $(LIB_OBJDIR)/src/models/qwen3_asr_encoder.c.o: CFLAGS += -fno-fast-math -ffp-contract=off
+tests/test_qwen3_asr_split: tests/test_qwen3_asr_split.c src/models/qwen3_asr_split.c src/models/qwen3_asr.h
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_split.c src/models/qwen3_asr_split.c -lm
+# The CPU pn_asr_decoder (prefill / step / reset, hidden_out) on a tiny model the test writes.
+tests/test_qwen3_asr_decoder: tests/test_qwen3_asr_decoder.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_decoder.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# pn_model_status_get's architecture names.
+tests/test_arch_names: tests/test_arch_names.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_arch_names.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# A transcript token's bytes (byte-level BPE symbols mapped back).
+tests/test_qwen3_asr_detok: tests/test_qwen3_asr_detok.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_detok.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 tests/test_audio_resample_any: tests/test_audio_resample_any.c src/audio/resample.c include/moltra.h
 	$(CC) $(CFLAGS) -o $@ tests/test_audio_resample_any.c src/audio/resample.c -lm
 
