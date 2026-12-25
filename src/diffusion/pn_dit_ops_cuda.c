@@ -39,6 +39,10 @@ void pn_dit_cuda_mem(size_t *free_bytes, size_t *total_bytes) {
         *total_bytes = 0;
 }
 void pn_dit_cuda_sync(void) {}
+void pn_dit_cuda_decode_stats_get(pn_dit_cuda_decode_stats *out) {
+    if (out)
+        memset(out, 0, sizeof(*out));
+}
 
 #else
 
@@ -47,6 +51,9 @@ void pn_dit_cuda_sync(void) {}
 #include <stdint.h>
 #include <stdlib.h>
 
+#include "../formats/gguf_ingot.h"
+#include "ingot/core/ingot_error.h"
+#include "ingot/cuda/ingot_cuda_fc.h"
 #include "pn_dit_ops_cuda_internal.h"
 
 #ifndef ZC_RED
@@ -142,6 +149,59 @@ void pn_dit_cuda_mem(size_t *free_bytes, size_t *total_bytes) {
 void pn_dit_cuda_sync(void) {
     if (dc.fc)
         fc_sync_ctx(dc.fc);
+}
+
+/* ---- a coded file's tensors decoded on the die while a model loads (one lane) ---- */
+
+static struct {
+    ingot_fc *k;      /* Ingot's kernels, opened on the first tensor */
+    int off;          /* they did not load: the CPU decodes */
+    pn_dit_cuda_decode_stats st;
+} di;
+
+/* pn_gguf_decode_fn: e decoded on the die, copied back to dst. What the kernels do not take (other
+ * modes, F32) or the die has no room for goes to the CPU (-INGOT_EUNSUPPORTED). */
+static int di_decode(void *ctx, int lane, const ingot_entry *e, const uint8_t *payload, uint64_t size,
+                     uint8_t *dst) {
+    (void)ctx, (void)lane;
+    if (!di.off && !di.k && (ZC_RED == 11 || ingot_fc_open(dc.fc, NULL, &di.k) != 0))
+        di.off = 1;
+    int rc = di.off ? -INGOT_EUNSUPPORTED : ingot_fc_decode_to_host(di.k, e, payload, size, dst);
+    if (rc == -INGOT_EUNSUPPORTED || rc == -INGOT_ENOMEM) {
+        di.st.cpu_tensors++;
+        return -INGOT_EUNSUPPORTED;
+    }
+    if (rc)
+        pn_dit_cuda_fail("'%s' did not decode on the die (%s)", e->name, ingot_error_name(rc));
+    return rc;
+}
+
+static int cu_file_attach(void *be, void *file) {
+    (void)be;
+    const char *mode = getenv("PN_INGOT_DECODE");
+    if (!pn_gguf_is_coded(file) || (mode && strcmp(mode, "cpu") == 0))
+        return -1;
+    memset(&di, 0, sizeof(di));
+    pn_gguf_set_decoder(file, di_decode, NULL, 1);
+    return 0;
+}
+
+static void cu_file_detach(void *be, void *file) {
+    (void)be;
+    pn_gguf_set_decoder(file, NULL, NULL, 0);
+    ingot_fc_stats st = {0};
+    if (di.k)
+        ingot_fc_get_stats(di.k, &st);
+    di.st.die_tensors = st.tensors;
+    di.st.die_bytes = st.source_bytes;
+    di.st.die_s = st.build_s + st.put_s + st.kernel_s + st.get_s;
+    ingot_fc_close(di.k);
+    di.k = NULL;
+}
+
+void pn_dit_cuda_decode_stats_get(pn_dit_cuda_decode_stats *out) {
+    if (out)
+        *out = di.st;
 }
 
 /* ---- device memory: size classes, a cache of freed buffers ---- */
@@ -627,6 +687,8 @@ const pn_dit_ops *pn_dit_ops_cuda(int device, char *err, size_t cap) {
         .attn = cu_attn,
         .weight_upload = cu_weight_upload,
         .weight_free = cu_weight_free,
+        .file_attach = cu_file_attach,
+        .file_detach = cu_file_detach,
     };
     return &dc_ops;
 }

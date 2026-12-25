@@ -5,7 +5,7 @@
  * @brief  Z-Image on one CUDA die vs the CPU: every DiT and VAE op of the CUDA tables against the
  *         CPU tables on the same inputs, then a tiny Z-Image (head dim 128, as the real model) stage
  *         by stage on the same Q8_0 weights: DiT forward, VAE decode (whole and row-chunked), VAE
- *         encode, the 8-step sample, the CLI; and the die's memory after close.
+ *         encode, the 8-step sample, the CLI; the die's memory after close; a coded file decoded on the die.
  *
  * @status None
  * @issues None
@@ -31,8 +31,10 @@
 #include "../src/diffusion/pn_dit_host.h"
 #include "../src/diffusion/pn_dit_ops_cuda.h"
 #include "../src/formats/gguf_encode.h"
+#include "../src/formats/gguf_ingot.h"
 #include "../src/image/png.h"
 #include "../src/models/zimage.h"
+#include "ingot/container/ingot_writer.h"
 #include "zimage_tiny.h"
 
 #define DIR "build/test_zimage_cuda"
@@ -380,6 +382,39 @@ static void test_memory_returns(void) {
     ASSERT_TRUE(after2 == after1);
 }
 
+/* A coded file: its plain tensors decode on the die, the model is the plain file's bit for bit, and
+ * the text encoder (loaded after, on the CPU) reads the same bytes. */
+static void test_coded_file(void) {
+    ingot_encode_options opt = { .threads = 2, .policy = INGOT_POLICY_PLAIN };
+    ingot_encode_stats st;
+    ASSERT_INT_EQ(0, ingot_encode_file(ZPATH, DIR "/tiny_zimage_hd128.ingot", &opt, &st));
+    zim_model *p = open_gpu();
+    zim_model *c = zim_open_ops(DIR "/tiny_zimage_hd128.ingot", 1, ZIM_TE_Q8_0, GPU, zim_vae_ops_cuda());
+    ASSERT_TRUE(p && c && pn_gguf_is_coded(c->gguf));
+    if (!p || !c) {
+        zim_close(p), zim_close(c);
+        return;
+    }
+    pn_dit_cuda_decode_stats ds;
+    pn_dit_cuda_decode_stats_get(&ds);
+    printf("    coded tensors: %llu on the die (%llu bytes), %llu on the CPU\n", ds.die_tensors, ds.die_bytes,
+           ds.cpu_tensors);
+    ASSERT_TRUE(ds.die_tensors >= 4 * TZ_LAYERS);
+    enum { LH = 8, LW = 8, NC = 6, N = TZ_IN * LH * LW };
+    float x[N], cap[NC * TZ_CAP], a[N], b[N];
+    fill(x, N, 81), fill(cap, sizeof(cap) / 4, 82);
+    ASSERT_INT_EQ(0, zim_dit_forward(p, x, LH, LW, 0.5f, cap, NC, a));
+    ASSERT_INT_EQ(0, zim_dit_forward(c, x, LH, LW, 0.5f, cap, NC, b));
+    ASSERT_TRUE(memcmp(a, b, sizeof(a)) == 0);
+    float *fp = NULL, *fc = NULL;
+    int np = 0, nc = 0;
+    ASSERT_INT_EQ(0, zim_te_encode(p, "abc", &fp, &np));
+    ASSERT_INT_EQ(0, zim_te_encode(c, "abc", &fc, &nc));
+    ASSERT_TRUE(np == nc && fp && fc && memcmp(fp, fc, (size_t)np * TZ_CAP * 4) == 0);
+    free(fp), free(fc);
+    zim_close(p), zim_close(c);
+}
+
 int main(void) {
     printf("Z-Image on a CUDA die vs the CPU\n");
     char why[256] = "";
@@ -403,6 +438,7 @@ int main(void) {
     RUN_TEST(model_stages);
     RUN_TEST(cli);
     RUN_TEST(memory_returns);
+    RUN_TEST(coded_file);
     if (pn_dit_cuda_take_error(why, sizeof(why))) {
         printf("die error: %s\n", why);
         __ft_failed++;

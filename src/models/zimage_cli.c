@@ -269,6 +269,11 @@ int pn_zimage_cli_main(int argc, char **argv) {
         pn_dit_cuda_mem(&fr, &tot);
         fprintf(stderr, "zimage: cuda device %d: %.0f MiB held, %.0f of %.0f MiB free\n", device,
                 (double)pn_dit_cuda_bytes(NULL) / 1048576.0, (double)fr / 1048576.0, (double)tot / 1048576.0);
+        pn_dit_cuda_decode_stats ds;
+        pn_dit_cuda_decode_stats_get(&ds);
+        if (ds.die_tensors || ds.cpu_tensors)
+            fprintf(stderr, "zimage: coded tensors: %llu decoded on the die (%.2f GB, %.1f s), %llu on the CPU\n",
+                    ds.die_tensors, (double)ds.die_bytes / 1e9, ds.die_s, ds.cpu_tensors);
     }
     float *cap = NULL, *noise = NULL, *lat = NULL;
     uint8_t *rgb = NULL;

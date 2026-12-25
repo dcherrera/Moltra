@@ -114,6 +114,15 @@ typedef struct pn_dit_ops {
     int (*weight_upload)(void *be, pn_dit_weight *w);
     /** Free an uploaded weight (set with weight_upload). */
     void (*weight_free)(void *be, pn_dit_weight *w);
+
+    /**
+     * Optional (NULL: the CPU decodes): while a model loads from a coded GGUF (`file`, a
+     * pn_gguf_file), decode its tensors in the backend (pn_gguf_set_decoder; what the backend does
+     * not take stays on the CPU). attach before the model's acquires, detach after them.
+     * attach: 0, or -1 (not a coded file, or nothing attached; detach is then not needed).
+     */
+    int (*file_attach)(void *be, void *file);
+    void (*file_detach)(void *be, void *file);
 } pn_dit_ops;
 
 /** The CPU backend (threads: 0 = all cores the process may use). Never NULL. */

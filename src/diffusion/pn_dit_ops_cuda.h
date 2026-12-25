@@ -13,7 +13,9 @@
  * One instance per process: the first pn_dit_ops_cuda call picks the die, later calls return the
  * same table. Buffers are device memory. Weights are moved to the die by weight_upload as the model
  * loads: Q8_0 stays Q8_0 (each GEMM dequantises it into one shared f32 scratch, then SGEMM), BF16 and
- * F32 become F32. Launches are asynchronous on the die's stream; upload and download synchronise.
+ * F32 become F32. A coded GGUF's BF16 plain and Q8_0 tensors decode on the die as the model loads
+ * (file_attach; PN_INGOT_DECODE=cpu keeps them on the CPU), the rest on the CPU.
+ * Launches are asynchronous on the die's stream; upload and download synchronise.
  * GEMM and attention sums are cuBLAS's and the kernel's order, the norms' statistics are f32: results
  * agree with the CPU table to rounding, not bit for bit.
  */
@@ -43,6 +45,15 @@ void pn_dit_cuda_mem(size_t *free_bytes, size_t *total_bytes);
 
 /** Wait for every launch on the die. */
 void pn_dit_cuda_sync(void);
+
+/** A coded file's decode during the last load the table was attached to (file_attach). */
+typedef struct {
+    unsigned long long die_tensors, die_bytes; /* decoded on the die (BF16 plain and Q8_0 entries) */
+    unsigned long long cpu_tensors;            /* left to the CPU (other modes, no room, no kernels) */
+    double die_s;                              /* the die decodes' wall time */
+} pn_dit_cuda_decode_stats;
+
+void pn_dit_cuda_decode_stats_get(pn_dit_cuda_decode_stats *out);
 
 #ifdef __cplusplus
 }

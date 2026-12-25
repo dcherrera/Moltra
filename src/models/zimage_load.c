@@ -499,7 +499,12 @@ static zim_model *from_gguf(pn_gguf_file *gguf, zim_te_format te_format, int own
     m->gguf = gguf;
     m->owns_gguf = owns_gguf;
     m->dit_q8 = dit_q8;
-    if (load_config(m) || load_dit(m) || load_vae(m) || load_vae_encoder(m) || !(m->tok = pn_tokenizer_from_gguf(m->gguf))) {
+    /* A coded file decodes in the backend where it can (the text encoder loads later, on the CPU). */
+    const int attached = m->ops->file_attach && m->ops->file_attach(m->ops->backend, gguf) == 0;
+    const int bad = load_config(m) || load_dit(m) || load_vae(m) || load_vae_encoder(m);
+    if (attached)
+        m->ops->file_detach(m->ops->backend, gguf);
+    if (bad || !(m->tok = pn_tokenizer_from_gguf(m->gguf))) {
         zim_close(m);
         return NULL;
     }
