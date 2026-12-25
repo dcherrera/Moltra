@@ -6,7 +6,7 @@
 # caller) against a CPU oracle dump (tests/qwen3tts_cuda_check --dump, made on a CPU box).
 #
 #   1. builds tests/qwen3tts_cuda_check (USE_CUDA=1) and its red builds: -DPN_Q3T_CP_CUDA_RED=1 (code predictor
-#      attention scale), 2 (no projection bias), -DPN_LLAMA_CUDA_RED=2 (talker prefill RoPE), 3 (hidden_out
+#      attention scale), 2 (no projection bias), -DPN_LLAMA_CUDA_RED=2 (talker prefill RoPE), 5 (hidden_out
 #      before the output norm);
 #   2. f32 weights (PN_LLAMA_GPU_WEIGHTS=f32) and f16 weights (f16; a tensor with a value f16 does not hold stays
 #      f32) must PASS: greedy codes identical to the dump (or up to a near tie), teacher-forced agreement >= 99.9 %;
@@ -38,7 +38,7 @@ mk() {   # extra CFLAGS, installed name
 mk "" check || { tail -30 "$OUT/make_check.txt" >> "$OUT/summary.txt"; fail "build"; }
 grep -E '(qwen3tts_cuda|llama_cuda_|llama_forward_cuda|qwen3tts_cuda_check)[a-z_]*\.c:[0-9]+:[0-9]+: warning' \
     "$OUT/make_check.txt" | sort -u >> "$OUT/summary.txt"
-REDS="cp1:-DPN_Q3T_CP_CUDA_RED=1 cp2:-DPN_Q3T_CP_CUDA_RED=2 talker2:-DPN_LLAMA_CUDA_RED=2 hidden3:-DPN_LLAMA_CUDA_RED=3"
+REDS="cp1:-DPN_Q3T_CP_CUDA_RED=1 cp2:-DPN_Q3T_CP_CUDA_RED=2 talker2:-DPN_LLAMA_CUDA_RED=2 hidden5:-DPN_LLAMA_CUDA_RED=5"
 for r in $REDS; do
     mk "${r#*:}" "red_${r%%:*}" || fail "red build ${r%%:*}"
 done
