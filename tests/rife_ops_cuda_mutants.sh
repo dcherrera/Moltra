@@ -28,6 +28,8 @@ mut view_off   's/(uint64_t)(uintptr_t)p - c->a\[i\].addr);/0);/' fail
 mut pad_clear  's/fc_fill_f32_ctx(c->fc, by, 0.0f, ch \* hp \* wp) || planes/planes/' fail
 mut crop_pitch 's/planes(c, by, bx, ch, h, w, h, w, hp, wp)/planes(c, by, bx, ch, h, w, h, w, hp, w)/' fail
 mut axpy_k     's/ || k != 1.0f//' fail
+mut rgb8_in    's/fc_buffer_from_cpu_n(b, rgb, 3 \* hw);/fc_buffer_from_cpu_n(b, rgb, 3 * hw - 3);/' fail
+mut rgb8_out   's/fc_buffer_to_cpu_at(b, rgb, 0, 3 \* hw);/fc_buffer_to_cpu_at(b, rgb, 0, 3 * hw - 3);/' fail
 rm -f tests/test_rife_ops_cuda
 make -s USE_CUDA=1 FOUNDRY="$F" tests/test_rife_ops_cuda > /dev/null 2>&1 || { echo "clean rebuild failed"; fail=1; }
 rm -rf "$D"

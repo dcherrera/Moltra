@@ -48,6 +48,8 @@ typedef struct {
     int n_wt, cap_wt;
     fc_buffer *col, *cols;
     size_t col_n, cols_n;
+    fc_buffer *rgb8;               /* RGB8 staging for from_rgb8 / to_rgb8 */
+    size_t rgb8_n;
     fc_buffer *views[MAX_VIEWS];   /* the current op's views */
     int n_views;
 } rife_cuda;
@@ -323,6 +325,43 @@ static int cu_crop(void *be, float *y, const float *x, int ch, int h, int w, int
     return done(c, planes(c, by, bx, ch, h, w, h, w, hp, wp));
 }
 
+/* ---- RGB8 frames ---- */
+
+/* The RGB8 staging buffer, at least n bytes. */
+static fc_buffer *bytes8(rife_cuda *c, size_t n)
+{
+    if (c->rgb8_n >= n)
+        return c->rgb8;
+    fc_buffer_free(c->rgb8);
+    c->rgb8 = fc_buffer_alloc_ctx(c->fc, n);
+    c->rgb8_n = c->rgb8 ? n : 0;
+    return c->rgb8;
+}
+
+static int cu_from_rgb8(void *be, float *dst, const unsigned char *rgb, size_t hw)
+{
+    rife_cuda *c = be;
+    fc_buffer *d = hw && hw <= 0x7FFFFFFFu / 3 && fits(c, dst, 3 * hw) ? V(c, dst) : NULL;
+    fc_buffer *b = d ? bytes8(c, 3 * hw) : NULL;
+    if (!b || !rgb)
+        return done(c, -1);
+    fc_sync_ctx(c->fc);   /* a conversion still reading the staging buffer */
+    fc_buffer_from_cpu_n(b, rgb, 3 * hw);
+    return done(c, fc_rgb8_to_chw_ctx(c->fc, b, d, (int)hw));
+}
+
+static int cu_to_rgb8(void *be, unsigned char *rgb, const float *src, size_t hw)
+{
+    rife_cuda *c = be;
+    fc_buffer *s = hw && hw <= 0x7FFFFFFFu / 3 && fits(c, src, 3 * hw) ? V(c, src) : NULL;
+    fc_buffer *b = s ? bytes8(c, 3 * hw) : NULL;
+    if (!b || !rgb || fc_chw_to_rgb8_ctx(c->fc, s, b, (int)hw))
+        return done(c, -1);
+    fc_sync_ctx(c->fc);
+    fc_buffer_to_cpu_at(b, rgb, 0, 3 * hw);
+    return done(c, 0);
+}
+
 /* ---- the table ---- */
 
 pn_rife_ops *pn_rife_ops_cuda_new(int die, char *err, size_t err_cap)
@@ -360,6 +399,8 @@ pn_rife_ops *pn_rife_ops_cuda_new(int die, char *err, size_t err_cap)
         .axpy = cu_axpy,
         .pad = cu_pad,
         .crop = cu_crop,
+        .from_rgb8 = cu_from_rgb8,
+        .to_rgb8 = cu_to_rgb8,
     };
     return &c->ops;
 }
@@ -382,6 +423,7 @@ void pn_rife_ops_cuda_free(pn_rife_ops *ops)
         fc_buffer_free(c->wt[i].t);
     fc_buffer_free(c->col);
     fc_buffer_free(c->cols);
+    fc_buffer_free(c->rgb8);
     fc_cuda_ctx_free(c->fc);
     free(c->a), free(c->wt), free(c);
 }

@@ -243,6 +243,40 @@ static void convt_case(int ci, int co, int h, int w)
     F(dx), F(dw), F(db), F(dy), free(x), free(wt), free(b), free(r), free(g), free(g2), free(sum);
 }
 
+/* RGB8 frames in and out on the die (from_rgb8 / to_rgb8) = rife_model.c's host conversions, bit for bit:
+ * random bytes in; floats around every level k / 255 (one ulp either side, half-way) and outside 0 .. 1 out. */
+static void rgb8_case(int h, int w)
+{
+    const size_t hw = (size_t)h * w, n = 3 * hw;
+    unsigned char *rgb = malloc(n), *got = malloc(n), *want8 = malloc(n);
+    float *want = malloc(n * sizeof(float)), *x = rnd(n, 0.6f);
+    for (size_t i = 0; i < n; i++) {
+        rgb[i] = (unsigned char)(frand() * 128.0f + 128.0f);
+        x[i] += 0.5f;
+    }
+    for (size_t i = 0; i + 4 <= n && i < 256 * 4; i += 4) {
+        const float k = (float)(i / 4) / 255.0f, half = ((float)(i / 4) + 0.5f) / 255.0f;
+        x[i] = k, x[i + 1] = nextafterf(k, 2.0f), x[i + 2] = nextafterf(k, -1.0f), x[i + 3] = half;
+    }
+    for (size_t p = 0; p < hw; p++)
+        for (int c = 0; c < 3; c++) {
+            want[(size_t)c * hw + p] = (float)rgb[3 * p + (size_t)c] / 255.0f;
+            const float v = x[(size_t)c * hw + p] * 255.0f + 0.5f;
+            want8[3 * p + (size_t)c] = v <= 0.0f ? 0 : v >= 255.0f ? 255 : (unsigned char)v;
+        }
+    float *d = G(NULL, n), *dx = G(x, n);
+    CHECK(g_cu->from_rgb8 && g_cu->from_rgb8(g_cu->backend, d, rgb, hw) == 0, "from_rgb8");
+    same("rgb8 in", d, want, n);
+    CHECK(g_cu->to_rgb8 && g_cu->to_rgb8(g_cu->backend, got, dx, hw) == 0, "to_rgb8");
+    size_t bad = 0;
+    for (size_t i = 0; i < n; i++)
+        bad += got[i] != want8[i];
+    CHECK(bad == 0, "rgb8 out %dx%d: %zu of %zu bytes differ", w, h, bad, n);
+    if (!bad)
+        printf("ok   rgb8 out %dx%d %*s %zu bytes identical\n", w, h, 16, "", n);
+    F(d), F(dx), free(rgb), free(got), free(want8), free(want), free(x);
+}
+
 /* the whole net: random weights, cuda vs the reference; then the 1024x576 time */
 static void net_case(int h, int w, int check)
 {
@@ -288,12 +322,13 @@ static void net_case(int h, int w, int check)
             printf("net %dx%d: cuda vs reference max |delta| %.3g\n", w, h, m);
             free(g);
         } else {
-            /* where an in-between's wall time goes besides the net: the f32 frame back over PCIe and
-             * the host's round to RGB8 (pn_interp_frames does both per frame) */
+            /* where an in-between's wall time goes besides the net: the f32 frame back over PCIe and the host's
+             * round to RGB8, against the round on the die and an RGB8 download (to_rgb8, what pn_interp_frames
+             * uses on a die) */
             qsort(ts, (size_t)reps, sizeof(ts[0]), cmp_double);
             float *host = malloc(ni * sizeof(float));
             uint8_t *rgb = malloc(ni);
-            double dl = 1e9, rd = 1e9;
+            double dl = 1e9, rd = 1e9, u8 = 1e9;
             for (int k = 0; host && rgb && k < 5; k++) {
                 double t0 = now();
                 g_cu->download(g_cu->backend, host, dout, ni);
@@ -304,11 +339,14 @@ static void net_case(int h, int w, int check)
                     rgb[p] = v <= 0.0f ? 0 : v >= 255.0f ? 255 : (uint8_t)v;
                 }
                 rd = fmin(rd, now() - t0);
+                t0 = now();
+                g_cu->to_rgb8(g_cu->backend, rgb, dout, (size_t)h * w);
+                u8 = fmin(u8, now() - t0);
             }
-            printf("net %dx%d: interp best %.4f p50 %.4f s; f32 download %.4f s; host round %.4f s (rgb[0] %u)\n",
-                   w, h, best, ts[reps / 2], dl, rd, rgb ? rgb[0] : 0u);
+            printf("net %dx%d: interp best %.4f p50 %.4f s; f32 download %.4f s + host round %.4f s, or rgb8 on "
+                   "the die %.4f s (rgb[0] %u)\n", w, h, best, ts[reps / 2], dl, rd, u8, rgb ? rgb[0] : 0u);
             printf("@assay metric step=0 rife_k80_inbetween_%dx%d_s=%.4f interp_p50_s=%.4f download_f32_s=%.4f "
-                   "host_round_s=%.4f\n", w, h, best, ts[reps / 2], dl, rd);
+                   "host_round_s=%.4f rgb8_out_s=%.4f\n", w, h, best, ts[reps / 2], dl, rd, u8);
             free(host);
             free(rgb);
         }
@@ -335,6 +373,7 @@ int main(int argc, char **argv)
     warp_case(3, 48, 80);
     element_case(8, 24, 40);
     pad_crop_case(3, 50, 70, 64, 128);
+    rgb8_case(37, 50);
     conv_case(3, 16, 37, 50, 2, 1);      /* Head cnn0 */
     conv_case(32, 32, 33, 41, 1, 0);     /* odd sides */
     convt_case(16, 4, 30, 40);           /* Head cnn3 */
@@ -347,6 +386,7 @@ int main(int argc, char **argv)
         element_case(52, 144, 256);                  /* lastconv output, block 4 */
         element_case(3, 576, 1024);                  /* the final blend */
         pad_crop_case(3, 540, 960, 576, 1024);
+        rgb8_case(576, 1024);
         conv_case(15, 96, 36, 64, 2, 1);             /* block 0 conv0.0 */
         conv_case(192, 192, 9, 16, 1, 0);            /* block 0 ResConv */
         conv_case(28, 16, 576, 1024, 2, 1);          /* block 4 conv0.0 at 1024x576 */
