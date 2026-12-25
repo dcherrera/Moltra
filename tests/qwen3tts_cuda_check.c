@@ -10,7 +10,8 @@
  *
  *         --dump writes per line NNN.codes int32 [frames][16], NNN.logits f32 [frames + 1][3072] (talker, raw; the
  *         last row is the eos step), NNN.cplogits f32 [frames][15][2048], NNN.steps (frame k pick margin; talker
- *         margins over the ids our sampler can pick: codes 0-2047 and eos).
+ *         margins over the ids our sampler can pick: codes 0-2047 and eos), NNN.pcm f32 24 kHz (the codes through
+ *         the model's codec, chunked as the reference: the codec gate's oracle).
  *         --ref runs, per line: FREE, greedy on the die vs the dump's picks: identical, or identical up to the first
  *         step whose top-2 margin (either side) is < 1e-4 (a near tie: reported), else a failure; FORCED, the dump's
  *         codes fed in: argmax agreement of every step (talker over the pickable ids, code predictor over its
@@ -180,6 +181,21 @@ static int dump_line(pn_model *m, const char *text, int max_frames, const char *
                 fprintf(f, "%d %d %d %.6g\n", s, k, p, mg);
             }
         rc |= f && fclose(f) == 0 ? 0 : -1;
+        /* the codec (the model's op table) on the greedy codes: the oracle waveform for the codec gate */
+        const pn_q3tts_model *tm = m->tts;
+        const size_t ns = (size_t)frames * (size_t)pn_q3tts_codec_upsample(&tm->codec);
+        float *pcm = frames > 0 ? calloc(ns, sizeof(float)) : NULL;
+        double t0 = now_s();
+        if (pcm && pn_q3tts_codec_decode_chunked(tm->ops, &tm->codec, codes, frames, Q3C_CHUNK, Q3C_LEFT_CONTEXT,
+                                                  pcm) == 0) {
+            snprintf(path, sizeof(path), "%s/%03d.pcm", dir, n);
+            rc |= spit(path, pcm, sizeof(float) * ns);
+            printf("%03d: codec %.2f s for %.2f s of audio\n", n, now_s() - t0, (double)ns / 24000.0);
+        } else if (frames > 0) {
+            printf("%03d: codec decode failed\n", n);
+            rc = -1;
+        }
+        free(pcm);
         printf("%03d: %d frames (%s), talker %.1f ms/frame, code predictor %.1f ms/frame\n", n, frames,
                r.steps > frames ? "eos" : "cap", 1e3 * r.t_talker / (frames + 1), 1e3 * r.t_cp / (frames ? frames : 1));
     }
