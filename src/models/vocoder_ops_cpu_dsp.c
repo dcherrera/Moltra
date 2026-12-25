@@ -28,6 +28,14 @@
 
 #include "../audio/stft.h"
 
+#ifdef USE_BLAS
+#if defined(__APPLE__)
+#include <Accelerate/Accelerate.h>
+#else
+#include <cblas.h>
+#endif
+#endif
+
 /* ---- norms -------------------------------------------------------------------------------- */
 
 static void mean_var(const float *x, size_t n, size_t stride, double *mean, double *var)
@@ -170,9 +178,50 @@ cleanup:
 
 /* ---- attention ---------------------------------------------------------------------------- */
 
+#ifdef USE_BLAS
+/* Per head: S = scale Q K^T (+ bias), row softmax, O = P V, as two GEMMs. 0, or -1 (no memory: loops). */
+static int attn_blas(const pn_voc_attn *p, const pn_vbuf *q, const pn_vbuf *k, const pn_vbuf *v, const pn_vbuf *bias,
+                     pn_vbuf *out)
+{
+    float *s = malloc(sizeof(float) * (size_t)p->t_q * p->t_k);
+    int row = p->heads * p->dim;
+
+    if (!s)
+        return -1;
+    for (int h = 0; h < p->heads; h++) {
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, p->t_q, p->t_k, p->dim, p->scale,
+                    q->ptr + (size_t)h * p->dim, row, k->ptr + (size_t)h * p->dim, row, 0.0f, s, p->t_k);
+        for (int i = 0; i < p->t_q; i++) {
+            float *si = s + (size_t)i * p->t_k, mx = -FLT_MAX;
+            double sum = 0.0;
+
+            if (bias && bias->ptr)
+                for (int j = 0; j < p->t_k; j++)
+                    si[j] += bias->ptr[((size_t)h * p->t_q + i) * p->t_k + j];
+            for (int j = 0; j < p->t_k; j++)
+                mx = si[j] > mx ? si[j] : mx;
+            for (int j = 0; j < p->t_k; j++) {
+                si[j] = expf(si[j] - mx);
+                sum += si[j];
+            }
+            for (int j = 0; j < p->t_k; j++)
+                si[j] = sum > 0.0 ? (float)(si[j] / sum) : 0.0f;
+        }
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, p->t_q, p->dim, p->t_k, 1.0f, s, p->t_k,
+                    v->ptr + (size_t)h * p->dim, row, 0.0f, out->ptr + (size_t)h * p->dim, row);
+    }
+    free(s);
+    return 0;
+}
+#endif
+
 void pn_voc_cpu_attn(const pn_voc_attn *p, const pn_vbuf *q, const pn_vbuf *k, const pn_vbuf *v,
                      const pn_vbuf *bias, pn_vbuf *out)
 {
+#ifdef USE_BLAS
+    if (attn_blas(p, q, k, v, bias, out) == 0)
+        return;
+#endif
     float *scores = malloc(sizeof(float) * (size_t)p->t_k);
 
     if (!scores)

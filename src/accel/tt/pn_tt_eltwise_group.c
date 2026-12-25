@@ -14,6 +14,7 @@
 #ifdef USE_TT
 
 #include "pn_tt_eltwise_group.h"
+#include "pn_tt_replica_map.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -546,7 +547,8 @@ static bool eltwise_member_rearm(pn_tt_device *device, uint32_t member_index,
         pn_tt_residency_release(member);
         return false;
     }
-    return pn_tt_start_family(member);
+    /* its replica table again (a split member's slice of a mirror would go stale) */
+    return pn_tt_start_family(member) && pn_tt_replica_map_republish(device) == 0;
 }
 
 /** Advance one operand's base to `slice`. An UNSET operand — a unary descriptor's B, which

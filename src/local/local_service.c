@@ -234,7 +234,9 @@ int pn_local_service_install(pn_local_ctx *ctx)
     };
 
     ctx->started = time(NULL);
-    if (open_access_control(ctx) != 0) {
+    if (ctx->desktop) {   /* the socket's 0600 mode is the access control */
+        ctx->no_mdns = 1;
+    } else if (open_access_control(ctx) != 0) {
         fprintf(stderr, "local: could not open people / keys / pairing in %s\n", ctx->state_dir);
         pn_local_service_release(ctx);
         return -1;
@@ -251,7 +253,7 @@ int pn_local_service_install(pn_local_ctx *ctx)
     if (!pn_curl_path())
         fprintf(stderr, "local: curl not found on PATH: catalog fetches and model installs "
                         "are refused until it is installed\n");
-    hs_set_auth_fn(pn_local_auth_check, ctx);
+    hs_set_auth_fn(ctx->desktop ? NULL : pn_local_auth_check, ctx);
     pn_serve_set_local_hooks(&hooks);
     return 0;
 }

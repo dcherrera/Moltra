@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   acestep_lm_fsm.h
- * @brief  Constrained decoding for the ACE-Step 5 Hz LM's chain of thought (phase 1): a state machine over the YAML
+ * @brief  Constrained decoding for the ACE-Step 5 Hz LM's chain of thought (plan phase): a state machine over the YAML
  *         fields in order bpm, caption, duration, keyscale, language, timesignature, then </think>. Field names are
  *         forced token by token; values come from fixed sets (bpm 30-300, duration 10-600, 70 keys, 51 languages,
  *         time signature 2/3/4/6), checked by token prefix; the caption is free text without audio codes and ends
