@@ -51,8 +51,9 @@ typedef struct pn_acestep {
     pn_ace_vae vae;
 } pn_acestep;
 
-/** Open the DiT GGUF (acestep-dit) and the text encoder GGUF (qwen3) on the CPU (threads 0 = all). 0 or -1. */
-int pn_acestep_open(pn_acestep *a, const char *dit_path, const char *te_path, int threads);
+/** Open the DiT GGUF (acestep-dit) and the text encoder GGUF (qwen3) on the CPU (threads 0 = all); te_fmt: the text
+ *  encoder's matrices F32 (the oracle) or BF16. 0 or -1. */
+int pn_acestep_open(pn_acestep *a, const char *dit_path, const char *te_path, int threads, pn_llama_view_format te_fmt);
 void pn_acestep_close(pn_acestep *a);
 
 /** Latent frames the request runs (see the file comment), or -1 (no length, or beyond the silence latent). */

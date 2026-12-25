@@ -32,7 +32,7 @@ void pn_ace_lm_defaults(pn_ace_lm_opts *o)
     o->use_fsm = 1;
 }
 
-int pn_ace_lm_load(pn_ace_lm *lm, pn_gguf_file *f, int max_seq)
+int pn_ace_lm_load(pn_ace_lm *lm, pn_gguf_file *f, int max_seq, pn_llama_view_format fmt)
 {
     memset(lm, 0, sizeof(*lm));
     const char *arch = pn_gguf_get_str(f, "general.architecture");
@@ -54,7 +54,7 @@ int pn_ace_lm_load(pn_ace_lm *lm, pn_gguf_file *f, int max_seq)
         pn_ace_lm_free(lm);
         return -1;
     }
-    const pn_llama_view_opts o = { "qwen3.", "qwen3", NULL, NULL, PN_LLAMA_VIEW_F32, max_seq, NULL, NULL, NULL };
+    const pn_llama_view_opts o = { "qwen3.", "qwen3", NULL, NULL, fmt, max_seq, NULL, NULL, NULL };
     lm->model = pn_llama_view_model(pn_llama_view(f, &o), PN_ARCH_QWEN3);
     if (!lm->model || lm->model->config.n_embd != lm->hidden) {
         pn_logf("acestep lm: the LM does not load as Qwen3\n");

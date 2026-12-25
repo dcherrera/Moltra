@@ -22,6 +22,7 @@
 #include "../src/formats/gguf_kv_write.h"
 #include "../src/core/engine_pool.h"
 #include "../src/models/acestep_te.h"
+#include "../src/models/llama.h"
 
 #define H 64
 #define FF 128
@@ -189,11 +190,16 @@ int main(void)
     pn_gguf_file *f = pn_gguf_open(path);
     const int users0 = pn_engine_pool_users();
     pn_ace_te te;
-    CHECK(f && pn_ace_te_load(&te, f, 12) == 0, "load");
+    CHECK(f && pn_ace_te_load(&te, f, 12, PN_LLAMA_VIEW_F32) == 0, "load");
 #ifdef USE_THREADS
     CHECK(pn_engine_pool_users() == users0 + 1, "the encoder does not hold the shared pool (%d users)",
           pn_engine_pool_users());
 #endif
+    pn_ace_te bf;  /* the same file with its matrices kept BF16 */
+    CHECK(f && pn_ace_te_load(&bf, f, 12, PN_LLAMA_VIEW_BF16) == 0, "load (bf16)");
+    const pn_gguf_tensor_info *qt = bf.model ? pn_gguf_find_tensor(((pn_llama_qweights *)bf.model->weights)->gguf,
+                                                                     "blk.0.attn_q.weight") : NULL;
+    CHECK(qt && qt->type == GGUF_QUANT_BF16, "the bf16 view widened its matrices");
     if (f)
         pn_gguf_close(f);  /* the encoder keeps its own copies */
     if (failures) {
@@ -222,6 +228,14 @@ int main(void)
     }
     CHECK(err <= 1e-4 * fmax(1.0, mag), "encode: max error %.3g (magnitude %.3g, %d rows)", err, mag, n);
     CHECK(pn_ace_te_encode(&te, ids, 13, out) == -1, "more ids than max_tokens accepted");
+    float ob[16 * H];
+    double eb = 0;
+    CHECK(pn_ace_te_encode(&bf, ids, n, ob) == 0, "encode (bf16)");
+    for (int i = 0; i < n * H; i++)
+        eb = fmax(eb, fabs(ob[i] - out[i]));
+    CHECK(eb <= 1e-6 * fmax(1.0, mag), "bf16 matrices vs f32: %.3g", eb);
+    printf("test_acestep_te: bf16 view vs f32 max diff %.3g\n", eb);
+    pn_ace_te_free(&bf);
     free(ids);
     pn_ace_te_free(&te);
     CHECK(pn_engine_pool_users() == users0, "the shared pool was not given back (%d users)", pn_engine_pool_users());
@@ -229,7 +243,7 @@ int main(void)
     snprintf(path, sizeof(path), "%s/wrong_arch.gguf", dir);
     CHECK(write_model(path, "llama") == 0, "write");
     f = pn_gguf_open(path);
-    CHECK(f && pn_ace_te_load(&te, f, 12) == -1, "wrong architecture accepted");
+    CHECK(f && pn_ace_te_load(&te, f, 12, PN_LLAMA_VIEW_F32) == -1, "wrong architecture accepted");
     if (f)
         pn_gguf_close(f);
     if (failures) {
