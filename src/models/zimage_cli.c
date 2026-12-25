@@ -4,7 +4,8 @@
  * @file   zimage_cli.c
  * @brief  `moltra image`: text-to-image from a Z-Image GGUF, with per-stage timing and an optional
  *         dump (caption features, init latent, latent mask, latent per step, image) as .npy for
- *         comparing against a reference; caption features and noise can be read from .npy instead.
+ *         comparing against a reference, plus decode.png (the VAE's image before an inpaint paste-back);
+ *         caption features and noise can be read from .npy instead.
  *         Step latents are named by schedule index: lat_K is the latent after step K of 8, so image-to-image
  *         from start index S writes lat_{S+1}..lat_8, as the reference does.
  *
@@ -324,7 +325,11 @@ int pn_zimage_cli_main(int argc, char **argv) {
     const double vae_s = now_s() - t0;
     if (dec == 0) {
         pn_rgb_from_planar(img, w, h, rgb);
-        if (mask_full)
+        if (dump) {   /* the VAE's image, before an inpaint paste-back */
+            snprintf(p, sizeof(p), "%s/decode.png", dump);
+            dec = write_png(p, rgb, w, h);
+        }
+        if (dec == 0 && mask_full)
             zim_inpaint_paste(rgb, init_rgb, mask_full, w, h, 8);
         if (dump) {
             const long sh[4] = { 1, 3, h, w };

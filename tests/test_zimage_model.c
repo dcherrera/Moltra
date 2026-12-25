@@ -796,7 +796,8 @@ static int file_exists(const char *path) {
 }
 
 /* --dump of an inpaint run: init_lat.npy == the encoder's output and mask_lat.npy == the latent mask, byte for
- * byte; step latents are named by schedule index (strength 0.6 starts at 3: lat_4..lat_8, no lat_1..lat_3). */
+ * byte; step latents are named by schedule index (strength 0.6 starts at 3: lat_4..lat_8, no lat_1..lat_3);
+ * decode.png is written before the paste-back. */
 static void test_cli_modes_dump(void) {
     enum { W = 32, H = 32, LH = H / 8, LW = W / 8 };
     static uint8_t init[W * H * 3], mask[W * H * 3], m1[W * H];
@@ -816,6 +817,7 @@ static void test_cli_modes_dump(void) {
         snprintf(p, sizeof(p), DIR "/mdump/%s.npy", stale[i]);
         remove(p);
     }
+    remove(DIR "/mdump/decode.png");
     char *argv[] = { "image", "--model", ZPATH, "--prompt", "a red fox", "--seed", "9", "--init", DIR "/minit.png",
                      "--mask", DIR "/mmask.png", "--strength", "0.6", "--dump", DIR "/mdump", "-o", DIR "/mcli.png" };
     ASSERT_INT_EQ(0, pn_zimage_cli_main((int)(sizeof(argv) / sizeof(argv[0])), argv));
@@ -836,6 +838,13 @@ static void test_cli_modes_dump(void) {
         snprintf(p, sizeof(p), DIR "/mdump/lat_%d.npy", k);
         ASSERT_INT_EQ(k > 3, file_exists(p));
     }
+    /* decode.png is the VAE's image before the paste-back: the output differs from it where the init came back */
+    int w = 0, h = 0, w2 = 0, h2 = 0;
+    uint8_t *dec = get_png(DIR "/mdump/decode.png", &w, &h), *out = get_png(DIR "/mcli.png", &w2, &h2);
+    ASSERT_TRUE(dec && out && w == W && h == H && w2 == W && h2 == H);
+    ASSERT_TRUE(dec && out && memcmp(dec, out, sizeof(init)) != 0);
+    ASSERT_TRUE(out && memcmp(out + 3 * W * (H - 2), init + 3 * W * (H - 2), 3 * W * 2) == 0);   /* kept rows */
+    free(dec), free(out);
 }
 
 int main(void) {
