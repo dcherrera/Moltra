@@ -267,10 +267,15 @@ TILED_SRC = src/formats/gguf_tiled.c $(FOUNDRY)/tt/convert/ft_bfp.c
 # Qwen3-ASR shared core (CPU reference; the CUDA op table is QWEN3_ASR_CUDA_SRC).
 QWEN3_ASR_SRC = src/models/qwen3_asr_ops_cpu.c src/models/qwen3_asr_encoder.c src/models/qwen3_asr_load.c \
 	src/models/qwen3_asr.c src/models/qwen3_asr_decoder.c src/models/qwen3_asr_parse.c src/models/qwen3_asr_split.c
+# The CUDA op table (Lane K; compiled in every build, empty without USE_CUDA).
+QWEN3_ASR_CUDA_SRC = src/models/qwen3_asr_ops_cuda.c
+# engine.c calls pn_qwen3_asr_cuda_attach only when the CUDA op table is in the build.
+CFLAGS += -DPN_HAVE_ASR_CUDA
 
 PN_SRC = \
 	src/core/engine.c \
 	$(QWEN3_ASR_SRC) \
+	$(QWEN3_ASR_CUDA_SRC) \
 	src/core/lib_api.c \
 	src/core/pn_log.c \
 	src/core/embed.c \
@@ -536,7 +541,7 @@ PN_SRC += $(ORACLE_LIB)
 # archive listed last in PN_SRC.
 DIFFUSION_OBJDIR = build/diffusion
 DIFFUSION_LIB    = $(DIFFUSION_OBJDIR)/libpn_diffusion.a
-DIFFUSION_SRC    = $(wildcard src/diffusion/*.c) $(wildcard src/image/*.c)
+DIFFUSION_SRC    = $(filter-out %_cuda.c,$(wildcard src/diffusion/*.c)) $(wildcard src/image/*.c)
 DIFFUSION_OBJS   = $(addprefix $(DIFFUSION_OBJDIR)/,$(notdir $(DIFFUSION_SRC:.c=.o)))
 DIFFUSION_CFLAGS = $(ORACLE_CFLAGS) $(ARCH_FLAGS) $(filter -DUSE_BLAS -DACCELERATE_NEW_LAPACK -DUSE_OPENBLAS,$(CFLAGS))
 # Z-Image (src/models/zimage*.c, CPU parts): the image model's orchestration and CPU VAE ops, with the
@@ -548,6 +553,9 @@ ZIMAGE_LIB    = $(ZIMAGE_OBJDIR)/libpn_zimage.a
 ZIMAGE_SRC    = $(filter-out %_cuda.c %_metal.c,$(wildcard src/models/zimage*.c))
 ZIMAGE_OBJS   = $(addprefix $(ZIMAGE_OBJDIR)/,$(notdir $(ZIMAGE_SRC:.c=.o)))
 ZIMAGE_CFLAGS = $(filter-out -ffast-math -Ofast -O3,$(CFLAGS)) -O2 -fno-fast-math -ffp-contract=off
+# The DiT op table and Z-Image's VAE ops on a CUDA die (stubs without USE_CUDA); fc_cuda through FOUNDRY_SRC.
+ZIMAGE_CUDA_SRC = src/diffusion/pn_dit_ops_cuda.c src/models/zimage_ops_cuda.c
+PN_SRC += $(ZIMAGE_CUDA_SRC)
 PN_SRC += $(ZIMAGE_LIB)
 PN_SRC += $(DIFFUSION_LIB)
 # The qwen4exp engram may be an .ingot (row access rows decoded at use): the Ingot archive
@@ -950,6 +958,7 @@ LOCAL_TESTS_FULL += tests/test_local_desktop_fit
 # test needs only its build rule. A test run with flags or env (selftests, red runs) lists its
 # commands in TEST_RUNS_<name>, in order, joined with &&.
 TESTS_NOT_IN_SUITE = \
+	test_qwen3_asr_ops_cuda \
 	test_llama_cuda_dense \
 	test_2die_swap \
 	test_batch_decode_correct \
@@ -1072,6 +1081,9 @@ tests/test_zimage_model: tests/test_zimage_model.c tests/zimage_tiny.h $(PN_SRC)
 tests/test_llama_hidden_rows: tests/test_llama_hidden_rows.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_llama_hidden_rows.c $(PN_SRC) $(FOUNDRY_SRC) $(FOUNDRY)/tt/convert/ft_gguf_write.c \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+tests/test_zimage_convert: tests/test_zimage_convert.c $(ZIMAGE_CONVERT_SRC) $(FOUNDRY)/safetensors/safetensors.c $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_zimage_convert.c $(ZIMAGE_CONVERT_SRC) $(FOUNDRY)/safetensors/safetensors.c -lm
 
 tests/test_gguf: tests/test_gguf.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_gguf.c $(PN_SRC) $(FOUNDRY_SRC) \
@@ -1874,6 +1886,7 @@ tests/test_cuda_spec_step: tests/test_cuda_spec_step.c $(PN_SRC) $(FOUNDRY_SRC) 
 	$(CC) $(CFLAGS) -o $@ tests/test_cuda_spec_step.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# Dense-FFN qwen35 (Ornith/Bonsai): batched prefill + decode-slots vs single-token, greedy.
 # A BF16 dense Qwen3 GGUF on the quantized llama path (tiny synthetic model, CPU).
 tests/test_llama_bf16_load: tests/test_llama_bf16_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_llama_bf16_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) \
@@ -2973,18 +2986,30 @@ golden: tests/gen_golden_qwen35
 	./tests/gen_golden_qwen35
 
 # Converter CLI (pantheon-convert: the old name, a symlink). `moltra-convert qwen3-asr` is the
-# Qwen3-ASR HF -> GGUF converter (src/convert/qwen3asr_*.c).
+# Qwen3-ASR HF -> GGUF converter (src/convert/qwen3asr_*.c); `moltra-convert rife` the RIFE 4.25
+# torch checkpoint -> GGUF converter (src/convert/rife_convert.c).
 # Narration converters: torch .pt reader, GGUF writer, JSON reader, sha256.
 TTS_CONVERT_SRC = cli/convert_tts.c src/convert/kokoro_convert.c src/convert/torch_zip.c \
 	src/convert/torch_pickle.c src/formats/gguf_kv_write.c src/serve/json_reader.c \
 	src/serve/json_writer.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(FOUNDRY)/tt/convert/ft_sha256.c
+RIFE_CONVERT_OWN = src/convert/rife_convert.c src/models/rife_arch.c src/formats/gguf_stream_write.c \
+	src/formats/gguf.c src/formats/gguf_dequant.c $(TILED_SRC) $(HOST_ADMIT_SRC) src/core/pn_log.c
+RIFE_CONVERT_SRC = $(RIFE_CONVERT_OWN) src/formats/gguf_kv_write.c $(FOUNDRY)/pth/pth.c \
+	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
 QWEN3ASR_CONVERT_SRC = $(wildcard src/convert/qwen3asr_*.c) src/convert/hf_bpe_tokenizer.c src/formats/gguf_stream_write.c \
 	src/formats/gguf_kv_write.c src/formats/gguf.c src/formats/gguf_dequant.c src/core/pn_log.c $(TILED_SRC) \
 	$(HOST_ADMIT_SRC) src/serve/json_reader.c src/serve/json_writer.c \
 	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
 # Qwen3-TTS HF -> GGUF converter (src/convert/qwen3tts_*.c): reuses the ASR converter's name map, sha256 and BPE writer.
 QWEN3TTS_CONVERT_SRC = $(wildcard src/convert/qwen3tts_*.c) $(QWEN3ASR_CONVERT_SRC)
-CONVERT_CLI_SRC = $(sort $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c $(TTS_CONVERT_SRC) $(QWEN3ASR_CONVERT_SRC) $(wildcard src/convert/qwen3tts_*.c))
+# Z-Image HF checkpoint -> BF16 GGUF (moltra-convert z-image)
+ZIMAGE_CONVERT_SRC = $(wildcard src/convert/zimage_convert*.c) src/formats/gguf_stream_write.c \
+	src/formats/gguf_kv_write.c src/formats/gguf_encode.c src/formats/gguf.c src/formats/gguf_dequant.c src/core/pn_log.c \
+	$(TILED_SRC) $(HOST_ADMIT_SRC) src/serve/json_reader.c src/serve/json_writer.c \
+	$(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
+CONVERT_CLI_SRC = $(sort $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c $(TTS_CONVERT_SRC) $(QWEN3ASR_CONVERT_SRC) $(wildcard src/convert/qwen3tts_*.c) \
+	$(RIFE_CONVERT_OWN) \
+	$(ZIMAGE_CONVERT_SRC))
 moltra-convert: cli/convert.c $(CONVERT_CLI_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ cli/convert.c $(CONVERT_CLI_SRC) -lm
 	@rm -f pantheon-convert
@@ -3005,6 +3030,10 @@ tests/test_qwen3tts_convert: tests/test_qwen3tts_convert.c $(QWEN3TTS_CONVERT_SR
 # The Qwen3-ASR converter on a tiny synthetic checkpoint the test writes under build/
 tests/test_qwen3asr_convert: tests/test_qwen3asr_convert.c $(QWEN3ASR_CONVERT_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3asr_convert.c $(QWEN3ASR_CONVERT_SRC) -lm
+
+# The RIFE converter on synthetic torch checkpoints the test writes under build/scratch/
+tests/test_rife_convert: tests/test_rife_convert.c $(RIFE_CONVERT_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_rife_convert.c $(RIFE_CONVERT_SRC) -lm
 
 pantheon-convert: moltra-convert
 
@@ -3211,6 +3240,23 @@ tests/test_audio_resample: tests/test_audio_resample.c src/audio/resample.c src/
 	$(CC) $(CFLAGS) -o $@ tests/test_audio_resample.c src/audio/resample.c -lm
 tests/test_qwen3_asr_ops: tests/test_qwen3_asr_ops.c $(QWEN3_ASR_SRC) src/models/qwen3_asr.h
 	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tests/test_qwen3_asr_ops.c src/models/qwen3_asr_ops_cpu.c src/models/qwen3_asr_encoder.c -lm
+# The CUDA op table against the CPU table at the model's shapes (ONE die; not in the suite).
+tests/test_qwen3_asr_ops_cuda: tests/test_qwen3_asr_ops_cuda.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_ops_cuda.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# The encoder at full shapes on ONE die: ms per audio second per GEMM arm (not in the suite).
+tests/bench_qwen3_asr_encoder_cuda: tests/bench_qwen3_asr_encoder_cuda.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/bench_qwen3_asr_encoder_cuda.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# The K80 parity gate G1c: a clip list on the CPU oracle or ONE die, and the compare (not in the suite).
+tests/asr_g1c: tests/asr_g1c.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/asr_g1c.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# A .ingot Qwen3-ASR model vs its plain GGUF (tiny model; CPU, or ONE die a layer at a time).
+QWEN3_ASR_TINY_SRC = tests/qwen3_asr_tiny.c tests/qwen4exp_tiny_meta.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
+tests/test_qwen3_asr_ingot: tests/test_qwen3_asr_ingot.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_ingot.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # The reference op table keeps its sum order: no fast-math reassociation, no fused multiply-add.
 $(LIB_OBJDIR)/src/models/qwen3_asr_ops_cpu.c.o $(LIB_OBJDIR)/src/models/qwen3_asr_encoder.c.o: CFLAGS += -fno-fast-math -ffp-contract=off
 tests/test_qwen3_asr_split: tests/test_qwen3_asr_split.c src/models/qwen3_asr_split.c src/models/qwen3_asr.h
@@ -3273,6 +3319,13 @@ tests/test_local_desktop_load: tests/test_local_desktop_load.c tests/local_test_
 tests/test_http_cloexec: tests/test_http_cloexec.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_http_cloexec.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# Z-Image on one CUDA die vs the CPU, op by op and stage by stage on a tiny model (needs one die and
+# USE_CUDA=1; SKIP without CUDA; not in `test`). Links libmoltra.a, so a red build (ZC_RED=N) recompiles only
+# the two CUDA files.
+tests/test_zimage_cuda: tests/test_zimage_cuda.c tests/zimage_tiny.h libmoltra.a $(ZIMAGE_CUDA_SRC) $(ALL_HDR)
+	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off $(if $(ZC_RED),-DZC_RED=$(ZC_RED)) -o $@ $< \
+		$(ZIMAGE_CUDA_SRC) $(FOUNDRY)/tt/convert/ft_gguf_write.c libmoltra.a -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # Moltra Local desktop mode over a unix socket (curl --unix-socket).
 tests/test_local_desktop: tests/test_local_desktop.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_desktop.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \

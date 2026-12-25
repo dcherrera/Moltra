@@ -103,6 +103,7 @@ read once into a static cache on first call and never re-read.
 | `PN_AUDIO_MAX_BYTES` | integer (bytes) | `26214400` (25 MB) | `strtoull`; 0 or unparseable = default | Largest audio file `POST /v1/audio/transcriptions` takes (413 past it). | `openai_audio.c` |
 | `PN_FRAMES_QUEUE_MAX` | integer 0-256 | `8` | `strtol`; negative or unparseable = default, over 256 = 256 | Requests that may wait per model on `POST /v1/frames/interpolations` beyond the one running (429 past it). | `openai_frames.c` |
 | `PN_THREADS` | integer | `0` (auto) | `atoi` | CPU thread-pool size for `USE_THREADS` builds. `0` = auto-detect. | `engine.c:772` |
+| `PN_ASR_CUDA_GEMM` | `nx` | unset (cuBLAS SGEMM) | read when the CUDA encoder op table is made | Qwen3-ASR encoder linear layers on a CUDA die: by default f32 weight copies and cuBLAS SGEMM; `nx` runs the weight type's batched matvec (no f32 copies, bit-exact per row). | `qwen3_asr_ops_cuda.c` |
 | `PN_ASYNC_POLL_US` | integer 50–20000 | `500` | `atol`, clamped `[50, 20000]` | Async step poll interval in microseconds (exponential backoff up to this cap). | `serve_generation.c:422` |
 | `PN_HOST_RESERVE_BYTES` | integer (bytes) | `max(1 GiB, 15% × MemTotal)` | `strtoull` | Override host RAM reserve held off-limits for admission. Values ≤0 or unparseable fall back to the formula. | `pn_memwatch.c:62` |
 | `PN_DIE_RESERVE_BYTES` | integer (bytes) | `1073741824` (1 GiB) | `strtoull` | Override per-die VRAM reserve subtracted from each die's reported total before scheduling. | `pn_memwatch.c:72` |

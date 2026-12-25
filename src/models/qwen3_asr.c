@@ -144,6 +144,28 @@ static int argmax(const float *v, int n)
     return best;
 }
 
+/* PN_ASR_DUMP: steps.txt, each step's top two tokens and their logit gap (a near tie or a real disagreement). */
+static FILE *dump_steps_open(void)
+{
+    const char *dir = getenv("PN_ASR_DUMP");
+    if (!dir || !dir[0])
+        return NULL;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/steps.txt", dir);
+    return fopen(path, "w");
+}
+
+static void dump_step(FILE *f, int step, const float *v, int n)
+{
+    if (!f || n < 2)
+        return;
+    int a = argmax(v, n), b = a == 0;
+    for (int i = 0; i < n; i++)
+        if (i != a && v[i] > v[b])
+            b = i;
+    fprintf(f, "%d %d %.6f %d %.6f %.6f\n", step, a, v[a], b, v[b], v[a] - v[b]);
+}
+
 static int is_stop(const pn_asr_hparams *hp, uint32_t t)
 {
     return t == hp->tok_stop[0] || t == hp->tok_stop[1] || t == hp->tok_im_end;
@@ -222,8 +244,10 @@ static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok
     int n = ok ? 0 : -1;
     if (ok)
         dump_stage("logits0.f32", logits, (size_t)dec.n_vocab);
+    FILE *steps = ok ? dump_steps_open() : NULL;
     for (; ok && n < max_new; n++) {
         int tok = argmax(logits, dec.n_vocab);
+        dump_step(steps, n, logits, dec.n_vocab);
         if (is_stop(hp, (uint32_t)tok))
             break;
         char *piece = pn_asr_token_bytes(m->tokenizer, tok);
@@ -232,6 +256,8 @@ static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok
         if (bad || stream_delta(raw, fn, user) != 0 || dec.step(dec.ctx, (uint32_t)tok, logits, NULL) != 0)
             break;
     }
+    if (steps)
+        fclose(steps);
     pn_asr_decoder_close(&dec);
     free(logits);
     return n;
