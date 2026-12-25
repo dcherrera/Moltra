@@ -6,25 +6,29 @@
  *
  * Runs the compute-heavy parts of pn_llama_forward on the GPU — token embedding
  * lookup, per-layer RMSNorm, Q/K/V/O projections, SwiGLU dense FFN and the LM
- * head — via Foundry's fc_* CUDA kernels with GPU-resident (repacked) weights.
- * RoPE and the GQA-softmax attention stay on the host, bit-identical to the CPU
- * oracle (pn_llama_forward): the small Q/K/V vectors are read back, rotated and
- * attended on the host (fp32 KV cache), and the attention output is uploaded for
- * the output projection. This is the same reuse pattern the Qwen3.5 dense path
- * uses (gpu_matvec + fc_rms_norm_ctx + fc_moe_silu_mul_ctx + fc_add_ctx) — no
- * new attention/FFN math is written here.
+ * head — via Foundry's fc_* CUDA kernels with GPU-resident weights (llama_cuda_weights.c;
+ * the upload format is pn_llama_gpu_format).
+ *
+ * Attention has two arms (llama_cuda_internal.h). Qwen3 runs it ON THE DIE
+ * (llama_cuda_attn.c: fp32 device KV, fused q/k-norm + RoPE, split flash decode, a CUDA
+ * graph per decode step; llama_cuda_prefill.c: batched flash prefill). Every other model,
+ * and PN_LLAMA_CUDA_HOST_ATTN=1, keeps the HOST arm below: the small Q/K/V vectors are
+ * read back, rotated and attended on the host (fp32 KV cache), bit-identical to the CPU
+ * oracle (pn_llama_forward), and the attention output is uploaded for the output
+ * projection.
  *
  * Scope: non-MoE softmax-attention Llama-family models on ONE die. MoE and the
  * F32-legacy path fall back to the CPU forward (the loader never selects this
  * forward for them).
  *
- * @status Correctness-first GPU forward, validated against the CPU oracle by
- *         temp-0 logit parity.
+ * @status Host arm validated against the CPU oracle by temp-0 logit parity; the on-die
+ *         arm by tests/test_llama_cuda_dense.c (greedy tokens vs the CPU forward).
  * @issues None
  * @todo None
  */
 
 #include "llama.h"
+#include "llama_cuda_internal.h"
 
 #include <errno.h>
 #include <math.h>
@@ -46,142 +50,9 @@
 #include "cuda/fc_cuda.h"
 #include "tensor/tensor.h"
 #include "../formats/gguf.h"
+#include "../formats/gguf_ingot.h"
 
 #ifdef USE_CUDA
-
-/* One GPU-resident quantized weight: repacked device bytes + shape + the CPU
- * fallback pointer (used only for exotic quant types with no kernel). */
-typedef struct {
-    fc_buffer *bytes;       /* repacked device bytes (NULL => host fallback) */
-    pn_gguf_quant type;
-    int rows;
-    int cols;
-    int row_stride;         /* repacked stride when bytes != NULL */
-    const pn_qweight *cpu;  /* host weight (fallback) */
-} llama_gpu_weight;
-
-/* Per-layer GPU weights. Norms live on the host (tiny F32 vectors) but are
- * uploaded once so RMSNorm can run entirely on the GPU. */
-typedef struct {
-    fc_buffer *attn_norm;   /* [n_embd] */
-    llama_gpu_weight wq, wk, wv, wo;
-    fc_buffer *ffn_norm;    /* [n_embd] */
-    llama_gpu_weight w_gate, w_up, w_down;
-} llama_gpu_layer;
-
-/* Model-level GPU residency handle (stored on pn_model->gpu). */
-typedef struct {
-    fc_cuda_ctx *ctx;
-    int n_layers;
-    llama_gpu_layer *layers;
-    fc_buffer *output_norm; /* [n_embd] */
-    llama_gpu_weight output;/* LM head */
-    int n_embd;
-    int n_vocab;
-    int loaded;             /* 1 once every required weight is device-resident */
-    /* Persistent scratch device buffers (reused every token). */
-    fc_buffer *d_hidden;    /* [n_embd] running residual stream */
-    fc_buffer *d_normed;    /* [n_embd] */
-    fc_buffer *d_q;         /* [n_head*head_dim] */
-    fc_buffer *d_k;         /* [n_kv_head*head_dim] */
-    fc_buffer *d_v;         /* [n_kv_head*head_dim] */
-    fc_buffer *d_attn;      /* [n_head*head_dim] attention output */
-    fc_buffer *d_attn_proj; /* [n_embd] */
-    fc_buffer *d_gate;      /* [n_ff] */
-    fc_buffer *d_up;        /* [n_ff] */
-    fc_buffer *d_ffn_out;   /* [n_embd] */
-    fc_buffer *d_logits;    /* [n_vocab] */
-    /* Host staging for the RoPE + attention round-trip. */
-    float *h_q, *h_k, *h_v, *h_attn;
-    int q_rows, k_rows, v_rows;
-} pn_llama_gpu;
-
-/* ============================================================
- * Upload helpers (mirror gpu_weight_upload / gpu_vec_upload)
- * ============================================================ */
-
-/* Repack + upload one quantized weight to a persistent device buffer. Leaves
- * bytes NULL (host fallback) when the quant type has no repacked GPU form. */
-static int llama_gpu_weight_upload(fc_cuda_ctx *ctx, llama_gpu_weight *g,
-                                   const pn_qweight *w)
-{
-    g->cpu = w;
-    g->type = w->type;
-    g->rows = w->rows;
-    g->cols = w->cols;
-    g->row_stride = (int)w->row_stride;
-    g->bytes = NULL;
-    if (!w->data || w->rows <= 0)
-        return 0;
-    size_t rstride = fc_repack_row_bytes((int)w->type, w->cols);
-    if (rstride) {
-        size_t rtotal = (size_t)w->rows * rstride;
-        unsigned char *tmp = malloc(rtotal);
-        if (!tmp)
-            return -1;
-        if (fc_repack_weight((int)w->type, w->data, tmp, w->rows, w->cols) != 0) {
-            free(tmp);
-            return -1;
-        }
-        g->bytes = fc_buffer_from_ptr_ctx(ctx, tmp, rtotal);
-        free(tmp);
-        g->row_stride = (int)rstride;
-        return g->bytes ? 0 : -1;
-    }
-    if ((int)w->type == GGUF_QUANT_F32) {
-        size_t total = (size_t)w->rows * w->row_stride;
-        g->bytes = fc_buffer_from_ptr_ctx(ctx, w->data, total);
-        return g->bytes ? 0 : -1;
-    }
-    /* Repackable quant type with an unsupported cols, or an exotic type: keep on
-     * the host (llama_gpu_matvec falls back to pn_qmv). */
-    return 0;
-}
-
-/* Upload one F32 vector (norm) to a persistent device buffer. */
-static fc_buffer *llama_gpu_vec_upload(fc_cuda_ctx *ctx, const float *src, int n)
-{
-    if (!src || n <= 0)
-        return NULL;
-    return fc_buffer_from_ptr_ctx(ctx, src, (size_t)n * sizeof(float));
-}
-
-/* GPU quantized matvec y = W @ x. Dispatches by quant type; falls back to the
- * host pn_qmv (via x_host/y_host staging) for types with no device kernel. */
-static void llama_gpu_matvec(fc_cuda_ctx *ctx, const llama_gpu_weight *w,
-                             fc_buffer *x, fc_buffer *y,
-                             float *x_host, float *y_host)
-{
-    if (w->bytes) {
-        switch ((int)w->type) {
-        case GGUF_QUANT_Q3_K:
-            fc_matvec_q3k_ctx(ctx, w->bytes, x, y, w->rows, w->cols, w->row_stride);
-            return;
-        case GGUF_QUANT_Q4_K:
-            fc_matvec_q4k_ctx(ctx, w->bytes, x, y, w->rows, w->cols, w->row_stride);
-            return;
-        case GGUF_QUANT_Q5_K:
-            fc_matvec_q5k_ctx(ctx, w->bytes, x, y, w->rows, w->cols, w->row_stride);
-            return;
-        case GGUF_QUANT_Q6_K:
-            fc_matvec_q6k_ctx(ctx, w->bytes, x, y, w->rows, w->cols, w->row_stride);
-            return;
-        case GGUF_QUANT_Q8_0:
-            fc_matvec_q80_ctx(ctx, w->bytes, x, y, w->rows, w->cols, w->row_stride);
-            return;
-        case GGUF_QUANT_F32:
-            fc_matvec_f32_ctx(ctx, w->bytes, x, y, w->rows, w->cols, w->row_stride);
-            return;
-        default:
-            break;
-        }
-    }
-    /* Host fallback (exotic quant only). */
-    fc_sync_ctx(ctx);
-    fc_buffer_to_cpu(x, x_host);
-    pn_qmv(w->cpu, x_host, y_host);
-    fc_buffer_from_cpu(y, y_host);
-}
 
 /* True if every quantized weight of a layer became device-resident (so the
  * layer runs fully on the GPU with no per-op host round-trip). */
@@ -216,8 +87,16 @@ static void llama_gpu_drop_weight_pages(const pn_model *model)
     if (!qw)
         return;
     pn_gguf_file *gf = qw->gguf;
+    /* A coded GGUF (.ingot) decodes into anonymous memory: DONTNEED would zero the tensors
+     * still acquired (the audio tower, read after this upload). The upload released each
+     * layer instead. */
+#if defined(PN_LLAMA_CUDA_RED) && PN_LLAMA_CUDA_RED == 4   /* red: a coded file dropped too */
     if (!gf || !gf->data || gf->data_size == 0)
         return;
+#else
+    if (!gf || !gf->data || gf->data_size == 0 || pn_gguf_is_coded(gf))
+        return;
+#endif
     long pg = sysconf(_SC_PAGESIZE);
     if (pg <= 0)
         return;
@@ -238,7 +117,33 @@ static void llama_gpu_drop_weight_pages(const pn_model *model)
                 "(errno %d); host cache not dropped\n", errno);
 }
 
+/* A coded GGUF (.ingot) uploads layer by layer: decode a layer's tensors, upload them,
+ * give the decoded bytes back, so the host holds one layer. A plain GGUF: no-ops. */
+static bool pick_layer(const char *name, void *ctx)
+{
+    char p[24];
+    int n = snprintf(p, sizeof p, "blk.%d.", *(const int *)ctx);
+    return strncmp(name, p, (size_t)n) == 0;
+}
+
+static bool pick_head(const char *name, void *ctx)
+{
+    (void)ctx;
+    return strcmp(name, "output.weight") == 0 || strcmp(name, "token_embd.weight") == 0;
+}
+
+static bool pick_embd(const char *name, void *ctx)
+{
+    (void)ctx;
+    return strcmp(name, "token_embd.weight") == 0;
+}
+
 int pn_llama_gpu_upload(pn_model *model)
+{
+    return pn_llama_gpu_upload_fmt(model, llama_gpu_format_from_env());
+}
+
+int pn_llama_gpu_upload_fmt(pn_model *model, pn_llama_gpu_format fmt)
 {
     if (!model || !model->weights)
         return -1;
@@ -285,15 +190,17 @@ int pn_llama_gpu_upload(pn_model *model)
     for (int i = 0; i < qw->n_layers; i++) {
         pn_llama_qlayer *l = &qw->layers[i];
         llama_gpu_layer *d = &g->layers[i];
+        if (pn_gguf_acquire(qw->gguf, pick_layer, &i, 0) != 0)
+            goto fail;
         d->attn_norm = llama_gpu_vec_upload(g->ctx, l->attn_norm, cfg->n_embd);
         d->ffn_norm  = llama_gpu_vec_upload(g->ctx, l->ffn_norm, cfg->n_embd);
-        if (llama_gpu_weight_upload(g->ctx, &d->wq, &l->wq) != 0 ||
-            llama_gpu_weight_upload(g->ctx, &d->wk, &l->wk) != 0 ||
-            llama_gpu_weight_upload(g->ctx, &d->wv, &l->wv) != 0 ||
-            llama_gpu_weight_upload(g->ctx, &d->wo, &l->wo) != 0 ||
-            llama_gpu_weight_upload(g->ctx, &d->w_gate, &l->w_gate) != 0 ||
-            llama_gpu_weight_upload(g->ctx, &d->w_up, &l->w_up) != 0 ||
-            llama_gpu_weight_upload(g->ctx, &d->w_down, &l->w_down) != 0)
+        if (llama_gpu_weight_upload(g->ctx, &d->wq, &l->wq, fmt) != 0 ||
+            llama_gpu_weight_upload(g->ctx, &d->wk, &l->wk, fmt) != 0 ||
+            llama_gpu_weight_upload(g->ctx, &d->wv, &l->wv, fmt) != 0 ||
+            llama_gpu_weight_upload(g->ctx, &d->wo, &l->wo, fmt) != 0 ||
+            llama_gpu_weight_upload(g->ctx, &d->w_gate, &l->w_gate, fmt) != 0 ||
+            llama_gpu_weight_upload(g->ctx, &d->w_up, &l->w_up, fmt) != 0 ||
+            llama_gpu_weight_upload(g->ctx, &d->w_down, &l->w_down, fmt) != 0)
             goto fail;
         if (!d->attn_norm || !d->ffn_norm ||
             !layer_weight_ok(&d->wq) || !layer_weight_ok(&d->wk) ||
@@ -304,15 +211,26 @@ int pn_llama_gpu_upload(pn_model *model)
                             "aborting GPU upload\n", i);
             goto fail;
         }
+#if !(defined(PN_LLAMA_CUDA_RED) && PN_LLAMA_CUDA_RED == 3)   /* red: layers stay decoded */
+        pn_gguf_release(qw->gguf, pick_layer, &i);   /* every weight is on the die */
+#endif
     }
 
+    /* The head: token_embd's bytes are only the head's when tied (the lookup reads the
+     * f32 copy), so an untied head's file gives them back before decoding output.weight. */
+    pn_gguf_tensor_info *embd = pn_gguf_find_tensor(qw->gguf, "token_embd.weight");
+    if (embd && qw->output.data != (const char *)qw->gguf->data + embd->offset)
+        pn_gguf_release(qw->gguf, pick_embd, NULL);
+    if (pn_gguf_acquire(qw->gguf, pick_head, NULL, 0) != 0)
+        goto fail;
     g->output_norm = llama_gpu_vec_upload(g->ctx, qw->output_norm, cfg->n_embd);
-    if (llama_gpu_weight_upload(g->ctx, &g->output, &qw->output) != 0)
+    if (llama_gpu_weight_upload(g->ctx, &g->output, &qw->output, fmt) != 0)
         goto fail;
     if (!g->output_norm || !layer_weight_ok(&g->output)) {
         fprintf(stderr, "llama: LM head not GPU-resident; aborting GPU upload\n");
         goto fail;
     }
+    pn_gguf_release(qw->gguf, pick_head, NULL);
 
     /* Persistent per-token scratch. */
     g->q_rows = q_rows;
@@ -339,12 +257,21 @@ int pn_llama_gpu_upload(pn_model *model)
         !g->h_attn)
         goto fail;
 
+    g->format = fmt;
+    g->head_dim = head_dim;
+    g->n_head = cfg->n_head;
+    g->n_kv_head = cfg->n_kv_head;
+    g->n_ff = cfg->n_ff;
+    if (llama_cuda_on_die_eligible(model, g) && llama_cuda_on_die_setup(model, g) != 0)
+        goto fail;
+
     g->loaded = 1;
     model->gpu = g;
     /* Weights are fully device-resident now — drop the host mmap page cache
      * (gated on QWEN35_DROP_WEIGHTS until validated on a K80 host). */
     llama_gpu_drop_weight_pages(model);
-    fprintf(stderr, "llama: on GPU (single die, %d layers)\n", g->n_layers);
+    fprintf(stderr, "llama: on GPU (single die, %d layers, attention %s%s)\n", g->n_layers,
+            g->on_die ? "on die" : "on host", g->on_die && !g->graph_on ? ", no decode graph" : "");
     return 0;
 
 fail:
@@ -362,11 +289,23 @@ int pn_llama_model_gpu_loaded(const pn_model *model)
     return ((const pn_llama_gpu *)model->gpu)->loaded;
 }
 
+void *pn_llama_cuda_ctx(const pn_model *model)
+{
+    return pn_llama_model_gpu_loaded(model) ? ((const pn_llama_gpu *)model->gpu)->ctx : NULL;
+}
+
+int pn_llama_cuda_attention_on_die(const pn_model *model)
+{
+    return pn_llama_model_gpu_loaded(model) && ((const pn_llama_gpu *)model->gpu)->on_die;
+}
+
 void pn_llama_gpu_free(pn_model *model)
 {
     if (!model || !model->gpu)
         return;
     pn_llama_gpu *g = (pn_llama_gpu *)model->gpu;
+    llama_cuda_kv_release(model, g);   /* the bound sequence's KV back to its host tensors */
+    llama_cuda_on_die_free(g);
     if (g->layers) {
         for (int i = 0; i < g->n_layers; i++) {
             llama_gpu_layer *d = &g->layers[i];
@@ -487,6 +426,47 @@ static void llama_attn_heads(const float *q, const float *k_cache,
  * Forward
  * ============================================================ */
 
+tm_tensor *llama_cuda_logits_out(pn_llama_gpu *g)
+{
+    float *logits_raw = malloc((size_t)g->n_vocab * sizeof(float));
+    if (!logits_raw)
+        return NULL;
+    fc_sync_ctx(g->ctx);
+    fc_buffer_to_cpu(g->d_logits, logits_raw);
+    int64_t logits_shape[] = { g->n_vocab };
+    tm_tensor *logits_t = tm_from_data(logits_raw, logits_shape, 1, TM_F32);
+    tm_tensor *logits = logits_t ? tm_clone(logits_t) : NULL;
+    if (logits_t) tm_free(logits_t);
+    free(logits_raw);
+    return logits;
+}
+
+/* One token with attention on the die; NULL when this state must take the host arm
+ * (positions past the cache ring, or a device KV that cannot be bound). */
+static tm_tensor *forward_on_die(pn_model *model, pn_llama_gpu *g, uint32_t token,
+                                 pn_state *state)
+{
+    pn_llama_qweights *qw = (pn_llama_qweights *)model->weights;
+    pn_llama_kv_cache *kv = (pn_llama_kv_cache *)state->kv_cache;
+    int pos = state->pos;
+    if (!kv || pos + 1 > kv->max_seq || llama_cuda_kv_bind(model, g, state, pos + 1) != 0) {
+        llama_cuda_kv_release(model, g);
+        return NULL;
+    }
+    const float *row = state->embd_override ? state->embd_override
+                                            : qw->tok_embd + (size_t)token * g->n_embd;
+    fc_buffer_from_cpu(g->d_hidden, row);
+    int32_t pos32 = pos;
+    fc_buffer_from_cpu_n(g->d_pos, &pos32, sizeof pos32);
+    llama_cuda_decode_step_graph(model, g, pos);
+    tm_tensor *logits = llama_cuda_logits_out(g);
+    if (logits) {
+        g->kv_valid = pos + 1;
+        state->pos++;
+    }
+    return logits;
+}
+
 tm_tensor *pn_llama_forward_cuda(pn_model *model, uint32_t token, pn_state *state)
 {
     if (!model || !state || !model->weights || !model->gpu)
@@ -494,6 +474,13 @@ tm_tensor *pn_llama_forward_cuda(pn_model *model, uint32_t token, pn_state *stat
     pn_llama_gpu *g = (pn_llama_gpu *)model->gpu;
     if (!g->loaded)
         return NULL;
+    if (g->on_die) {
+        tm_tensor *logits = forward_on_die(model, g, token, state);
+        if (logits)
+            return logits;
+    }
+    if (g->kv_bound == state->kv_cache)   /* the host arm owns this sequence now */
+        llama_cuda_kv_release(model, g);
     pn_llama_qweights *qw = (pn_llama_qweights *)model->weights;
     pn_llama_kv_cache *kv = (pn_llama_kv_cache *)state->kv_cache;
     pn_config *cfg = &model->config;
@@ -578,20 +565,8 @@ tm_tensor *pn_llama_forward_cuda(pn_model *model, uint32_t token, pn_state *stat
     fc_rms_norm_ctx(ctx, g->d_hidden, g->output_norm, g->d_normed, n_embd, eps);
     llama_gpu_matvec(ctx, &g->output, g->d_normed, g->d_logits, g->h_q, g->h_q);
 
-    float *logits_raw = malloc((size_t)cfg->n_vocab * sizeof(float));
-    if (!logits_raw) {
-        free(scores);
-        return NULL;
-    }
-    fc_sync_ctx(ctx);
-    fc_buffer_to_cpu(g->d_logits, logits_raw);
     free(scores);
-
-    int64_t logits_shape[] = { cfg->n_vocab };
-    tm_tensor *logits_t = tm_from_data(logits_raw, logits_shape, 1, TM_F32);
-    tm_tensor *logits = logits_t ? tm_clone(logits_t) : NULL;
-    if (logits_t) tm_free(logits_t);
-    free(logits_raw);
+    tm_tensor *logits = llama_cuda_logits_out(g);
 
     state->pos++;
     return logits;

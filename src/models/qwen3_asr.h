@@ -121,19 +121,36 @@ int pn_asr_cpu_conv3x3s2_gelu(pn_asr_buf *y, const pn_asr_buf *x, const pn_asr_w
 
 /**
  * The decoder the ASR core drives: the Qwen3 dense LM with embedding-override rows. Backed by the CPU path
- * (llama.c) or the on-die path.
+ * (llama.c) or the on-die path. Every call returns 0, or -1 with the reason logged.
  */
 typedef struct pn_asr_decoder {
     void *ctx;
     int n_vocab, d_model;
+    /* Forget every position (the next prefill starts at 0). */
     int (*reset)(void *ctx);
-    /* Append n prompt positions: row r is tokens[r]'s embedding, or embd[r * d_model ..] when use_embd[r]. Writes
-     * the logits after the last row (n_vocab floats). */
+    /* Append n prompt positions: row r is tokens[r]'s embedding, or, when use_embd[r], the next row of embd (packed:
+     * the k-th flagged row is embd[k * d_model ..]; embd and use_embd may be NULL: tokens only). Writes the logits
+     * after the last row (n_vocab floats) and, when hidden_out is not NULL, the last row's final-normed hidden
+     * state (d_model floats, the LM head's input). */
     int (*prefill)(void *ctx, const uint32_t *tokens, const float *embd, const unsigned char *use_embd, int n,
-                   float *logits);
-    /* Append one token; its logits out. */
-    int (*step)(void *ctx, uint32_t token, float *logits);
+                   float *logits, float *hidden_out);
+    /* Append one token; its logits out and, when hidden_out is not NULL, its final-normed hidden state. */
+    int (*step)(void *ctx, uint32_t token, float *logits, float *hidden_out);
 } pn_asr_decoder;
+
+struct pn_model;
+struct pn_state;
+
+/**
+ * The CPU decoder on a loaded dense Qwen3 / Llama model and a state of it (both stay the caller's and must outlive
+ * the decoder): the batched prefill, per token when the model is outside it, then the model's forward per step.
+ * 0, or -1 (also for a Qwen3 model on the all-F32 llama path, which has no q/k norm). Free with
+ * pn_asr_decoder_close.
+ *
+ * Thread-safe: no (one caller per state)  Reentrant: no  Signal-safe: no
+ */
+int pn_asr_decoder_cpu(pn_asr_decoder *d, struct pn_model *model, struct pn_state *state);
+void pn_asr_decoder_close(pn_asr_decoder *d);
 
 /**
  * Run the encoder on a log-mel [n_mels][n_frames] (host). `out` (host) receives n_tok x out_dim floats, where

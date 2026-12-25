@@ -144,6 +144,30 @@ curl -s -H "Authorization: Bearer $INFERENCE_KEY" $BOX/v1/chat/completions \
 Models outside the catalog can still be run by hand with `moltra serve --model …`.
 Catalog format and signing: [catalog.md](catalog.md).
 
+## Desktop mode
+
+A program on the same machine can run Moltra Local itself, on a unix socket instead of the network
+(`pn_local_desktop_run` in `include/moltra.h`, or `moltra serve --local --unix <path>`):
+
+- Access is the socket's mode (0600; keep its folder 0700). No pairing, keys, people, relay, hosts or LAN
+  discovery: those routes answer 404.
+- Routes: `/local/hardware`, `/local/catalog`, `/local/models/install` (+ status), `/local/models/load`,
+  `/local/models/loaded`, `/local/models/uninstall`, `/admin/models/unload` and the `/v1/` API, plus:
+  - `GET /local/models/serving`: `{"serving":{"chat":id|null,"embeddings":id|null,"transcription":id|null,
+    "speech":id|null}}`,
+    which loaded model answers each kind (unchosen: the first loaded model that can);
+  - `POST /local/models/serving` `{"capability","catalog_id"}`: that loaded model answers it from now on;
+  - `POST /local/models/load/cancel` `{"catalog_id"}`: stop the running load (it ends unloaded when the
+    loaders return; the load answers 409).
+- Hardware is one unit of type `mac-cpu` (the option `unit_type`) holding the budget (`mem_budget_bytes`); its
+  free memory is the budget left after loaded models (each one's `mem_bytes`), never more than the machine has
+  free. Several models load on it while they fit; catalog profiles for it use `"unit_type": "mac-cpu"`. A load
+  whose need (the profile's load options, never less than its weights file) does not fit is refused before it
+  starts: `507 "needs 6.1 GB, the Mac has 3.2 GB free"`.
+- Loaded rows add `capabilities`, `mem_bytes`, `decode_tok_s`, `rtf_p50`, `rtf_last` and `serving`.
+
+Example: `curl --unix-socket /path/to/moltra.sock http://localhost/local/models/serving`.
+
 ## Updating a remote box
 
 A box you build from source runs from one checkout pair: `~/box/Pantheon` + `~/box/foundry`

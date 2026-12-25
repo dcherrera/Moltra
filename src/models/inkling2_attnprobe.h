@@ -17,6 +17,19 @@
  * bit too, to hi + lo (two bf16, about 2^-17 relative), or, with its PN_IK_PROBE_H3_* bit, to three bf16 (about
  * fp32). IN is q, the scale, r, the bias table and the sink.
  * PN_IK_PROBE_SINKX seeds the sum with exp(sink - bf16(sink)), so a rounded sink seed costs nothing.
+ * PN_IK_PROBE_LL is the card's form of the hi / lo points (foundry resident_ikattn_compute.c since 2026-12-23): each
+ * product of two split values is hi.hi + hi.lo + lo.hi (the lo x lo product, about 2^-18, dropped), a 32-wide chunk's
+ * three passes in turn, the max from the scores' hi, P = exp((S hi - m) + S lo), the sum ph + pl. Without it the
+ * hi / lo points multiply as their exact sums.
+ * PN_IK_PROBE_C3 is the three-piece card form (build 17): every input, S and P as three bf16 (h, m, l: exact fp32);
+ * each product of two split values the six pieces above 2^-24 (hh, hm, mh, hl, mm, lh, in that order, a 32-wide chunk
+ * at a time as the card's matmuls), each matmul's two 16-term sums formed whole and added to an fp32 accumulator (the
+ * MVMUL inner sum, exact, or at B bits with PN_IK_PROBE_FPU(B): every product truncated, or rounded with
+ * PN_IK_PROBE_FPU_RNE, to the grid B bits below the block's largest); the max from S h, P = exp(((Sh - m) + Sm) + Sl),
+ * the sum ph + pm + pl, the sink's seed exp(sink - h); l and O carried in fp32 (three pieces are exact).
+ * With PN_IK_PROBE_C3S the sums are spread (build 17 F1: MVMUL's 16-term sums keep about 11 bits, one product a sum is
+ * exact): term i of each dot onto residue i % 16 in fp32 in the card's order, l and O carried per residue, the 16
+ * residues reduced in the SFPU's order (four register groups a lane row, then the lane rows).
  *
  */
 #ifndef PN_INKLING2_ATTNPROBE_H
@@ -43,14 +56,30 @@ enum {
     PN_IK_PROBE_H3_IN = 65536u,
     PN_IK_PROBE_H3_S = 131072u,
     PN_IK_PROBE_H3_P = 262144u,
-    PN_IK_PROBE_H3 = 491520u
+    PN_IK_PROBE_H3 = 491520u,
+    PN_IK_PROBE_LL = 1048576u,    /* the card's hi / lo products (lo x lo dropped), max from S hi */
+    PN_IK_PROBE_C3 = 2097152u,    /* the three-piece card form, the carry fp32 (inkling2_attnprobe.c attend_c3) */
+    PN_IK_PROBE_FPU_SHIFT = 22,   /* with C3: bits 22-26 = B, each matmul's 16-term sums at B bits (0: exact) */
+    PN_IK_PROBE_FPU_RNE = 134217728u, /* with B: the products rounded to the grid nearest-even, not truncated */
+    PN_IK_PROBE_C3S = 268435456u /* with C3: spread sums (one product a 16-term sum, residues reduced on the SFPU) */
 };
+#define PN_IK_PROBE_FPU(b) ((unsigned)(b) << PN_IK_PROBE_FPU_SHIFT)
 
 /* The shadow probe's variants (inkling2_fwd_dump --shadow), in record order. kind 0: this probe with
  * `flags` and `block`; 1: pn_ik_flash_order order `flags` (the online orders); 2: variant 0's attention with
  * the post-attention path unrounded (the floor's own rounding, measured at the visit); 3: the trajectory's own
  * attention (its set must equal the trajectory's routing: the replayed post path is the forward's). ord0 and ord2-6 are
- * the flash orders' shapes in this probe (bit for bit, test_ik_attn_probe); ord8 is the --bf16-attn floor's form. */
+ * the flash orders' shapes in this probe (bit for bit, test_ik_attn_probe); ord8 is the --bf16-attn floor's form.
+ * kind 4: ref64's attention, the FFN depth mix (+ the FFN norm) under PN_IK_MIX_* `flags` (only the mix moves);
+ * kind 5: fixcard's attention (the card's) and the mix under `flags` (the card stream at the router). */
+enum {
+    PN_IK_MIX_F64 = 1u,    /* rmsnorms, dots, softmax, the weighted sum and the FFN norm in double */
+    PN_IK_MIX_CARD = 2u,   /* the card's ikres arithmetic (ft_tt_ikres_model.h ft_ikr_mix, the norm fused) */
+    PN_IK_MIX_REV = 4u,    /* fp32, the rows oldest first (pn_ik_mix: newest block first, oldest, cur) */
+    PN_IK_MIX_TREE = 8u,   /* fp32, the dots and the weighted sum's terms as balanced pairwise trees */
+    PN_IK_MIX_BLK32 = 16u  /* fp32, the dots summed in 32-element blocks, then the blocks in order */
+};
+
 typedef struct {
     const char *name;
     int kind;
@@ -61,6 +90,7 @@ typedef struct {
 #define PN_IK_CARD (PN_IK_PROBE_POINTS | PN_IK_PROBE_CARRY)
 #define PN_IK_FIX (PN_IK_CARD | PN_IK_PROBE_HILO | PN_IK_PROBE_SINKX)
 #define PN_IK_FIX3 (PN_IK_CARD | PN_IK_PROBE_H3 | PN_IK_PROBE_SINKX)
+#define PN_IK_FIXCARD (PN_IK_FIX | PN_IK_PROBE_LL)
 static const pn_ik_probe_variant pn_ik_probe_variants[] = {
     {"ref64", 0, PN_IK_PROBE_F64, 256},
     {"nodense", 2, PN_IK_PROBE_F64, 256},
@@ -87,7 +117,28 @@ static const pn_ik_probe_variant pn_ik_probe_variants[] = {
     {"fix-P", 0, PN_IK_FIX & ~PN_IK_PROBE_P, 256},
     {"fix-CY", 0, PN_IK_FIX & ~PN_IK_PROBE_CARRY, 256},
     {"fix3", 0, PN_IK_FIX3, 256},
+    {"fixcard", 0, PN_IK_FIXCARD, 256},
+    {"fix3-KV", 0, PN_IK_FIX3 & ~PN_IK_PROBE_KV, 256},
+    {"fix3-IN", 0, PN_IK_FIX3 & ~PN_IK_PROBE_IN, 256},
+    {"fix3-S", 0, PN_IK_FIX3 & ~PN_IK_PROBE_S, 256},
+    {"fix3-P", 0, PN_IK_FIX3 & ~PN_IK_PROBE_P, 256},
+    {"fix3-CY", 0, PN_IK_FIX3 & ~PN_IK_PROBE_CARRY, 256},
+    {"fix3card", 0, PN_IK_FIX3 | PN_IK_PROBE_LL, 256},
+    {"c3", 0, PN_IK_PROBE_C3, 256},
+    {"c3b24", 0, PN_IK_PROBE_C3 | PN_IK_PROBE_FPU(24), 256},
+    {"c3b20", 0, PN_IK_PROBE_C3 | PN_IK_PROBE_FPU(20), 256},
+    {"c3b16", 0, PN_IK_PROBE_C3 | PN_IK_PROBE_FPU(16), 256},
+    {"c3b12", 0, PN_IK_PROBE_C3 | PN_IK_PROBE_FPU(12), 256},
+    {"c3s", 0, PN_IK_PROBE_C3 | PN_IK_PROBE_C3S, 256},
     {"base", 3, 0, 0},
+    {"mixself", 4, 0, 0},
+    {"mix64", 4, PN_IK_MIX_F64, 0},
+    {"mixcard", 4, PN_IK_MIX_CARD, 0},
+    {"mixrev", 4, PN_IK_MIX_REV, 0},
+    {"mixtree", 4, PN_IK_MIX_TREE, 0},
+    {"mixblk32", 4, PN_IK_MIX_BLK32, 0},
+    {"attncard", 5, 0, 0},
+    {"stream", 5, PN_IK_MIX_CARD, 0},
 };
 #define PN_IK_PROBE_NV ((int)(sizeof pn_ik_probe_variants / sizeof pn_ik_probe_variants[0]))
 

@@ -1342,10 +1342,31 @@ void oai_handle_models(int client_fd, mr_registry *reg)
          * see docs/reference/http-api.md. */
         if (info[i].context_window > 0)
             jw_printf(&jw, ",\"context_window\":%d", info[i].context_window);
-        /* `capabilities` — present for a speech model: POST /v1/audio/transcriptions
-         * answers with it. Additive; omitted for every other model. */
-        if (info[i].transcription)
-            jw_raw(&jw, ",\"capabilities\":[\"transcription\"]");
+        /* `capabilities` — what the model answers beyond chat: "transcription" (POST
+         * /v1/audio/transcriptions), "music" (POST /v1/audio/generations), "speech" (POST
+         * /v1/audio/speech), "voice_clone" (POST /v1/audio/voices/encode), "interpolation" (POST
+         * /v1/frames/interpolations). Additive; omitted for a model with none. */
+        if (info[i].transcription || info[i].music || info[i].speech || info[i].interpolation) {
+            const char *caps[5];
+            int nc = 0;
+            if (info[i].transcription)
+                caps[nc++] = "\"transcription\"";
+            if (info[i].music)
+                caps[nc++] = "\"music\"";
+            if (info[i].speech)
+                caps[nc++] = "\"speech\"";
+            if (info[i].voice_clone)
+                caps[nc++] = "\"voice_clone\"";
+            if (info[i].interpolation)
+                caps[nc++] = "\"interpolation\"";
+            jw_raw(&jw, ",\"capabilities\":[");
+            for (int c = 0; c < nc; c++) {
+                if (c)
+                    jw_raw(&jw, ",");
+                jw_raw(&jw, caps[c]);
+            }
+            jw_raw(&jw, "]");
+        }
         /* `tool_choice_required_with_thinking` — a client may send
          * tool_choice "required" with thinking ON and rely on it: the think
          * block stays free and the turn ends in a parsed tool call (the

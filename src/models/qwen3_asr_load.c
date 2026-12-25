@@ -187,6 +187,8 @@ void pn_qwen3_asr_free(void *model)
     pn_qwen3_asr_model *m = model;
     if (!m)
         return;
+    if (m->ops_free)
+        m->ops_free(m);
     for (int i = 0; i < m->n_owned; i++)
         free(m->owned[i]);
     free(m->owned);

@@ -28,9 +28,11 @@
 #include "local_load.h"
 #include "local_people_wire.h"
 #include "local_routes.h"
+#include "local_serving.h"
 #include "local_unload_rule.h"
 #include "model_store.h"
 #include "people_store.h"
+#include "unit_place.h"
 
 static void send_status(int cfd, int code, const pn_install_status *st)
 {
@@ -266,10 +268,18 @@ static void write_loaded_status(json_writer *jw, pn_local_ctx *ctx, const pn_loa
         jw_printf(jw, "],\"state\":\"%s\",\"placement\":\"%s\",\"reason\":null,"
                       "\"sessions_used\":%d,\"slots_held\":%d,\"seat_free\":%s",
                   prog && prog->phase == PN_LOAD_PHASE_UNLOADING ? "unloading" : "loaded",
-                  row->n_dies > 0 ? e->hardware.unit_type : "cpu", row->sessions_used,
+                  row->n_dies > 0 || pn_unit_type_is_cpu(e->hardware.unit_type) ? e->hardware.unit_type : "cpu",
+                  row->sessions_used,
                   row->slots_held, row->seat_free ? "true" : "false");
-        if (row->transcription)
-            jw_raw(jw, ",\"capabilities\":[\"transcription\"]");
+        /* The model's own capabilities and live numbers; a music row (the music backend's), or a row whose model
+         * reports none, says what the registry knows. */
+        if ((row->music || !pn_local_write_row_stats(jw, ctx, e->catalog_id)) &&
+            (row->transcription || row->music || row->speech || row->interpolation))
+            jw_printf(jw, ",\"capabilities\":[%s%s%s%s%s%s%s]", row->transcription ? "\"transcription\"" : "",
+                      row->transcription && (row->music || row->speech || row->interpolation) ? "," : "",
+                      row->music ? "\"music\"" : "", row->music && (row->speech || row->interpolation) ? "," : "",
+                      row->speech ? "\"speech\"" : "", row->speech && row->interpolation ? "," : "",
+                      row->interpolation ? "\"interpolation\"" : "");
         write_progress(jw, prog);
         jw_raw(jw, "}");
         return;

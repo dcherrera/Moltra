@@ -11,7 +11,7 @@
  *                   the best unchosen key (fp32; 0 on the card, which does not report them).
  *
  *   inkling2_fwd_dump MODEL.gguf TOKENS OUT POSITIONS [--threads N] [--bf16-moe] [--bf16-dense] [--bf16-attn MASK]
- *                     [--sum-order N] [--probe-attn FLAGS] [--shadow FILE] [--card] [--dense] [--topn N] [--attn] [--proj] [--pre]
+ *                     [--sum-order N] [--probe-attn FLAGS] [--mix-card] [--shadow FILE] [--card] [--dense] [--topn N] [--attn] [--proj] [--pre] [--stream N]
  *
  * MODEL: the metadata GGUF with PN_FTTW_ORACLE=<release .fttw>. TOKENS: ids or a ".txt" prompt
  * (inkling2_tokens.h). --bf16-moe: the CPU forward rounds the MoE operands as the card does (the bf16-operand
@@ -20,6 +20,8 @@
  * --sum-order N (0..7, with MASK 128 and no rounding bit): which fp32 association of that flash form (inkling2_sumorder.h). A rounding bit ignores it.
  * --probe-attn FLAGS (CPU only): every head's attention as inkling2_attnprobe.h's card model under FLAGS
  * (PN_IK_PROBE_*; 79 the card's points, 30831 the hi / lo fix); wins over --bf16-attn.
+ * --mix-card (CPU only): every depth mix (and the FFN / head norm after one) in the card stream's arithmetic
+ * (foundry tt/tests/ft_tt_ikres_model.h): the card stream's emulation.
  * --shadow FILE (CPU only): at every visit, each inkling2_attnprobe.h variant's attention carried to that visit's
  * router, one record a visit to FILE; the trajectory and the three files are unchanged by it.
  * --card: the MoE of every
@@ -28,7 +30,9 @@
  * logits rows are -inf outside them, so their fnv64 is the top-N arm's own); --attn with both: every visit's
  * attention, gate and output projection on the card too (pn_ik_tt_attention); --proj with --attn: the loop
  * controllers, attention norms and projections too (pn_ik_tt_projections); --pre with --proj: the convs, clips,
- * norms, K / V cache and history too (ikattn_pre), the whole attention side of every visit.
+ * norms, K / V cache and history too (ikattn_pre), the whole attention side of every visit; --stream 1 with --pre:
+ * the residual stream there too (pn_ik_tt_stream: the MoE's output conv on the host), --stream 2 its
+ * conv as well.
  * Prints tokens/s, the logits fnv64 and the argmax fnv64 (two runs over the same tokens must print the same; a
  * top-N arm's argmax fnv64 equals the whole-row arm's when its greedy tokens do).
  */
@@ -130,7 +134,7 @@ int main(int argc, char **argv) {
     pn_ik_state *s;
     route_sink route = {0};
     FILE *shadow = NULL;
-    int n = 0, *tokens, positions, card = 0, dense = 0, topn = 0, attn = 0, proj = 0, pre = 0, threads = 1, failed = 0;
+    int n = 0, *tokens, positions, card = 0, dense = 0, topn = 0, attn = 0, proj = 0, pre = 0, stream = 0, threads = 1, failed = 0;
     float *logits;
     uint64_t h = 0xcbf29ce484222325ull, ha = 0xcbf29ce484222325ull;
     struct timespec t0, t1;
@@ -142,7 +146,7 @@ int main(int argc, char **argv) {
 
     if (argc < 5) {
         fprintf(stderr, "usage: %s MODEL.gguf TOKENS OUT POSITIONS [--threads N] [--bf16-moe] [--bf16-dense] [--bf16-attn MASK] "
-                        "[--sum-order N] [--probe-attn FLAGS] [--shadow FILE] [--card] [--dense] "
+                        "[--sum-order N] [--probe-attn FLAGS] [--mix-card] [--shadow FILE] [--card] [--dense] "
                         "[--topn N] [--attn] [--proj] [--pre]\n", argv[0]);
         return 2;
     }
@@ -168,6 +172,10 @@ int main(int argc, char **argv) {
         }
         else if (strcmp(argv[a], "--probe-attn") == 0 && a + 1 < argc)
             m->probe_attn = (unsigned)strtoul(argv[++a], NULL, 0);
+        else if (strcmp(argv[a], "--mix-card") == 0)
+            m->mix_card = 1;
+        else if (strcmp(argv[a], "--stream") == 0 && a + 1 < argc)
+            stream = atoi(argv[++a]);
         else if (strcmp(argv[a], "--shadow") == 0 && a + 1 < argc) {
             if (!(shadow = fopen(argv[++a], "wb")))
                 return fprintf(stderr, "cannot write %s\n", argv[a]), 1;
@@ -197,7 +205,7 @@ int main(int argc, char **argv) {
 #ifdef USE_TT
         const char *fttw = getenv("PN_FTTW_ORACLE");
 
-        if (m->moe_bf16 || m->dense_bf16 || m->attn_bf16 || m->probe_attn || (topn && (!dense || topn > PN_IK_HEAD_MAX_N)) ||
+        if (m->moe_bf16 || m->dense_bf16 || m->attn_bf16 || m->probe_attn || m->mix_card || (topn && (!dense || topn > PN_IK_HEAD_MAX_N)) ||
             !(tt = pn_ik_tt_open(m, fttw, dense ? PN_IK_TT_DENSE | (topn ? PN_IK_TT_HEAD : 0u) : 0u)))
             return fprintf(stderr, "--card: needs PN_FTTW_ORACLE, no --bf16-*, --topn 1-64 only with --dense, and the "
                                    "card\n"), 1;
@@ -208,12 +216,14 @@ int main(int argc, char **argv) {
             return fprintf(stderr, "--attn: needs --dense and the card's attention to arm\n"), 1;
         if (proj && (!attn || pn_ik_tt_projections(tt) != 0))
             return fprintf(stderr, "--proj: needs --attn and the projections to arm\n"), 1;
+        if (stream && (!pre || pn_ik_tt_stream(tt, stream) != 0))
+            return fprintf(stderr, "--stream: needs --pre and the stream to arm\n"), 1;
 #else
         return fprintf(stderr, "--card: built without USE_TT\n"), 2;
 #endif
         if (shadow)
             return fprintf(stderr, "--shadow: CPU only\n"), 2;
-    } else if (topn || attn || proj || pre) {
+    } else if (topn || attn || proj || pre || stream) {
         return fprintf(stderr, "--topn / --attn: need --card --dense\n"), 2;
     }
     tokens = inkling2_tokens(m, argv[2], &n);
@@ -270,6 +280,10 @@ int main(int argc, char **argv) {
         printf("attention floor: bf16 mask %u sum-order %u\n", m->attn_bf16, m->attn_order);
     if (m->probe_attn)
         printf("attention: probe flags %u\n", m->probe_attn);
+    if (m->mix_card)
+        printf("depth mixes: the card stream's arithmetic\n");
+    if (stream)
+        printf("the residual stream on the card (%s)\n", stream == 2 ? "mode 2: the MoE's conv too" : "mode 1");
     printf("positions %d, %s%s%s%s, %.3f tok/s, logits fnv64 %016llx, argmax fnv64 %016llx: %s\n", positions,
            card ? (dense ? "card MoE + dense" : "card MoE") : "CPU",
            topn && attn ? (pre ? " + head top-N + the whole visit" : proj ? " + head top-N + attention + projections"

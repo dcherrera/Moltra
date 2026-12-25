@@ -4,7 +4,7 @@
  * @file   test_audio_stft.c
  * @brief  torch.stft / torch.istft semantics: frame count, reflect padding against a hand-built
  *         frame, STFT -> iSTFT round trip at the model configs (Kokoro 20/5, HiFT 16/4, S3Gen mel
- *         1920/480, ASR 400/160), window-sum normalisation at the edges, mag/phase.
+ *         1920/480, ASR 400/160), window-sum normalisation at the edges, mag/phase, DC / Nyquist imag +0.
  *
  * @status None
  * @issues None
@@ -114,7 +114,8 @@ static void check_edge_normalisation(void)
     free(re);
 }
 
-/* A cosine on bin k: |X| peaks at k with amplitude sum(w)/2, phase 0 at frame 0's centre. */
+/* A cosine at one FFT bin: the magnitude peaks there at half the window sum, with zero phase
+ * at the centre of the first frame. */
 static void check_mag_phase(void)
 {
     enum { N = 1024, NFFT = 64, K = 8 };
@@ -143,6 +144,42 @@ static void check_mag_phase(void)
     free(mag);
 }
 
+/* DC and Nyquist are real for a real signal: torch.stft gives them imag +0, so a negative real part has phase
+ * +pi (Kokoro feeds that phase to noise_convs). Kokoro's 20 / 5 on a harmonic-like signal. */
+static void check_real_bins(void)
+{
+    enum { N = 24000, NFFT = 20 };
+    pn_stft_cfg cfg = { .n_fft = NFFT, .hop = 5, .center = 1 };
+    size_t frames = pn_stft_frames(&cfg, N), bins = NFFT / 2 + 1, bad = 0, neg = 0;
+    float *x = malloc(sizeof(float) * N), win[NFFT];
+    float *re = malloc(sizeof(float) * bins * frames), *im = malloc(sizeof(float) * bins * frames);
+    float *mag = malloc(sizeof(float) * bins * frames), *ph = malloc(sizeof(float) * bins * frames);
+
+    for (int i = 0; i < N; i++)
+        x[i] = (float)(0.3 * sin(2.0 * M_PI * 220.0 * i / 24000.0) + 0.2 * sin(2.0 * M_PI * 440.0 * i / 24000.0 + 1.0) +
+                       0.1 * sin(2.0 * M_PI * 11000.0 * i / 24000.0 + 2.0));
+    pn_window_hann(win, NFFT, 1);
+    CHECK(pn_stft(&cfg, win, x, N, re, im) == 0, "stft ok");
+    CHECK(pn_stft_mag_phase(&cfg, win, x, N, mag, ph) == 0, "mag/phase ok");
+    for (size_t t = 0; t < frames; t++)
+        for (size_t f = 0; f < bins; f += bins - 1) {
+            size_t i = f * frames + t;
+
+            bad += im[i] != 0.0f || signbit(im[i]);
+            if (re[i] < 0.0f) {
+                neg++;
+                bad += !(fabsf(ph[i] - (float)M_PI) < 1e-6f);
+            }
+        }
+    CHECK(neg > 0, "%zu DC / Nyquist cells with a negative real part", neg);
+    CHECK(bad == 0, "%zu DC / Nyquist cells not imag +0 / phase +pi", bad);
+    free(ph);
+    free(mag);
+    free(im);
+    free(re);
+    free(x);
+}
+
 int main(void)
 {
     float w[4];
@@ -159,5 +196,6 @@ int main(void)
     check_round_trip(400, 160, 16000);
     check_edge_normalisation();
     check_mag_phase();
+    check_real_bins();
     return check_report("test_audio_stft");
 }

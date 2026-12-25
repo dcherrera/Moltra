@@ -37,7 +37,8 @@ void pn_window_hann(float *w, int n, int periodic);
 /** Number of frames torch.stft produces for n samples (0 if the input is too short). */
 size_t pn_stft_frames(const pn_stft_cfg *cfg, size_t n);
 
-/** Forward STFT. window: win_length values or NULL for all ones. re/im: (n_fft/2+1) * frames.
+/** Forward STFT. window: win_length values or NULL for all ones. re/im: (n_fft/2+1) * frames; the DC and
+ *  Nyquist imag are exactly +0 (torch.stft).
  *  Returns 0, -1 on a bad config (reflect pad needs n > n_fft/2) or allocation failure. */
 int pn_stft(const pn_stft_cfg *cfg, const float *window, const float *x, size_t n,
             float *re, float *im);

@@ -6,6 +6,9 @@
  *         and HiFT, the voice encoders) and the music VAE: convolutions, activations, norms,
  *         LSTM, linear, attention, resampling, the harmonic source and the STFT pair. Model code
  *         calls only this table, so the same model file runs on every backend.
+ * @status None
+ * @issues None
+ * @todo   None
  *
  * Conventions (every backend):
  *   - Tensors are pn_vbuf handles (host or device memory), f32, channel-first [B][C][T]
@@ -16,10 +19,6 @@
  *   - Weight norm and eval-mode batch norm are folded at load (pn_voc_fold_weight_norm,
  *     pn_voc_fold_batch_norm), so the table sees plain weights.
  *   - Randomness comes in as buffers (uniform phases, normal noise): an op never draws numbers.
- *
- * @status None
- * @issues None
- * @todo   None
  */
 #ifndef PN_MODELS_VOCODER_OPS_H
 #define PN_MODELS_VOCODER_OPS_H
@@ -60,7 +59,9 @@ typedef enum {
     PN_VOC_ACT_GELU_ERF,
     PN_VOC_ACT_GELU_TANH,
     PN_VOC_ACT_EXP,
-    PN_VOC_ACT_SIN
+    PN_VOC_ACT_SIN,
+    PN_VOC_ACT_SILU,         /* x * sigmoid(x) */
+    PN_VOC_ACT_CLAMP         /* clamp to [-param, param] */
 } pn_voc_act;
 
 typedef struct {
@@ -95,7 +96,8 @@ typedef struct {
 } pn_voc_istft;
 
 typedef struct {
-    int heads, t_q, t_k, dim;  /* q [heads][t_q][dim], k / v [heads][t_k][dim], out [heads][t_q][dim] */
+    int heads, t_q, t_k, dim;  /* q [t_q][heads * dim], k / v [t_k][heads * dim], out [t_q][heads * dim]:
+                                * the channel-last rows a linear layer produces, head h at h * dim */
     float scale;               /* usually 1 / sqrt(dim) */
 } pn_voc_attn;
 
@@ -153,6 +155,9 @@ typedef struct pn_voc_ops {
     void (*attn)(const pn_voc_attn *p, const pn_vbuf *q, const pn_vbuf *k, const pn_vbuf *v,
                  const pn_vbuf *bias, pn_vbuf *out);
 
+    /* y[b][c][r] = x[b][r][c] (rows x cols -> cols x rows, per batch) */
+    void (*transpose)(int batch, int rows, int cols, const pn_vbuf *x, pn_vbuf *y);
+
     /* resampling along t ([rows][t_in] -> [rows][t_out]) */
     void (*upsample_nearest)(int rows, int t_in, int factor, const pn_vbuf *x, pn_vbuf *y);
     /* F.interpolate(mode="linear", align_corners=False) */
@@ -176,6 +181,14 @@ typedef struct pn_voc_ops {
     /* x [b][2 * (n_fft/2 + 1)][frames]: rows [0, F) log-magnitude, rows [F, 2F) phase source;
      * spectrum = exp(lm) * e^(i sin(ph)) (iSTFTNet / HiFT heads) -> y [b][hop * (frames - 1)] */
     void (*istft_head)(const pn_voc_istft *p, const pn_vbuf *x, pn_vbuf *y);
+
+    /* sequence models (Qwen3-TTS codec transformer), channel-last rows */
+    /* y[r] = x[r] / sqrt(mean(x[r]^2) + eps) * w (in place allowed) */
+    void (*rms_norm)(int rows, int dim, float eps, const pn_vbuf *x, const pn_vbuf *w, pn_vbuf *y);
+    /* in place on x [rows][heads * dim]: NEOX (rotate-half) RoPE, row r at position pos0 + r, theta */
+    void (*rope_neox)(int rows, int heads, int dim, int pos0, float theta, pn_vbuf *x);
+    /* y[r][:] (+)= table[ids[r]][:] for r < rows (ids on the host; accumulate 0 overwrites) */
+    void (*gather_rows)(int rows, int dim, const pn_vbuf *table, const int *ids, int accumulate, pn_vbuf *y);
 } pn_voc_ops;
 
 /** The CPU backend (Accelerate / OpenBLAS GEMMs when built with USE_BLAS). */

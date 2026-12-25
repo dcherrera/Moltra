@@ -1,9 +1,13 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
- * pantheon-convert: Convert PyTorch .pth files to safetensors format
+ * moltra-convert: convert checkpoints.
  *
- * Usage: pantheon-convert <input.pth> -o <output.safetensors> [--inspect]
+ * Usage: moltra-convert <input.pth> -o <output.safetensors> [--inspect]
+ *        moltra-convert qwen3-asr <hf_dir> <out.gguf> [...]   (Qwen3-ASR HF checkpoint -> BF16 GGUF)
+ *        moltra-convert qwen3tts <hf_dir> <out.gguf> [...]    (Qwen3-TTS-12Hz HF checkpoint -> one GGUF)
+ *        moltra-convert rife <flownet.pkl> <out.gguf>   (RIFE 4.25 torch checkpoint -> f32 GGUF)
+ *        moltra-convert z-image <hf_dir> <out.gguf> [--repo R] [--revision REV] [--metadata-only]
  */
 
 #include <stdio.h>
@@ -13,13 +17,61 @@
 #include "pth/pth.h"
 #include "safetensors/safetensors.h"
 
+#include "convert_tts.h"
+#include "../src/convert/qwen3asr_convert.h"
+#include "../src/convert/qwen3tts_convert.h"
+#include "../src/convert/rife_convert.h"
+#include "../src/convert/zimage_convert.h"
+
 static void print_usage(const char *prog) {
     fprintf(stderr, "Usage: %s <input.pth> -o <output.safetensors> [--inspect]\n", prog);
+    fprintf(stderr, "       %s kokoro <hf_dir> <misaki_dir> -o <out.gguf> [--revision R]\n", prog);
+    fprintf(stderr, "       %s rife <flownet.pkl> <out.gguf>\n", prog);
+    fprintf(stderr, "       %s z-image <hf_dir> <out.gguf> [--repo R] [--revision REV] [--metadata-only]\n",
+            prog);
     fprintf(stderr, "\nOptions:\n");
     fprintf(stderr, "  --inspect   Print tensor table and exit (no conversion)\n");
 }
 
+/* moltra-convert z-image <hf_dir> <out.gguf> [--repo R] [--revision REV] [--metadata-only] */
+static int convert_zimage(int argc, char **argv) {
+    pn_zimconv_opts o = { 0 };
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--repo") == 0 && i + 1 < argc) {
+            o.source_repo = argv[++i];
+        } else if (strcmp(argv[i], "--revision") == 0 && i + 1 < argc) {
+            o.source_revision = argv[++i];
+        } else if (strcmp(argv[i], "--metadata-only") == 0) {
+            o.metadata_only = 1;
+        } else if (argv[i][0] != '-' && !o.hf_dir) {
+            o.hf_dir = argv[i];
+        } else if (argv[i][0] != '-' && !o.out_path) {
+            o.out_path = argv[i];
+        } else {
+            fprintf(stderr, "Unknown option: %s\n", argv[i]);
+            return 1;
+        }
+    }
+    if (!o.hf_dir || !o.out_path) {
+        print_usage("moltra-convert");
+        return 1;
+    }
+    return pn_zimage_convert(&o) == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "z-image") == 0)
+        return convert_zimage(argc - 2, argv + 2);
+    if (argc >= 2 && strcmp(argv[1], "rife") == 0)
+        return pn_rife_convert_main(argc - 1, argv + 1);
+    int tts_rc = pn_convert_tts_main(argc, argv);
+    if (tts_rc >= 0)
+        return tts_rc;
+    if (argc >= 2 && strcmp(argv[1], "qwen3-asr") == 0)
+        return pn_qwen3asr_convert_main(argc - 1, argv + 1);
+    if (argc >= 2 && strcmp(argv[1], "qwen3tts") == 0)
+        return pn_qwen3tts_convert_main(argc - 1, argv + 1);
+
     const char *input = NULL;
     const char *output = NULL;
     int inspect = 0;

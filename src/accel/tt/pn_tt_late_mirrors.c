@@ -13,6 +13,8 @@
 #include "pn_tt_late_mirrors.h"
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "pn_tt_device_internal.h"
 #include "pn_tt_prefill_reserve.h"
@@ -84,6 +86,26 @@ int pn_tt_activation_mirror_late(pn_tt_device *device, pn_tt_activation *strip,
     }
     strip->replica_count = 1u + count;
     return (int)strip->replica_count;
+}
+
+int pn_tt_activation_mirrors_equal(pn_tt_device *device, const pn_tt_activation *strip)
+{
+    const size_t bytes = strip ? (size_t)strip->tile_count * PN_TT_TILE_BF16 : 0u;
+    unsigned char *primary = bytes ? malloc(bytes) : NULL, *copy = bytes ? malloc(bytes) : NULL;
+    int equal = 1;
+
+    if (!device || !primary || !copy ||
+        pn_tt_read_dram(device, strip->bank, strip->address, primary, bytes) != 0)
+        equal = -1;
+    for (uint32_t r = 1u; equal >= 0 && r < strip->replica_count; r++) {
+        if (pn_tt_read_dram(device, strip->replica_bank[r], strip->replica_address[r], copy, bytes) != 0)
+            equal = -1;
+        else if (memcmp(primary, copy, bytes) != 0)
+            equal = 0;
+    }
+    free(primary);
+    free(copy);
+    return equal;
 }
 
 #endif /* USE_TT */

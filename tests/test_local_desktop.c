@@ -3,7 +3,8 @@
 /**
  * @file   test_local_desktop.c
  * @brief  Moltra Local desktop mode in a child process: the socket is 0600; over it (curl --unix-socket)
- *         /local/hardware and /v1/models answer 200; pairing, people, keys and hosts routes answer 404; SIGTERM
+ *         /local/hardware and /v1/models answer 200; POST /v1/frames/interpolations reaches its route; pairing,
+ *         people, keys and hosts routes answer 404; SIGTERM
  *         stops it with exit 0 and the socket file is gone.
  *
  * @status Done.
@@ -49,6 +50,26 @@ static int status_of(const char *method, const char *path)
     return out[0] ? atoi(out) : -1;
 }
 
+/* The body of METHOD PATH (with JSON `data`, may be NULL) over the socket into out; its HTTP status, or -1. */
+static int body_of(const char *method, const char *path, const char *data, char *out, size_t cap)
+{
+    char cmd[1024], tail[16];
+    snprintf(cmd, sizeof(cmd), "curl -s -w '\\n%%{http_code}' --max-time 10 -X %s --unix-socket %s %s%s%s "
+                               "http://localhost%s", method, SOCK, data ? "-H 'Content-Type: application/json' -d '" : "",
+             data ? data : "", data ? "'" : "", path);
+    FILE *p = popen(cmd, "r");
+    size_t n = p ? fread(out, 1, cap - 1, p) : 0;
+    if (p)
+        pclose(p);
+    out[n] = '\0';
+    char *nl = strrchr(out, '\n');
+    if (!nl)
+        return -1;
+    snprintf(tail, sizeof(tail), "%s", nl + 1);
+    *nl = '\0';
+    return atoi(tail);
+}
+
 int main(void)
 {
     mkdir("build", 0755);
@@ -62,7 +83,7 @@ int main(void)
     if (child == 0) {
         freopen(DIR "/serve.log", "w", stderr);
         char err[256];
-        pn_local_desktop_opts o = { SOCK, DIR "/store", "", "mac-cpu", 0, 2 };
+        pn_local_desktop_opts o = { SOCK, DIR "/store", "", "mac-cpu", 2000000000ull, 2 };   /* a 2 GB budget */
         _exit(pn_local_desktop_run(&o, err, sizeof(err)) == 0 ? 0 : 3);
     }
     struct stat st;
@@ -75,10 +96,21 @@ int main(void)
     CHECK(up);
     CHECK(stat(SOCK, &st) == 0 && (st.st_mode & 0777) == 0600);
     CHECK(status_of("GET", "/v1/models") == 200);
+    CHECK(status_of("POST", "/v1/frames/interpolations") == 400);   /* reaches the route: no multipart body */
     CHECK(status_of("GET", "/local/people") == 404);
     CHECK(status_of("GET", "/local/keys") == 404);
     CHECK(status_of("POST", "/local/pair") == 404);
     CHECK(status_of("GET", "/local/hosts") == 404);
+    char b[8192];
+    CHECK(body_of("GET", "/local/hardware", NULL, b, sizeof(b)) == 200 && strstr(b, "\"type\":\"mac-cpu\"") &&
+          strstr(b, "\"mem_total\":2000000000"));   /* one mac-cpu unit holding the budget */
+    CHECK(body_of("GET", "/local/models/serving", NULL, b, sizeof(b)) == 200 &&
+          strstr(b, "\"transcription\":null") && strstr(b, "\"chat\":null"));
+    CHECK(body_of("POST", "/local/models/serving", "{\"capability\":\"transcription\",\"catalog_id\":\"x\"}", b,
+                  sizeof(b)) == 404 && strstr(b, "x is not loaded here with transcription"));
+    CHECK(body_of("POST", "/local/models/serving", "{\"capability\":\"speak\"}", b, sizeof(b)) == 400);
+    CHECK(body_of("POST", "/local/models/load/cancel", "{\"catalog_id\":\"x\"}", b, sizeof(b)) == 404 &&
+          strstr(b, "no load of x is running"));
     kill(child, SIGTERM);
     int status = 0;
     for (int i = 0; i < 300 && waitpid(child, &status, WNOHANG) == 0; i++)

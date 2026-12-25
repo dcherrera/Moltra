@@ -173,6 +173,8 @@ tests/test_embeddings_request
 tests/test_multipart
 tests/test_openai_audio
 tests/test_asr_backend
+tests/test_music_request
+tests/test_openai_music
 
 # Serve-scheduler + PC-batched gate binaries (source tracked, binary not)
 tests/test_serve_sched_qwen35
@@ -230,6 +232,7 @@ tests/test_qwen35_ckpt_band
 tests/test_*
 tests/bench_*
 tests/gen_golden_*
+tests/*_check
 !tests/*.c
 !tests/*.h
 !tests/*.py
@@ -287,3 +290,11 @@ tests/inkling2_fwd_dump
 tests/inkling2_fwd_gate
 tests/inkling2_shadow_report
 tests/test_tt_inkling_dense
+tests/test_qwen3_asr_ops_cuda
+tests/bench_qwen3_asr_encoder_cuda
+tests/asr_g1c
+tests/test_llama_cuda_dense
+tests/test_qwen3_asr_ingot
+tests/kokoro_text_ids
+tests/test_vocoder_ops_cuda
+tests/kokoro_cuda_check

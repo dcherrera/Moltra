@@ -13,7 +13,7 @@
  * drop-in POSIX helper, and pulling in a whole alternate libc under Pantheon's
  * Accelerate build is a heavy dep. Per the plan, minimal POSIX sockets are used.
  *
- * @status Serves GET/POST with Content-Length bodies; SSE streaming works.
+ * @status Serves GET/POST with Content-Length or chunked bodies; SSE streaming works.
  * @issues None
  * @todo None
  */
@@ -91,12 +91,50 @@ int hs_listen_unix(const char *path);
 /** Accept one client connection. Returns the client fd, or -1 on error. */
 int hs_accept(int listen_fd);
 
+/* Request body cap: default, and the largest --max-body-mb / MOLTRA_MAX_BODY_MB.
+ * The largest legitimate body is a /session/restore blob (the biggest snapshot is
+ * ~130 MB, ~173 MB base64'd, plus its JSON envelope). The cap exists so a hostile
+ * or broken client cannot declare or send a multi-GB body and OOM an 8 GB host. */
+#define HS_DEFAULT_MAX_BODY_BYTES ((size_t)512 * 1024 * 1024)
+#define HS_MAX_BODY_MB_LIMIT      65536
+/* No byte from the client for this long while a request is read = 408 and the
+ * connection is dropped (MOLTRA_READ_TIMEOUT_MS; 0 = wait forever). */
+#define HS_DEFAULT_READ_TIMEOUT_MS 60000
+
 /**
- * Read and parse one request from a client fd. Reads headers then the body per
- * Content-Length. Returns 0 on success (fills *req), -1 on error/EOF.
- * On success the caller must hs_request_free(req).
+ * Read and parse one request from a client fd: the headers, then the body,
+ * chunked (Transfer-Encoding: chunked, extensions and trailers dropped) or per
+ * Content-Length; "Expect: 100-continue" gets the interim 100 first. A body over
+ * hs_max_body_bytes() is 413 (a Content-Length before any body byte is allocated,
+ * a chunked body as soon as a chunk would cross the cap), malformed chunking 400,
+ * a Transfer-Encoding other than chunked 501, a client that sends nothing for
+ * hs_read_timeout_ms() 408. Returns 0 on success (fills *req), -1 on error/EOF
+ * (any refusal already sent). On success the caller must hs_request_free(req).
  */
 int hs_read_request(int client_fd, hs_request *req);
+
+/**
+ * The request body cap in bytes: hs_set_max_body_bytes, else MOLTRA_MAX_BODY_MB
+ * (MiB), else HS_DEFAULT_MAX_BODY_BYTES. A body this size costs the same in host
+ * RAM on its connection thread, plus what its route builds from it.
+ * Thread-safe: yes
+ */
+size_t hs_max_body_bytes(void);
+
+/** Set the body cap (bytes; 0 = back to MOLTRA_MAX_BODY_MB / the default). Call
+ * before serving. Thread-safe: yes */
+void hs_set_max_body_bytes(size_t bytes);
+
+/** Parse a cap in MiB ("1".."65536") into bytes. 0, or -1 when not valid. */
+int hs_parse_max_body_mb(const char *s, size_t *bytes);
+
+/** The request read timeout in ms: hs_set_read_timeout_ms, else
+ * MOLTRA_READ_TIMEOUT_MS, else HS_DEFAULT_READ_TIMEOUT_MS. 0 = none. Thread-safe: yes */
+int hs_read_timeout_ms(void);
+
+/** Set the request read timeout (ms; 0 = none, negative = back to the env/default).
+ * Thread-safe: yes */
+void hs_set_read_timeout_ms(int ms);
 
 /** Free the owned buffers of a request. NULL-safe. */
 void hs_request_free(hs_request *req);
@@ -205,9 +243,25 @@ int hs_send_sse(int client_fd, const char *json_data);
  * `text` must not contain a newline. Returns 0, or -1 when the client is gone. */
 int hs_send_sse_comment(int client_fd, const char *text);
 
+/** Send one named SSE event: "event: <event>\ndata: <json>\n\n" (event and json without
+ * newlines). Returns 0, or -1 when the client is gone. */
+int hs_send_sse_event(int client_fd, const char *event, const char *json_data);
+
 /** Send the terminal "data: [DONE]\n\n" SSE event. Returns 0, or -1 when the
  * client is gone. */
 int hs_end_sse(int client_fd);
+
+/**
+ * Begin a streamed body of unknown length (Transfer-Encoding: chunked) with the given
+ * Content-Type; the same send timeout as hs_begin_sse. Returns 0, or -1 when the client is gone.
+ */
+int hs_begin_chunked(int client_fd, const char *content_type);
+
+/** Send one chunk (len > 0; nothing is sent for 0). Returns 0, or -1 when the client is gone. */
+int hs_send_chunk(int client_fd, const void *data, size_t len);
+
+/** End a chunked body (the zero-length chunk). Returns 0, or -1 when the client is gone. */
+int hs_end_chunked(int client_fd);
 
 /** Close a client connection. */
 void hs_close(int client_fd);

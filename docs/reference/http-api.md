@@ -16,6 +16,11 @@ All bodies are JSON unless noted (SSE for streaming).
 | `POST` | `/v1/chat/completions` | chat completion | client |
 | `POST` | `/v1/embeddings` | text embeddings | client |
 | `POST` | `/v1/audio/transcriptions` | speech to text | client |
+| `POST` | `/v1/audio/generations` | songs from a music model | client |
+| `POST` | `/v1/audio/speech` | narration from a speech model | client |
+| `GET` | `/v1/audio/voices` | a speech model's preset voices | client |
+| `POST` | `/v1/audio/voices/encode` | a cloned voice file from a reference clip | client |
+| `POST` | `/v1/frames/interpolations` | in-betweens of two keyframes | client |
 | `GET` | `/admin/models` | list live model instances | operator |
 | `POST` | `/admin/models/load` | load a model | operator |
 | `POST` | `/admin/models/unload` | unload a model | operator |
@@ -27,6 +32,19 @@ All bodies are JSON unless noted (SSE for streaming).
 | `GET` | `/session/watch` | hold a session alive while connected | client |
 
 Any other path → `404 {"error":{"message":"unknown route","type":"not_found","code":null}}`.
+
+### Request bodies
+
+Every route takes a body with `Content-Length` or `Transfer-Encoding: chunked` (chunk extensions and
+trailers are dropped); `Expect: 100-continue` gets the interim `100` first. The body is held in host RAM
+while its request runs.
+
+| Status | `type` | When |
+|--------|--------|------|
+| 413 | `payload_too_large` | Body over `--max-body-mb` / `MOLTRA_MAX_BODY_MB` (default 512 MiB); a chunked body is refused as soon as a chunk would cross it |
+| 400 | `invalid_request_error` | Malformed chunked framing, or a `Transfer-Encoding` that does not end in `chunked` |
+| 501 | `not_implemented` | A transfer coding other than `chunked` (e.g. `gzip, chunked`) |
+| 408 | `request_timeout` | No byte for `MOLTRA_READ_TIMEOUT_MS` (default 60 s) while the request is read |
 
 ---
 
@@ -102,6 +120,7 @@ logical id per served name. The response does **not** include `live` or `free_sl
 | `think_history` | array | The request `think_history` values this model honours. Always present. `as_sent` on every backend; `drop_last` where a turn-start state is kept (CUDA batched turn checkpoints; the single-user qwen35 path's turn snapshot; the TT card's band checkpoint). |
 | `graphs` | object | **CUDA-graph residency** — see below. Omitted when the model has no graph slots. |
 | `attention` | object | **Attention-path residency** — see below. Omitted until the forward has reached an attention layer. |
+| `capabilities` | array | What the model serves beyond chat: `"transcription"` (`POST /v1/audio/transcriptions`), `"music"` (`POST /v1/audio/generations`), `"speech"` (text to speech, `POST /v1/audio/speech`), `"voice_clone"` (`POST /v1/audio/voices/encode`), `"interpolation"` (`POST /v1/frames/interpolations`). Omitted for a model with none. |
 
 ### `backend` / `build` — what this binary actually is
 
@@ -632,6 +651,291 @@ Audio with no speech gives `"text":""`. Each request writes one `[usage]` line
 | 503 | `server_shutting_down` | Server is draining |
 
 Source: `openai_audio.c`, `transcription_request.c`, `multipart.c`.
+
+---
+
+## POST /v1/audio/generations
+
+A song (style prompt, optional lyrics, length) from a music model (`capabilities: ["music"]` in
+`GET /v1/models`). OpenAI has no music route: the shape follows `/v1/images/generations` (JSON in,
+`data[]` out) and `/v1/audio/speech` (raw audio out).
+
+```sh
+curl -s localhost:8080/v1/audio/generations -H 'Content-Type: application/json' \
+    -d '{"prompt":"warm lo-fi hip hop, rhodes, vinyl crackle","lyrics":"[Instrumental]","duration":60,"seed":42}'
+```
+
+### Request body
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `prompt` | string | required | The style / caption. At most 8192 bytes. |
+| `model` | string | the loaded music model | Routed like chat: with one model loaded any name reaches it (outside gateway mode). |
+| `lyrics` | string | `""` | `""` = instrumental. Structure tags (`[Verse 1]`, `[Chorus]`) are plain text. At most 2048 tokens (413 above). |
+| `duration` | number, seconds | the model picks (with a plan) | 10-600. |
+| `bpm` | integer | auto | 30-300. |
+| `key` | string | auto | `<A-G>[#\|b\|♯\|♭] major\|minor`, e.g. `"F# minor"`. |
+| `time_signature` | integer | auto | 2, 3, 4 or 6. |
+| `language` | string | auto | The lyrics' language code: `ar az bg bn ca cs da de el en es fa fi fr he hi hr ht hu id is it ja ko la lt ms ne nl no pa pl pt ro ru sa sk sr sv sw ta te th tl tr uk ur vi yue zh`, or `unknown`. |
+| `seed` | integer | random | 0 to 2^53 - 1. Same seed + same request = the same song on every target. Song i of `n` uses seed + i. |
+| `n` | integer | 1 | 1-4 songs, made one after another. |
+| `plan` | bool | true | false skips the planner (metadata + audio codes): faster, the diffusion model works from prompt and lyrics alone. |
+| `steps` | integer | the model's | 1-20 diffusion steps. |
+| `shift` | integer | the model's | 1, 2 or 3 (timestep schedule). |
+| `response_format` | `flac` / `wav` / `mp3` | `flac` | FLAC 16-bit, WAV PCM16, MP3 CBR; 48 kHz stereo. 400 `unsupported_format` when this build has no encoder for it. |
+| `output` | `json` / `binary` | `json` | `binary`: the raw file (`Content-Type: audio/flac`, `audio/wav`, `audio/mpeg`); `n` = 1, no `stream`. |
+| `stream` | bool | false | SSE progress, below. |
+
+Unknown fields are ignored.
+
+### Response — 200 (json)
+
+```json
+{
+  "created": 1798090000,
+  "data": [
+    {"b64_json": "ZkxhQwAA...", "seed": 42, "duration": 60.000, "format": "flac",
+     "plan": {"bpm": 84, "time_signature": 4, "key": "A minor", "language": "en"}}
+  ],
+  "usage": {"audio_seconds": 60.000, "lm_tokens": 352}
+}
+```
+
+`plan` holds what the song was made with (given or planned); a field the model did not report is
+left out. Each request writes one `[usage]` line (`id=mu-…`, `completion` = planner tokens,
+`choices` = songs).
+
+### Streaming response — 200 (SSE)
+
+```
+event: progress
+data: {"step":1,"of":1,"stage":"plan","index":0}
+
+event: progress
+data: {"step":3,"of":8,"stage":"diffuse","index":0}
+
+event: done
+data: {"created":...,"data":[...],"usage":{...}}
+```
+
+`stage` is `plan`, `encode`, `diffuse` or `decode`; `index` is the song (0 .. n-1). A failure after the
+stream opened is `event: error` with `data: {"error":{"message","type","code"}}`; a request refused
+before any progress gets a plain HTTP error. Closing the connection (any output) cancels at the
+next progress report.
+
+One request runs at a time per model; a second waits.
+
+### Error responses
+
+| Status | `code` | Condition |
+|--------|--------|-----------|
+| 400 | `invalid_json` | Body is not a JSON object |
+| 400 | `missing_required_parameter` | No `prompt` |
+| 400 | `invalid_value` / `invalid_type` | A field out of range or of the wrong type (`param` names it); `binary` with `n` > 1 or `stream` |
+| 400 | `unsupported_format` | This build cannot encode `response_format` |
+| 400 | `model_not_supported` | The model does not make music |
+| 404 | `model_not_found` | Several models loaded (or gateway mode) and `model` matches none |
+| 413 | `lyrics_too_long` | Lyrics over 2048 tokens (the message gives the count) |
+| 500 | `server_error` | The generation failed |
+| 503 | `no_models_loaded` | No model loaded |
+| 503 | `server_shutting_down` | Server is draining |
+
+Source: `openai_music.c`, `music_request.c`.
+
+---
+
+## POST /v1/audio/speech
+
+Narration from a speech model (`capabilities: ["speech"]` in `GET /v1/models`; Kokoro-82M). OpenAI's
+shape plus extensions an OpenAI client ignores. Long text is split into sentence chunks; each chunk
+is rendered with seed `splitmix64(seed + k)`, so the same request makes the same audio.
+
+```sh
+curl -s localhost:8080/v1/audio/speech -H 'Content-Type: application/json' \
+    -d '{"input":"Chapter one. It was a bright cold day.","voice":"af_heart","seed":7}' -o out.mp3
+```
+
+### Request body
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `input` | string | required | At most 100,000 characters (413 above). Paragraphs at blank lines. |
+| `model` | string | the loaded speech model | Routed like chat. |
+| `voice` | string | the model's default | A preset id (`GET /v1/audio/voices`); `"af_bella,af_jessica"` = the mean of the two. |
+| `response_format` | `mp3` / `wav` / `flac` / `pcm` | `mp3` | 24 kHz mono. `pcm` = raw s16le. `opus` / `aac`: 400 `unsupported_format`. |
+| `speed` | number | 1.0 | 0.5-2.0 (Kokoro: the duration scale). |
+| `stream_format` | `audio` / `sse` | none | `audio`: the file as a chunked body, sent as each chunk finishes. `sse`: events, below. |
+| `stream` | bool | false | `true` = `stream_format: "sse"`. |
+| `seed` | integer | random | 0 to 2^53 - 1; reported back either way. |
+| `pause_sentence_ms`, `pause_paragraph_ms` | integer | 300 / 700 | Silence between chunks; -1 = none; at most 10000. |
+| `normalize` | bool | the model's (on) | Numbers, dates, units read as words. |
+| `lang` | `en-us` / `en-gb` | `en-us` | Lexicon and accent. |
+| `voice_data` | string (base64) | none | A voice file, for a model that clones voices; 400 on a preset-voice model. |
+| `exaggeration`, `cfg_weight`, `temperature` | number | the model's | For a cloning model; ignored by Kokoro. |
+
+Unknown fields are ignored.
+
+### Response — 200
+
+The encoded file, `Content-Type` `audio/mpeg`, `audio/wav`, `audio/flac` or `audio/pcm`, with
+`X-Audio-Duration` (seconds), `X-Synth-Seconds` (compute time) and `X-Seed`. With `stream_format:
+"audio"` the same bytes arrive with `Transfer-Encoding: chunked` (a FLAC stream leaves the STREAMINFO
+MD5 unset; a WAV stream's header carries the maximum length).
+
+### Streaming response — 200 (SSE)
+
+```
+event: progress
+data: {"step":1,"of":3,"stage":"synth"}
+
+event: speech.audio.delta
+data: {"type":"speech.audio.delta","audio":"<base64 of the next piece of the encoded stream>"}
+
+event: done
+data: {"type":"speech.audio.done","format":"mp3","sample_rate":24000,"duration_s":9.120,"chunks":3,
+       "seed":7,"usage":{"input_characters":180,"audio_seconds":9.120,"chunks":3,"oov_words":0,"synth_seconds":2.400}}
+```
+
+The deltas in order are the whole file. A failure after the stream opened is `event: error` with
+`data: {"error":{"message","type","code"}}`; a request refused before the first chunk gets a plain
+HTTP error. Closing the connection stops the work at the next chunk (every output mode). One
+request runs at a time per model; a second waits. Each request writes one `[usage]` line
+(`id=sp-…`, `prompt` = input characters, `completion` = chunks).
+
+### Error responses
+
+| Status | `code` | Condition |
+|--------|--------|-----------|
+| 400 | `invalid_json` | Body is not a JSON object |
+| 400 | `missing_required_parameter` | No `input` |
+| 400 | `invalid_value` / `invalid_type` | A field out of range or of the wrong type (`param` names it); an unknown voice; `voice_data` on a preset-voice model; `stream: true` with `stream_format: "audio"` |
+| 400 | `unsupported_format` | `opus` or `aac` |
+| 400 | `model_not_supported` | The model does not speak |
+| 404 | `model_not_found` | Several models loaded (or gateway mode) and `model` matches none |
+| 413 | `input_too_long` / `voice_data_too_large` | Over 100,000 characters / a voice file over 1 MiB |
+| 500 | `server_error` | The synthesis failed |
+| 503 | `no_models_loaded` / `server_shutting_down` | No model loaded / server is draining |
+
+## GET /v1/audio/voices
+
+`?model=NAME` (optional, routed like chat) → the speech model's preset voices:
+
+```json
+{"object":"list","model":"kokoro","data":[{"id":"af_heart","name":"Heart","language":"en-us","gender":"female"}]}
+```
+
+`language` and `gender` come from the Kokoro id's two-letter prefix (`a` en-us, `b` en-gb, `e` es, `f`
+fr, `h` hi, `i` it, `j` ja, `p` pt-br, `z` zh; then `f` / `m`); `unknown` for any other id. 400
+`model_not_supported` for a model that does not speak.
+
+## POST /v1/audio/voices/encode
+
+A cloned voice from a reference clip, for a model that clones voices (`capabilities` lists
+`"voice_clone"`). `multipart/form-data`, 25 MB at most in all:
+
+| Field | Kind | Notes |
+|-------|------|-------|
+| `model` | text | Optional; routed like chat |
+| `reference` | file (WAV) | The voice to clone |
+| `consent_audio` | file (WAV) | The same speaker reading `consent_text` |
+| `reference_text` | text | What `reference` says (4,096 bytes at most); optional: without it the voice is x-vector only |
+| `speaker_name` | text | Who is speaking (256 bytes at most) |
+| `consent_text` | text | The words read in `consent_audio` (4,096 bytes at most) |
+
+200: the voice file (`application/octet-stream`; pass it back as `voice_data` to
+`/v1/audio/speech`) with `X-Voice-Similarity` (the consent clip's speaker against the reference's).
+The server keeps nothing.
+
+| Status | `code` | Condition |
+|--------|--------|-----------|
+| 400 | `invalid_multipart` | Not `multipart/form-data`, or a malformed form |
+| 400 | `missing_required_parameter` / `invalid_value` | A field missing / over its size (`param` names it) |
+| 400 | `model_not_supported` | The model does not speak, or has preset voices only |
+| 400 | `voice_check_failed` | A consent check said no; the message gives the reason |
+| 413 | `file_too_large` | The upload is over 25 MB |
+| 500 | `server_error` | The encode failed |
+| 503 | `no_models_loaded` / `server_shutting_down` | No model loaded / server is draining |
+
+Source: `openai_speech.c`, `openai_voice_encode.c`, `speech_request.c`, `speech_engine.c`.
+
+---
+
+## POST /v1/frames/interpolations
+
+The in-betweens of two keyframes from an interpolation model (`capabilities: ["interpolation"]` in
+`GET /v1/models`; RIFE 4.25). OpenAI has no such route: the shape follows `/v1/images/edits`
+(multipart in, `data[]` of base64 PNGs out).
+
+```sh
+curl -s localhost:8080/v1/frames/interpolations -F image0=@a.png -F image1=@b.png -F times=0.25,0.5,0.75
+curl -sN localhost:8080/v1/frames/interpolations -F image0=@a.png -F image1=@b.png -F n=7 -F stream=true
+```
+
+### Request fields (multipart/form-data)
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `image0`, `image1` | PNG files | required | One size; 8-bit gray or RGB (alpha ignored), not interlaced. Sides 1 to the model's limit (4096). |
+| `times` | comma list | — | 1-15 values, each strictly between 0 and 1. Send `times` or `n`, not both. |
+| `n` | integer | — | 1-15 evenly spaced in-betweens, t = i / (n + 1). |
+| `model` | string | the loaded interpolation model | Routed like chat: with one model loaded any name reaches it (outside gateway mode). |
+| `scale` | number | 1.0 | 1.0, or 0.5 for big motion. |
+| `response_format` | `b64_json` | `b64_json` | The only format. |
+| `stream` | bool | false | `true` / `false` (or 1 / 0). SSE progress, below. |
+
+Unknown fields are ignored.
+
+### Response — 200 (json)
+
+```json
+{
+  "created": 1798090000,
+  "data": [{"t": 0.25, "b64_json": "iVBORw0K..."}, {"t": 0.5, "b64_json": "..."}],
+  "timings": {"head_s": 0.012000, "flow_s": 0.210000, "png_s": 0.004000},
+  "usage": {"frames": 2}
+}
+```
+
+`data` is in request order. `timings`: `flow_s` the model's work, `png_s` the PNG encoding, `head_s` the
+keyframes' features when the model reports them apart (else left out, and counted in `flow_s`). Each
+request writes one `[usage]` line (`id=fr-…`, `choices` = frames).
+
+### Streaming response — 200 (SSE)
+
+```
+event: progress
+data: {"step":1,"of":3,"stage":"interpolate"}
+
+event: done
+data: {"created":...,"data":[...],"timings":{...},"usage":{...}}
+```
+
+One `progress` per frame. A failure after the stream opened is `event: error` with
+`data: {"error":{"message","type","code"}}`; a request refused before the first frame gets a plain HTTP
+error. Closing the connection (any output) cancels at the next frame.
+
+One request runs at a time per model; up to `PN_FRAMES_QUEUE_MAX` (default 8) more wait, and the next
+is refused with 429 and `Retry-After: 1`. The keyframes are checked before the queue.
+
+### Error responses
+
+| Status | `code` | Condition |
+|--------|--------|-----------|
+| 400 | `invalid_multipart` | Not multipart/form-data, or a malformed body |
+| 400 | `missing_field` | No `image0` / `image1`, or neither `times` nor `n` (`param` names it) |
+| 400 | `invalid_value` | `times`, `n`, `scale` or `stream` out of range, or both `times` and `n`; the model refuses the request |
+| 400 | `unsupported_format` | `response_format` other than `b64_json` |
+| 400 | `invalid_image` | A keyframe is not a PNG this route reads |
+| 400 | `image_too_large` | A side over the model's limit |
+| 400 | `size_mismatch` | The keyframes differ in size |
+| 400 | `model_not_supported` | The model does not interpolate frames |
+| 404 | `model_not_found` | Several models loaded (or gateway mode) and `model` matches none |
+| 429 | `queue_full` | The model's queue is full |
+| 500 | `server_error` | The interpolation failed |
+| 503 | `no_models_loaded` | No model loaded |
+| 503 | `server_shutting_down` | Server is draining |
+
+Source: `openai_frames.c`, `frames_request.c`.
 
 ---
 
