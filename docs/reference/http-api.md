@@ -31,6 +31,19 @@ All bodies are JSON unless noted (SSE for streaming).
 
 Any other path → `404 {"error":{"message":"unknown route","type":"not_found","code":null}}`.
 
+### Request bodies
+
+Every route takes a body with `Content-Length` or `Transfer-Encoding: chunked` (chunk extensions and
+trailers are dropped); `Expect: 100-continue` gets the interim `100` first. The body is held in host RAM
+while its request runs.
+
+| Status | `type` | When |
+|--------|--------|------|
+| 413 | `payload_too_large` | Body over `--max-body-mb` / `MOLTRA_MAX_BODY_MB` (default 512 MiB); a chunked body is refused as soon as a chunk would cross it |
+| 400 | `invalid_request_error` | Malformed chunked framing, or a `Transfer-Encoding` that does not end in `chunked` |
+| 501 | `not_implemented` | A transfer coding other than `chunked` (e.g. `gzip, chunked`) |
+| 408 | `request_timeout` | No byte for `MOLTRA_READ_TIMEOUT_MS` (default 60 s) while the request is read |
+
 ---
 
 ## GET /

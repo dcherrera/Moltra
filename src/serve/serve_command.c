@@ -239,6 +239,14 @@ static void print_serve_usage(void)
     printf("  --config <path>       HuggingFace config.json (safetensors models)\n");
     printf("  --vocab <path>        RWKV World tokenizer vocab file\n");
     printf("  --quantize            INT8 quantize weights at load time\n");
+    printf("  --max-body-mb <n>     Largest request body in MiB, Content-Length or chunked\n");
+    printf("                        (default %zu; also MOLTRA_MAX_BODY_MB; the flag wins).\n",
+           HS_DEFAULT_MAX_BODY_BYTES >> 20);
+    printf("                        Over it: 413. A body is held in host RAM while its\n");
+    printf("                        request runs, so N MiB costs N MiB per such request.\n");
+    printf("                        MOLTRA_READ_TIMEOUT_MS: a client that sends nothing\n");
+    printf("                        this long mid-request gets 408 (default %d, 0 = never).\n",
+           HS_DEFAULT_READ_TIMEOUT_MS);
     printf("  --gateway             Serve behind a trusted gateway (docs/guides/gateway-mode.md):\n");
     printf("                        the port answers only POST /v1/chat/completions,\n");
     printf("                        GET /v1/models and GET /health/{live,ready}, with the\n");
@@ -1020,6 +1028,14 @@ int pn_serve_main(int argc, char **argv)
             gateway_mode = true;
         } else if (strcmp(argv[i], "--api-key-file") == 0 && i + 1 < argc) {
             api_key_file = argv[++i];
+        } else if (strcmp(argv[i], "--max-body-mb") == 0 && i + 1 < argc) {
+            size_t max_body = 0;
+            if (hs_parse_max_body_mb(argv[++i], &max_body) != 0) {
+                fprintf(stderr, "serve: bad --max-body-mb '%s' (1..%d)\n", argv[i],
+                        HS_MAX_BODY_MB_LIMIT);
+                return 1;
+            }
+            hs_set_max_body_bytes(max_body);
         } else if (strcmp(argv[i], "--admin-host") == 0 && i + 1 < argc) {
             admin_host = argv[++i];
         } else if (strcmp(argv[i], "--admin-port") == 0 && i + 1 < argc) {
@@ -1034,6 +1050,9 @@ int pn_serve_main(int argc, char **argv)
             return 1;
         }
     }
+
+    fprintf(stderr, "serve: request bodies up to %zu MiB (Content-Length or chunked), "
+            "read timeout %d ms\n", hs_max_body_bytes() >> 20, hs_read_timeout_ms());
 
     if (n_specs == 0 && !local_mode) {
         fprintf(stderr, "serve: --model is required\n");
