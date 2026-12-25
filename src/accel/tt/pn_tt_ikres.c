@@ -112,6 +112,7 @@ static int ikr_run(pn_tt_ikres *r, const uint32_t words[FT_TT_OP_IKRES_WORDS]) {
             fprintf(stderr, "pn_tt: ikres did not re-arm on core %u\n", r->core);
             return -1;
         }
+        r->member.last_alive_seconds = 0.0; /* just armed: no idle retire before its first completion */
         r->rearms++;
     }
     if (pn_tt_residency_enqueue(&r->member, FT_TT_QUEUE_OP_ATTENTION, words, 1u) != 0 ||

@@ -140,21 +140,21 @@ static int ikattn_arm_members(pn_tt_ikattn *a) {
     return 0;
 }
 
-/* Before a run: a member that idle-retired (or is not running) is released and armed again on its core, so a serve
- * that sat between requests past the idle limit keeps its attention (the MoE members' rule, pn_tt_moe moe_rearm). */
-static int ikattn_ready(pn_tt_ikattn *a) {
-    for (uint32_t g = 0; g < a->kv_heads; g++) {
-        pn_tt_residency *m = &a->member[g];
+/* Right before member g's descriptor: if it idle-retired (or is not running), it is released and armed again on its
+ * core, and counts as just armed (no idle retire before its first completion), so a serve that sat between requests
+ * past the idle limit keeps its attention (the MoE members' rule, pn_tt_moe moe_rearm). */
+static int ikattn_member_ready(pn_tt_ikattn *a, uint32_t g) {
+    pn_tt_residency *m = &a->member[g];
 
-        if (pn_tt_residency_enqueue_ready(m))
-            continue;
-        pn_tt_residency_release(m);
-        if (ikattn_arm_member(a, g) != 0) {
-            fprintf(stderr, "pn_tt: ikattn: member %u (core %u) did not re-arm\n", g, a->core[g]);
-            return -1;
-        }
-        a->rearms++;
+    if (pn_tt_residency_enqueue_ready(m))
+        return 0;
+    pn_tt_residency_release(m);
+    if (ikattn_arm_member(a, g) != 0) {
+        fprintf(stderr, "pn_tt: ikattn: member %u (core %u) did not re-arm\n", g, a->core[g]);
+        return -1;
     }
+    m->last_alive_seconds = 0.0;
+    a->rearms++;
     return 0;
 }
 
@@ -288,7 +288,7 @@ int pn_tt_ikattn_run(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t po
         !output || aux->bank != query->bank || query->tile_count < 2u * a->kv_heads * group_tiles ||
         output->tile_count < a->kv_heads * group_tiles)
         return -1;
-    if (pn_tt_matvec_flush(a->device) != 0 || ikattn_ready(a) != 0)
+    if (pn_tt_matvec_flush(a->device) != 0)
         return -1;
     L = &a->layer[layer];
     if (L->window && pos + 1u > L->window)
@@ -328,7 +328,8 @@ int pn_tt_ikattn_run(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t po
         r.output = pn_tt_operand(a->device, output);
         r.output.address += g * group_tiles * PN_TT_TILE_BF16;
         memset(ext, 0, sizeof(ext));
-        if (ikattn_gate(a, &a->member[g], gate, &r, ext, 1) != 0 || ft_tt_op_ikattn_parameters(&r, words) != FT_TT_OK ||
+        if (ikattn_member_ready(a, g) != 0 || ikattn_gate(a, &a->member[g], gate, &r, ext, 1) != 0 ||
+            ft_tt_op_ikattn_parameters(&r, words) != FT_TT_OK ||
             pn_tt_residency_enqueue(&a->member[g], FT_TT_QUEUE_OP_ATTENTION, words, 1u) != 0) {
             fprintf(stderr, "pn_tt: ikattn: group %u at position %u did not issue\n", g, pos);
             return -1;
@@ -355,7 +356,7 @@ int pn_tt_ikattn_run_pre(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_
     if (!a || !a->pre || slot >= a->slots || layer >= a->layers || pos >= a->layout.capacity_positions || !raw ||
         !layout || !output || output->tile_count < a->kv_heads * group_tiles)
         return -1;
-    if (pn_tt_matvec_flush(a->device) != 0 || ikattn_ready(a) != 0)
+    if (pn_tt_matvec_flush(a->device) != 0)
         return -1;
     L = &a->layer[layer];
     if (L->window && pos + 1u > L->window)
@@ -406,7 +407,8 @@ int pn_tt_ikattn_run_pre(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_
         p.tau = tau;
         p.position = pos;
         p.global = (uint32_t)(global != 0);
-        if (ft_tt_op_ikattn_pre_extension(&p, ext) != FT_TT_OK || ikattn_gate(a, &a->member[g], gate, &r, ext, 0) != 0 ||
+        if (ikattn_member_ready(a, g) != 0 || ft_tt_op_ikattn_pre_extension(&p, ext) != FT_TT_OK ||
+            ikattn_gate(a, &a->member[g], gate, &r, ext, 0) != 0 ||
             ft_tt_op_ikattn_parameters(&r, words) != FT_TT_OK ||
             pn_tt_residency_write_param_extension(&a->member[g], 1u, ext) != 0 ||
             pn_tt_residency_enqueue(&a->member[g], FT_TT_QUEUE_OP_ATTENTION, words, 1u) != 0) {
@@ -427,8 +429,9 @@ int pn_tt_ikattn_run_pre(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_
 void pn_tt_ikattn_report(const pn_tt_ikattn *a, double tokens) {
     if (!a || tokens <= 0.0)
         return;
-    fprintf(stderr, "pn_tt: ikattn — %llu visits, %.4f s/token attention (issue + await), %.4f s/token KV append\n",
-            (unsigned long long)a->runs, a->run_s / tokens, a->append_s / tokens);
+    fprintf(stderr, "pn_tt: ikattn — %llu visits, %.4f s/token attention (issue + await), %.4f s/token KV append, "
+                    "%llu member re-arms\n",
+            (unsigned long long)a->runs, a->run_s / tokens, a->append_s / tokens, (unsigned long long)a->rearms);
 }
 
 void pn_tt_ikattn_release(pn_tt_ikattn *a) {
