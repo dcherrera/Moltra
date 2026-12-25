@@ -156,8 +156,34 @@ void pn_dit_cuda_sync(void) {
 static struct {
     ingot_fc *k;      /* Ingot's kernels, opened on the first tensor */
     int off;          /* they did not load: the CPU decodes */
+    const ingot_reader *r;  /* the coded file (match entries are decoded with their sources) */
+    ingot_fc_match *mm;     /* match lane, opened on the first match entry */
+    int mm_off;             /* it did not open: match entries go to the CPU */
+    int mm_said;            /* the first match entry left to the CPU was reported */
     pn_dit_cuda_decode_stats st;
 } di;
+
+/* A match entry: decoded by the match lane (its layer's walk, partners from the die pool). */
+static int di_match(const ingot_entry *e, uint8_t *dst) {
+    int rc = 0;
+    if (!di.mm_off && !di.mm)
+        rc = di.r ? ingot_fc_match_open(di.k, di.r, &di.mm) : -INGOT_EINVAL;
+    di.mm_off |= rc != 0;
+    if (!di.mm_off)
+        rc = ingot_fc_match_to_host(di.mm, (size_t)(e - ingot_reader_entry(di.r, 0)), dst);
+    if (rc && !di.mm_said) { /* the CPU decodes match entries with their sources: much slower */
+        fprintf(stderr, "zimage: match tensor '%s' left to the CPU (%s)%s\n", e->name,
+                ingot_error_name(rc), di.mm_off ? ": the match lane is off" : "");
+        di.mm_said = 1;
+    }
+    if (di.mm_off)
+        return -INGOT_EUNSUPPORTED;
+    if (!rc) {
+        di.st.match_tensors++;
+        di.st.match_bytes += e->source_size;
+    }
+    return rc;
+}
 
 /* pn_gguf_decode_fn: e decoded on the die, copied back to dst. What the kernels do not take (other
  * modes, F32) or the die has no room for goes to the CPU (-INGOT_EUNSUPPORTED). */
@@ -166,7 +192,9 @@ static int di_decode(void *ctx, int lane, const ingot_entry *e, const uint8_t *p
     (void)ctx, (void)lane;
     if (!di.off && !di.k && (ZC_RED == 11 || ingot_fc_open(dc.fc, NULL, &di.k) != 0))
         di.off = 1;
-    int rc = di.off ? -INGOT_EUNSUPPORTED : ingot_fc_decode_to_host(di.k, e, payload, size, dst);
+    int rc = di.off ? -INGOT_EUNSUPPORTED
+             : e->mode == INGOT_MODE_MATCH ? di_match(e, dst)
+                                           : ingot_fc_decode_to_host(di.k, e, payload, size, dst);
     if (rc == -INGOT_EUNSUPPORTED || rc == -INGOT_ENOMEM) {
         di.st.cpu_tensors++;
         return -INGOT_EUNSUPPORTED;
@@ -182,6 +210,7 @@ static int cu_file_attach(void *be, void *file) {
     if (!pn_gguf_is_coded(file) || (mode && strcmp(mode, "cpu") == 0))
         return -1;
     memset(&di, 0, sizeof(di));
+    di.r = pn_gguf_coded_reader(file);
     pn_gguf_set_decoder(file, di_decode, NULL, 1);
     return 0;
 }
@@ -195,6 +224,16 @@ static void cu_file_detach(void *be, void *file) {
     di.st.die_tensors = st.tensors;
     di.st.die_bytes = st.source_bytes;
     di.st.die_s = st.build_s + st.put_s + st.kernel_s + st.get_s;
+    ingot_fc_match_stats ms = {0};
+    if (di.mm)
+        ingot_fc_match_get_stats(di.mm, &ms);
+    di.st.match_walks = ms.walks;
+    di.st.match_s = ms.build_s + ms.put_s + ms.kernel_s + ms.gather_s + ms.get_s;
+    di.st.match_kernel_s = ms.kernel_s;
+    di.st.match_pool_peak = ms.pool_peak;
+    di.st.match_held_peak = ms.held_peak;
+    ingot_fc_match_close(di.mm); /* the partner pool goes before sampling */
+    di.mm = NULL;
     ingot_fc_close(di.k);
     di.k = NULL;
 }

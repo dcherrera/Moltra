@@ -632,7 +632,8 @@ INGOT_SRC = $(wildcard $(FOUNDRY)/ingot/core/*.c $(FOUNDRY)/ingot/codec/*.c \
 # CUDA: a coded Qwen4 trunk decodes on the dies at load (ingot_fc_decode through fc_cuda; the
 # kernels are embedded in the regenerated PTX header).
 ifdef USE_CUDA
-  INGOT_SRC += $(FOUNDRY)/ingot/cuda/ingot_cuda_image.c $(FOUNDRY)/ingot/cuda/ingot_cuda_fc.c
+  INGOT_SRC += $(FOUNDRY)/ingot/cuda/ingot_cuda_image.c $(FOUNDRY)/ingot/cuda/ingot_cuda_fc.c \
+               $(FOUNDRY)/ingot/cuda/ingot_cuda_walk_host.c
 endif
 INGOT_OBJS = $(addprefix $(INGOT_OBJDIR)/,$(notdir $(INGOT_SRC:.c=.o)))
 INGOT_HDR  = $(wildcard $(FOUNDRY)/ingot/*/*.h) $(FOUNDRY)/tt/convert/ft_sha256.h \
@@ -710,7 +711,7 @@ ALL_HDR     := $(PN_HDR) $(FOUNDRY_HDR) $(PN_PTX_HEADER)
 # i.e. $(PN_PTX_HEADER). Fails the build when nvcc is missing or the Qwen4 kernels are absent.
 ifneq ($(PN_PTX_HEADER),)
 $(PN_PTX_HEADER): $(wildcard $(FOUNDRY)/cuda_kernels/*.cu $(FOUNDRY)/cuda_kernels/*.cuh) \
-		$(wildcard $(FOUNDRY)/ingot/cuda/*.cu $(FOUNDRY)/ingot/cuda/*.h) \
+		$(wildcard $(FOUNDRY)/ingot/cuda/*.cu $(FOUNDRY)/ingot/cuda/*.cuh $(FOUNDRY)/ingot/cuda/*.h) \
 		$(FOUNDRY)/cuda_kernels/Makefile
 	rm -rf $(PN_PTX_DIR)
 	mkdir -p $(PN_PTX_DIR)/cuda $(PN_PTX_DIR)/ingot
@@ -719,7 +720,8 @@ $(PN_PTX_HEADER): $(wildcard $(FOUNDRY)/cuda_kernels/*.cu $(FOUNDRY)/cuda_kernel
 	rm -f $(PN_PTX_DIR)/cuda_kernels/*.ptx
 	$(MAKE) -C $(PN_PTX_DIR)/cuda_kernels > $(PN_PTX_DIR)/regen.log 2>&1 || \
 		{ tail -20 $(PN_PTX_DIR)/regen.log; rm -f $@; exit 1; }
-	@for k in fc_hc_down_q80 fc_hc_down_nx_q80 fc_hc_up_mix_q80 fc_moe_gateup_q80 ingot_cuda_q8; do \
+	@for k in fc_hc_down_q80 fc_hc_down_nx_q80 fc_hc_up_mix_q80 fc_moe_gateup_q80 ingot_cuda_q8 \
+		ingot_cuda_match_walk ingot_cuda_gather_rows; do \
 		grep -q "entry $$k" $@ || { echo "regenerated PTX lacks $$k" >&2; rm -f $@; exit 1; }; \
 	done
 	@echo "regenerated $@ from $(FOUNDRY)/cuda_kernels"
