@@ -19,6 +19,7 @@ All bodies are JSON unless noted (SSE for streaming).
 | `POST` | `/v1/audio/generations` | songs from a music model | client |
 | `POST` | `/v1/audio/speech` | narration from a speech model | client |
 | `GET` | `/v1/audio/voices` | a speech model's preset voices | client |
+| `POST` | `/v1/audio/voices/encode` | a cloned voice file from a reference clip | client |
 | `GET` | `/admin/models` | list live model instances | operator |
 | `POST` | `/admin/models/load` | load a model | operator |
 | `POST` | `/admin/models/unload` | unload a model | operator |
@@ -118,7 +119,7 @@ logical id per served name. The response does **not** include `live` or `free_sl
 | `think_history` | array | The request `think_history` values this model honours. Always present. `as_sent` on every backend; `drop_last` where a turn-start state is kept (CUDA batched turn checkpoints; the single-user qwen35 path's turn snapshot; the TT card's band checkpoint). |
 | `graphs` | object | **CUDA-graph residency** — see below. Omitted when the model has no graph slots. |
 | `attention` | object | **Attention-path residency** — see below. Omitted until the forward has reached an attention layer. |
-| `capabilities` | array | What the model serves beyond chat: `"transcription"` (`POST /v1/audio/transcriptions`), `"music"` (`POST /v1/audio/generations`), `"speech"` (text to speech, `POST /v1/audio/speech`). Omitted for a model with none. |
+| `capabilities` | array | What the model serves beyond chat: `"transcription"` (`POST /v1/audio/transcriptions`), `"music"` (`POST /v1/audio/generations`), `"speech"` (text to speech, `POST /v1/audio/speech`), `"voice_clone"` (`POST /v1/audio/voices/encode`). Omitted for a model with none. |
 
 ### `backend` / `build` — what this binary actually is
 
@@ -826,7 +827,35 @@ request runs at a time per model; a second waits. Each request writes one `[usag
 fr, `h` hi, `i` it, `j` ja, `p` pt-br, `z` zh; then `f` / `m`); `unknown` for any other id. 400
 `model_not_supported` for a model that does not speak.
 
-Source: `openai_speech.c`, `speech_request.c`, `speech_engine.c`.
+## POST /v1/audio/voices/encode
+
+A cloned voice from a reference clip, for a model that clones voices (`capabilities` lists
+`"voice_clone"`). `multipart/form-data`, 25 MB at most in all:
+
+| Field | Kind | Notes |
+|-------|------|-------|
+| `model` | text | Optional; routed like chat |
+| `reference` | file (WAV) | The voice to clone |
+| `consent_audio` | file (WAV) | The same speaker reading `consent_text` |
+| `reference_text` | text | What `reference` says (4,096 bytes at most); optional: without it the voice is x-vector only |
+| `speaker_name` | text | Who is speaking (256 bytes at most) |
+| `consent_text` | text | The words read in `consent_audio` (4,096 bytes at most) |
+
+200: the voice file (`application/octet-stream`; pass it back as `voice_data` to
+`/v1/audio/speech`) with `X-Voice-Similarity` (the consent clip's speaker against the reference's).
+The server keeps nothing.
+
+| Status | `code` | Condition |
+|--------|--------|-----------|
+| 400 | `invalid_multipart` | Not `multipart/form-data`, or a malformed form |
+| 400 | `missing_required_parameter` / `invalid_value` | A field missing / over its size (`param` names it) |
+| 400 | `model_not_supported` | The model does not speak, or has preset voices only |
+| 400 | `voice_check_failed` | A consent check said no; the message gives the reason |
+| 413 | `file_too_large` | The upload is over 25 MB |
+| 500 | `server_error` | The encode failed |
+| 503 | `no_models_loaded` / `server_shutting_down` | No model loaded / server is draining |
+
+Source: `openai_speech.c`, `openai_voice_encode.c`, `speech_request.c`, `speech_engine.c`.
 
 ---
 
