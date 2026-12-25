@@ -325,6 +325,10 @@ static void check_missing(void)
 int main(void)
 {
     char err[256];
+#ifndef USE_CUDA
+    printf("test_vocoder_ops_cuda: skip: no CUDA (built without USE_CUDA)\n");
+    return 0;
+#endif
     C = pn_voc_ops_cpu();
     G = pn_voc_ops_cuda(0, err, sizeof(err));
     if (!G) {
