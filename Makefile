@@ -3178,6 +3178,16 @@ tests/qwen3tts_ref_check: tests/qwen3tts_ref_check.c $(PN_SRC) $(FOUNDRY_SRC) $(
 	$(CC) $(CFLAGS) -o $@ tests/qwen3tts_ref_check.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# Qwen3-TTS G1a vs the reference dump (codes, logits): codec on its codes, free greedy, teacher forced.
+tests/qwen3tts_codes_check: tests/qwen3tts_codes_check.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen3tts_codes_check.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Qwen3-TTS G1a intelligibility: Qwen3-ASR transcripts + WER of rendered WAVs against their lines.
+tests/qwen3tts_asr_check: tests/qwen3tts_asr_check.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen3tts_asr_check.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # The Qwen3-TTS speaker encoder: mel vs a direct DFT, ECAPA vs a double reference.
 tests/test_qwen3tts_voice: tests/test_qwen3tts_voice.c $(QWEN3TTS_SRC) $(TTS_SRC) $(TTS_HDR) src/models/qwen3tts_voice.h
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3tts_voice.c $(QWEN3TTS_TEST_SRC) $(TTS_SRC) -lm $(LDFLAGS_BLAS)
