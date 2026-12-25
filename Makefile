@@ -555,6 +555,14 @@ ZIMAGE_CFLAGS = $(filter-out -ffast-math -Ofast -O3,$(CFLAGS)) -O2 -fno-fast-mat
 ZIMAGE_CUDA_SRC = src/diffusion/pn_dit_ops_cuda.c src/models/zimage_ops_cuda.c
 PN_SRC += $(ZIMAGE_CUDA_SRC)
 PN_SRC += $(ZIMAGE_LIB)
+# RIFE (src/models/rife*.c, CPU parts): frame interpolation, with the strict FP flags of its C reference
+# (RIFE_CFLAGS below: products rounded before their adds) and the build's feature flags (rife_model.c
+# reads the engine's pn_model). Ahead of DIFFUSION_LIB, whose PNG codec the CLI uses.
+RIFE_OBJDIR = build/rife
+RIFE_LIB    = $(RIFE_OBJDIR)/libpn_rife.a
+RIFE_SRC    = $(filter-out %_cuda.c %_metal.c,$(wildcard src/models/rife*.c))
+RIFE_OBJS   = $(addprefix $(RIFE_OBJDIR)/,$(notdir $(RIFE_SRC:.c=.o)))
+PN_SRC += $(RIFE_LIB)
 PN_SRC += $(DIFFUSION_LIB)
 # The qwen4exp engram may be an .ingot (row access rows decoded at use): the Ingot archive
 # (INGOT_LIB, below) last in PN_SRC too; safetensors.c comes from FOUNDRY_SRC.
@@ -847,7 +855,7 @@ ifdef USE_METAL
 LIB_OBJS  += $(patsubst %,$(LIB_OBJDIR)/%.o,$(METAL_SRC))
 endif
 # The Ingot objects (safetensors comes from FOUNDRY_SRC), and the oracle objects.
-LIB_OBJS  += $(INGOT_OBJS) $(ORACLE_OBJS) $(DIFFUSION_OBJS) $(ZIMAGE_OBJS)
+LIB_OBJS  += $(INGOT_OBJS) $(ORACLE_OBJS) $(DIFFUSION_OBJS) $(ZIMAGE_OBJS) $(RIFE_OBJS)
 LIB_DEPS   = $(LIB_OBJS:.o=.d)
 
 # Real depfiles: these are the only separately-compiled objects in the build,
@@ -930,6 +938,19 @@ $(ZIMAGE_LIB): $(ZIMAGE_OBJS)
 	@mkdir -p $(ZIMAGE_OBJDIR)
 	@rm -f $@
 	ar rcs $@ $(ZIMAGE_OBJS)
+
+# The RIFE archive (RIFE_SRC above).
+define RIFE_OBJ_RULE
+$(RIFE_OBJDIR)/$(notdir $(1:.c=.o)): $(1) $(ALL_HDR)
+	@mkdir -p $(RIFE_OBJDIR)
+	$$(CC) $$(RIFE_CFLAGS) -c $(1) -o $$@
+endef
+$(foreach s,$(RIFE_SRC),$(eval $(call RIFE_OBJ_RULE,$(s))))
+
+$(RIFE_LIB): $(RIFE_OBJS)
+	@mkdir -p $(RIFE_OBJDIR)
+	@rm -f $@
+	ar rcs $@ $(RIFE_OBJS)
 
 # Pantheon Local tests that link the whole serve (their link rule is below); the suite finds them by
 # pattern like every other test.
@@ -3028,11 +3049,29 @@ tests/test_qwen3tts_convert: tests/test_qwen3tts_convert.c $(QWEN3TTS_CONVERT_SR
 tests/test_qwen3asr_convert: tests/test_qwen3asr_convert.c $(QWEN3ASR_CONVERT_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3asr_convert.c $(QWEN3ASR_CONVERT_SRC) -lm
 
+# pn_interp_frames and `moltra interpolate` through libmoltra on a synthetic RIFE GGUF. Red-proof:
+# tests/rife_interp_mutants.sh (RIFE_INTERP_MUT = a mutated copy of one rife_*.c, linked ahead of libmoltra.a).
+RIFE_INTERP_MUT ?=
+RIFE_INTERP_MUT_O = $(if $(RIFE_INTERP_MUT),build/scratch/rife_interp_mut.o)
+tests/test_rife_interp: tests/test_rife_interp.c libmoltra.a $(FOUNDRY)/tt/convert/ft_gguf_write.c $(RIFE_INTERP_MUT)
+	$(if $(RIFE_INTERP_MUT),$(CC) $(RIFE_CFLAGS) -c $(RIFE_INTERP_MUT) -o $(RIFE_INTERP_MUT_O))
+	$(CC) $(CFLAGS) -o $@ tests/test_rife_interp.c $(RIFE_INTERP_MUT_O) $(FOUNDRY)/tt/convert/ft_gguf_write.c libmoltra.a \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # The RIFE converter on synthetic torch checkpoints the test writes under build/scratch/
-tests/test_rife_convert: tests/test_rife_convert.c $(RIFE_CONVERT_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_rife_convert.c $(RIFE_CONVERT_SRC) -lm
+tests/test_rife_convert: tests/test_rife_convert.c $(RIFE_CONVERT_SRC) src/models/rife_load.c $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_rife_convert.c $(RIFE_CONVERT_SRC) src/models/rife_load.c -lm
 
 pantheon-convert: moltra-convert
+
+# RIFE ops: the C reference is built without fast-math or FMA contraction (products rounded before
+# their adds), so GPU kernels can be checked against it bit for bit. Red-proof: tests/rife_ops_mutants.sh.
+RIFE_CFLAGS = $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -ffp-contract=off
+RIFE_OPS_SRC = src/models/rife_ops_cpu.c src/models/rife.c src/models/rife_arch.c
+tests/test_rife_ops: tests/test_rife_ops.c $(RIFE_OPS_SRC) src/models/rife.h src/models/rife_ops_cpu_internal.h
+	$(CC) $(RIFE_CFLAGS) -o $@ tests/test_rife_ops.c $(RIFE_OPS_SRC) -lm
+tests/test_rife_net: tests/test_rife_net.c $(RIFE_OPS_SRC) src/models/rife.h src/models/rife_arch.h
+	$(CC) $(RIFE_CFLAGS) -o $@ tests/test_rife_net.c $(RIFE_OPS_SRC) -lm
 
 # Clean. Test/bench/debug binaries go by pattern (sources are .c/.h), the same rule as
 # .gitignore, so a new test cannot be missed.
