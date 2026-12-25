@@ -2,6 +2,7 @@
 # Red-proof for tests/test_rife_ops_blas: each mutant breaks the host backend (src/models/rife_ops_blas.c); the test
 # must fail on every one (the control mutant changes nothing and must pass). Run from the repo root.
 set -u
+F=${FOUNDRY:-$( [ -f foundry/cuda_kernels/rife_math.h ] && echo foundry || echo ../foundry )}
 D=build/scratch/rife_ops_blas_mutants
 mkdir -p "$D"
 if [ "$(uname -s)" = Darwin ]; then BL="-DACCELERATE_NEW_LAPACK -framework Accelerate"; else BL="-lopenblas"; fi
@@ -12,7 +13,7 @@ mut() {  # name sed-expression expect(pass|fail)
     rm -f "$D/t"
     cp src/models/rife.h src/models/rife_ops_cpu_internal.h src/models/rife_ops_neon.h "$D/"
     # shellcheck disable=SC2086
-    cc -std=c11 -O2 -fno-fast-math -ffp-contract=off -DUSE_BLAS -pthread -I. -o "$D/t" tests/test_rife_ops_blas.c \
+    cc -std=c11 -O2 -fno-fast-math -ffp-contract=off -DUSE_BLAS -pthread -I"$F" -I. -o "$D/t" tests/test_rife_ops_blas.c \
         "$D/rife_ops_blas.c" src/models/rife_ops_neon.c src/models/rife_ops_cpu.c src/models/rife.c src/models/rife_arch.c \
         -lm $BL \
         || { echo "$1: does not build"; fail=1; return; }

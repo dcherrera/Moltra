@@ -575,6 +575,10 @@ bool pn_model_on_accelerator(const pn_model *model) {
                   model->forward == pn_llama_forward_cuda))
         return true;
 #endif
+    /* RIFE: its weights and net are on a die when the model runs the CUDA op table. */
+    if (model && model->config.arch == PN_ARCH_RIFE && model->weights &&
+        pn_rife_model_on_die((const pn_rife_model *)model->weights))
+        return true;
     /* Qwen4: the engine handle says whether its forward is on the K80 dies. */
     if (model && model->forward == pn_qwen4exp_forward && model->weights &&
         pn_qwen4exp_engine_on_cuda((const pn_qwen4exp_engine *)model->weights))
@@ -1294,14 +1298,20 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         model->forward = kokoro_no_token_forward;
         return model;
     }
-    /* RIFE: its own loader reads the file (plain GGUF or a kept .ingot) on the CPU (rife_model.h). */
+    /* RIFE: its own loader reads the file (plain GGUF or a kept .ingot): on one die in a CUDA build (the
+     * placement's first, else 0), else on the host (rife_model.h). */
     if (arch == PN_ARCH_RIFE) {
         char why[256] = "out of memory";
         pn_model *model = calloc(1, sizeof(pn_model));
         pn_rife_model *r = NULL;
+#ifdef USE_CUDA
+        const int die = opts && opts->cpu_only ? -1 : dies && n_dies > 0 ? dies[0] : 0;
+#else
+        const int die = -1;
+#endif
 
         pn_gguf_close(gguf);
-        if (!model || !(model->path = strdup(path)) || !(r = pn_rife_model_open(path, why, sizeof(why)))) {
+        if (!model || !(model->path = strdup(path)) || !(r = pn_rife_model_open(path, die, why, sizeof(why)))) {
             pn_logf("pn_load: %s", why);
             pn_load_guard_refuse(path, why);
             if (model) free(model->path);
