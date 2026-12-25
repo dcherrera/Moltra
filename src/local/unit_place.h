@@ -50,6 +50,9 @@ typedef struct {
  */
 int pn_unit_count_free(const pn_hw_report *hw, const char *type, uint64_t min_mem);
 
+/** The host CPU: "cpu", or "mac-cpu" (desktop mode). CPU-resident loads take no dies. */
+bool pn_unit_type_is_cpu(const char *type);
+
 /**
  * Pick free units for `req`.
  *

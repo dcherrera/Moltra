@@ -36,6 +36,8 @@ typedef enum {
     PN_ARCH_QWEN4EXP,     /* Qwen4 (GGUF arch "qwen4exp"): hyper-connection streams, sparse attention, n-gram engram */
     PN_ARCH_INKLING2,     /* Inkling 2 Mini (GGUF arch "inkling2_loop"): looped core, attention residuals, sigmoid MoE */
     PN_ARCH_QWEN3_ASR,    /* Qwen3-ASR (GGUF arch "qwen3asr"): audio encoder + a Qwen3 dense decoder (loaded as qwen3) */
+    PN_ARCH_KOKORO,       /* Kokoro-82M (GGUF arch "kokoro"): text-to-speech (tts.h); no token forward */
+    PN_ARCH_ZIMAGE,       /* Z-Image (GGUF arch "zimage"): text-to-image DiT + text encoder + VAE; no token forward */
     PN_ARCH_UNKNOWN,
 } pn_arch;
 
@@ -156,7 +158,9 @@ struct pn_state {
     pn_config *config;          /* Reference to model config */
     struct pn_arena *arena;     /* Per-token scratch arena */
     const float *embd_override; /* if set, forward uses this embedding (image token) */
-    uint64_t host_admitted;     /* host bytes admitted for this state
+    float *hidden_out;          /* if set, the CPU dense path (pn_llama_forward, pn_llama_prefill) writes the
+                                 * last row's final-normed hidden state here (n_embd floats) */
+    uint64_t host_admitted;    /* host bytes admitted for this state
                                  * (pn_host_admission.h); released on free */
 };
 

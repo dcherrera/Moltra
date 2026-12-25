@@ -1,0 +1,272 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   pn_tt_ikres.c
+ * @brief  Inkling 2's residual stream on the card (see pn_tt_ikres.h).
+ * @status New 2026-12-24.
+ * @issues None
+ * @todo   None
+ */
+#ifdef USE_TT
+
+#include "pn_tt_ikres.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "pn_tt_device_internal.h"
+#include "pn_tt_fp32_strip.h"
+#include "tt/ft_tt_op_ikres.h"
+
+#define IKRES_PROGRAM "ikres"
+#define IKRES_CORE_ENV "PN_IK_TT_STREAM_CORE"
+#define IKRES_CORE_DEFAULT 63u /* beside the MoE (0-47), the eltwise split (48, 49, 58-62, 112), ikattn (50-57) */
+
+struct pn_tt_ikres {
+    pn_tt_device *device;
+    uint32_t strip_tiles, vector_tiles, vectors;
+    pn_tt_residency member;
+    ft_tt_buffer pool, constants, vbuf; /* vbuf: ADD's uploaded v */
+    uint16_t *host;                     /* one vector's (or the largest constant's) tiles */
+    size_t host_values;
+    uint64_t runs;
+    double run_s;
+};
+
+static double ikr_now(void) {
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
+static ft_tt_op_operand ikr_operand(const pn_tt_ikres *r, uint32_t bank, uint32_t address) {
+    ft_tt_op_operand o;
+
+    o.x = (uint16_t)r->device->dram[bank].x;
+    o.y = (uint16_t)r->device->dram[bank].y;
+    o.address = address;
+    o.tile_bytes = PN_TT_TILE_BF16;
+    return o;
+}
+
+static ft_tt_op_ikres_common ikr_common(const pn_tt_ikres *r) {
+    ft_tt_op_ikres_common c;
+
+    memset(&c, 0, sizeof(c));
+    c.strip_tiles = r->strip_tiles;
+    c.constants = ikr_operand(r, r->constants.logical_bank, (uint32_t)r->constants.address);
+    c.pool = ikr_operand(r, r->pool.logical_bank, (uint32_t)r->pool.address);
+    c.self_x = r->member.core_x;
+    c.self_y = r->member.core_y;
+    /* RED PROOFS: ikres_lo the mix's rows at bf16 (their lo pieces zeroed); ikres_mask every mix over the pool's
+     * stale rows too (the mask of eight rows whatever the row count) */
+    c.red = (pn_tt_red("ikres_lo") ? 1u : 0u) | (pn_tt_red("ikres_mask") ? 4u : 0u);
+    return c;
+}
+
+/* `tiles` tiles of host bf16 into a new DRAM buffer. */
+static int ikr_place(pn_tt_ikres *r, const uint16_t *tiles, uint32_t count, pn_tt_ikres_buffer *out) {
+    ft_tt_buffer b;
+    const size_t bytes = (size_t)count * PN_TT_TILE_BF16;
+
+    if (pn_tt_dram_alloc_any(r->device, bytes, &b) != 0 ||
+        pn_tt_write_dram(r->device, b.logical_bank, (uint32_t)b.address, tiles, bytes) != 0)
+        return -1;
+    out->bank = b.logical_bank;
+    out->address = (uint32_t)b.address;
+    return 0;
+}
+
+static int ikr_run(pn_tt_ikres *r, const uint32_t words[FT_TT_OP_IKRES_WORDS]) {
+    const double t0 = ikr_now();
+
+    if (pn_tt_residency_enqueue(&r->member, FT_TT_QUEUE_OP_ATTENTION, words, 1u) != 0 ||
+        pn_tt_residency_await(&r->member, PN_TT_OP_TIMEOUT_MS) != 0) {
+        fprintf(stderr, "pn_tt: ikres: a descriptor (mode %u) did not complete\n", words[0] & 0xFFu);
+        return -1;
+    }
+    r->runs++;
+    r->run_s += ikr_now() - t0;
+    return 0;
+}
+
+pn_tt_ikres *pn_tt_ikres_arm(pn_tt_device *device, uint32_t strip_tiles, uint32_t vectors, float eps_norm,
+                             float conv_scale) {
+    ft_tt_op_ikres_residency residency;
+    ft_tt_launch_cb_entry placed[FT_TT_OP_IKRES_CB_COUNT];
+    pn_tt_ikres *r;
+    const char *env = getenv(IKRES_CORE_ENV);
+    const uint32_t core = env && *env ? (uint32_t)strtoul(env, NULL, 0) : IKRES_CORE_DEFAULT;
+
+    if (!device || !strip_tiles || strip_tiles > 96u || !vectors || vectors > 255u ||
+        !pn_tt_program_is_present(IKRES_PROGRAM)) {
+        fprintf(stderr, "pn_tt: ikres refused (shape, or no `%s` program in this build)\n", IKRES_PROGRAM);
+        return NULL;
+    }
+    r = calloc(1, sizeof(*r));
+    if (!r)
+        return NULL;
+    r->device = device;
+    r->strip_tiles = strip_tiles;
+    r->vector_tiles = ft_tt_op_ikres_vector_tiles(strip_tiles);
+    r->vectors = vectors;
+    r->host_values = (size_t)3u * strip_tiles * FT_TT_OP_IKRES_TILE_VALUES; /* >= the taps, queries, gamma */
+    if ((size_t)ft_tt_op_ikres_const_tiles() * FT_TT_OP_IKRES_TILE_VALUES > r->host_values)
+        r->host_values = (size_t)ft_tt_op_ikres_const_tiles() * FT_TT_OP_IKRES_TILE_VALUES;
+    r->host = calloc(r->host_values, sizeof(uint16_t));
+    if (!r->host ||
+        pn_tt_dram_alloc_any(device, (size_t)vectors * r->vector_tiles * PN_TT_TILE_BF16, &r->pool) != 0 ||
+        pn_tt_zero_dram(device, r->pool.logical_bank, (uint32_t)r->pool.address,
+                        (size_t)vectors * r->vector_tiles * PN_TT_TILE_BF16) != 0 ||
+        pn_tt_dram_alloc_any(device, (size_t)r->vector_tiles * PN_TT_TILE_BF16, &r->vbuf) != 0)
+        goto fail;
+    ft_tt_op_ikres_build_constants(strip_tiles, 1e-6f, eps_norm, conv_scale, r->host);
+    if (pn_tt_dram_alloc_any(device, (size_t)ft_tt_op_ikres_const_tiles() * PN_TT_TILE_BF16, &r->constants) != 0 ||
+        pn_tt_write_dram(device, r->constants.logical_bank, (uint32_t)r->constants.address, r->host,
+                         (size_t)ft_tt_op_ikres_const_tiles() * PN_TT_TILE_BF16) != 0)
+        goto fail;
+    residency.strip_tiles = strip_tiles;
+    if (!pn_tt_prepare_family_on_core(device, &r->member, IKRES_PROGRAM, "ikres", IKRES_CORE_ENV, core,
+                                      PN_TT_ONCARD_TRIAD_MASK))
+        goto fail;
+    if (ft_tt_op_ikres_place_cbs(&residency, placed, r->member.cb_buffer, sizeof(r->member.cb_buffer),
+                                 &r->member.cb_mask) != FT_TT_OK) {
+        fprintf(stderr, "pn_tt: the ikres circular buffers do not fit (%zu B)\n", ft_tt_op_ikres_l1_bytes(&residency));
+        pn_tt_residency_release(&r->member);
+        goto fail;
+    }
+    if (!pn_tt_start_family(&r->member))
+        goto fail;
+    fprintf(stderr, "pn_tt: ikres on the card — core %u, E %u, a pool of %u stream vectors (%.1f MiB)\n", core,
+            32u * strip_tiles, vectors,
+            (double)vectors * r->vector_tiles * PN_TT_TILE_BF16 / (1024.0 * 1024.0));
+    return r;
+fail:
+    fprintf(stderr, "pn_tt: ikres did not arm\n");
+    pn_tt_ikres_release(r);
+    return NULL;
+}
+
+void pn_tt_ikres_release(pn_tt_ikres *r) {
+    if (!r)
+        return;
+    if (r->member.core_x || r->member.core_y)
+        pn_tt_residency_release(&r->member);
+    free(r->host);
+    free(r);
+}
+
+int pn_tt_ikres_put(pn_tt_ikres *r, uint32_t v, const float *x) {
+    if (v >= r->vectors)
+        return -1;
+    ft_tt_op_ikres_build_vector(x, r->strip_tiles, r->host);
+    return pn_tt_write_dram(r->device, r->pool.logical_bank,
+                            (uint32_t)r->pool.address + v * r->vector_tiles * PN_TT_TILE_BF16, r->host,
+                            (size_t)r->vector_tiles * PN_TT_TILE_BF16);
+}
+
+int pn_tt_ikres_get(pn_tt_ikres *r, uint32_t v, float *x) {
+    if (v >= r->vectors ||
+        pn_tt_read_dram(r->device, r->pool.logical_bank, (uint32_t)r->pool.address + v * r->vector_tiles * PN_TT_TILE_BF16,
+                        r->host, (size_t)r->vector_tiles * PN_TT_TILE_BF16) != 0)
+        return -1;
+    ft_tt_op_ikres_read_vector(r->host, r->strip_tiles, x);
+    return 0;
+}
+
+int pn_tt_ikres_taps(pn_tt_ikres *r, const float *w, pn_tt_ikres_buffer *out) {
+    const uint32_t dt = ft_tt_op_ikres_dense_tiles(r->strip_tiles);
+    uint16_t *t = calloc((size_t)12u * dt * FT_TT_OP_IKRES_TILE_VALUES, sizeof(uint16_t));
+    int rc;
+
+    if (!t)
+        return -1;
+    ft_tt_op_ikres_build_taps(w, r->strip_tiles, t);
+    rc = ikr_place(r, t, 12u * dt, out);
+    free(t);
+    return rc;
+}
+
+int pn_tt_ikres_queries(pn_tt_ikres *r, const float *q, uint32_t nq, pn_tt_ikres_buffer *out) {
+    if (nq == 0u || nq > FT_TT_OP_IKRES_MAX_QUERIES)
+        return -1;
+    ft_tt_op_ikres_build_queries(q, nq, r->strip_tiles, r->host);
+    return ikr_place(r, r->host, 3u * nq * ft_tt_op_ikres_dense_tiles(r->strip_tiles), out);
+}
+
+int pn_tt_ikres_gamma(pn_tt_ikres *r, const float *gamma, pn_tt_ikres_buffer *out) {
+    ft_tt_op_ikres_build_gamma(gamma, r->strip_tiles, r->host);
+    return ikr_place(r, r->host, 3u * ft_tt_op_ikres_dense_tiles(r->strip_tiles), out);
+}
+
+int pn_tt_ikres_history(pn_tt_ikres *r, pn_tt_ikres_buffer *out) {
+    ft_tt_buffer b;
+    const size_t bytes = (size_t)3u * ft_tt_op_ikres_dense_tiles(r->strip_tiles) * PN_TT_TILE_BF16;
+
+    if (pn_tt_dram_alloc_any(r->device, bytes, &b) != 0)
+        return -1;
+    out->bank = b.logical_bank;
+    out->address = (uint32_t)b.address;
+    return pn_tt_ikres_zero_history(r, out);
+}
+
+int pn_tt_ikres_zero_history(pn_tt_ikres *r, const pn_tt_ikres_buffer *h) {
+    return pn_tt_zero_dram(r->device, h->bank, h->address,
+                           (size_t)3u * ft_tt_op_ikres_dense_tiles(r->strip_tiles) * PN_TT_TILE_BF16);
+}
+
+int pn_tt_ikres_conv(pn_tt_ikres *r, uint32_t cur, uint32_t out, int residual, const pn_tt_activation *x,
+                     const pn_tt_ikres_buffer *taps, const pn_tt_ikres_buffer *hist, const uint32_t order[3]) {
+    const ft_tt_op_ikres_common c = ikr_common(r);
+    const ft_tt_op_operand xo = pn_tt_operand(r->device, x), to = ikr_operand(r, taps->bank, taps->address),
+                           ho = ikr_operand(r, hist->bank, hist->address);
+    uint32_t words[FT_TT_OP_IKRES_WORDS];
+
+    if (cur >= r->vectors || out >= r->vectors || x->tile_count < r->strip_tiles ||
+        ft_tt_op_ikres_conv_words(&c, cur, out, residual, &xo, &to, &ho, order, words) != FT_TT_OK)
+        return -1;
+    return ikr_run(r, words);
+}
+
+int pn_tt_ikres_add(pn_tt_ikres *r, uint32_t cur, uint32_t out, const float *v) {
+    const ft_tt_op_ikres_common c = ikr_common(r);
+    const ft_tt_op_operand vo = ikr_operand(r, r->vbuf.logical_bank, (uint32_t)r->vbuf.address);
+    uint32_t words[FT_TT_OP_IKRES_WORDS];
+
+    if (cur >= r->vectors || out >= r->vectors)
+        return -1;
+    ft_tt_op_ikres_build_vector(v, r->strip_tiles, r->host);
+    if (pn_tt_write_dram(r->device, r->vbuf.logical_bank, (uint32_t)r->vbuf.address, r->host,
+                         (size_t)r->vector_tiles * PN_TT_TILE_BF16) != 0 ||
+        ft_tt_op_ikres_add_words(&c, cur, out, &vo, words) != FT_TT_OK)
+        return -1;
+    return ikr_run(r, words);
+}
+
+int pn_tt_ikres_mix(pn_tt_ikres *r, const uint32_t *rows, uint32_t nr, uint32_t nq, const pn_tt_ikres_buffer *queries,
+                    const pn_tt_ikres_buffer *gamma, const pn_tt_activation *outputs) {
+    const ft_tt_op_ikres_common c = ikr_common(r);
+    const ft_tt_op_operand qo = ikr_operand(r, queries->bank, queries->address),
+                           go = gamma ? ikr_operand(r, gamma->bank, gamma->address) : qo,
+                           oo = pn_tt_operand(r->device, outputs);
+    uint32_t words[FT_TT_OP_IKRES_WORDS];
+
+    for (uint32_t i = 0; i < nr; i++)
+        if (rows[i] >= r->vectors)
+            return -1;
+    if (outputs->tile_count < nq * r->strip_tiles ||
+        ft_tt_op_ikres_mix_words(&c, rows, nr, nq, &qo, gamma ? &go : NULL, &oo, r->strip_tiles * PN_TT_TILE_BF16,
+                                 words) != FT_TT_OK)
+        return -1;
+    return ikr_run(r, words);
+}
+
+void pn_tt_ikres_stats(const pn_tt_ikres *r, uint64_t *runs, double *seconds) {
+    *runs = r ? r->runs : 0u;
+    *seconds = r ? r->run_s : 0.0;
+}
+
+#endif /* USE_TT */

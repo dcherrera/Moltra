@@ -34,6 +34,17 @@
 #define MAX_SECONDS 1200.0
 #define MIN_SECONDS 0.5
 #define DEFAULT_MAX_NEW 1024
+#define SPLIT_SLACK_SECONDS 10.0   /* each cut moves up to 5 s, so a piece is at most MAX_SECONDS + 10 s */
+#define PROMPT_ROWS 256            /* the prompt around the audio rows, a short context text included */
+
+int pn_asr_ring_cap(int ctx_cap, const pn_asr_hparams *hp)
+{
+    if (!hp || hp->sample_rate <= 0 || hp->hop <= 0)
+        return ctx_cap;
+    int frames = (int)((MAX_SECONDS + SPLIT_SLACK_SECONDS) * hp->sample_rate / hp->hop) + 1;
+    int need = pn_asr_encoder_tokens(frames) + PROMPT_ROWS + DEFAULT_MAX_NEW;
+    return ctx_cap > 0 && ctx_cap < need ? ctx_cap : need;
+}
 
 static double now_s(void)
 {
@@ -133,6 +144,28 @@ static int argmax(const float *v, int n)
     return best;
 }
 
+/* PN_ASR_DUMP: steps.txt, each step's top two tokens and their logit gap (a near tie or a real disagreement). */
+static FILE *dump_steps_open(void)
+{
+    const char *dir = getenv("PN_ASR_DUMP");
+    if (!dir || !dir[0])
+        return NULL;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/steps.txt", dir);
+    return fopen(path, "w");
+}
+
+static void dump_step(FILE *f, int step, const float *v, int n)
+{
+    if (!f || n < 2)
+        return;
+    int a = argmax(v, n), b = a == 0;
+    for (int i = 0; i < n; i++)
+        if (i != a && v[i] > v[b])
+            b = i;
+    fprintf(f, "%d %d %.6f %d %.6f %.6f\n", step, a, v[a], b, v[b], v[a] - v[b]);
+}
+
 static int is_stop(const pn_asr_hparams *hp, uint32_t t)
 {
     return t == hp->tok_stop[0] || t == hp->tok_stop[1] || t == hp->tok_im_end;
@@ -160,7 +193,18 @@ static int append_raw(raw_text *r, const char *piece)
     return 0;
 }
 
-/* Hand on_delta the transcript text decoded since the last call (after "<asr_text>" unless forced). */
+char *pn_asr_token_bytes(ft_tokenizer *tok, int id)
+{
+    char *sym = ft_decode(tok, &id, 1);
+    if (!sym || ft_get_model_type(tok) != 0)   /* 0: byte-level BPE */
+        return sym;
+    char *bytes = gpt2_bytes_decode(sym);
+    free(sym);
+    return bytes;
+}
+
+/* Hand on_delta the transcript text decoded since the last call (after "<asr_text>" unless forced), up to the last
+ * whole UTF-8 character. */
 static int stream_delta(raw_text *r, pn_asr_delta_fn fn, void *user)
 {
     const char *tag = r->forced ? r->raw : strstr(r->raw, "<asr_text>");
@@ -169,10 +213,14 @@ static int stream_delta(raw_text *r, pn_asr_delta_fn fn, void *user)
     size_t start = (size_t)(tag - r->raw) + (r->forced ? 0 : 10);
     if (r->streamed < start)
         r->streamed = start;
-    if (r->len <= r->streamed)
+    size_t end = r->streamed + pn_asr_utf8_whole(r->raw + r->streamed, r->len - r->streamed);
+    if (end <= r->streamed)
         return 0;
+    char held = r->raw[end];
+    r->raw[end] = 0;
     int stop = fn(r->raw + r->streamed, user);
-    r->streamed = r->len;
+    r->raw[end] = held;
+    r->streamed = end;
     return stop;
 }
 
@@ -180,47 +228,38 @@ static int stream_delta(raw_text *r, pn_asr_delta_fn fn, void *user)
 static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok_list *t, int audio_at, int n_audio,
                   const float *emb, int max_new, pn_asr_delta_fn fn, void *user, raw_text *raw, double *prefill_s)
 {
-    const float **rows = calloc((size_t)t->n, sizeof(float *));
-    if (!rows)
+    pn_asr_decoder dec;
+    unsigned char *use = calloc((size_t)t->n, 1);
+    float *logits = malloc((size_t)m->config.n_vocab * sizeof(float));
+    if (!use || !logits || pn_asr_decoder_cpu(&dec, m, st) != 0) {
+        free(use);
+        free(logits);
         return -1;
-    for (int i = 0; i < n_audio; i++)
-        rows[audio_at + i] = emb + (size_t)i * (size_t)hp->out_dim;
-    double t0 = now_s();
-    pn_state_reset(st);
-    tm_tensor *logits = pn_llama_prefill(m, t->v, rows, t->n, st);
-    for (int i = 0; !logits && i < t->n; i++) {   /* the per-token path when the batched one declines */
-        if (i)
-            tm_free(logits);
-        st->embd_override = rows[i];
-        logits = m->forward(m, rows[i] ? 0 : t->v[i], st);
-        st->embd_override = NULL;
-        if (!logits)
-            break;
-        if (i + 1 < t->n) {
-            tm_free(logits);
-            logits = NULL;
-        }
     }
-    free(rows);
+    memset(use + audio_at, 1, (size_t)n_audio);
+    double t0 = now_s();
+    int ok = dec.reset(dec.ctx) == 0 && dec.prefill(dec.ctx, t->v, emb, use, t->n, logits, NULL) == 0;
+    free(use);
     *prefill_s = now_s() - t0;
-    if (logits)
-        dump_stage("logits0.f32", (const float *)logits->data, (size_t)logits->shape[0]);
-    int n = 0;
-    for (; logits && n < max_new; n++) {
-        int tok = argmax((const float *)logits->data, logits->shape[0]);
-        tm_free(logits);
-        logits = NULL;
+    int n = ok ? 0 : -1;
+    if (ok)
+        dump_stage("logits0.f32", logits, (size_t)dec.n_vocab);
+    FILE *steps = ok ? dump_steps_open() : NULL;
+    for (; ok && n < max_new; n++) {
+        int tok = argmax(logits, dec.n_vocab);
+        dump_step(steps, n, logits, dec.n_vocab);
         if (is_stop(hp, (uint32_t)tok))
             break;
-        char *piece = ft_decode(m->tokenizer, &tok, 1);
+        char *piece = pn_asr_token_bytes(m->tokenizer, tok);
         int bad = !piece || append_raw(raw, piece) != 0;
         free(piece);
-        if (bad || stream_delta(raw, fn, user) != 0)
+        if (bad || stream_delta(raw, fn, user) != 0 || dec.step(dec.ctx, (uint32_t)tok, logits, NULL) != 0)
             break;
-        logits = m->forward(m, (uint32_t)tok, st);
     }
-    if (logits)
-        tm_free(logits);
+    if (steps)
+        fclose(steps);
+    pn_asr_decoder_close(&dec);
+    free(logits);
     return n;
 }
 
@@ -249,6 +288,13 @@ static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr
         goto out;
     double t1 = now_s();
     int max_new = opts && opts->max_new_tokens > 0 ? opts->max_new_tokens : DEFAULT_MAX_NEW;
+    int room = pn_dense_session_max_seq(&model->config) - t.n;   /* never past the ring */
+    if (room < 1) {
+        pn_logf("qwen3-asr: the prompt (%d rows) does not fit the context (%d)\n", t.n,
+                pn_dense_session_max_seq(&model->config));
+        goto out;
+    }
+    max_new = max_new < room ? max_new : room;
     out->n_tokens = decode(model, state, hp, &t, audio_at, n_audio, emb, max_new, on_delta, user, &raw, &out->prefill_s);
     out->decode_s = now_s() - t1 - out->prefill_s;
     if (out->n_tokens < 0)

@@ -38,6 +38,8 @@ typedef struct {
     char  *tenant;     /* optional X-Moltra-Tenant (else X-Pantheon-Tenant) value (owned), or
                         * NULL: the customer a trusted gateway names
                         * (gateway_mode.h; read only in gateway mode). */
+    char  *content_type; /* optional Content-Type header value (owned), or NULL:
+                        * a multipart body's boundary is read from it. */
 } hs_request;
 
 /* Room for hs_set_thread_response_headers. */
@@ -101,6 +103,10 @@ void hs_request_free(hs_request *req);
 
 /** Send a complete JSON response with the given HTTP status code. */
 void hs_send_json(int client_fd, int status, const char *json_body);
+
+/** Send a complete response of blen bytes with the given Content-Type value. */
+void hs_send_body(int client_fd, int status, const char *content_type, const char *body,
+                  size_t blen);
 
 /**
  * Send an OpenAI-shaped error response:
@@ -199,9 +205,25 @@ int hs_send_sse(int client_fd, const char *json_data);
  * `text` must not contain a newline. Returns 0, or -1 when the client is gone. */
 int hs_send_sse_comment(int client_fd, const char *text);
 
+/** Send one named SSE event: "event: <event>\ndata: <json>\n\n" (event and json without
+ * newlines). Returns 0, or -1 when the client is gone. */
+int hs_send_sse_event(int client_fd, const char *event, const char *json_data);
+
 /** Send the terminal "data: [DONE]\n\n" SSE event. Returns 0, or -1 when the
  * client is gone. */
 int hs_end_sse(int client_fd);
+
+/**
+ * Begin a streamed body of unknown length (Transfer-Encoding: chunked) with the given
+ * Content-Type; the same send timeout as hs_begin_sse. Returns 0, or -1 when the client is gone.
+ */
+int hs_begin_chunked(int client_fd, const char *content_type);
+
+/** Send one chunk (len > 0; nothing is sent for 0). Returns 0, or -1 when the client is gone. */
+int hs_send_chunk(int client_fd, const void *data, size_t len);
+
+/** End a chunked body (the zero-length chunk). Returns 0, or -1 when the client is gone. */
+int hs_end_chunked(int client_fd);
 
 /** Close a client connection. */
 void hs_close(int client_fd);

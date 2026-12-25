@@ -374,6 +374,8 @@ int pn_local_desktop_run(const pn_local_desktop_opts *o, char *err, size_t err_c
     c->desktop = 1;
     c->no_mdns = 1;
     snprintf(c->unix_path, sizeof(c->unix_path), "%s", o->listen_unix);
+    c->mem_budget = o->mem_budget_bytes;
+    snprintf(c->unit_type, sizeof(c->unit_type), "%s", o->unit_type && o->unit_type[0] ? o->unit_type : "mac-cpu");
     snprintf(c->store_dir, sizeof(c->store_dir), "%s", o->store_dir);
     if (pn_local_path_join(c->state_dir, sizeof(c->state_dir), o->store_dir, "state") != 0 ||
         pn_local_mkdir_p(c->state_dir, 0700) != 0 || pn_local_mkdir_p(c->store_dir, 0700) != 0) {

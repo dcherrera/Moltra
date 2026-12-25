@@ -69,6 +69,8 @@ typedef struct {
     int                desktop;          /* desktop mode: a 0600 unix socket for this user only, no pairing,
                                           * keys, people, relay, hosts or LAN discovery */
     char               unix_path[PN_LOCAL_PATH_MAX]; /* desktop mode: the socket */
+    uint64_t           mem_budget;       /* desktop mode: what loads may use (0 = the machine's RAM) */
+    char               unit_type[16];    /* desktop mode: the host CPU unit's type ("mac-cpu") */
     int                allow_http;       /* --allow-http: curl may use http/file
                                           * (local mirrors, tests); integrity is
                                           * still the signature + sha256 */

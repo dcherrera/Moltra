@@ -4,7 +4,8 @@
  * @file   qwen3_asr_load.h
  * @brief  The Qwen3-ASR audio tower from a `qwen3asr` GGUF (plain, or a kept .ingot already acquired): hyper-
  *         parameters, token ids, encoder weights (matrices point into the mapping in their stored type, vectors are
- *         f32 copies), with every shape checked. The decoder half loads through the dense Qwen3 loader.
+ *         f32 copies), with every shape checked. The decoder half loads through the dense Qwen3 loader. Also the
+ *         transcript token text (pn_asr_token_bytes).
  *
  * @status Done.
  * @issues None
@@ -37,5 +38,15 @@ pn_qwen3_asr_model *pn_qwen3_asr_attach(pn_gguf_file *gguf, char *err, size_t er
 
 /** Free what attach made (NULL-safe; takes the engine's void *). */
 void pn_qwen3_asr_free(void *model);
+
+struct ft_tokenizer;
+
+/** A generated token's bytes (qwen3_asr.c): on a byte-level BPE vocab its symbols (Ġ for a space, Ã¤ for ä) are
+ * mapped back to the bytes they stand for. New string (caller frees), or NULL. */
+char *pn_asr_token_bytes(struct ft_tokenizer *tok, int id);
+
+/** The decoder's KV ring for one transcription piece (qwen3_asr.c): the operator's ctx_cap (0 = none) lowered to
+ * what the longest piece needs (its audio rows, the prompt, the default new tokens), never raised. */
+int pn_asr_ring_cap(int ctx_cap, const pn_asr_hparams *hp);
 
 #endif /* PN_QWEN3_ASR_LOAD_H */

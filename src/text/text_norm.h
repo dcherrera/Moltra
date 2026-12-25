@@ -6,15 +6,14 @@
  *         ordinals, years and decades, ranges, fractions, units, phone-style digit groups,
  *         common abbreviations and titles, roman numerals after names and section words,
  *         and symbols, all turned into words. US English in v1.
- *
- * Punctuation that carries prosody (. , ! ? ; : quotes) is kept; an abbreviation's period is
- * dropped unless it also ends the sentence. Text that is not recognised passes through
- * unchanged (UTF-8 bytes are copied as they are).
- *
  * @status None
  * @issues - Heteronym-like readings ("St." Saint / Street, "Dr." Doctor / Drive) are decided
  *           by capitalisation of the neighbour words only.
  * @todo   None
+ *
+ * Punctuation that carries prosody (. , ! ? ; : quotes) is kept; an abbreviation's period is
+ * dropped unless it also ends the sentence. Text that is not recognised passes through
+ * unchanged (UTF-8 bytes are copied as they are).
  */
 #ifndef PN_TEXT_NORM_H
 #define PN_TEXT_NORM_H

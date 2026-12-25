@@ -4,6 +4,9 @@
  * @file   mp3_huff.c
  * @brief  Layer III quantisation and Huffman coding of one granule (long blocks, no
  *         scalefactors): the global-gain search, region / table selection and the bit writer.
+ * @status None
+ * @issues None
+ * @todo   None
  *
  * Quantisation is the standard's ix = nint(|xr| * 2^(-(gg - 210)/4))^(3/4) - 0.0946); the
  * decoder reverses it as ix^(4/3) * 2^((gg - 210)/4). With no psychoacoustic model the gain is
@@ -11,10 +14,6 @@
  * fits the granule's share of the frame. Regions: every (region0_count, region1_count) pair is
  * tried over per-scalefactor-band cost sums, each region taking its cheapest table that can
  * code its largest value.
- *
- * @status None
- * @issues None
- * @todo   None
  */
 #include "mp3_internal.h"
 

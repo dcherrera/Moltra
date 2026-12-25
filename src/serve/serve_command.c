@@ -71,7 +71,10 @@
 #include "../accel/die_manager.h"
 #include "gateway_mode.h"
 #include "gateway_request_gate.h"
+#include "openai_audio.h"
 #include "openai_embeddings.h"
+#include "openai_music.h"
+#include "openai_speech.h"
 #include "http_server.h"
 #include "model_admin.h"
 #include "model_registry.h"
@@ -436,6 +439,48 @@ static int dispatch(int cfd, serve_ctx *ctx, const hs_request *req)
             return 0;
         }
         oai_handle_embeddings(cfd, ctx->reg, req->body);
+        pn_serve_generation_leave();
+        return 0;
+    }
+    if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/v1/audio/generations") == 0) {
+        /* Bracketed like chat: a drain waits for an in-flight song too. */
+        if (pn_serve_generation_enter() != 0) {
+            hs_send_error_ex(cfd, 503, "server_shutting_down",
+                             "the server is shutting down; retry shortly",
+                             "Retry-After: 1\r\n");
+            return 0;
+        }
+        oai_handle_music(cfd, ctx->reg, req);
+        pn_serve_generation_leave();
+        return 0;
+    }
+    if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/v1/audio/speech") == 0) {
+        /* Bracketed like chat: a drain waits for in-flight narration too. */
+        if (pn_serve_generation_enter() != 0) {
+            hs_send_error_ex(cfd, 503, "server_shutting_down",
+                             "the server is shutting down; retry shortly",
+                             "Retry-After: 1\r\n");
+            return 0;
+        }
+        oai_handle_speech(cfd, ctx->reg, req);
+        pn_serve_generation_leave();
+        return 0;
+    }
+    if (strcmp(req->method, "GET") == 0 && strncmp(req->path, "/v1/audio/voices", 16) == 0 &&
+        (req->path[16] == '\0' || req->path[16] == '?')) {
+        oai_handle_voices(cfd, ctx->reg, req);
+        return 0;
+    }
+    if (strcmp(req->method, "POST") == 0 &&
+        strcmp(req->path, "/v1/audio/transcriptions") == 0) {
+        /* Bracketed like chat: a drain waits for an in-flight transcription too. */
+        if (pn_serve_generation_enter() != 0) {
+            hs_send_error_ex(cfd, 503, "server_shutting_down",
+                             "the server is shutting down; retry shortly",
+                             "Retry-After: 1\r\n");
+            return 0;
+        }
+        oai_handle_transcriptions(cfd, ctx->reg, req);
         pn_serve_generation_leave();
         return 0;
     }
@@ -1157,6 +1202,8 @@ int pn_serve_main(int argc, char **argv)
         /* Protect each model's mode-suffixed slots (`<base>-orch`/`-act`/`-chat`)
          * from the 12 h backstop while a watch on their base is alive. */
         pn_session_watch_install_backstop_hooks(watch);
+    /* Narration: the engine speaks with any speech model pn_load opened (openai_speech.h). */
+    oai_speech_set_backend(oai_speech_engine_backend());
     serve_ctx ctx = { .reg = &reg, .watch = watch };
 
     int listen_fd = unix_path ? hs_listen_unix(unix_path) : hs_listen(host, port);
