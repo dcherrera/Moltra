@@ -4,8 +4,9 @@
  * @file   test_qwen3_asr_decoder.c
  * @brief  The CPU pn_asr_decoder on a tiny dense model it writes (F32, output_norm = 1): prefill and step logits
  *         equal the LM head applied to the hidden_out they return, and that hidden state is RMS-normed; reset
- *         replays bit-identically; an embedding-override row equals the token it copies; the per-token fallback
- *         (a forward the batched prefill does not take) matches the batched path; state->hidden_out is cleared.
+ *         replays bit-identically; an embedding-override row equals the token it copies, and a row unlike every
+ *         token changes the answer on the batched, per-token and all-F32 forwards alike; a Qwen3 model on the
+ *         all-F32 forward is refused; state->hidden_out is cleared.
  *
  * @status Done.
  * @issues None
@@ -194,6 +195,43 @@ int main(void)
     CHECK(g_forward_calls == 3);
     CHECK(head_of_hidden(slow, h_slow) && max_diff(slow, l1, V) < 1e-4f);
     m->forward = fast;
+
+    /* A row unlike every token's: a dropped override would give the placeholder token's answer instead. */
+    float *fresh = noise(D, 99, 0.5f), lx[V], hx[D], lx_slow[V], lx32[V], hx32[D], lt[V];
+    CHECK(fresh != NULL);
+    CHECK(dec.reset(dec.ctx) == 0 && dec.prefill(dec.ctx, holes, fresh, use, 3, lx, hx) == 0 && head_of_hidden(lx, hx));
+    for (uint32_t t = 0; t < V; t++) {
+        const uint32_t row[3] = { 1, t, 3 };
+        CHECK(dec.reset(dec.ctx) == 0 && dec.prefill(dec.ctx, row, NULL, NULL, 3, lt, NULL) == 0);
+        CHECK(max_diff(lx, lt, V) > 1e-3f);
+    }
+    m->forward = counting_forward;
+    CHECK(dec.reset(dec.ctx) == 0 && dec.prefill(dec.ctx, holes, fresh, use, 3, lx_slow, NULL) == 0);
+    CHECK(max_diff(lx_slow, lx, V) < 1e-4f);
+    m->forward = fast;
+
+    /* The all-F32 forward (the path a weight type off the quantized list takes) on the same file. */
+    pn_gguf_file *g = pn_gguf_open(path);
+    pn_config cfg32 = m->config;
+    pn_llama_weights *w32 = g ? pn_llama_load_gguf(g, &cfg32) : NULL;
+    CHECK(w32 != NULL);
+    if (w32) {
+        void *qw = m->weights;
+        m->weights = w32;
+        m->forward = pn_llama_forward_f32;
+        CHECK(dec.reset(dec.ctx) == 0 && dec.prefill(dec.ctx, holes, fresh, use, 3, lx32, hx32) == 0);
+        CHECK(head_of_hidden(lx32, hx32) && max_diff(lx32, lx, V) < 1e-4f);
+        pn_asr_decoder refused;
+        m->config.arch = PN_ARCH_QWEN3;   /* no q/k norm on this path: a Qwen3 decoder is refused, not run wrong */
+        CHECK(pn_asr_decoder_cpu(&refused, m, st) == -1);
+        m->config.arch = PN_ARCH_LLAMA;
+        m->weights = qw;
+        m->forward = fast;
+        pn_llama_weights_free(w32);
+    }
+    if (g)
+        pn_gguf_close(g);
+    free(fresh);
 
     pn_asr_decoder_close(&dec);
     CHECK(dec.ctx == NULL);

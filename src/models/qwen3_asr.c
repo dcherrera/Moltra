@@ -160,7 +160,18 @@ static int append_raw(raw_text *r, const char *piece)
     return 0;
 }
 
-/* Hand on_delta the transcript text decoded since the last call (after "<asr_text>" unless forced). */
+char *pn_asr_token_bytes(ft_tokenizer *tok, int id)
+{
+    char *sym = ft_decode(tok, &id, 1);
+    if (!sym || ft_get_model_type(tok) != 0)   /* 0: byte-level BPE */
+        return sym;
+    char *bytes = gpt2_bytes_decode(sym);
+    free(sym);
+    return bytes;
+}
+
+/* Hand on_delta the transcript text decoded since the last call (after "<asr_text>" unless forced), up to the last
+ * whole UTF-8 character. */
 static int stream_delta(raw_text *r, pn_asr_delta_fn fn, void *user)
 {
     const char *tag = r->forced ? r->raw : strstr(r->raw, "<asr_text>");
@@ -169,10 +180,14 @@ static int stream_delta(raw_text *r, pn_asr_delta_fn fn, void *user)
     size_t start = (size_t)(tag - r->raw) + (r->forced ? 0 : 10);
     if (r->streamed < start)
         r->streamed = start;
-    if (r->len <= r->streamed)
+    size_t end = r->streamed + pn_asr_utf8_whole(r->raw + r->streamed, r->len - r->streamed);
+    if (end <= r->streamed)
         return 0;
+    char held = r->raw[end];
+    r->raw[end] = 0;
     int stop = fn(r->raw + r->streamed, user);
-    r->streamed = r->len;
+    r->raw[end] = held;
+    r->streamed = end;
     return stop;
 }
 
@@ -200,7 +215,7 @@ static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok
         int tok = argmax(logits, dec.n_vocab);
         if (is_stop(hp, (uint32_t)tok))
             break;
-        char *piece = ft_decode(m->tokenizer, &tok, 1);
+        char *piece = pn_asr_token_bytes(m->tokenizer, tok);
         int bad = !piece || append_raw(raw, piece) != 0;
         free(piece);
         if (bad || stream_delta(raw, fn, user) != 0 || dec.step(dec.ctx, (uint32_t)tok, logits, NULL) != 0)

@@ -93,6 +93,11 @@ int pn_asr_decoder_cpu(pn_asr_decoder *d, pn_model *model, pn_state *state)
 {
     if (!d || !model || !state || !model->forward)
         return -1;
+    if (model->forward == pn_llama_forward_f32 && model->config.arch == PN_ARCH_QWEN3) {
+        pn_logf("qwen3-asr decoder: the model loaded on the all-F32 llama path (its weight type is not on the "
+                "quantized path), which has no Qwen3 q/k norm\n");
+        return -1;
+    }
     cpu_dec *c = calloc(1, sizeof(*c));
     if (!c)
         return -1;

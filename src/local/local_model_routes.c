@@ -273,9 +273,11 @@ static void write_loaded_status(json_writer *jw, pn_local_ctx *ctx, const pn_loa
                   row->slots_held, row->seat_free ? "true" : "false");
         /* The model's own capabilities and live numbers; a music row (the music backend's), or a row whose model
          * reports none, says what the registry knows. */
-        if ((row->music || !pn_local_write_row_stats(jw, ctx, e->catalog_id)) && (row->transcription || row->music))
-            jw_printf(jw, ",\"capabilities\":[%s%s%s]", row->transcription ? "\"transcription\"" : "",
-                      row->transcription && row->music ? "," : "", row->music ? "\"music\"" : "");
+        if ((row->music || !pn_local_write_row_stats(jw, ctx, e->catalog_id)) &&
+            (row->transcription || row->music || row->speech))
+            jw_printf(jw, ",\"capabilities\":[%s%s%s%s%s]", row->transcription ? "\"transcription\"" : "",
+                      row->transcription && (row->music || row->speech) ? "," : "", row->music ? "\"music\"" : "",
+                      row->music && row->speech ? "," : "", row->speech ? "\"speech\"" : "");
         write_progress(jw, prog);
         jw_raw(jw, "}");
         return;
