@@ -3159,6 +3159,12 @@ tests/kokoro_text_ids: tests/kokoro_text_ids.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HD
 	$(CC) $(CFLAGS) -o $@ tests/kokoro_text_ids.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# Desktop mode with a real model over the socket: refusal, cancel (held open by the test-only hook), serving.
+tests/test_local_desktop_load: CFLAGS += -DPN_LOCAL_TEST_CATALOG_KEY -DPN_LOCAL_TEST_LOAD_HOLD
+tests/test_local_desktop_load: tests/test_local_desktop_load.c tests/local_test_support.h $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_local_desktop_load.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # The serve's sockets are close-on-exec (children never hold them).
 tests/test_http_cloexec: tests/test_http_cloexec.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_http_cloexec.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
