@@ -56,8 +56,12 @@ typedef struct zim_vae_ops {
 
 /** The CPU VAE ops (thread count shared with pn_dit_ops_cpu). */
 const zim_vae_ops *zim_vae_ops_cpu(void);
+/** The CUDA VAE ops, on the die pn_dit_ops_cuda picked (zimage_ops_cuda.c); NULL without CUDA or before it. */
+const zim_vae_ops *zim_vae_ops_cuda(void);
 /** Test hook: im2col floats per conv chunk (0 = the default 16M); results do not depend on it. */
 void zim_vae_cpu_set_chunk_floats(size_t n);
+/** The same for the CUDA VAE ops (a no-op without CUDA). */
+void zim_vae_cuda_set_chunk_floats(size_t n);
 
 /** One transformer block (refiner or main). Norm gammas are backend buffers. */
 typedef struct {
@@ -135,6 +139,9 @@ typedef struct zim_model {
     int n_owned, cap_owned;
     pn_dit_buf **bufs;
     int n_bufs, cap_bufs;
+    /* weights moved into the backend (ops->weight_upload), freed at close */
+    pn_dit_weight **dev_w;
+    int n_dev_w, cap_dev_w;
 } zim_model;
 
 /** A tensor's bytes (a coded file: decoded in place first), or NULL; release gives a coded tensor's memory back. */
@@ -159,6 +166,12 @@ zim_model *zim_from_gguf(pn_gguf_file *gguf, zim_te_format te_format, int owns_g
  * the text encoder as Q8_0. The VAE stays as stored (f32 math).
  */
 zim_model *zim_open_q8(const char *path);
+/**
+ * Open on an op backend (NULL, NULL: the CPU). dit_q8 = the q8 profile's DiT. A backend with weight_upload
+ * gets every matrix as it loads (quantised first when dit_q8) and no host copy is kept.
+ */
+zim_model *zim_open_ops(const char *path, int dit_q8, zim_te_format te_format, const pn_dit_ops *ops,
+                        const zim_vae_ops *vops);
 void zim_close(zim_model *m);
 
 /** Tokenize `prompt` through the model's template: prefix + prompt + suffix, specials as single ids. */

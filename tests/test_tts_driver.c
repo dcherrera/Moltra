@@ -157,6 +157,27 @@ static void test_plan(void)
     }
 }
 
+/* Runs of quiet 10 ms windows (RMS at or under -50 dBFS, the trim threshold) between loud ones:
+ * the pauses a listener hears. */
+static size_t quiet_gaps(const float *x, size_t n, size_t *gaps, size_t max)
+{
+    size_t w = MS(10), ng = 0, end = 0;
+    int seen = 0;
+
+    for (size_t lo = 0; lo + w <= n; lo += w) {
+        double s = 0;
+        for (size_t i = lo; i < lo + w; i++)
+            s += (double)x[i] * x[i];
+        if (sqrt(s / (double)w) <= 0.0031623)
+            continue;
+        if (seen && lo > end && ng < max)
+            gaps[ng++] = lo - end;
+        seen = 1;
+        end = lo + w;
+    }
+    return ng;
+}
+
 static void test_render(void)
 {
     fake f;
@@ -177,9 +198,17 @@ static void test_render(void)
     CHECK(pn_tts_chunk_seed(42, 0) != pn_tts_chunk_seed(42, 1) && pn_tts_chunk_seed(42, 1) == pn_tts_chunk_seed(43, 0),
           "seed rule is splitmix64(seed + k)");
     CHECK(pn_tts_chunk_seed(0, 0) == 0xE220A8397B1DCDAFull, "splitmix64 known value");
-    /* each chunk: tone + 30 ms kept each side; pauses 300 (sentence) and 700 (paragraph) */
-    want = MS(10) * (20 + 9 + 10) + 3 * 2 * MS(30) + MS(300) + MS(700);
+    /* tones, 30 ms kept before the first and after the last; between chunks the quiet heard is the
+     * pause itself (300 sentence, 700 paragraph): the kept edges count toward it */
+    want = MS(10) * (20 + 9 + 10) + 2 * MS(30) + MS(300) + MS(700);
     CHECK(r.n >= want - 3 * MS(10) && r.n <= want + 3 * MS(10), "render: %zu samples, want ~%zu", r.n, want);
+    {
+        size_t gaps[4], ng = quiet_gaps(r.pcm, r.n, gaps, 4);
+        CHECK(ng == 2 && labs((long)gaps[0] - (long)MS(300)) <= (long)MS(10) &&
+                  labs((long)gaps[1] - (long)MS(700)) <= (long)MS(10),
+              "render: heard pauses %zu: %.1f / %.1f ms, want 300 / 700", ng, ng > 0 ? 1e3 * gaps[0] / RATE : 0.0,
+              ng > 1 ? 1e3 * gaps[1] / RATE : 0.0);
+    }
     CHECK(s.n == r.n && s.pieces == 3 && memcmp(s.pcm, r.pcm, sizeof(float) * r.n) == 0,
           "streamed pieces equal the result (%zu vs %zu, %d pieces)", s.n, r.n, s.pieces);
     CHECK(s.unfaded == 0, "%d pieces with unfaded edges", s.unfaded);

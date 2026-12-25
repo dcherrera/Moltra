@@ -71,8 +71,10 @@
 #include "../accel/die_manager.h"
 #include "gateway_mode.h"
 #include "gateway_request_gate.h"
+#include "asr_backend.h"
 #include "openai_audio.h"
 #include "openai_embeddings.h"
+#include "openai_frames.h"
 #include "openai_music.h"
 #include "openai_speech.h"
 #include "http_server.h"
@@ -471,6 +473,30 @@ static int dispatch(int cfd, serve_ctx *ctx, const hs_request *req)
             return 0;
         }
         oai_handle_speech(cfd, ctx->reg, req);
+        pn_serve_generation_leave();
+        return 0;
+    }
+    if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/v1/audio/voices/encode") == 0) {
+        /* Bracketed like narration: a drain waits for an in-flight encode too. */
+        if (pn_serve_generation_enter() != 0) {
+            hs_send_error_ex(cfd, 503, "server_shutting_down",
+                             "the server is shutting down; retry shortly",
+                             "Retry-After: 1\r\n");
+            return 0;
+        }
+        oai_handle_voice_encode(cfd, ctx->reg, req);
+        pn_serve_generation_leave();
+        return 0;
+    }
+    if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/v1/frames/interpolations") == 0) {
+        /* Bracketed like chat: a drain waits for in-flight in-betweens too. */
+        if (pn_serve_generation_enter() != 0) {
+            hs_send_error_ex(cfd, 503, "server_shutting_down",
+                             "the server is shutting down; retry shortly",
+                             "Retry-After: 1\r\n");
+            return 0;
+        }
+        oai_handle_frames(cfd, ctx->reg, req);
         pn_serve_generation_leave();
         return 0;
     }
@@ -1224,6 +1250,7 @@ int pn_serve_main(int argc, char **argv)
     /* Narration: the engine speaks with any speech model pn_load opened (openai_speech.h). */
     oai_speech_set_backend(oai_speech_engine_backend());
     serve_ctx ctx = { .reg = &reg, .watch = watch };
+    oai_audio_set_backend(pn_asr_audio_backend());   /* POST /v1/audio/transcriptions */
 
     int listen_fd = unix_path ? hs_listen_unix(unix_path) : hs_listen(host, port);
     if (unix_path) {

@@ -64,6 +64,8 @@ static void note_old_name(int argc, char **argv) {
     fprintf(stderr, "pantheon is now moltra; this name keeps working\n");
 }
 
+int pn_transcribe_main(int argc, char **argv);
+
 static void stream_print_cb(const char *token, void *user_data) {
     (void)user_data;
     printf("%s", token);
@@ -84,6 +86,9 @@ int main(int argc, char **argv) {
     /* `pantheon local ...` is the appliance mode of the serve (src/local/). */
     if (argc > 1 && strcmp(argv[1], "local") == 0)
         return pn_local_main(argc - 1, argv + 1);
+    /* `moltra transcribe ...`: one WAV through a speech-recognition model (cli/transcribe.c). */
+    if (argc > 1 && strcmp(argv[1], "transcribe") == 0)
+        return pn_transcribe_main(argc - 1, argv + 1);
     /* `moltra speak ...` narrates text with a speech model (src/models/tts.c). */
     if (argc > 1 && strcmp(argv[1], "speak") == 0)
         return pn_speak_main(argc - 1, argv + 1);

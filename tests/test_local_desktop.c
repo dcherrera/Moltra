@@ -3,7 +3,8 @@
 /**
  * @file   test_local_desktop.c
  * @brief  Moltra Local desktop mode in a child process: the socket is 0600; over it (curl --unix-socket)
- *         /local/hardware and /v1/models answer 200; pairing, people, keys and hosts routes answer 404; SIGTERM
+ *         /local/hardware and /v1/models answer 200; POST /v1/frames/interpolations reaches its route; pairing,
+ *         people, keys and hosts routes answer 404; SIGTERM
  *         stops it with exit 0 and the socket file is gone.
  *
  * @status Done.
@@ -95,6 +96,7 @@ int main(void)
     CHECK(up);
     CHECK(stat(SOCK, &st) == 0 && (st.st_mode & 0777) == 0600);
     CHECK(status_of("GET", "/v1/models") == 200);
+    CHECK(status_of("POST", "/v1/frames/interpolations") == 400);   /* reaches the route: no multipart body */
     CHECK(status_of("GET", "/local/people") == 404);
     CHECK(status_of("GET", "/local/keys") == 404);
     CHECK(status_of("POST", "/local/pair") == 404);

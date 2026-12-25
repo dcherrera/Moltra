@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 #include "engine.h"
+#include "../models/qwen3_asr_load.h"
 #include "engine_pool.h"
 #include "pn_log.h"
 #include "grammar_mask_shortlist.h"
@@ -291,6 +292,7 @@ static pn_arch detect_arch_from_gguf(pn_gguf_file *gguf) {
     }
     if (strcmp(arch, "qwen2") == 0) return PN_ARCH_QWEN2;
     if (strcmp(arch, "qwen3") == 0) return PN_ARCH_QWEN3;
+    if (strcmp(arch, "qwen3asr") == 0) return PN_ARCH_QWEN3_ASR;
     if (strcmp(arch, "zimage") == 0) return PN_ARCH_ZIMAGE;
     if (strcmp(arch, "rife") == 0) return PN_ARCH_RIFE;
     if (strcmp(arch, "phi") == 0)   return PN_ARCH_PHI;
@@ -1314,8 +1316,22 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
 
     /* Only the Qwen4 loader decodes a coded GGUF's tensors (layer by layer at upload); every other
      * loader reads the mapping directly, whose coded bytes fault. */
-    if (pn_gguf_is_coded(gguf) && arch != PN_ARCH_QWEN4EXP && arch != PN_ARCH_ZIMAGE) {
-        pn_load_guard_refuse(path, "a .ingot weights file loads only for Qwen4 and Z-Image (decoded at load)");
+    /* Qwen3-ASR decodes every tensor once here (it computes from the decoded weights on the CPU).
+     * A CUDA build that may upload decodes only what loading reads on the host: the GPU uploads
+     * decode, upload and release the rest a layer at a time, and the ASR block below decodes
+     * the rest if the model stays on the CPU. */
+    pn_gguf_tensor_pick asr_pick = NULL;
+#if defined(USE_CUDA) && defined(PN_HAVE_ASR_CUDA)
+    if (!(opts && opts->cpu_only))
+        asr_pick = pn_qwen3_asr_host_pick;
+#endif
+    if (pn_gguf_is_coded(gguf) && arch == PN_ARCH_QWEN3_ASR && pn_gguf_acquire(gguf, asr_pick, gguf, 4) != 0) {
+        pn_load_guard_refuse(path, "the .ingot weights did not decode");
+        pn_gguf_close(gguf);
+        return NULL;
+    }
+    if (pn_gguf_is_coded(gguf) && arch != PN_ARCH_QWEN4EXP && arch != PN_ARCH_ZIMAGE && arch != PN_ARCH_QWEN3_ASR) {
+        pn_load_guard_refuse(path, "a .ingot weights file loads only for Qwen4, Z-Image and Qwen3-ASR (decoded at load)");
         pn_gguf_close(gguf);
         return NULL;
     }
@@ -1529,7 +1545,8 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
             pn_gguf_close(gguf);
             return NULL;
         }
-    } else if (arch == PN_ARCH_LLAMA || arch == PN_ARCH_QWEN2 || arch == PN_ARCH_QWEN3 || arch == PN_ARCH_MISTRAL || arch == PN_ARCH_MIXTRAL) {
+    } else if (arch == PN_ARCH_LLAMA || arch == PN_ARCH_QWEN2 || arch == PN_ARCH_QWEN3 || arch == PN_ARCH_MISTRAL || arch == PN_ARCH_MIXTRAL ||
+               arch == PN_ARCH_QWEN3_ASR) {
         /* Try quantized loader first */
         pn_llama_qweights *qw = pn_llama_load_gguf_quantized(gguf, &model->config);
         if (qw) {
@@ -1597,6 +1614,37 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         return NULL;
     }
 
+    /* Qwen3-ASR: the decoder runs as plain Qwen3 (NEOX RoPE, qk-norm); the audio tower rides along. */
+    if (arch == PN_ARCH_QWEN3_ASR) {
+        model->config.arch = PN_ARCH_QWEN3;
+        char asr_err[256];
+#if defined(USE_CUDA) && defined(PN_HAVE_ASR_CUDA)
+        /* A coded GGUF whose decoder stayed on the CPU: decode what the die would have taken. */
+        if (asr_pick && pn_gguf_is_coded(gguf) && !pn_llama_model_gpu_loaded(model) &&
+            pn_gguf_acquire(gguf, NULL, NULL, 4) != 0) {
+            pn_load_guard_refuse(path, "the .ingot weights did not decode");
+            pn_model_free(model);
+            pn_gguf_close(gguf);
+            return NULL;
+        }
+#endif
+        if (!(model->asr = pn_qwen3_asr_attach(gguf, asr_err, sizeof(asr_err)))) {
+            pn_logf("engine: qwen3asr: %s", asr_err);
+            pn_model_free(model);
+            pn_gguf_close(gguf);
+            return NULL;
+        }
+        /* The KV ring is eager f32: size it to one piece, not the session default. */
+        model->config.ctx_cap = pn_asr_ring_cap(model->config.ctx_cap, &((pn_qwen3_asr_model *)model->asr)->hp);
+#if defined(USE_CUDA) && defined(PN_HAVE_ASR_CUDA)
+        if (pn_qwen3_asr_cuda_attach(model, model->asr, asr_err, sizeof(asr_err)) != 0) {
+            pn_logf("engine: qwen3asr: %s", asr_err);
+            pn_model_free(model);
+            pn_gguf_close(gguf);
+            return NULL;
+        }
+#endif
+    }
     model->tokenizer = pn_tokenizer_from_gguf(gguf);
     if (!model->tokenizer) {
         pn_logf("pn_load: failed to build tokenizer\n");
@@ -1664,6 +1712,7 @@ void pn_model_free(pn_model *model) {
     if (!model) return;
 
     if (model->vision) pn_vision_free((pn_vision_model *)model->vision);
+    if (model->asr) pn_qwen3_asr_free(model->asr);
 
 #ifdef USE_TT
     /* Tenstorrent residency shares the `gpu` slot, so it is claimed FIRST and by the
@@ -4600,14 +4649,6 @@ void pn_output_free(pn_output *out) {
     if (!out) return;
     free(out->data);
     free(out);
-}
-
-char* pn_transcribe(pn_model *model, pn_state *state,
-                    const float *audio_samples, int n_samples,
-                    int sample_rate) {
-    (void)model; (void)state; (void)audio_samples; (void)n_samples; (void)sample_rate;
-    pn_logf("pn_transcribe: not yet supported (requires Whisper model)\n");
-    return NULL;
 }
 
 int pn_synthesize(pn_model *model, pn_state *state,

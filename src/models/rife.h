@@ -5,6 +5,10 @@
  * @brief  RIFE 4.25 (IFNet) op table: the image ops the frame-interpolation forward is written in,
  *         behind one struct of function pointers so the same model code runs on every backend.
  *
+ * @status None
+ * @issues None
+ * @todo   None
+ *
  * Conventions (every backend):
  *   - Activations are f32, channel-first, one image: [C][H][W]. A pointer is backend memory (host on
  *     the CPU, device on a GPU); pointer arithmetic selects channels, so a channel concat is the
@@ -14,10 +18,6 @@
  *     backends agree bit for bit on everything but the GEMM sums, whose order is the backend's.
  *   - Flow is 2 channels (x then y) in pixels of the image it warps.
  *   - Every op returns 0, or -1 on bad arguments or a backend failure.
- *
- * @status None
- * @issues None
- * @todo   None
  */
 #ifndef PN_MODELS_RIFE_H
 #define PN_MODELS_RIFE_H
