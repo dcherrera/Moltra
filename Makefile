@@ -636,7 +636,8 @@ INGOT_SRC = $(wildcard $(FOUNDRY)/ingot/core/*.c $(FOUNDRY)/ingot/codec/*.c \
 # CUDA: a coded Qwen4 trunk decodes on the dies at load (ingot_fc_decode through fc_cuda; the
 # kernels are embedded in the regenerated PTX header).
 ifdef USE_CUDA
-  INGOT_SRC += $(FOUNDRY)/ingot/cuda/ingot_cuda_image.c $(FOUNDRY)/ingot/cuda/ingot_cuda_fc.c
+  INGOT_SRC += $(FOUNDRY)/ingot/cuda/ingot_cuda_image.c $(FOUNDRY)/ingot/cuda/ingot_cuda_fc.c \
+	$(FOUNDRY)/ingot/cuda/ingot_cuda_walk_host.c
 endif
 INGOT_OBJS = $(addprefix $(INGOT_OBJDIR)/,$(notdir $(INGOT_SRC:.c=.o)))
 INGOT_HDR  = $(wildcard $(FOUNDRY)/ingot/*/*.h) $(FOUNDRY)/tt/convert/ft_sha256.h \
