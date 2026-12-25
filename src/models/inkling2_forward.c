@@ -388,6 +388,8 @@ static FILE *g_shadow;
 static float *g_sh_a;                    /* [NV][E] each variant's attention contribution */
 static float g_sh_err[PN_IK_PROBE_NV][3]; /* score RMS, weight L1, output relative error vs variant 0 */
 static int g_sh_pos = -1, g_sh_visit;
+static int g_sh_fixcard = -1;            /* the card attention's variant (kind 5 mixes on it) */
+static float *g_sh_x;                    /* [NV][E] each variant's router input */
 
 void pn_ik_set_shadow(FILE *f) {
     g_shadow = f;
@@ -417,6 +419,10 @@ static void shadow_attn(const pn_ik_model *m, const pn_ik_layer *L, int il, cons
         double es = 0.0, ew = 0.0, eo = 0.0, no = 0.0;
         long ns = 0;
 
+        if (V->kind >= 4) { /* a mix variant: its attention is ref64's or fixcard's (shadow_route) */
+            g_sh_err[vi][0] = g_sh_err[vi][1] = g_sh_err[vi][2] = NAN;
+            continue;
+        }
         for (int h = 0; h < H && V->kind < 2; h++) {
             const int g = h / group;
             float *out = ov + (size_t)h * (size_t)hd;
@@ -767,6 +773,133 @@ static void attention(const pn_ik_model *m, const pn_ik_state *s, const pn_ik_la
     free(q), free(kp), free(vp), free(r), free(sink), free(o), free(gate), free(wo), free(tk), free(tv);
 }
 
+/* A balanced pairwise tree over x[0..n) in fp32. */
+static float tree_sum(const float *x, int n) {
+    if (n == 1)
+        return x[0];
+    return tree_sum(x, n / 2) + tree_sum(x + n / 2, n - n / 2);
+}
+
+/* The shadow's FFN depth mix (one query) of rows (oldest block first, then cur) under PN_IK_MIX_* `flags`, with
+ * the FFN norm after it when `gamma` (no loop controller). PN_IK_MIX_CARD is depth_mix's card arithmetic; the fp32
+ * forms are pn_ik_mix with one association changed; F64 is the reference. */
+static void shadow_mix(const float *const *rows, int nr, const float *query, int E, unsigned flags, const float *gamma,
+                       float eps, float *out) {
+    float *st = zalloc((size_t)nr * (size_t)E), *t = zalloc((size_t)(E > nr ? E : nr));
+    double *sd = calloc((size_t)nr * (size_t)E, sizeof(double)), w[MAX_BLOCKS + 1];
+
+    if (!sd)
+        abort();
+    if (flags & PN_IK_MIX_CARD) {
+        ft_ikr_mix(rows, nr, query, 1, E, gamma, eps, out);
+        free(st), free(t), free(sd);
+        return;
+    }
+    for (int r = 0; r < nr; r++) { /* row order: pn_ik_mix's (newest block, ..., oldest, cur) unless REV */
+        const float *x = (flags & PN_IK_MIX_REV) || r == nr - 1 ? rows[r] : rows[nr - 2 - r];
+        double ss = 0.0;
+
+        for (int i = 0; i < E; i++)
+            ss += (flags & PN_IK_MIX_F64) ? (double)x[i] * (double)x[i] : (double)(x[i] * x[i]);
+        if (flags & PN_IK_MIX_F64) {
+            const double inv = 1.0 / sqrt(ss / E + 1e-6);
+
+            for (int i = 0; i < E; i++)
+                sd[(size_t)r * (size_t)E + (size_t)i] = (double)x[i] * inv;
+        } else {
+            const float inv = 1.0f / sqrtf((float)(ss / E) + 1e-6f);
+
+            for (int i = 0; i < E; i++)
+                st[(size_t)r * (size_t)E + (size_t)i] = x[i] * inv;
+        }
+    }
+    {
+        double mx = -DBL_MAX, sum = 0.0;
+        float fs[MAX_BLOCKS + 1], fmx = -FLT_MAX;
+        const float scale = 1.0f / sqrtf((float)E);
+
+        for (int r = 0; r < nr; r++) {
+            const float *x = st + (size_t)r * (size_t)E;
+            float dot = 0.0f;
+
+            if (flags & PN_IK_MIX_F64) {
+                double d = 0.0;
+
+                for (int i = 0; i < E; i++)
+                    d += sd[(size_t)r * (size_t)E + (size_t)i] * (double)query[i];
+                w[r] = d / sqrt((double)E);
+                mx = fmax(mx, w[r]);
+                continue;
+            }
+            if (flags & PN_IK_MIX_TREE) {
+                for (int i = 0; i < E; i++)
+                    t[i] = x[i] * query[i];
+                dot = tree_sum(t, E);
+            } else if (flags & PN_IK_MIX_BLK32) {
+                for (int b = 0; b < E; b += 32) {
+                    float part = 0.0f;
+
+                    for (int i = b; i < b + 32 && i < E; i++)
+                        part += x[i] * query[i];
+                    dot += part;
+                }
+            } else {
+                for (int i = 0; i < E; i++)
+                    dot += x[i] * query[i];
+            }
+            fs[r] = dot;
+            fmx = fmaxf(fmx, dot * scale);
+        }
+        if (flags & PN_IK_MIX_F64) {
+            for (int r = 0; r < nr; r++)
+                sum += (w[r] = exp(w[r] - mx));
+            for (int r = 0; r < nr; r++)
+                w[r] /= sum;
+            for (int i = 0; i < E; i++) {
+                double acc = 0.0;
+
+                for (int r = 0; r < nr; r++)
+                    acc += w[r] * sd[(size_t)r * (size_t)E + (size_t)i];
+                sd[i] = acc; /* row 0 is no longer read */
+            }
+            if (gamma) {
+                double ss = 0.0;
+
+                for (int i = 0; i < E; i++)
+                    ss += sd[i] * sd[i];
+                for (int i = 0; i < E; i++)
+                    out[i] = (float)(sd[i] / sqrt(ss / E + (double)eps) * (double)gamma[i]);
+            } else {
+                for (int i = 0; i < E; i++)
+                    out[i] = (float)sd[i];
+            }
+            free(st), free(t), free(sd);
+            return;
+        }
+        for (int r = 0; r < nr; r++) { /* softmax_scaled's form */
+            fs[r] = expf(fs[r] * scale - fmx);
+            sum += fs[r];
+        }
+        for (int r = 0; r < nr; r++)
+            fs[r] = (float)(fs[r] / sum);
+        for (int i = 0; i < E; i++) {
+            float acc = 0.0f;
+
+            for (int r = 0; r < nr; r++)
+                t[r] = fs[r] * st[(size_t)r * (size_t)E + (size_t)i];
+            if (flags & PN_IK_MIX_TREE)
+                acc = tree_sum(t, nr);
+            else
+                for (int r = 0; r < nr; r++)
+                    acc += t[r];
+            out[i] = acc;
+        }
+        if (gamma)
+            pn_ik_rmsnorm(out, gamma, E, eps, out);
+    }
+    free(st), free(t), free(sd);
+}
+
 /* The router's top-k as moe() takes it, and every expert's selection key. */
 static void shadow_select(const pn_ik_model *m, const pn_ik_layer *L, const float *x_in, int16_t *ids, float *sel) {
     const int E = m->hp.n_embd, n = m->hp.n_expert, k = m->hp.n_expert_used;
@@ -810,22 +943,42 @@ static void shadow_route(const pn_ik_model *m, const pn_ik_layer *L, int il, int
         g_sh_pos = pos, g_sh_visit = 0;
     head[0] = pos, head[1] = g_sh_visit++, head[2] = il, head[3] = ip;
     fwrite(head, sizeof head, 1, g_shadow);
+    if (g_sh_fixcard < 0)
+        for (int vi = 0; vi < PN_IK_PROBE_NV; vi++)
+            if (strcmp(pn_ik_probe_variants[vi].name, "fixcard") == 0)
+                g_sh_fixcard = vi;
+    if (!g_sh_x)
+        g_sh_x = zalloc((size_t)PN_IK_PROBE_NV * (size_t)E);
     for (int vi = 0; vi < PN_IK_PROBE_NV; vi++) {
-        const pn_ik_model *mm = pn_ik_probe_variants[vi].kind == 2 ? &plain : m;
-        const float *av = g_sh_a + (size_t)vi * (size_t)E;
+        const pn_ik_probe_variant *V = &pn_ik_probe_variants[vi];
+        const pn_ik_model *mm = V->kind == 2 ? &plain : m;
+        const int src = V->kind == 4 ? 0 : V->kind == 5 ? g_sh_fixcard : vi;
+        const float *av = g_sh_a + (size_t)src * (size_t)E;
 
         for (int i = 0; i < E; i++)
             a2[i] = ip % m->hp.block == 0 ? av[i] : cur[i] + av[i];
-        pn_ik_mix((const float *const *)blocks->v, blocks->n, a2, L->ffn_query, 1, E, x);
+        if (V->kind >= 4) {
+            const float *rows[MAX_BLOCKS + 1];
+
+            for (int r = 0; r < blocks->n; r++)
+                rows[r] = blocks->v[r];
+            rows[blocks->n] = a2;
+            shadow_mix(rows, blocks->n + 1, L->ffn_query, E, V->flags, msgs ? NULL : L->ffn_norm, m->hp.eps, x);
+        } else {
+            pn_ik_mix((const float *const *)blocks->v, blocks->n, a2, L->ffn_query, 1, E, x);
+        }
         if (msgs) {
             control(mm, L, 3, x, msgs + 3 * E, y);
             memcpy(x, y, (size_t)E * sizeof(float));
         }
-        pn_ik_rmsnorm(x, L->ffn_norm, E, m->hp.eps, x);
+        if (V->kind < 4 || msgs)
+            pn_ik_rmsnorm(x, L->ffn_norm, E, m->hp.eps, x);
+        memcpy(g_sh_x + (size_t)vi * (size_t)E, x, (size_t)E * sizeof(float));
         shadow_select(mm, L, x, ids[vi], sel + (size_t)vi * (size_t)n);
     }
     for (int vi = 0; vi < PN_IK_PROBE_NV; vi++) {
         const float *sv = sel + (size_t)vi * (size_t)n, *a0 = g_sh_a, *av = g_sh_a + (size_t)vi * (size_t)E;
+        const float *x0 = g_sh_x, *xv = g_sh_x + (size_t)vi * (size_t)E;
         float rec[7], next = -FLT_MAX;
         double da = 0.0, na = 0.0, dk = 0.0;
 
@@ -838,8 +991,12 @@ static void shadow_route(const pn_ik_model *m, const pn_ik_layer *L, int il, int
                 next = fmaxf(next, sv[e]);
             dk += (double)(sv[e] - sel[e]) * (double)(sv[e] - sel[e]);
         }
+        /* the attention contribution's error, or for a mix variant the router input's (vs ref64's) */
         for (int i = 0; i < E; i++)
-            da += (double)(av[i] - a0[i]) * (double)(av[i] - a0[i]), na += (double)a0[i] * (double)a0[i];
+            if (pn_ik_probe_variants[vi].kind >= 4)
+                da += (double)(xv[i] - x0[i]) * (double)(xv[i] - x0[i]), na += (double)x0[i] * (double)x0[i];
+            else
+                da += (double)(av[i] - a0[i]) * (double)(av[i] - a0[i]), na += (double)a0[i] * (double)a0[i];
         rec[0] = sv[ids[vi][k - 1]], rec[1] = next;
         rec[2] = g_sh_err[vi][0], rec[3] = g_sh_err[vi][1], rec[4] = g_sh_err[vi][2];
         rec[5] = na > 0.0 ? (float)sqrt(da / na) : 0.0f, rec[6] = (float)sqrt(dk / (double)n);
