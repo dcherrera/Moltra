@@ -31,10 +31,10 @@ typedef struct {
 } pn_ace_lm_meta;
 
 typedef enum {
-    PN_ACE_LM_PLAN,          /* phase 1: caption + lyrics, the assistant turn open (the LM writes <think>...) */
-    PN_ACE_LM_PLAN_UNCOND,   /* phase 1's unconditional row: lyrics only */
-    PN_ACE_LM_CODES,         /* phase 2: phase 1's prompt + <think>\n<CoT YAML></think>\n\n */
-    PN_ACE_LM_CODES_UNCOND   /* phase 2's unconditional row: the negative prompt, an empty think block */
+    PN_ACE_LM_PLAN,          /* the plan phase: caption + lyrics, the assistant turn open (the LM writes <think>...) */
+    PN_ACE_LM_PLAN_UNCOND,   /* the plan phase's unconditional row: lyrics only */
+    PN_ACE_LM_CODES,         /* the codes phase: the plan phase's prompt + <think>\n<CoT YAML></think>\n\n */
+    PN_ACE_LM_CODES_UNCOND   /* the codes phase's unconditional row: the negative prompt, an empty think block */
 } pn_ace_lm_prompt_kind;
 
 /** Copy the request's fields (instrumental: lyrics "[Instrumental]", language "unknown"). 0 or -1. */

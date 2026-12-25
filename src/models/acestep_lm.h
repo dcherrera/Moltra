@@ -2,11 +2,12 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   acestep_lm.h
- * @brief  The ACE-Step 5 Hz LM planner on the CPU (Qwen3 dense through llama.c, F32 view of the BF16 file): phase 1
- *         writes the chain of thought when a song field is missing (bpm, duration, key, time signature), under the
- *         CoT state machine with the given fields injected; phase 2 writes the song's audio codes, two rows per
- *         token (the conditioned prompt and the negative one, l = u + cfg * (c - u)), the head computed only for
- *         the rows phase 2 may pick (end + codes 0..63,999), exactly int(duration * 5) codes then the end.
+ * @brief  The ACE-Step 5 Hz LM planner on the CPU (Qwen3 dense through llama.c, F32 view of the BF16 file): the
+ *         plan phase writes the chain of thought when a song field is missing (bpm, duration, key, time signature),
+ *         under the CoT state machine with the given fields injected; the codes phase writes the song's audio codes,
+ *         two rows per token (the conditioned prompt and the negative one, l = u + cfg * (c - u)), the head computed
+ *         only for the rows the codes phase may pick (end + codes 0..63,999), exactly int(duration * 5) codes then
+ *         the end.
  *         Sampling: temperature, then top-k, then top-p (nucleus), on a seeded generator of our own.
  *
  * @status Done.
@@ -27,16 +28,16 @@
 extern "C" {
 #endif
 
-#define PN_ACE_LM_CODES_ALLOWED 64000   /* phase 2 picks codes 0 .. 63,999 (the original's processor) */
+#define PN_ACE_LM_CODES_ALLOWED 64000   /* the codes phase picks codes 0 .. 63,999 (the original's processor) */
 #define PN_ACE_LM_CODES_PER_SECOND 5
-#define PN_ACE_LM_PLAN_BUDGET 2048      /* phase-1 tokens at most */
+#define PN_ACE_LM_PLAN_BUDGET 2048      /* plan-phase tokens at most */
 
 typedef struct {
     float temperature, top_p, cfg;
     int top_k;              /* 0 = off */
     uint64_t seed;
     int use_cot_caption;    /* 1: the CoT's caption replaces the request's (the reference's default) */
-    int use_fsm;            /* 1: phase 1 under the CoT state machine */
+    int use_fsm;            /* 1: the plan phase under the CoT state machine */
 } pn_ace_lm_opts;
 
 /** Defaults: temperature 0.85, top-p 0.9, top-k off, CFG 2.0, seed 0, CoT caption on, state machine on. */
@@ -70,9 +71,9 @@ void pn_ace_rng_seed(pn_ace_rng *r, uint64_t seed);
 int pn_ace_lm_sample(float *logits, int V, float temperature, float top_p, int top_k, pn_ace_rng *r);
 
 /**
- * Plan a song: phase 1 when bpm, duration, key or time signature is missing (fills `meta`, gap fill), then phase 2
- * into *codes (malloc'd, values 0 .. 63,999), *n_codes = int(duration * 5). `cancel` (may be NULL) is asked once per
- * token; nonzero stops with -2. 0, -1 or -2.
+ * Plan a song: the plan phase when bpm, duration, key or time signature is missing (fills `meta`, gap fill), then
+ * the codes phase into *codes (malloc'd, values 0 .. 63,999), *n_codes = int(duration * 5). `cancel` (may be NULL)
+ * is asked once per token; nonzero stops with -2. 0, -1 or -2.
  */
 int pn_ace_lm_plan(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o, int **codes, int *n_codes,
                    int (*cancel)(void *), void *user);
