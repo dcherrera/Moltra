@@ -288,7 +288,8 @@ int main(int argc, char **argv)
     int max_frames = argc > 5 ? atoi(argv[5]) : 400;
     if (max_frames < 1 || max_frames >= MAX_STEPS)
         max_frames = 400;
-    pn_load_opts lo = { .cpu_only = dump };
+    /* the talker's KV ring sized to these lines (short prompts) + the frame cap, not one utterance's maximum */
+    pn_load_opts lo = { .cpu_only = dump, .ctx_cap = 512 + max_frames + 1 };
     double t0 = now_s();
     pn_model *m = pn_load_ex(argv[1], &lo);
     if (!m || !m->tts) {

@@ -118,6 +118,20 @@ static fc_buffer *up_v(cp_cuda *c, const pn_vbuf *b, int n)
     return b->ptr && b->count == (size_t)n ? llama_gpu_vec_upload(c->ctx, b->ptr, n) : NULL;
 }
 
+/* The attachment's host copy of a matrix, released once the die holds it (generation never reads it again: the
+ * code predictor runs on the die); its upload's host view is cleared with it. */
+static void drop_host(pn_q3tts_model *m, pn_vbuf *b, pn_qweight *h)
+{
+    for (int i = 0; b->ptr && i < m->n_owned; i++)
+        if (m->owned[i].ptr == b->ptr) {
+            m->ops->release(&m->owned[i]);
+            m->owned[i] = (pn_vbuf){ 0 };
+            break;
+        }
+    *b = (pn_vbuf){ 0 };
+    h->data = NULL;
+}
+
 /* The step body: row in c->in at position c->pos -> final-normed hidden in c->xn. No host sync inside. */
 static void cp_body(cp_cuda *c)
 {
@@ -270,6 +284,20 @@ int pn_q3tts_cuda_attach(pn_model *model, char *err, size_t err_cap)
         free(be);
         return -1;
     }
+    for (int i = 0; i < c->layers; i++) {   /* ~700 MB of host f32 the die now holds */
+        q3t_cp_layer *H = &m->cp.layer[i];
+        cp_layer *L = &c->L[i];
+        drop_host(m, &H->q, &L->hq);
+        drop_host(m, &H->k, &L->hk);
+        drop_host(m, &H->v, &L->hv);
+        drop_host(m, &H->o, &L->ho);
+        drop_host(m, &H->gate, &L->hgate);
+        drop_host(m, &H->up, &L->hup);
+        drop_host(m, &H->down, &L->hdown);
+    }
+    drop_host(m, &m->cp.proj_w, &c->hproj);
+    for (int k = 0; k < Q3T_CODEBOOKS - 1; k++)
+        drop_host(m, &m->cp.head[k], &c->hhead[k]);
     *be = (q3t_cp_backend){ .ctx = c, .step = cp_cuda_step, .free = cp_cuda_free };
     m->cp_dev = be;
     return 0;
