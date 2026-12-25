@@ -422,6 +422,29 @@ char* pn_transcribe(pn_model *model, pn_state *state,
                     const float *audio_samples, int n_samples,
                     int sample_rate);
 
+/* ---- Moltra Local in desktop mode: for a program on this machine ---- */
+
+typedef struct {
+    const char *listen_unix;      /* the socket (made 0600; keep its folder 0700) */
+    const char *store_dir;        /* model store; its state/ folder holds the session registry */
+    const char *catalog_url;      /* the signed catalog, as Moltra Local fetches it; NULL = the default */
+    const char *unit_type;        /* the host CPU unit's type, NULL = "mac-cpu" */
+    uint64_t mem_budget_bytes;    /* what loads may use, 0 = the RAM; a load that does not fit is refused */
+    int threads;
+} pn_local_desktop_opts;
+
+/*
+ * Serve Moltra Local's model routes (the /local/models/ family, /local/catalog, /local/hardware,
+ * /admin/models/unload and the /v1/ API) on a unix socket with no pairing, keys, people,
+ * relay, hosts or LAN discovery: the socket's mode is the access control (docs/local/README.md, Desktop
+ * mode). Blocks until pn_local_desktop_stop. 0, or -1 with the reason in err.
+ * Thread-safe: no (one per process). Reentrant: no. Signal-safe: no
+ */
+int pn_local_desktop_run(const pn_local_desktop_opts *opts, char *err, size_t err_cap);
+
+/* Ask a running desktop serve to stop (drains, then returns from pn_local_desktop_run). Signal-safe: yes */
+void pn_local_desktop_stop(void);
+
 /*
  * Text-to-speech: synthesize audio from text.
  * Writes audio samples to *out_samples (caller frees with free()).
@@ -482,6 +505,14 @@ void pn_tts_result_free(pn_tts_result *r);
  * 0 (with *n = 0 for a model with no presets), or -1 for a model that is not a speech model.
  */
 int pn_tts_voices(const pn_model *m, char ***ids, size_t *n);
+
+/*
+ * Resample mono float PCM from rate_in to rate_out (any pair; Kaiser-windowed sinc, src/audio/resample.h).
+ * *out is new (caller frees), *n_out = round(n * rate_out / rate_in). 0, or -1 on bad rates / no memory.
+ *
+ * Thread-safe: yes  Reentrant: yes  Signal-safe: no
+ */
+int pn_resample(const float *in, size_t n, int rate_in, int rate_out, float **out, size_t *n_out);
 
 /*
  * Attach a vision encoder (an llama.cpp-style "clip" mmproj GGUF) to a loaded
@@ -768,6 +799,7 @@ pn_model *pn_open(const char *path, const pn_open_opts *opts, char *err, size_t 
 #define PN_CAP_CHAT       1u
 #define PN_CAP_EMBED      2u
 #define PN_CAP_TRANSCRIBE 4u
+#define PN_CAP_SPEECH     8u   /* text to speech (pn_tts_synthesize) */
 #define PN_CAP_MUSIC      16u   /* songs: pn_music_generate (ACE-Step) */
 
 /** What a loaded model can do (PN_CAP_*). */

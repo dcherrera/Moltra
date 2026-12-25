@@ -5,7 +5,8 @@
  * @brief  PNG and pixel conversions: encode -> decode round trip; files from another encoder (a
  *         compressed fixture; every row filter incl. Paeth ties; gray, gray+alpha, RGBA with alpha out);
  *         refusals (bad CRC, truncation, oversize, 16-bit) and 4000 byte flips without a crash; and the
- *         u8 <-> f32 [-1, 1] formulas incl. round-half-even and NaN.
+ *         u8 <-> f32 [-1, 1] formulas incl. round-half-even and NaN; luma; Lanczos resize against
+ *         Pillow's own expected bytes and an independent implementation (both pass orders).
  *
  * @status None
  * @issues None
@@ -242,6 +243,157 @@ static void test_rgb_conversions(void) {
     ASSERT_TRUE(e[0] == 126 || e[0] == 127);
 }
 
+/* ---- Lanczos resize: Pillow's own expected values (Tests/test_image_resample.py) ---- */
+
+/* Pillow make_case: two `color` squares (top-left, bottom-right) on 255 - color, `ch` equal channels. */
+static void pil_case(uint8_t *img, int n, int ch, int color) {
+    for (int y = 0; y < n; y++)
+        for (int x = 0; x < n; x++)
+            for (int c = 0; c < ch; c++)
+                img[((size_t)y * n + x) * ch + c] = (uint8_t)(((x < n / 2) == (y < n / 2)) ? color : 255 - color);
+}
+
+/* Pillow make_sample: the top-left quarter given, the rest mirrored (and inverted off the diagonal). */
+static int pil_sample(int x, int y, int n, const uint8_t *q) {
+    const int h = n / 2, xm = x < h ? x : n - 1 - x, ym = y < h ? y : n - 1 - y, v = q[ym * h + xm];
+    return (x < h) == (y < h) ? v : 255 - v;
+}
+
+static int pil_check(int sn, int dn, const uint8_t *q, int ch) {
+    uint8_t src[16 * 16 * 3], dst[16 * 16 * 3];
+    pil_case(src, sn, ch, 0xe1);
+    if (pn_u8_resize_lanczos(src, sn, sn, ch, dst, dn, dn) != 0)
+        return 0;
+    for (int y = 0; y < dn; y++)
+        for (int x = 0; x < dn; x++)
+            for (int c = 0; c < ch; c++)
+                if (dst[((size_t)y * dn + x) * ch + c] != pil_sample(x, y, dn, q))
+                    return 0;
+    return 1;
+}
+
+static void test_lanczos_pillow(void) {
+    static const uint8_t reduce[16] = { 0xe1, 0xe0, 0xe4, 0xd7, 0xe0, 0xdf, 0xe3, 0xd6,
+                                        0xe4, 0xe3, 0xe7, 0xda, 0xd7, 0xd6, 0xd9, 0xce };   /* 16 -> 8 */
+    static const uint8_t enlarge[36] = { 0xe1, 0xe0, 0xdb, 0xed, 0xf5, 0xb8, 0xe0, 0xdf, 0xda, 0xec, 0xf3, 0xb7,
+                                         0xdb, 0xdb, 0xd6, 0xe7, 0xee, 0xb5, 0xed, 0xec, 0xe6, 0xfb, 0xff, 0xbf,
+                                         0xf5, 0xf4, 0xee, 0xff, 0xff, 0xc4, 0xb8, 0xb7, 0xb4, 0xbf, 0xc4, 0xa0 };   /* 6 -> 12 */
+    ASSERT_TRUE(pil_check(16, 8, reduce, 1) && pil_check(16, 8, reduce, 3));
+    ASSERT_TRUE(pil_check(6, 12, enlarge, 1) && pil_check(6, 12, enlarge, 3));
+    /* Pillow's consistency case: a flat 512 x 9 to 9 x 512 stays flat */
+    static uint8_t flat[512 * 9 * 3], out[512 * 9 * 3];
+    for (size_t i = 0; i < sizeof(flat); i++)
+        flat[i] = (uint8_t)(i % 3 == 0 ? 200 : i % 3 == 1 ? 7 : 129);
+    ASSERT_INT_EQ(0, pn_u8_resize_lanczos(flat, 512, 9, 3, out, 9, 512));
+    int same = 1;
+    for (size_t i = 0; i < sizeof(out); i++)
+        same &= out[i] == flat[i];
+    ASSERT_TRUE(same);
+    ASSERT_INT_EQ(-1, pn_u8_resize_lanczos(flat, 512, 9, 5, out, 9, 512));
+}
+
+/* ---- an independent Lanczos: weights over every source index, a 2-D accessor, the order spelled out ---- */
+
+#define REF_PI 3.14159265358979323846
+
+static double ref_lanczos(double x) {
+    if (!(x >= -3.0 && x < 3.0))
+        return 0.0;
+    if (x == 0.0)
+        return 1.0;
+    return (3.0 * sin(REF_PI * x) * sin(REF_PI * x / 3.0)) / (REF_PI * REF_PI * x * x);
+}
+
+/* Fixed-point taps of output o along an axis of `in` -> `out` (n_in entries). */
+static void ref_taps(int in, int out, int o, int32_t *k) {
+    const double scale = (double)in / out, fs = scale > 1.0 ? scale : 1.0, c = (o + 0.5) * scale;
+    double w[512], sum = 0.0;
+    for (int i = 0; i < in; i++)
+        sum += w[i] = ref_lanczos((i + 0.5 - c) / fs);
+    for (int i = 0; i < in; i++) {
+        const double v = w[i] / sum * 4194304.0;
+        k[i] = (int32_t)(v < 0 ? v - 0.5 : v + 0.5);
+    }
+}
+
+static uint8_t ref_clip(int64_t ss) {
+    ss >>= 22;
+    return (uint8_t)(ss < 0 ? 0 : ss > 255 ? 255 : ss);
+}
+
+/* One channel: horizontal then vertical (hv = 1) or the reverse. */
+static void ref_resize(const uint8_t *s, int sw, int sh, uint8_t *d, int dw, int dh, int hv) {
+    static uint8_t tmp[512 * 512];
+    int32_t k[512];
+    const int tw = hv ? dw : sw, th = hv ? sh : dh;
+    for (int y = 0; y < th; y++)
+        for (int x = 0; x < tw; x++) {
+            int64_t ss = 1 << 21;
+            if (hv) {
+                ref_taps(sw, dw, x, k);
+                for (int i = 0; i < sw; i++)
+                    ss += (int64_t)s[y * sw + i] * k[i];
+            } else {
+                ref_taps(sh, dh, y, k);
+                for (int i = 0; i < sh; i++)
+                    ss += (int64_t)s[i * sw + x] * k[i];
+            }
+            tmp[y * tw + x] = ref_clip(ss);
+        }
+    for (int y = 0; y < dh; y++)
+        for (int x = 0; x < dw; x++) {
+            int64_t ss = 1 << 21;
+            if (hv) {
+                ref_taps(th, dh, y, k);
+                for (int i = 0; i < th; i++)
+                    ss += (int64_t)tmp[i * tw + x] * k[i];
+            } else {
+                ref_taps(tw, dw, x, k);
+                for (int i = 0; i < tw; i++)
+                    ss += (int64_t)tmp[y * tw + i] * k[i];
+            }
+            d[y * dw + x] = ref_clip(ss);
+        }
+}
+
+static int resize_matches(int sw, int sh, int dw, int dh, int hv) {
+    static uint8_t rgb[64 * 64 * 3], one[64 * 64], got[64 * 64 * 3], want[64 * 64];
+    pattern(rgb, sw, sh);
+    if (pn_u8_resize_lanczos(rgb, sw, sh, 3, got, dw, dh) != 0)
+        return 0;
+    for (int c = 0; c < 3; c++) {
+        for (int i = 0; i < sw * sh; i++)
+            one[i] = rgb[3 * i + c];
+        ref_resize(one, sw, sh, want, dw, dh, hv);
+        for (int i = 0; i < dw * dh; i++)
+            if (got[3 * i + c] != want[i])
+                return 0;
+    }
+    return 1;
+}
+
+static void test_lanczos_reference(void) {
+    ASSERT_TRUE(resize_matches(37, 23, 64, 48, 1));   /* up both ways */
+    ASSERT_TRUE(resize_matches(37, 23, 16, 21, 1));   /* down */
+    ASSERT_TRUE(resize_matches(37, 23, 37, 9, 1));    /* height only */
+    ASSERT_TRUE(resize_matches(30, 60, 26, 13, 0));   /* height shrinks > 2x the width's: vertical first */
+    /* the order is visible: the same case done horizontal-first differs somewhere */
+    static uint8_t rgb[30 * 60 * 3], one[30 * 60], a[26 * 13], b[26 * 13];
+    pattern(rgb, 30, 60);
+    for (int i = 0; i < 30 * 60; i++)
+        one[i] = rgb[3 * i + 2];
+    ref_resize(one, 30, 60, a, 26, 13, 0);
+    ref_resize(one, 30, 60, b, 26, 13, 1);
+    ASSERT_TRUE(memcmp(a, b, sizeof(a)) != 0);
+}
+
+static void test_luma(void) {
+    const uint8_t px[12] = { 255, 0, 0, 0, 255, 0, 0, 0, 255, 77, 77, 77 };
+    uint8_t l[4];
+    pn_rgb_to_luma(px, 4, 1, l);
+    ASSERT_TRUE(l[0] == 76 && l[1] == 150 && l[2] == 29 && l[3] == 77);
+}
+
 int main(void) {
     printf("Image codec tests\n");
     RUN_TEST(round_trip);
@@ -249,6 +401,9 @@ int main(void) {
     RUN_TEST(fixture_and_fuzz);
     RUN_TEST(filters_and_channels);
     RUN_TEST(rgb_conversions);
+    RUN_TEST(luma);
+    RUN_TEST(lanczos_pillow);
+    RUN_TEST(lanczos_reference);
     TEST_REPORT();
     return __ft_failed > 0 ? 1 : 0;
 }

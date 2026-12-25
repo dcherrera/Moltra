@@ -36,7 +36,7 @@ respond concurrently with an in-flight generation on any model.
 ```
 accept()
   └─ spawn detached pthread
-       └─ hs_read_request()   (http_server.c — reads headers + body)
+       └─ hs_read_request()   (http_server.c — headers; http_body.c — chunked or Content-Length body)
             └─ dispatch()
                  └─ oai_handle_chat()
                       ├─ jr_parse(body)

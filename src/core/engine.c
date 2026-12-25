@@ -261,7 +261,7 @@ pn_forward_fn pn_get_forward_fn(pn_arch arch) {
 /* A speech model has no token forward: generation on it is refused. */
 static tm_tensor *kokoro_no_token_forward(pn_model *model, uint32_t token, pn_state *state) {
     (void)model, (void)token, (void)state;
-    fprintf(stderr, "engine: a Kokoro model speaks text (pn_tts_synthesize, moltra speak), not tokens\n");
+    pn_logf("engine: a Kokoro model speaks text (pn_tts_synthesize, moltra speak), not tokens");
     return NULL;
 }
 
@@ -1291,8 +1291,8 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
 
     /* Only the Qwen4 loader decodes a coded GGUF's tensors (layer by layer at upload); every other
      * loader reads the mapping directly, whose coded bytes fault. */
-    if (pn_gguf_is_coded(gguf) && arch != PN_ARCH_QWEN4EXP) {
-        pn_load_guard_refuse(path, "a .ingot weights file loads only for Qwen4 (decoded at load)");
+    if (pn_gguf_is_coded(gguf) && arch != PN_ARCH_QWEN4EXP && arch != PN_ARCH_ZIMAGE) {
+        pn_load_guard_refuse(path, "a .ingot weights file loads only for Qwen4 and Z-Image (decoded at load)");
         pn_gguf_close(gguf);
         return NULL;
     }
@@ -4595,11 +4595,11 @@ int pn_synthesize(pn_model *model, pn_state *state,
 
     (void)state;
     if (!model || model->config.arch != PN_ARCH_KOKORO) {
-        fprintf(stderr, "pn_synthesize: not a speech model\n");
+        pn_logf("pn_synthesize: not a speech model");
         return -1;
     }
     if (pn_tts_synthesize(model, text, NULL, NULL, NULL, &r, err, sizeof(err)) != 0 || r.n > INT32_MAX) {
-        fprintf(stderr, "pn_synthesize: %s\n", r.n > INT32_MAX ? "audio too long" : err);
+        pn_logf("pn_synthesize: %s", r.n > INT32_MAX ? "audio too long" : err);
         pn_tts_result_free(&r);
         return -1;
     }

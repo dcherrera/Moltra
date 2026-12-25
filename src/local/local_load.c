@@ -16,6 +16,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "../accel/die_manager.h"
 #include "../core/load_progress.h"
@@ -29,6 +31,7 @@
 #include "local_unload_rule.h"
 #include "model_store.h"
 #include "people_store.h"
+#include "unit_place.h"
 
 static pthread_mutex_t g_load_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -37,6 +40,7 @@ static pthread_mutex_t g_load_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_inflight_lock = PTHREAD_MUTEX_INITIALIZER;
 static pn_loaded_entry g_inflight;
 static bool            g_inflight_on;
+static bool            g_inflight_cancel;   /* /local/models/load/cancel asked; g_inflight_lock */
 
 static void inflight_set(const pn_loaded_entry *e)
 {
@@ -44,8 +48,44 @@ static void inflight_set(const pn_loaded_entry *e)
     if (e)
         g_inflight = *e;
     g_inflight_on = e != NULL;
+    g_inflight_cancel = false;
     pthread_mutex_unlock(&g_inflight_lock);
 }
+
+int pn_local_load_cancel(const char *catalog_id, char *err, size_t errlen)
+{
+    pthread_mutex_lock(&g_inflight_lock);
+    int on = g_inflight_on && (!catalog_id || !*catalog_id || strcmp(g_inflight.catalog_id, catalog_id) == 0);
+    if (on)
+        g_inflight_cancel = true;
+    pthread_mutex_unlock(&g_inflight_lock);
+    if (!on)
+        snprintf(err, errlen, "no load of %s is running", catalog_id && *catalog_id ? catalog_id : "a model");
+    return on ? 0 : -1;
+}
+
+/* Was the running load cancelled? Read before inflight_set(NULL) clears it. */
+static bool inflight_cancelled(void)
+{
+    pthread_mutex_lock(&g_inflight_lock);
+    bool c = g_inflight_cancel;
+    pthread_mutex_unlock(&g_inflight_lock);
+    return c;
+}
+
+#ifdef PN_LOCAL_TEST_LOAD_HOLD
+/* Test builds only: a load waits (at most 20 s) while <state>/load_hold exists, so a test can cancel it while it
+ * runs. */
+static void test_load_hold(const pn_local_ctx *ctx)
+{
+    char path[sizeof(ctx->state_dir) + 16];
+    struct stat sb;
+
+    snprintf(path, sizeof(path), "%s/load_hold", ctx->state_dir);
+    for (int i = 0; i < 400 && stat(path, &sb) == 0; i++)
+        usleep(50000);
+}
+#endif
 
 int pn_local_load_in_flight(pn_loaded_entry *out)
 {
@@ -158,10 +198,35 @@ static int choose_and_place(const pn_cat_profile *p, const pn_local_load_request
         if (check_units(hw, &out->hardware, rq->units, rq->n_units, why, cap) != 0)
             return -1;
         memcpy(out->units, rq->units, (size_t)rq->n_units * sizeof(int));
-        out->n_units = strcmp(p->hardware.unit_type, "cpu") == 0 ? 0 : rq->n_units;
+        out->n_units = pn_unit_type_is_cpu(p->hardware.unit_type) ? 0 : rq->n_units;
         return 0;
     }
     return pn_unit_place(hw, &out->hardware, out->units, &out->n_units, why, cap);
+}
+
+/* See local_load.h. */
+int pn_local_desktop_fits(const pn_cat_profile *p, const pn_loaded_entry *e, const pn_hw_report *hw, char *why,
+                          size_t cap)
+{
+    uint64_t need = p->options.present
+                        ? pn_load_option_need(&p->options, e->ctx_cap, e->max_sessions > 0 ? e->max_sessions : 1)
+                        : p->hardware.min_mem_per_unit;
+    struct stat st;
+
+    if (stat(e->path, &st) == 0 && (uint64_t)st.st_size > need)
+        need = (uint64_t)st.st_size;
+    for (int i = 0; i < hw->n_units; i++) {
+        const pn_hw_unit *u = &hw->units[i];
+        if (strcmp(u->type, p->hardware.unit_type) != 0)
+            continue;
+        if (need <= u->mem_free)
+            return 0;
+        snprintf(why, cap, "needs %.1f GB, %s has %.1f GB free", (double)need / 1e9,
+                 strcmp(u->type, "mac-cpu") == 0 ? "the Mac" : "this machine", (double)u->mem_free / 1e9);
+        return -1;
+    }
+    snprintf(why, cap, "this machine has no %s unit", p->hardware.unit_type);
+    return -1;
 }
 
 int pn_local_resolve_load(pn_local_ctx *ctx, const pn_local_load_request *rq,
@@ -198,8 +263,19 @@ int pn_local_resolve_load(pn_local_ctx *ctx, const pn_local_load_request *rq,
     if (rq->loaded_by)
         snprintf(out->loaded_by, sizeof(out->loaded_by), "%s", rq->loaded_by);
     out->replica = ctx->loaded ? pn_loaded_set_next_replica(ctx->loaded, model->id) : 1;
+    /* Desktop: memory first at the profile's defaults, so a profile too big for the Mac is refused for its memory
+     * (placement would call the unit busy), then again at the ctx x users chosen. */
+    bool desktop = ctx->desktop && pn_unit_type_is_cpu(p->hardware.unit_type);
+    if (desktop && pn_local_desktop_fits(p, out, &hw, why, sizeof(why)) != 0) {
+        refuse(status, 507, err, errlen, why);
+        goto done;
+    }
     if (choose_and_place(p, rq, &hw, host.ram_total, out, why, sizeof(why)) != 0) {
         refuse(status, 409, err, errlen, why);
+        goto done;
+    }
+    if (desktop && pn_local_desktop_fits(p, out, &hw, why, sizeof(why)) != 0) {
+        refuse(status, 507, err, errlen, why);
         goto done;
     }
     rc = 0;
@@ -236,7 +312,7 @@ static int verify_placement(pn_local_ctx *ctx, const pn_loaded_entry *e, char *e
 
     int first = e->n_units > 0 ? e->units[0] : -1;
 
-    if (strcmp(e->hardware.unit_type, "cpu") == 0 ||
+    if (pn_unit_type_is_cpu(e->hardware.unit_type) ||
         registry_row(ctx->reg, e->catalog_id, first, &row) != 0 || row.n_dies == e->n_units)
         return 0;
     if (mr_unload_replica(ctx->reg, e->catalog_id, row.n_dies > 0 ? row.dies[0] : -1, why,
@@ -266,7 +342,7 @@ static int load_entry_locked(pn_local_ctx *ctx, const pn_loaded_entry *e, char *
     lr.n_dies = e->n_units;
     lr.opts.ctx_cap = e->ctx_cap;
     /* `cpu` is the host CPU forward in every build: never auto-placed on a card. */
-    lr.opts.cpu_only = strcmp(e->hardware.unit_type, "cpu") == 0;
+    lr.opts.cpu_only = pn_unit_type_is_cpu(e->hardware.unit_type);
     lr.opts.kv_format = pn_local_kv_format_of(e->kv_type);
     lr.reasoning_budget = e->reasoning_budget;
     lr.reasoning_reserve = e->reasoning_reserve;
@@ -290,10 +366,22 @@ static int load_entry_locked(pn_local_ctx *ctx, const pn_loaded_entry *e, char *
     inflight_set(e);
     pn_load_progress_begin(e->catalog_id, e->replica, PN_LOAD_PHASE_LOADING, e->units, NULL,
                            e->n_units);
+#ifdef PN_LOCAL_TEST_LOAD_HOLD
+    test_load_hold(ctx);
+#endif
     int rc = ma_load_model(ctx->reg, &lr, err, errlen);
+    bool cancelled = inflight_cancelled();
     pn_load_progress_end();
     inflight_set(NULL);
     pn_hw_mem_poller_kick();
+    if (rc == 0 && cancelled) {   /* the loaders finish what they started; then it goes again */
+        char why[160];
+        int first = e->n_units > 0 ? e->units[0] : -1;
+        if (mr_unload_replica(ctx->reg, e->catalog_id, first, why, sizeof(why)) != 0)
+            fprintf(stderr, "local: could not unload cancelled %s: %s\n", e->catalog_id, why);
+        snprintf(err, errlen, "load of %s cancelled", e->catalog_id);
+        return -1;
+    }
     if (rc != 0 || verify_placement(ctx, e, err, errlen) != 0)
         return -1;
     if (ctx->loaded && pn_loaded_set_add(ctx->loaded, e) != 0)
@@ -312,7 +400,7 @@ int pn_local_load_catalog(pn_local_ctx *ctx, const pn_local_load_request *rq,
     if (pn_local_resolve_load(ctx, rq, out, status, err, errlen) == 0) {
         rc = load_entry_locked(ctx, out, err, errlen);
         if (rc != 0 && status)
-            *status = strstr(err, "already") ? 409 : 507;
+            *status = strstr(err, "already") || strstr(err, "cancelled") ? 409 : 507;
     }
     pthread_mutex_unlock(&g_load_lock);
     return rc;
@@ -512,7 +600,7 @@ static int recheck_and_place(pn_local_ctx *ctx, pn_loaded_entry *e, char *why, s
         snprintf(why, cap, "profile %s no longer fits this box: %s", e->profile_id, reason);
         return -1;
     }
-    if (strcmp(e->hardware.unit_type, "cpu") == 0) {
+    if (pn_unit_type_is_cpu(e->hardware.unit_type)) {
         e->n_units = 0;
         return 0;
     }

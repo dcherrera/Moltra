@@ -29,6 +29,9 @@
 #include <cblas.h>
 #endif
 #define VOC_TIME_TILE 2048
+#define VOC_T_TILE 512       /* transposed conv: input frames per GEMM */
+#define VOC_GEMM_MIN 64      /* cin_g x cout_g below this (depthwise, tiny) stays on the loops */
+#define VOC_SIN_BLOCK 1024
 #endif
 
 /* ---- memory ------------------------------------------------------------------------------ */
@@ -90,12 +93,101 @@ static void conv1d_tile_blas(const pn_voc_conv1d *p, const float *x, const float
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, cout_g, nt, cin_g * K, 1.0f, w, cin_g * K,
                 col, nt, 1.0f, y + t0, p->t_out);
 }
+
+/* Stride 1, one time tile: y += sum_k W_k X[:, t + k d], K GEMMs over one zero-padded copy of the tile's input
+ * (xp[ci][u] = x[ci][t0 - pad + u], u < nt + (K - 1) d) instead of a K-times larger im2col. wk = W packed as
+ * [K][cout_g][cin_g]. */
+static void conv1d_tile_shift_blas(const pn_voc_conv1d *p, const float *x, const float *wk, float *y, int cin_g,
+                                   int cout_g, int t0, int nt, float *xp)
+{
+    int d = one_if_zero(p->dilation), K = p->kernel;
+    long lp = nt + (long)(K - 1) * d, src0 = (long)t0 - p->pad_left;
+
+    for (int ci = 0; ci < cin_g; ci++) {
+        const float *xr = x + (size_t)ci * p->t_in;
+        float *pr = xp + (size_t)ci * lp;
+        long lo = src0 < 0 ? -src0 : 0, hi = p->t_in - src0;
+
+        lo = lo < lp ? lo : lp;
+        hi = hi < lp ? hi : lp;
+        hi = hi > lo ? hi : lo;
+        memset(pr, 0, sizeof(float) * (size_t)lo);
+        if (hi > lo)
+            memcpy(pr + lo, xr + src0 + lo, sizeof(float) * (size_t)(hi - lo));
+        memset(pr + hi, 0, sizeof(float) * (size_t)(lp - hi));
+    }
+    for (int k = 0; k < K; k++)
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, cout_g, nt, cin_g, 1.0f,
+                    wk + (size_t)k * cout_g * cin_g, cin_g, xp + (long)k * d, (int)lp, 1.0f, y + t0, p->t_out);
+}
+
+/* The shifted-GEMM path for one group: 0, or -1 (no memory; the caller falls back). */
+static int conv1d_group_shift_blas(const pn_voc_conv1d *p, const float *x, const float *w, float *y, int cin_g,
+                                   int cout_g)
+{
+    int d = one_if_zero(p->dilation), K = p->kernel;
+    float *wk = malloc(sizeof(float) * (size_t)K * cout_g * cin_g);
+    float *xp = malloc(sizeof(float) * (size_t)cin_g * (VOC_TIME_TILE + (size_t)(K - 1) * d));
+
+    if (!wk || !xp) {
+        free(wk);
+        free(xp);
+        return -1;
+    }
+    for (int co = 0; co < cout_g; co++)
+        for (int ci = 0; ci < cin_g; ci++)
+            for (int k = 0; k < K; k++)
+                wk[((size_t)k * cout_g + co) * cin_g + ci] = w[((size_t)co * cin_g + ci) * K + k];
+    for (int t0 = 0; t0 < p->t_out; t0 += VOC_TIME_TILE) {
+        int nt = p->t_out - t0 < VOC_TIME_TILE ? p->t_out - t0 : VOC_TIME_TILE;
+        conv1d_tile_shift_blas(p, x, wk, y, cin_g, cout_g, t0, nt, xp);
+    }
+    free(wk);
+    free(xp);
+    return 0;
+}
+
+/* Transposed conv, one group, by input-time tiles: col = W^T X (cout_g K x nt), then each col row added into y
+ * at t = t_in s + k - pad. 0, or -1 (no memory; the caller falls back). */
+static int conv_t1d_group_blas(const pn_voc_conv_t1d *p, const float *x, const float *w, float *y, int cin_g,
+                               int cout_g)
+{
+    int s = one_if_zero(p->stride), K = p->kernel, ck = cout_g * K;
+    float *col = malloc(sizeof(float) * (size_t)ck * VOC_T_TILE);
+
+    if (!col)
+        return -1;
+    for (int t0 = 0; t0 < p->t_in; t0 += VOC_T_TILE) {
+        int nt = p->t_in - t0 < VOC_T_TILE ? p->t_in - t0 : VOC_T_TILE;
+
+        cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans, ck, nt, cin_g, 1.0f, w, ck, x + t0, p->t_in, 0.0f,
+                    col, nt);
+        for (int co = 0; co < cout_g; co++) {
+            float *yr = y + (size_t)co * p->t_out;
+            for (int k = 0; k < K; k++) {
+                const float *cr = col + ((size_t)co * K + k) * nt;
+                long base = (long)t0 * s + k - p->pad_left;   /* t = base + j s */
+                long jlo = base >= 0 ? 0 : (-base + s - 1) / s;
+                long jhi = p->t_out - 1 - base < 0 ? -1 : (p->t_out - 1 - base) / s;
+
+                jhi = jhi < nt ? jhi : nt - 1;
+                for (long j = jlo; j <= jhi; j++)
+                    yr[base + j * s] += cr[j];
+            }
+        }
+    }
+    free(col);
+    return 0;
+}
 #endif
 
 static void conv1d_group(const pn_voc_conv1d *p, const float *x, const float *w, float *y, int cin_g,
                          int cout_g, float *scratch)
 {
 #ifdef USE_BLAS
+    if (one_if_zero(p->stride) == 1 && cin_g * cout_g >= VOC_GEMM_MIN &&
+        conv1d_group_shift_blas(p, x, w, y, cin_g, cout_g) == 0)
+        return;
     for (int t0 = 0; t0 < p->t_out; t0 += VOC_TIME_TILE) {
         int nt = p->t_out - t0 < VOC_TIME_TILE ? p->t_out - t0 : VOC_TIME_TILE;
         conv1d_tile_blas(p, x, w, y, cin_g, cout_g, t0, nt, scratch);
@@ -175,6 +267,12 @@ static void cpu_conv_transpose1d(const pn_voc_conv_t1d *p, const pn_vbuf *x, con
                 yb[(size_t)co * p->t_out + t] = v;
         }
         for (int g = 0; g < groups; g++) {
+#ifdef USE_BLAS
+            if (cin_g * cout_g >= VOC_GEMM_MIN &&
+                conv_t1d_group_blas(p, xb + (size_t)g * cin_g * p->t_in, w->ptr + (size_t)g * cin_g * cout_g * K,
+                                    yb + (size_t)g * cout_g * p->t_out, cin_g, cout_g) == 0)
+                continue;
+#endif
             for (int ci = 0; ci < cin_g; ci++) {
                 const float *xr = xb + (size_t)(g * cin_g + ci) * p->t_in;
                 for (int co = 0; co < cout_g; co++) {
@@ -271,6 +369,8 @@ static float act_one(pn_voc_act act, float param, float v)
         return 0.5f * v * (1.0f + tanhf(0.79788456080286536f * (v + 0.044715f * v * v * v)));
     case PN_VOC_ACT_EXP: return expf(v);
     case PN_VOC_ACT_SIN: return sinf(v);
+    case PN_VOC_ACT_SILU: return v / (1.0f + expf(-v));
+    case PN_VOC_ACT_CLAMP: return v > param ? param : v < -param ? -param : v;
     }
     return v;
 }
@@ -295,10 +395,26 @@ static void cpu_snake(const pn_voc_snake *p, const pn_vbuf *x, const pn_vbuf *al
                 d = expf(d);
             }
             inv = 1.0f / (d + p->eps);
+#if defined(USE_BLAS) && defined(__APPLE__)
+            /* vForce's vectorised sin over blocks (the generator's snakes are most of a chunk's sin calls) */
+            for (int t0 = 0; t0 < p->t; t0 += VOC_SIN_BLOCK) {
+                float s[VOC_SIN_BLOCK];
+                int n = p->t - t0 < VOC_SIN_BLOCK ? p->t - t0 : VOC_SIN_BLOCK;
+                const float *xs = x->ptr + base + t0;
+                float *ys = y->ptr + base + t0;
+
+                for (int i = 0; i < n; i++)
+                    s[i] = a * xs[i];
+                vvsinf(s, s, &n);
+                for (int i = 0; i < n; i++)
+                    ys[i] = xs[i] + inv * s[i] * s[i];
+            }
+#else
             for (int t = 0; t < p->t; t++) {
                 float v = x->ptr[base + t], s = sinf(a * v);
                 y->ptr[base + t] = v + inv * s * s;
             }
+#endif
         }
     }
 }
@@ -365,6 +481,9 @@ const pn_voc_ops *pn_voc_ops_cpu(void)
         .sinegen = pn_voc_cpu_sinegen,
         .stft_mag_phase = pn_voc_cpu_stft_mag_phase,
         .istft_head = pn_voc_cpu_istft_head,
+        .rms_norm = pn_voc_cpu_rms_norm,
+        .rope_neox = pn_voc_cpu_rope_neox,
+        .gather_rows = pn_voc_cpu_gather_rows,
     };
     return &ops;
 }
