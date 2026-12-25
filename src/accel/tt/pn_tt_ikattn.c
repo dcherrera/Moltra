@@ -176,7 +176,7 @@ pn_tt_ikattn *pn_tt_ikattn_arm(pn_tt_device *device, uint32_t q_heads, uint32_t 
     a->device = device;
     a->q_heads = q_heads, a->kv_heads = kv_heads, a->head_dim = head_dim;
     a->q_rows = q_heads / kv_heads, a->dim_tiles = head_dim / PN_TT_TILE_DIM;
-    a->block_tiles = pn_tt_env_u32(IKATTN_BLOCK_ENV, 8u);
+    a->block_tiles = pn_tt_env_u32(IKATTN_BLOCK_ENV, 4u); /* the three-piece CBs fit 7 at Inkling's shape */
     a->slots = slots, a->layers = layer_count, a->pre = pre;
     /* room for the padded read window past the live end, from any window start */
     window = 2u * a->block_tiles * PN_TT_TILE_DIM;
@@ -185,7 +185,7 @@ pn_tt_ikattn *pn_tt_ikattn_arm(pn_tt_device *device, uint32_t q_heads, uint32_t 
             FT_TT_OK)
         goto fail;
     a->slot = calloc(slots, sizeof(*a->slot));
-    a->row = calloc((size_t)2u * kv_heads * head_dim, sizeof(*a->row)); /* hi, then lo */
+    a->row = calloc((size_t)FT_TT_OP_IKATTN_PIECES * kv_heads * head_dim, sizeof(*a->row)); /* pieces 0, 1, 2 */
     if (!a->slot || !a->row)
         goto fail;
     for (uint32_t s = 0; s < slots; s++)
@@ -220,12 +220,12 @@ fail:
     return NULL;
 }
 
-void pn_tt_ikattn_hilo(float x, float *hi, float *lo) {
-    uint16_t h, l;
+void pn_tt_ikattn_split3(float x, float p[3]) {
+    uint16_t w[FT_TT_OP_IKATTN_PIECES];
 
-    ft_tt_op_ikattn_hilo(x, &h, &l);
-    *hi = ft_float_from_bf16(h);
-    *lo = ft_float_from_bf16(l);
+    ft_tt_op_ikattn_split3(x, w);
+    for (uint32_t q = 0; q < FT_TT_OP_IKATTN_PIECES; q++)
+        p[q] = ft_float_from_bf16(w[q]);
 }
 
 int pn_tt_ikattn_append(pn_tt_ikattn *a, uint32_t slot, uint32_t pos, const float *k, const float *v) {
@@ -239,13 +239,18 @@ int pn_tt_ikattn_append(pn_tt_ikattn *a, uint32_t slot, uint32_t pos, const floa
         const ft_tt_buffer *region = which ? &a->slot[slot].v : &a->slot[slot].k;
         const float *x = which ? v : k;
 
-        for (size_t i = 0; i < n; i++)
-            ft_tt_op_ikattn_hilo(x[i], &a->row[i], &a->row[n + i]);
-        for (uint32_t lo = 0; lo < 2u; lo++)
+        for (size_t i = 0; i < n; i++) {
+            uint16_t w[FT_TT_OP_IKATTN_PIECES];
+
+            ft_tt_op_ikattn_split3(x[i], w);
+            for (uint32_t q = 0; q < FT_TT_OP_IKATTN_PIECES; q++)
+                a->row[q * n + i] = w[q];
+        }
+        for (uint32_t q = 0; q < FT_TT_OP_IKATTN_PIECES; q++)
             for (uint32_t g = 0; g < a->kv_heads; g++)
                 for (uint32_t d = 0; d < a->dim_tiles; d++) {
-                    const uint64_t tile = region->address + ft_tt_op_ikattn_kv_tile_offset(&a->layout, g, pos, d, lo);
-                    const uint16_t *src = a->row + lo * n + (size_t)g * a->head_dim + (size_t)d * PN_TT_TILE_DIM;
+                    const uint64_t tile = region->address + ft_tt_op_ikattn_kv_tile_offset(&a->layout, g, pos, d, q);
+                    const uint16_t *src = a->row + q * n + (size_t)g * a->head_dim + (size_t)d * PN_TT_TILE_DIM;
 
                     /* the position's row: 16 values in face column half 0, 16 in half 1 */
                     for (uint32_t half = 0; half < 2u; half++)
@@ -285,7 +290,8 @@ int pn_tt_ikattn_run(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t po
     uint32_t first_tile = 0u, words[FT_TT_OP_IKATTN_WORDS], ext[FT_TT_OP_IKATTN_WORDS];
 
     if (!a || slot >= a->slots || layer >= a->layers || pos >= a->layout.capacity_positions || !query || !aux ||
-        !output || aux->bank != query->bank || query->tile_count < 2u * a->kv_heads * group_tiles ||
+        !output || aux->bank != query->bank ||
+        query->tile_count < FT_TT_OP_IKATTN_PIECES * a->kv_heads * group_tiles ||
         output->tile_count < a->kv_heads * group_tiles)
         return -1;
     if (pn_tt_matvec_flush(a->device) != 0)
@@ -306,7 +312,7 @@ int pn_tt_ikattn_run(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t po
         r.query_row = 0u;
         r.bias_row0 = ft_tt_op_ikattn_bias_row0(L->d_at_row0, pos, first_tile * PN_TT_TILE_DIM);
         r.query = pn_tt_operand(a->device, query);
-        r.query.address += g * 2u * group_tiles * PN_TT_TILE_BF16; /* a head's hi, then its lo */
+        r.query.address += g * FT_TT_OP_IKATTN_PIECES * group_tiles * PN_TT_TILE_BF16; /* a head's pieces 0, 1, 2 */
         r.aux_address = aux->address;
         for (int which = 0; which < 2; which++) {
             const ft_tt_buffer *region = which ? &a->slot[slot].v : &a->slot[slot].k;

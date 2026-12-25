@@ -407,6 +407,9 @@ PN_SRC = \
 	src/models/llama_attention_trace.c \
 	src/models/llama_residual_trace.c \
 	src/models/llama_forward_cuda.c \
+	src/models/llama_cuda_weights.c \
+	src/models/llama_cuda_attn.c \
+	src/models/llama_cuda_prefill.c \
 	src/models/llama_forward_tt.c \
 	src/models/pixtral_vision.c \
 	src/models/phi3.c \
@@ -645,15 +648,30 @@ QWEN3_ASR_SERVE_SRC = src/serve/multipart.c src/serve/transcription_request.c sr
 SERVE_SRC += $(QWEN3_ASR_SERVE_SRC)
 # POST /v1/audio/generations (songs): request / response bodies, the route.
 ACESTEP_SERVE_SRC = src/serve/music_backend.c src/serve/music_request.c src/serve/openai_music.c
-# Narration: POST /v1/audio/speech, GET /v1/audio/voices (the engine backend calls pn_tts_*).
-TTS_SERVE_SRC = src/serve/speech_backend.c src/serve/speech_engine.c src/serve/speech_request.c src/serve/openai_speech.c
+# Narration: POST /v1/audio/speech, GET /v1/audio/voices, POST /v1/audio/voices/encode (the engine
+# backend calls pn_tts_*).
+TTS_SERVE_SRC = src/serve/speech_backend.c src/serve/speech_engine.c src/serve/speech_request.c src/serve/openai_speech.c \
+                src/serve/openai_voice_encode.c
 SERVE_SRC += $(TTS_SERVE_SRC)
+# POST /v1/frames/interpolations (in-betweens of two keyframes): request / reply pieces, the route.
+# FRAMES_*_SRC: a mutated copy in their place (tests/frames_route_mutants.sh, the red proof).
+FRAMES_REQUEST_SRC ?= src/serve/frames_request.c
+FRAMES_ROUTE_SRC ?= src/serve/openai_frames.c
+VIDEO_SERVE_SRC = src/serve/frames_backend.c $(FRAMES_REQUEST_SRC) $(FRAMES_ROUTE_SRC)
+SERVE_SRC += $(VIDEO_SERVE_SRC)
 SERVE_SRC += $(ACESTEP_SERVE_SRC)
 SERVE_SRC += $(LOCAL_SRC) $(MONOCYPHER_SRC) $(INGOT_LIB)
+# The frames route calls pn_png_* (src/image/, in DIFFUSION_LIB): listed again after the serve sources for GNU ld.
+SERVE_SRC += $(DIFFUSION_LIB)
 # make LOCAL_TEST_CATALOG_KEY=1: also trust tests/local/fixtures/test_catalog.pub.
 # TEST ONLY — for the on-hardware e2e scripts; never for a shipped build.
 ifdef LOCAL_TEST_CATALOG_KEY
   CFLAGS += -DPN_LOCAL_TEST_CATALOG_KEY
+endif
+# make LOCAL_TEST_LOAD_HOLD=1: a load waits while <state>/load_hold exists, so a test can stop it midway.
+# TEST ONLY, like the key above.
+ifdef LOCAL_TEST_LOAD_HOLD
+  CFLAGS += -DPN_LOCAL_TEST_LOAD_HOLD
 endif
 
 # ============================================================
@@ -924,6 +942,7 @@ LOCAL_TESTS_FULL += tests/test_local_desktop_fit
 # test needs only its build rule. A test run with flags or env (selftests, red runs) lists its
 # commands in TEST_RUNS_<name>, in order, joined with &&.
 TESTS_NOT_IN_SUITE = \
+	test_llama_cuda_dense \
 	test_2die_swap \
 	test_batch_decode_correct \
 	test_batch_decoder \
@@ -1333,6 +1352,11 @@ tests/test_music_request: tests/test_music_request.c src/serve/music_request.c \
 		src/serve/json_reader.c src/serve/json_writer.c src/serve/base64.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_music_request.c src/serve/music_request.c \
 		src/serve/json_reader.c src/serve/json_writer.c src/serve/base64.c -lm $(LDFLAGS)
+
+tests/test_frames_request: tests/test_frames_request.c tests/frames_test_form.h $(FRAMES_REQUEST_SRC) \
+		src/serve/multipart.c src/serve/json_reader.c src/serve/json_writer.c src/serve/base64.c $(DIFFUSION_LIB) $(ALL_HDR)
+	$(CC) $(CFLAGS) -iquote src/serve -o $@ tests/test_frames_request.c $(FRAMES_REQUEST_SRC) src/serve/multipart.c \
+		src/serve/json_reader.c src/serve/json_writer.c src/serve/base64.c $(DIFFUSION_LIB) -lm $(LDFLAGS)
 
 tests/test_base64: tests/test_base64.c src/serve/base64.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_base64.c src/serve/base64.c \
@@ -1843,6 +1867,17 @@ tests/test_cuda_spec_step: tests/test_cuda_spec_step.c $(PN_SRC) $(FOUNDRY_SRC) 
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Dense-FFN qwen35 (Ornith/Bonsai): batched prefill + decode-slots vs single-token, greedy.
+# A BF16 dense Qwen3 GGUF on the quantized llama path (tiny synthetic model, CPU).
+tests/test_llama_bf16_load: tests/test_llama_bf16_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_llama_bf16_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The single-die CUDA dense forward vs the CPU forward (ONE die, a model file): tokens, the
+# on-die prefill, override rows, snapshot through the die. Not in the suite (GPU + model).
+tests/test_llama_cuda_dense: tests/test_llama_cuda_dense.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_llama_cuda_dense.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 tests/test_cuda_dense_slots: tests/test_cuda_dense_slots.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_cuda_dense_slots.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
@@ -2432,8 +2467,8 @@ tests/test_die_manager: tests/test_die_manager.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_
 # run everywhere; the model-backed part (two names resident, generation,
 # unload-drain) uses models/qwen3-0.6b-Q8_0.gguf and skips if it is absent
 # (override with PN_TEST_MODEL).
-tests/test_model_registry: tests/test_model_registry.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_model_registry.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
+tests/test_model_registry: tests/test_model_registry.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_model_registry.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
 		$(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
@@ -2442,8 +2477,8 @@ tests/test_model_registry: tests/test_model_registry.c src/serve/model_registry.
 # process, on a die sized to fit exactly one — and that an unload which cannot
 # drain REFUSES instead of reporting success and stranding the dies. Same link
 # set as test_model_registry; logical dies only, so it runs on the Mac.
-tests/test_model_unload_reclaim: tests/test_model_unload_reclaim.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_model_unload_reclaim.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
+tests/test_model_unload_reclaim: tests/test_model_unload_reclaim.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_model_unload_reclaim.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
 		$(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
@@ -2451,8 +2486,8 @@ tests/test_model_unload_reclaim: tests/test_model_unload_reclaim.c src/serve/mod
 # open). Real registry + real watch manager + poll thread over a socketpair: an
 # idle or in-grace watch never blocks an unload and gets `model_unloaded`; a
 # live turn is waited for, then cancelled; a turn that will not stop refuses.
-tests/test_unload_closes_watch: tests/test_unload_closes_watch.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/session_watch.c src/serve/model_session.c src/serve/http_server.c src/serve/http_body.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_unload_closes_watch.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/session_watch.c src/serve/model_session.c src/serve/http_server.c src/serve/http_body.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
+tests/test_unload_closes_watch: tests/test_unload_closes_watch.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/session_watch.c src/serve/model_session.c src/serve/http_server.c src/serve/http_body.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_unload_closes_watch.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/session_watch.c src/serve/model_session.c src/serve/http_server.c src/serve/http_body.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
 		$(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
@@ -2474,6 +2509,16 @@ tests/test_openai_audio: tests/test_openai_audio.c $(PN_SRC) $(SERVE_SRC) $(FOUN
 # POST /v1/audio/generations through the real handler with a fake music backend (no model).
 tests/test_openai_speech: tests/test_openai_speech.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_openai_speech.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# POST /v1/frames/interpolations through the real handler with a fake frames backend (no model).
+tests/test_openai_frames: tests/test_openai_frames.c tests/frames_test_form.h $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -iquote src/serve -o $@ tests/test_openai_frames.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# POST /v1/audio/voices/encode on a fake speech backend (no model).
+tests/test_openai_voice_encode: tests/test_openai_voice_encode.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_openai_voice_encode.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 tests/test_openai_music: tests/test_openai_music.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
@@ -3178,6 +3223,12 @@ tests/test_tts_model: tests/test_tts_model.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 # A text set -> phoneme-id chunks as the driver plans them (by hand: needs the model).
 tests/kokoro_text_ids: tests/kokoro_text_ids.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/kokoro_text_ids.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Desktop mode with a real model over the socket: refusal, cancel (held open by the test-only hook), serving.
+tests/test_local_desktop_load: CFLAGS += -DPN_LOCAL_TEST_CATALOG_KEY -DPN_LOCAL_TEST_LOAD_HOLD
+tests/test_local_desktop_load: tests/test_local_desktop_load.c tests/local_test_support.h $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_local_desktop_load.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # The serve's sockets are close-on-exec (children never hold them).
