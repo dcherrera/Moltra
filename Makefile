@@ -858,6 +858,13 @@ $(LIB_OBJDIR)/%.m.o: %.m
 
 -include $(LIB_DEPS)
 
+# The regenerated PTX header exists before any object compiles: fc_cuda.c includes it through
+# -iquote, and without it there the include falls back to foundry's checked-in copy (which can
+# lack kernels). The depfiles then rebuild what includes it when it is regenerated.
+ifneq ($(PN_PTX_HEADER),)
+$(LIB_OBJS): | $(PN_PTX_HEADER)
+endif
+
 libmoltra.a: $(LIB_OBJS)
 	ar rcs $@ $(LIB_OBJS)
 	@rm -f libpantheon.a
