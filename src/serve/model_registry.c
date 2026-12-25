@@ -1159,6 +1159,7 @@ int mr_snapshot(mr_registry *reg, mr_info *out, int max)
         out[n].transcription = g_transcriber_fn && g_transcriber_fn(e->model);
         out[n].music = oai_music_model_makes_music(e->model) != 0;
         out[n].speech = oai_speech_model_speaks(e->model) != 0;
+        out[n].voice_clone = oai_speech_model_clones(e->model) != 0;
         out[n].interpolation = oai_frames_model_interpolates(e->model) != 0;
         out[n].refs = e->refs;
         out[n].watch_refs = e->watch_refs;

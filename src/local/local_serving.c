@@ -97,6 +97,18 @@ int pn_local_serving_of(pn_local_ctx *ctx, const char *capability, char *out, si
     return ci < 0 ? -1 : serving_of_index(ctx, ci, out, cap);
 }
 
+static uint64_t status_mem_bytes(const pn_model_status *st)
+{
+    return st->host_bytes ? st->host_bytes : st->weights_bytes;
+}
+
+uint64_t pn_local_model_mem_bytes(pn_local_ctx *ctx, const char *name)
+{
+    pn_model_status st;
+    model_caps(ctx, name, &st);   /* zeroed when not loaded */
+    return status_mem_bytes(&st);
+}
+
 int pn_local_write_row_stats(json_writer *jw, pn_local_ctx *ctx, const char *catalog_id)
 {
     pn_model_status st;
@@ -114,7 +126,7 @@ int pn_local_write_row_stats(json_writer *jw, pn_local_ctx *ctx, const char *cat
         first = 0;
     }
     jw_printf(jw, "],\"mem_bytes\":%llu,\"decode_tok_s\":%.2f,\"rtf_p50\":%.4f,\"rtf_last\":%.4f,\"serving\":[",
-              (unsigned long long)(st.host_bytes ? st.host_bytes : st.weights_bytes), st.decode_tok_s, st.rtf_p50,
+              (unsigned long long)status_mem_bytes(&st), st.decode_tok_s, st.rtf_p50,
               st.rtf_last);
     first = 1;
     for (int i = 0; i < N_CAPS; i++) {

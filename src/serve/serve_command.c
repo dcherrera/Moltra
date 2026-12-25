@@ -475,6 +475,18 @@ static int dispatch(int cfd, serve_ctx *ctx, const hs_request *req)
         pn_serve_generation_leave();
         return 0;
     }
+    if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/v1/audio/voices/encode") == 0) {
+        /* Bracketed like narration: a drain waits for an in-flight encode too. */
+        if (pn_serve_generation_enter() != 0) {
+            hs_send_error_ex(cfd, 503, "server_shutting_down",
+                             "the server is shutting down; retry shortly",
+                             "Retry-After: 1\r\n");
+            return 0;
+        }
+        oai_handle_voice_encode(cfd, ctx->reg, req);
+        pn_serve_generation_leave();
+        return 0;
+    }
     if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/v1/frames/interpolations") == 0) {
         /* Bracketed like chat: a drain waits for in-flight in-betweens too. */
         if (pn_serve_generation_enter() != 0) {

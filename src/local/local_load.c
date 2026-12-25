@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "../accel/die_manager.h"
 #include "../core/load_progress.h"
@@ -71,6 +72,20 @@ static bool inflight_cancelled(void)
     pthread_mutex_unlock(&g_inflight_lock);
     return c;
 }
+
+#ifdef PN_LOCAL_TEST_LOAD_HOLD
+/* Test builds only: a load waits (at most 20 s) while <state>/load_hold exists, so a test can cancel it while it
+ * runs. */
+static void test_load_hold(const pn_local_ctx *ctx)
+{
+    char path[sizeof(ctx->state_dir) + 16];
+    struct stat sb;
+
+    snprintf(path, sizeof(path), "%s/load_hold", ctx->state_dir);
+    for (int i = 0; i < 400 && stat(path, &sb) == 0; i++)
+        usleep(50000);
+}
+#endif
 
 int pn_local_load_in_flight(pn_loaded_entry *out)
 {
@@ -248,12 +263,18 @@ int pn_local_resolve_load(pn_local_ctx *ctx, const pn_local_load_request *rq,
     if (rq->loaded_by)
         snprintf(out->loaded_by, sizeof(out->loaded_by), "%s", rq->loaded_by);
     out->replica = ctx->loaded ? pn_loaded_set_next_replica(ctx->loaded, model->id) : 1;
+    /* Desktop: memory first at the profile's defaults, so a profile too big for the Mac is refused for its memory
+     * (placement would call the unit busy), then again at the ctx x users chosen. */
+    bool desktop = ctx->desktop && pn_unit_type_is_cpu(p->hardware.unit_type);
+    if (desktop && pn_local_desktop_fits(p, out, &hw, why, sizeof(why)) != 0) {
+        refuse(status, 507, err, errlen, why);
+        goto done;
+    }
     if (choose_and_place(p, rq, &hw, host.ram_total, out, why, sizeof(why)) != 0) {
         refuse(status, 409, err, errlen, why);
         goto done;
     }
-    if (ctx->desktop && pn_unit_type_is_cpu(p->hardware.unit_type) &&
-        pn_local_desktop_fits(p, out, &hw, why, sizeof(why)) != 0) {
+    if (desktop && pn_local_desktop_fits(p, out, &hw, why, sizeof(why)) != 0) {
         refuse(status, 507, err, errlen, why);
         goto done;
     }
@@ -345,6 +366,9 @@ static int load_entry_locked(pn_local_ctx *ctx, const pn_loaded_entry *e, char *
     inflight_set(e);
     pn_load_progress_begin(e->catalog_id, e->replica, PN_LOAD_PHASE_LOADING, e->units, NULL,
                            e->n_units);
+#ifdef PN_LOCAL_TEST_LOAD_HOLD
+    test_load_hold(ctx);
+#endif
     int rc = ma_load_model(ctx->reg, &lr, err, errlen);
     bool cancelled = inflight_cancelled();
     pn_load_progress_end();
