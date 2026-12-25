@@ -5,7 +5,8 @@
  * @brief  Desktop mode's memory rules, without a model: the host CPU becomes one "mac-cpu" unit holding the
  *         budget, its free memory the budget left after loaded models and never more than the machine has free;
  *         a load whose need does not fit is refused in plain words before anything loads; the profile's need is
- *         never taken as less than its weights file; a cancel with no load running is refused.
+ *         never taken as less than its weights file; the mac-cpu unit takes several models (any other unit one);
+ *         a cancel with no load running is refused.
  *
  * @status Done.
  * @issues None
@@ -99,6 +100,24 @@ static void test_fits(void)
           "a unit type the box lacks");
 }
 
+/* The mac-cpu unit is shared: a load may take it with models already on it; any other unit takes one model. */
+static void test_shared_unit(void)
+{
+    pn_hw_unit u;
+
+    memset(&u, 0, sizeof(u));
+    u.n_models = 1;
+    snprintf(u.type, sizeof(u.type), "mac-cpu");
+    CHECK(pn_hw_unit_available(&u), "mac-cpu with a model on it still takes a load");
+    u.in_use_other = true;
+    CHECK(!pn_hw_unit_available(&u), "not when another program holds it");
+    u.in_use_other = false;
+    snprintf(u.type, sizeof(u.type), "cpu");
+    CHECK(!pn_hw_unit_available(&u), "a cpu unit with a model on it is taken");
+    snprintf(u.type, sizeof(u.type), "k80-gpu");
+    CHECK(!pn_hw_unit_available(&u), "a die with a model on it is taken");
+}
+
 static void test_cancel_idle(void)
 {
     char err[160];
@@ -110,6 +129,7 @@ int main(void)
 {
     test_units();
     test_fits();
+    test_shared_unit();
     test_cancel_idle();
     return lt_report("test_local_desktop_fit");
 }
