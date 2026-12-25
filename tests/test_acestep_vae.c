@@ -169,6 +169,25 @@ static void test_decode(pn_ace_vae *v)
     free(want);
 }
 
+/* Largest |a - b| over n, and the largest |a| in *mag. */
+static double max_diff(const float *a, const float *b, int n, double *mag)
+{
+    double d = 0, m = 0;
+    for (int i = 0; i < n; i++) {
+        d = fmax(d, fabs((double)a[i] - b[i]));
+        m = fmax(m, fabs(a[i]));
+    }
+    *mag = m;
+    return d;
+}
+
+/* Without BLAS a tile is bit-exact; a BLAS sgemm may round a narrower window differently (5e-8 measured). */
+#ifdef USE_BLAS
+#define TILE_TOL 1e-6
+#else
+#define TILE_TOL 0.0
+#endif
+
 static void test_tiles(pn_ace_vae *v)
 {
     const int T = 100, hop = 16, n = AUD * T * hop, reach = pn_ace_vae_reach(v);
@@ -178,9 +197,11 @@ static void test_tiles(pn_ace_vae *v)
         lat[i] = rnd(1.0f);
     CHECK(pn_ace_vae_decode(v, lat, T, full) == 0, "full");
     CHECK(pn_ace_vae_decode_tiled(v, lat, T, 2 * reach + 6, reach, tiled, NULL, NULL) == 0, "tiled");
-    CHECK(memcmp(full, tiled, sizeof(float) * n) == 0, "tiled (overlap = reach) differs from one window");
+    double mag = 0, d = max_diff(full, tiled, n, &mag);
+    CHECK(d <= TILE_TOL * fmax(1.0, mag), "tiled (overlap = reach) differs from one window by %.3g", d);
     CHECK(pn_ace_vae_decode_tiled(v, lat, T, 20, 1, tiled, NULL, NULL) == 0, "tiled small overlap");
-    CHECK(memcmp(full, tiled, sizeof(float) * n) != 0, "overlap 1 matched one window: the tiling check is blind");
+    d = max_diff(full, tiled, n, &mag);
+    CHECK(d > 1e3 * TILE_TOL * fmax(1.0, mag) && d > 0, "overlap 1 within %.3g of one window: the tiling check is blind", d);
     free(full);
     free(tiled);
 }
