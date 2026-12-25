@@ -113,7 +113,7 @@ static int cpu_profile(const char *profile)
                        strncmp(profile, "cpu-", 4) == 0);
 }
 
-/* "mac-q8", "cpu-q8", "k80-q8": matrices to Q8_0 at load. */
+/* "cpu-q8", "k80-q8": matrices to Q8_0 at load. A Mac q8 profile is not offered (refused in pn_open). */
 static int q8_profile(const char *profile)
 {
     size_t n = profile ? strlen(profile) : 0;
@@ -129,6 +129,11 @@ pn_model *pn_open(const char *path, const pn_open_opts *o, char *err, size_t err
     pn_log_clear();
     if (!path || stat(path, &st) != 0) {
         snprintf(err, err_cap, "cannot open %s: %s", path ? path : "(null)", path ? strerror(errno) : "no path");
+        return NULL;
+    }
+    if (o && o->profile && strncmp(o->profile, "mac-", 4) == 0 && q8_profile(o->profile)) {
+        snprintf(err, err_cap, "profile %s is not offered: Q8_0 is slower and larger than mac-bf16 on the Mac CPU",
+                 o->profile);
         return NULL;
     }
     if (cancel_requested(o)) {

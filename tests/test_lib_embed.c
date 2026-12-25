@@ -182,6 +182,8 @@ static void test_cancel_and_errors(const char *path)
     pn_open_opts m = { "cpu", 0, cancel_at_first_layer, &mid, &mid.cancel, 0 };
     CHECK(pn_open(path, &m, err, sizeof(err)) == NULL && strstr(err, "cancel") != NULL && mid.calls > 0);
     CHECK(pn_open(DIR "/missing.gguf", NULL, err, sizeof(err)) == NULL && strstr(err, "missing.gguf") != NULL);
+    pn_open_opts q = { "mac-q8", 0, NULL, NULL, NULL, 0 };   /* not offered: refused, never loaded as bf16 */
+    CHECK(pn_open(path, &q, err, sizeof(err)) == NULL && strstr(err, "mac-q8") != NULL);
     FILE *f = fopen(DIR "/garbage.gguf", "wb");
     if (f) {
         fputs("GGUF but not really a model file at all", f);

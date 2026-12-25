@@ -4,8 +4,8 @@
  * @file   transcribe.c
  * @brief  `moltra transcribe --model <gguf|.ingot> (--audio x.wav | --batch list.tsv) [--language L] [--context C]
  *         [--profile P] [--ctx N] [--raw] [--stream]`: WAVs through a speech-recognition model; the transcript
- *         on stdout, timings on stderr. --profile picks the load profile (default cpu; mac-q8 / cpu-q8 = Q8_0
- *         weights); --ctx N caps the context to N rows (audio is then cut into passes that fit).
+ *         on stdout, timings on stderr. --profile picks the load profile (default cpu; cpu-q8 = Q8_0 weights;
+ *         mac-q8 is refused); --ctx N caps the context to N rows (audio is then cut into passes that fit).
  *         --batch reads "id<TAB>wav" lines and prints "id<TAB>transcript" lines, with one model load for all.
  *
  * @status Done.

@@ -818,7 +818,7 @@ typedef void (*pn_load_progress_fn)(double fraction, const char *stage, void *us
 
 typedef struct {
     const char *profile;          /* "mac-bf16", "cpu", ...: a "mac-" / "cpu" profile loads on the CPU only;
-                                   * a "-q8" one makes the decoder's matrices Q8_0 at load;
+                                   * "cpu-q8" makes the decoder's matrices Q8_0 at load (a "mac-" q8 one is refused);
                                    * NULL = the model's default placement */
     int threads;                  /* CPU threads for the shared pool if this load creates it; 0 = default */
     pn_load_progress_fn progress; /* may be NULL */
