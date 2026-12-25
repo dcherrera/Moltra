@@ -3144,8 +3144,6 @@ tests/test_qwen3_asr_ops: tests/test_qwen3_asr_ops.c $(QWEN3_ASR_SRC) src/models
 	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tests/test_qwen3_asr_ops.c src/models/qwen3_asr_ops_cpu.c src/models/qwen3_asr_encoder.c -lm
 # The reference op table keeps its sum order: no fast-math reassociation, no fused multiply-add.
 $(LIB_OBJDIR)/src/models/qwen3_asr_ops_cpu.c.o $(LIB_OBJDIR)/src/models/qwen3_asr_encoder.c.o: CFLAGS += -fno-fast-math -ffp-contract=off
-tests/test_qwen3_asr_parse: tests/test_qwen3_asr_parse.c src/models/qwen3_asr_parse.c src/models/qwen3_asr_parse.h
-	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_parse.c src/models/qwen3_asr_parse.c
 tests/test_qwen3_asr_split: tests/test_qwen3_asr_split.c src/models/qwen3_asr_split.c src/models/qwen3_asr.h
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_split.c src/models/qwen3_asr_split.c -lm
 # The CPU pn_asr_decoder (prefill / step / reset, hidden_out) on a tiny model the test writes.
@@ -3155,6 +3153,10 @@ tests/test_qwen3_asr_decoder: tests/test_qwen3_asr_decoder.c $(PN_SRC) $(FOUNDRY
 # pn_model_status_get's architecture names.
 tests/test_arch_names: tests/test_arch_names.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_arch_names.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# A transcript token's bytes (byte-level BPE symbols mapped back).
+tests/test_qwen3_asr_detok: tests/test_qwen3_asr_detok.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_detok.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # PyTorch .pt reader (zip + whitelisted pickle) on archives the test builds.
