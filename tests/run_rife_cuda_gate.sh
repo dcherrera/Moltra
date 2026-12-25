@@ -29,7 +29,7 @@ rc=$?
 grep -E '^FAIL|^die vs host' "$OUT/test_rife_interp.txt" >> "$OUT/summary.txt"
 note "test_rife_interp rc=$rc: $(tail -1 "$OUT/test_rife_interp.txt")"
 [ "$rc" = 0 ] || fail "test_rife_interp"
-RIFE_MUT_ONLY="control die_skip die_wts" FOUNDRY="$F" bash tests/rife_interp_mutants.sh USE_CUDA=1 > "$OUT/interp_mutants.txt" 2>&1
+RIFE_MUT_ONLY="control die_skip die_wts die_resident" FOUNDRY="$F" bash tests/rife_interp_mutants.sh USE_CUDA=1 > "$OUT/interp_mutants.txt" 2>&1
 rc=$?
 grep -v '(ok)$' "$OUT/interp_mutants.txt" >> "$OUT/summary.txt"
 [ "$rc" = 0 ] || fail "rife_interp_mutants"

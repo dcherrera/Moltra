@@ -573,6 +573,10 @@ bool pn_model_on_accelerator(const pn_model *model) {
                   model->forward == pn_llama_forward_cuda))
         return true;
 #endif
+    /* RIFE: its weights and net are on a die when the model runs the CUDA op table. */
+    if (model && model->config.arch == PN_ARCH_RIFE && model->weights &&
+        pn_rife_model_on_die((const pn_rife_model *)model->weights))
+        return true;
     /* Qwen4: the engine handle says whether its forward is on the K80 dies. */
     if (model && model->forward == pn_qwen4exp_forward && model->weights &&
         pn_qwen4exp_engine_on_cuda((const pn_qwen4exp_engine *)model->weights))

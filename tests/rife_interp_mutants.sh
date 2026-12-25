@@ -46,7 +46,8 @@ mut $M busy_on   's/^    set_busy(m, 1);$//' fail
 mut $M busy_off  's/^    set_busy(m, 0);$//' fail
 case " ${VARS[*]-} " in *" USE_CUDA=1 "*)  # the die path (test_die)
     mut $M die_skip  's/    if (die >= 0 \&\& to_die(m, die, err, err_cap) != 0)/    if (0)/' fail
-    mut $M die_wts   's/        m->t\[i\] = m->dev_w\[i\];//' fail ;;
+    mut $M die_wts   's/        m->t\[i\] = m->dev_w\[i\];//' fail
+    mut $M die_resident 's/    return m->cuda != NULL;/    return 0;/' fail ;;
 esac
 C=rife_cli.c
 mut $C control   's/x/x/' pass

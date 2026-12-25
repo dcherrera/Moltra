@@ -174,6 +174,11 @@ const pn_rife_ops *pn_rife_model_ops(const pn_rife_model *m)
     return m->ops;
 }
 
+int pn_rife_model_on_die(const pn_rife_model *m)
+{
+    return m->cuda != NULL;
+}
+
 uint64_t pn_rife_model_heads(pn_rife_model *m)
 {
     pthread_mutex_lock(&m->stats_lock);
