@@ -34,6 +34,17 @@
 #define MAX_SECONDS 1200.0
 #define MIN_SECONDS 0.5
 #define DEFAULT_MAX_NEW 1024
+#define SPLIT_SLACK_SECONDS 10.0   /* each cut moves up to 5 s, so a piece is at most MAX_SECONDS + 10 s */
+#define PROMPT_ROWS 256            /* the prompt around the audio rows, a short context text included */
+
+int pn_asr_ring_cap(int ctx_cap, const pn_asr_hparams *hp)
+{
+    if (!hp || hp->sample_rate <= 0 || hp->hop <= 0)
+        return ctx_cap;
+    int frames = (int)((MAX_SECONDS + SPLIT_SLACK_SECONDS) * hp->sample_rate / hp->hop) + 1;
+    int need = pn_asr_encoder_tokens(frames) + PROMPT_ROWS + DEFAULT_MAX_NEW;
+    return ctx_cap > 0 && ctx_cap < need ? ctx_cap : need;
+}
 
 static double now_s(void)
 {
@@ -251,6 +262,13 @@ static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr
         goto out;
     double t1 = now_s();
     int max_new = opts && opts->max_new_tokens > 0 ? opts->max_new_tokens : DEFAULT_MAX_NEW;
+    int room = pn_dense_session_max_seq(&model->config) - t.n;   /* never past the ring */
+    if (room < 1) {
+        pn_logf("qwen3-asr: the prompt (%d rows) does not fit the context (%d)\n", t.n,
+                pn_dense_session_max_seq(&model->config));
+        goto out;
+    }
+    max_new = max_new < room ? max_new : room;
     out->n_tokens = decode(model, state, hp, &t, audio_at, n_audio, emb, max_new, on_delta, user, &raw, &out->prefill_s);
     out->decode_s = now_s() - t1 - out->prefill_s;
     if (out->n_tokens < 0)
