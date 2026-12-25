@@ -6,6 +6,7 @@
  * Usage: pantheon-convert <input.pth> -o <output.safetensors> [--inspect]
  *        moltra-convert qwen3-asr <hf_dir> <out.gguf> [...]   (Qwen3-ASR HF checkpoint -> BF16 GGUF)
  *        moltra-convert qwen3tts <hf_dir> <out.gguf> [...]    (Qwen3-TTS-12Hz HF checkpoint -> one GGUF)
+ *        moltra-convert rife <flownet.pkl> <out.gguf>   (RIFE 4.25 torch checkpoint -> f32 GGUF)
  */
 
 #include <stdio.h>
@@ -18,15 +19,19 @@
 #include "convert_tts.h"
 #include "../src/convert/qwen3asr_convert.h"
 #include "../src/convert/qwen3tts_convert.h"
+#include "../src/convert/rife_convert.h"
 
 static void print_usage(const char *prog) {
     fprintf(stderr, "Usage: %s <input.pth> -o <output.safetensors> [--inspect]\n", prog);
     fprintf(stderr, "       %s kokoro <hf_dir> <misaki_dir> -o <out.gguf> [--revision R]\n", prog);
+    fprintf(stderr, "       %s rife <flownet.pkl> <out.gguf>\n", prog);
     fprintf(stderr, "\nOptions:\n");
     fprintf(stderr, "  --inspect   Print tensor table and exit (no conversion)\n");
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "rife") == 0)
+        return pn_rife_convert_main(argc - 1, argv + 1);
     int tts_rc = pn_convert_tts_main(argc, argv);
     if (tts_rc >= 0)
         return tts_rc;
