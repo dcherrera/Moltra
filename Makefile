@@ -490,6 +490,7 @@ PN_SRC = \
 # Audio + text core shared by the speech and music models: FFT / STFT / mel, WAV / FLAC / MP3 out,
 # post-processing, text normalisation and sentence splitting, the 1-D vocoder op table (CPU).
 AUDIO_SRC = src/audio/fft.c src/audio/stft.c src/audio/mel_fb.c src/audio/md5.c \
+	src/audio/resample.c \
 	src/audio/wav_write.c src/audio/flac_enc.c src/audio/mp3_enc.c src/audio/mp3_huff.c \
 	src/audio/mp3_tables.c src/audio/audio_encode.c src/audio/audio_post.c
 TEXT_SRC = src/text/text_num.c src/text/text_norm.c src/text/text_norm_words.c src/text/sentences.c
@@ -3129,6 +3130,12 @@ mp3-tables:
 	$(CC) -O2 -w -I$(MINIMP3) -o build/gen_mp3_tables tools/gen_mp3_tables.c -lm
 	build/gen_mp3_tables $(MINIMP3)/minimp3.h > src/audio/mp3_tables.c
 .PHONY: mp3-tables
+
+# Resampler unit tests (self-contained: the resampler only).
+tests/test_audio_resample: tests/test_audio_resample.c src/audio/resample.c src/audio/resample.h
+	$(CC) $(CFLAGS) -o $@ tests/test_audio_resample.c src/audio/resample.c -lm
+tests/test_audio_resample_any: tests/test_audio_resample_any.c src/audio/resample.c include/moltra.h
+	$(CC) $(CFLAGS) -o $@ tests/test_audio_resample_any.c src/audio/resample.c -lm
 
 # PyTorch .pt reader (zip + whitelisted pickle) on archives the test builds.
 tests/test_torch_zip: tests/test_torch_zip.c src/convert/torch_zip.c src/convert/torch_pickle.c \
