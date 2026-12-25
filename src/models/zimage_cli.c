@@ -182,7 +182,7 @@ int pn_zimage_cli_main(int argc, char **argv) {
     const char *model = NULL, *prompt = NULL, *out = "out.png", *dump = NULL, *cap_in = NULL, *noise_in = NULL;
     const char *init_in = NULL, *mask_in = NULL;
     int q8 = 0;
-    float strength = -1.0f;
+    double strength = -1.0;
     int w = 512, h = 512, threads = 0, size_set = 0;
     unsigned long long seed = 42;
     zim_te_format tef = ZIM_TE_F32;
@@ -204,7 +204,7 @@ int pn_zimage_cli_main(int argc, char **argv) {
         else if (strcmp(a, "--noise") == 0 && v) noise_in = v;
         else if (strcmp(a, "--init") == 0 && v) init_in = v;
         else if (strcmp(a, "--mask") == 0 && v) mask_in = v;
-        else if (strcmp(a, "--strength") == 0 && v) strength = strtof(v, NULL);
+        else if (strcmp(a, "--strength") == 0 && v) strength = strtod(v, NULL);
         else used = 0;
         if (!used) {
             usage();
@@ -212,7 +212,7 @@ int pn_zimage_cli_main(int argc, char **argv) {
         }
     }
     if (!model || (!prompt && !cap_in) || w < 16 || h < 16 || w % 16 || h % 16 || (mask_in && !init_in) ||
-        (strength != -1.0f && !(strength > 0.0f && strength <= 1.0f))) {
+        (strength != -1.0 && !(strength > 0.0 && strength <= 1.0))) {
         usage();
         return 2;
     }
@@ -302,7 +302,7 @@ int pn_zimage_cli_main(int argc, char **argv) {
     zim_sample_req req = { .cap = cap, .n_cap = n_cap, .width = w, .height = h, .seed = (uint64_t)seed, .noise = noise,
                            .on_step = dump_step, .user = &dc };
     req.init = init_lat, req.mask = mask_lat;
-    req.strength = strength > 0.0f ? strength : mask_lat ? 1.0f : 0.6f;
+    req.strength = strength > 0.0 ? strength : mask_lat ? 1.0 : 0.6;
     t0 = now_s();
     if (!lat || !rgb || zim_sample(m, &req, lat, NULL) != 0)
         goto done;

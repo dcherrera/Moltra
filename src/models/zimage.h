@@ -195,7 +195,7 @@ typedef struct {
     uint64_t seed;
     const float *noise;          /* optional initial latent (overrides the seed), latent-sized */
     const float *init;           /* image-to-image / inpaint: the encoded init latent (zim_vae_encode), or NULL */
-    float strength;              /* (0, 1]: the share of the schedule run from the noised init */
+    double strength;             /* (0, 1]: the share of the schedule run from the noised init (double, as diffusers) */
     const float *mask;           /* inpaint: latent-sized [lh][lw], 1 = repaint, 0 = keep; NULL = none */
     zim_step_fn on_step;
     void *user;
@@ -215,7 +215,7 @@ int zim_vae_encode(zim_model *m, const float *rgb, int h, int w, float *latent);
  * The first schedule step image-to-image runs, diffusers' rule over its steps + 1 timesteps:
  * int(max(T - T * strength, 0)) with T = steps + 1, computed in double. strength 1 -> 0.
  */
-int zim_img2img_start(const zim_model *m, float strength);
+int zim_img2img_start(const zim_model *m, double strength);
 
 /** A full-size repaint mask (h x w, nonzero = repaint) at latent size: pixel (8i, 8j) (nearest), as 1 or 0. */
 void zim_mask_to_latent(const uint8_t *mask, int w, int h, float *out);

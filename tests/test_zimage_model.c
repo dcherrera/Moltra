@@ -437,6 +437,9 @@ static void test_img2img(void) {
     ASSERT_INT_EQ(3, zim_img2img_start(m, 0.6f));
     ASSERT_INT_EQ(0, zim_img2img_start(m, 1.0f));
     ASSERT_INT_EQ(-1, zim_img2img_start(m, 0.0f));
+    /* diffusers parses strength as a double: 1/3 gives 6; a float 1/3 (0.33333334) would give 5 */
+    ASSERT_INT_EQ(6, zim_img2img_start(m, 0.3333333333));
+    ASSERT_INT_EQ(6, zim_img2img_start(m, 1.0 / 3.0));
     enum { W = 32, H = 32, N = TZ_IN * (H / 8) * (W / 8), NC = 5 };
     float cap[NC * TZ_CAP], noise[N], init[N], t2i[N], got[N], x[N], v[N];
     fill(cap, sizeof(cap) / 4, 51), fill(noise, N, 52), fill(init, N, 53);
