@@ -2995,6 +2995,14 @@ build/rife_bench: tests/rife_bench.c libmoltra.a
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ tests/rife_bench.c libmoltra.a -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# Gate R-G1c: pn_interp_frames vs the CPU oracle's frames, PSNR per case: build/rife_g1c (usage in the file).
+# G1C_SRC / G1C_BIN: tests/rife_g1c_mutants.sh builds mutated copies elsewhere.
+G1C_SRC ?= tests/rife_g1c.c
+G1C_BIN ?= build/rife_g1c
+$(G1C_BIN): $(G1C_SRC) libmoltra.a
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -o $@ $(G1C_SRC) libmoltra.a -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # The RIFE converter on synthetic torch checkpoints the test writes under build/scratch/
 tests/test_rife_convert: tests/test_rife_convert.c $(RIFE_CONVERT_SRC) src/models/rife_load.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_rife_convert.c $(RIFE_CONVERT_SRC) src/models/rife_load.c -lm
