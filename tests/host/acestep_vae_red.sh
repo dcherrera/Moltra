@@ -25,6 +25,7 @@ src/models/acestep_vae.c|s/o->axpbz\(\(size_t\)ch \* len, 1\.0f, &x, 1\.0f, &y, 
 src/models/acestep_vae.c|s/b->stride = s\[n - 1 - i\];/b->stride = s[i];/
 src/models/acestep_vae.c|s/keep0 = \(size_t\)\(core - w0\) \* hop;/keep0 = 0;/
 src/models/acestep_vae.c|s/core_end \+ overlap < T \? core_end \+ overlap : T/core_end + overlap \/ 2 < T ? core_end + overlap \/ 2 : T/
+src/models/acestep_vae.c|s/w1 = core_end \+ a_ov < n \? core_end \+ a_ov : n/w1 = core_end + a_ov \/ 2 < n ? core_end + a_ov \/ 2 : n/
 src/models/acestep_vae.c|s/in\[\(size_t\)c \* T \+ i\] = latent\[\(size_t\)i \* v->latent_ch \+ c\];/in[(size_t)c * T + i] = latent[(size_t)c * T + i];/
 src/models/acestep_vae.c|s/reach \+= 3\.0 \* \(1 \+ 3 \+ 9\) \/ rate;/reach += (1 + 3 + 9) \/ rate;/
 src/models/acestep_vae.c|s/snake\(v, ch, len, &v->alpha, &v->beta, &x, &y\);/o->axpbz((size_t)ch * len, 1.0f, \&x, 0.0f, NULL, \&y);/
