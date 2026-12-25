@@ -1320,6 +1320,9 @@ void pn_llama_qweights_free(pn_llama_qweights *qw) {
         }
         free(qw->layers);
     }
+    for (int i = 0; i < qw->n_owned; i++)
+        free(qw->owned[i]);
+    free(qw->owned);
     free(qw);
 }
 

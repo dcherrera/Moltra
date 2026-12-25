@@ -94,6 +94,8 @@ typedef struct {
     int n_embd;
     int n_vocab;
     pn_gguf_file *gguf;         /* Kept open (mmap backing) */
+    void **owned;               /* buffers made at load (Q8_0 copies, llama_q8_load.c), freed with the weights */
+    int n_owned, cap_owned;
 } pn_llama_qweights;
 
 /* ============================================================
