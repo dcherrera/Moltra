@@ -20,6 +20,7 @@ All bodies are JSON unless noted (SSE for streaming).
 | `POST` | `/v1/audio/speech` | narration from a speech model | client |
 | `GET` | `/v1/audio/voices` | a speech model's preset voices | client |
 | `POST` | `/v1/audio/voices/encode` | a cloned voice file from a reference clip | client |
+| `POST` | `/v1/frames/interpolations` | in-betweens of two keyframes | client |
 | `GET` | `/admin/models` | list live model instances | operator |
 | `POST` | `/admin/models/load` | load a model | operator |
 | `POST` | `/admin/models/unload` | unload a model | operator |
@@ -119,7 +120,7 @@ logical id per served name. The response does **not** include `live` or `free_sl
 | `think_history` | array | The request `think_history` values this model honours. Always present. `as_sent` on every backend; `drop_last` where a turn-start state is kept (CUDA batched turn checkpoints; the single-user qwen35 path's turn snapshot; the TT card's band checkpoint). |
 | `graphs` | object | **CUDA-graph residency** — see below. Omitted when the model has no graph slots. |
 | `attention` | object | **Attention-path residency** — see below. Omitted until the forward has reached an attention layer. |
-| `capabilities` | array | What the model serves beyond chat: `"transcription"` (`POST /v1/audio/transcriptions`), `"music"` (`POST /v1/audio/generations`), `"speech"` (text to speech, `POST /v1/audio/speech`), `"voice_clone"` (`POST /v1/audio/voices/encode`). Omitted for a model with none. |
+| `capabilities` | array | What the model serves beyond chat: `"transcription"` (`POST /v1/audio/transcriptions`), `"music"` (`POST /v1/audio/generations`), `"speech"` (text to speech, `POST /v1/audio/speech`), `"voice_clone"` (`POST /v1/audio/voices/encode`), `"interpolation"` (`POST /v1/frames/interpolations`). Omitted for a model with none. |
 
 ### `backend` / `build` — what this binary actually is
 
@@ -856,6 +857,85 @@ The server keeps nothing.
 | 503 | `no_models_loaded` / `server_shutting_down` | No model loaded / server is draining |
 
 Source: `openai_speech.c`, `openai_voice_encode.c`, `speech_request.c`, `speech_engine.c`.
+
+---
+
+## POST /v1/frames/interpolations
+
+The in-betweens of two keyframes from an interpolation model (`capabilities: ["interpolation"]` in
+`GET /v1/models`; RIFE 4.25). OpenAI has no such route: the shape follows `/v1/images/edits`
+(multipart in, `data[]` of base64 PNGs out).
+
+```sh
+curl -s localhost:8080/v1/frames/interpolations -F image0=@a.png -F image1=@b.png -F times=0.25,0.5,0.75
+curl -sN localhost:8080/v1/frames/interpolations -F image0=@a.png -F image1=@b.png -F n=7 -F stream=true
+```
+
+### Request fields (multipart/form-data)
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `image0`, `image1` | PNG files | required | One size; 8-bit gray or RGB (alpha ignored), not interlaced. Sides 1 to the model's limit (4096). |
+| `times` | comma list | — | 1-15 values, each strictly between 0 and 1. Send `times` or `n`, not both. |
+| `n` | integer | — | 1-15 evenly spaced in-betweens, t = i / (n + 1). |
+| `model` | string | the loaded interpolation model | Routed like chat: with one model loaded any name reaches it (outside gateway mode). |
+| `scale` | number | 1.0 | 1.0, or 0.5 for big motion. |
+| `response_format` | `b64_json` | `b64_json` | The only format. |
+| `stream` | bool | false | `true` / `false` (or 1 / 0). SSE progress, below. |
+
+Unknown fields are ignored.
+
+### Response — 200 (json)
+
+```json
+{
+  "created": 1798090000,
+  "data": [{"t": 0.25, "b64_json": "iVBORw0K..."}, {"t": 0.5, "b64_json": "..."}],
+  "timings": {"head_s": 0.012000, "flow_s": 0.210000, "png_s": 0.004000},
+  "usage": {"frames": 2}
+}
+```
+
+`data` is in request order. `timings`: `flow_s` the model's work, `png_s` the PNG encoding, `head_s` the
+keyframes' features when the model reports them apart (else left out, and counted in `flow_s`). Each
+request writes one `[usage]` line (`id=fr-…`, `choices` = frames).
+
+### Streaming response — 200 (SSE)
+
+```
+event: progress
+data: {"step":1,"of":3,"stage":"interpolate"}
+
+event: done
+data: {"created":...,"data":[...],"timings":{...},"usage":{...}}
+```
+
+One `progress` per frame. A failure after the stream opened is `event: error` with
+`data: {"error":{"message","type","code"}}`; a request refused before the first frame gets a plain HTTP
+error. Closing the connection (any output) cancels at the next frame.
+
+One request runs at a time per model; up to `PN_FRAMES_QUEUE_MAX` (default 8) more wait, and the next
+is refused with 429 and `Retry-After: 1`. The keyframes are checked before the queue.
+
+### Error responses
+
+| Status | `code` | Condition |
+|--------|--------|-----------|
+| 400 | `invalid_multipart` | Not multipart/form-data, or a malformed body |
+| 400 | `missing_field` | No `image0` / `image1`, or neither `times` nor `n` (`param` names it) |
+| 400 | `invalid_value` | `times`, `n`, `scale` or `stream` out of range, or both `times` and `n`; the model refuses the request |
+| 400 | `unsupported_format` | `response_format` other than `b64_json` |
+| 400 | `invalid_image` | A keyframe is not a PNG this route reads |
+| 400 | `image_too_large` | A side over the model's limit |
+| 400 | `size_mismatch` | The keyframes differ in size |
+| 400 | `model_not_supported` | The model does not interpolate frames |
+| 404 | `model_not_found` | Several models loaded (or gateway mode) and `model` matches none |
+| 429 | `queue_full` | The model's queue is full |
+| 500 | `server_error` | The interpolation failed |
+| 503 | `no_models_loaded` | No model loaded |
+| 503 | `server_shutting_down` | Server is draining |
+
+Source: `openai_frames.c`, `frames_request.c`.
 
 ---
 

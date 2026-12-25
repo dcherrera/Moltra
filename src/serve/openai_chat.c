@@ -1344,10 +1344,10 @@ void oai_handle_models(int client_fd, mr_registry *reg)
             jw_printf(&jw, ",\"context_window\":%d", info[i].context_window);
         /* `capabilities` — what the model answers beyond chat: "transcription" (POST
          * /v1/audio/transcriptions), "music" (POST /v1/audio/generations), "speech" (POST
-         * /v1/audio/speech), "voice_clone" (POST /v1/audio/voices/encode). Additive; omitted for a
-         * model with none. */
-        if (info[i].transcription || info[i].music || info[i].speech) {
-            const char *caps[4];
+         * /v1/audio/speech), "voice_clone" (POST /v1/audio/voices/encode), "interpolation" (POST
+         * /v1/frames/interpolations). Additive; omitted for a model with none. */
+        if (info[i].transcription || info[i].music || info[i].speech || info[i].interpolation) {
+            const char *caps[5];
             int nc = 0;
             if (info[i].transcription)
                 caps[nc++] = "\"transcription\"";
@@ -1357,6 +1357,8 @@ void oai_handle_models(int client_fd, mr_registry *reg)
                 caps[nc++] = "\"speech\"";
             if (info[i].voice_clone)
                 caps[nc++] = "\"voice_clone\"";
+            if (info[i].interpolation)
+                caps[nc++] = "\"interpolation\"";
             jw_raw(&jw, ",\"capabilities\":[");
             for (int c = 0; c < nc; c++) {
                 if (c)
