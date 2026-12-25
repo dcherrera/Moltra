@@ -163,11 +163,42 @@ static void test_cancel(void)
           "0 steps accepted");
 }
 
+/* The cover switch: steps before switch_step see the first context, the rest the second. */
+static int seen[16];
+static float ctx_b[T * CC];
+static int which_context(const float *xin, float t, int step, float *v, void *p)
+{
+    (void)t, (void)p;
+    seen[step] = memcmp(xin, ctx_b, sizeof(float) * CC) == 0 ? 2 : 1;
+    memset(v, 0, sizeof(float) * N);
+    return 0;
+}
+
+static void test_switch(void)
+{
+    toy s;
+    setup(&s, 0, 3);
+    for (int i = 0; i < T * CC; i++)
+        ctx_b[i] = 7.0f + (float)i;
+    pn_ace_sample_opts o;
+    pn_ace_sample_defaults(&o);
+    o.context_after = ctx_b;
+    o.switch_step = 3;
+    float x0[N];
+    CHECK(pn_ace_sample_loop(T, OC, CC, s.ctx, &o, which_context, &s, x0, NULL, NULL, NULL, NULL) == PN_DIFF_OK, "run");
+    int ok = 1;
+    for (int i = 0; i < 8; i++)
+        ok &= seen[i] == (i < 3 ? 1 : 2);
+    CHECK(ok, "contexts by step: %d %d %d %d %d %d %d %d", seen[0], seen[1], seen[2], seen[3], seen[4], seen[5],
+          seen[6], seen[7]);
+}
+
 int main(void)
 {
     test_constant_field();
     test_dcw_wiring();
     test_cancel();
+    test_switch();
     if (failures) {
         printf("test_acestep_sample: %d FAILED\n", failures);
         return 1;

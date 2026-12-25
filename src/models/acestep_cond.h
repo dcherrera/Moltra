@@ -50,6 +50,11 @@ typedef struct pn_ace_cond {
     pn_dit_weight fsq_out;    /* tokenizer.quantizer.project_out: FSQ values -> hidden */
     pn_dit_weight detok_out;  /* detokenizer.proj_out: hidden -> latent_ch */
     float *special;           /* detokenizer.special_tokens [pool][hidden], host */
+    pn_ace_encoder tok;       /* tokenizer.attention_pooler (edit modes, has_tok): embed, layers, norm */
+    pn_dit_weight tok_proj;   /* tokenizer.audio_acoustic_proj: latent_ch -> hidden */
+    pn_dit_weight tok_in;     /* tokenizer.quantizer.project_in: hidden -> FSQ values */
+    float *tok_cls;           /* tokenizer.attention_pooler.special_token [hidden], host */
+    int has_tok;
     int pool, latent_ch;
     const float *silence;     /* [silence_frames][timbre_dim], in the GGUF */
     int silence_frames;
@@ -68,6 +73,14 @@ int pn_ace_cond_lyric_lookup(pn_gguf_file *te, const int *ids, int n, int dim, f
  * RoPE positions restart every `group` rows (0 = one sequence). Result into out[rows][hidden] (host). 0 or -1.
  */
 int pn_ace_cond_layers(const pn_ace_cond *c, const pn_ace_encoder *e, pn_dit_buf *h, int rows, int group, float *out);
+
+/**
+ * The FSQ tokenizer: latents[T][latent_ch] (25 Hz, padded with the silence latent to a multiple of pool) -> one code
+ * per pool frames into codes[(T + pool - 1) / pool]: audio_acoustic_proj, embed_tokens, the CLS token first, the
+ * pooler layers + norm per group of pool + 1 rows, project_in on the CLS row, the quantizer. Returns the codes, or -1
+ * (no tokenizer in the file).
+ */
+int pn_ace_cond_tokenize(const pn_ace_cond *c, const float *latents, int T, int *codes);
 
 /** Rows of the packed condition for these lengths: lyric + 1 + text. */
 int pn_ace_cond_rows(int n_text, int n_lyric);
