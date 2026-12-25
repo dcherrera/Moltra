@@ -23,6 +23,8 @@
 
 #include <stddef.h>
 
+#include "catalog_manifest.h"
+#include "hw_report.h"
 #include "loaded_set.h"
 #include "local_context.h"
 
@@ -92,6 +94,17 @@ int pn_local_unload_as(pn_local_ctx *ctx, const char *catalog_id, int replica,
  * Thread-safe: yes. Reentrant: yes. Signal-safe: no
  */
 int pn_local_load_in_flight(pn_loaded_entry *out);
+
+/* A host-CPU load in desktop mode: its memory need (the profile's load options at e's context and sessions,
+ * else its per-unit minimum, never less than the weights file at e->path) against the unit's free memory
+ * (pn_local_desktop_units). 0 when it fits, else -1 with "needs 6.1 GB, the Mac has 3.2 GB free". */
+int pn_local_desktop_fits(const pn_cat_profile *p, const pn_loaded_entry *e, const pn_hw_report *hw, char *why,
+                          size_t cap);
+
+/* POST /local/models/load/cancel: ask the running load (of `catalog_id`; NULL or "" = whichever runs) to
+ * stop. It ends when the loaders return, unloaded, and the load answers 409 "load of X cancelled".
+ * 0, or -1 with "no load of X is running". */
+int pn_local_load_cancel(const char *catalog_id, char *err, size_t errlen);
 
 /**
  * Hold / release the lock every load and unload runs under, so another change

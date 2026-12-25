@@ -14,17 +14,11 @@
  */
 
 #include "http_server.h"
+#include "http_body.h"
 
 #include <arpa/inet.h>
-/* Hard ceiling on a request body (Content-Length). The largest legitimate body
- * is a /session/restore blob: the biggest session snapshot on the fleet is
- * ~130 MB (ornith), ~173 MB base64'd, plus the JSON envelope — comfortably
- * under this. The cap exists so a hostile/broken client cannot declare a
- * multi-GB Content-Length and drive the connection thread to malloc it and OOM
- * the 7.8 GB host (a DoS with no per-request memory admission on this path).
- * Anything over the cap is refused before a single body byte is allocated. */
-#define HS_MAX_BODY_BYTES ((size_t)512 * 1024 * 1024)
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -34,6 +28,8 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 /* Write all `len` bytes, retrying short/interrupted writes. Returns 0 on
@@ -63,6 +59,7 @@ int hs_listen(const char *host, int port)
         return -1;
     }
 
+    fcntl(fd, F_SETFD, FD_CLOEXEC);   /* a curl or seeder child must not keep the listener open */
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 
@@ -89,9 +86,41 @@ int hs_listen(const char *host, int port)
     return fd;
 }
 
+int hs_listen_unix(const char *path)
+{
+    signal(SIGPIPE, SIG_IGN);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    if (!path || strlen(path) >= sizeof(addr.sun_path)) {
+        fprintf(stderr, "serve: unix socket path too long\n");
+        return -1;
+    }
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, strlen(path) + 1);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        fprintf(stderr, "serve: socket(AF_UNIX) failed: %s\n", strerror(errno));
+        return -1;
+    }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);   /* a child (curl, a seeder) must not keep a dead server's socket answering */
+    unlink(path);   /* a stale socket from a process that died */
+    mode_t old = umask(0177);   /* the socket is born 0600: no window where others can connect */
+    int rc = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+    umask(old);
+    if (rc < 0 || chmod(path, 0600) < 0 || listen(fd, 16) < 0) {
+        fprintf(stderr, "serve: unix socket %s: %s\n", path, strerror(errno));
+        close(fd);
+        unlink(path);
+        return -1;
+    }
+    return fd;
+}
+
 int hs_accept(int listen_fd)
 {
     int cfd = accept(listen_fd, NULL, NULL);
+    if (cfd >= 0)
+        fcntl(cfd, F_SETFD, FD_CLOEXEC);
     if (cfd < 0 && errno != EINTR)
         fprintf(stderr, "serve: accept() failed: %s\n", strerror(errno));
     return cfd;
@@ -117,9 +146,36 @@ static const char *find_header(const char *headers, const char *name)
     return NULL;
 }
 
+/* Answer a body that could not be read (an HS_RD_* code). */
+static void refuse_body(int fd, int rc, size_t max_body)
+{
+    char msg[128];
+    switch (rc) {
+    case HS_RD_BIG:
+        snprintf(msg, sizeof msg, "request body exceeds the server limit (%zu MiB)",
+                 max_body >> 20);
+        hs_send_error(fd, 413, "payload_too_large", msg);
+        hs_drain_input(fd);
+        break;
+    case HS_RD_BAD:
+        hs_send_error(fd, 400, "invalid_request_error", "malformed chunked request body");
+        hs_drain_input(fd);
+        break;
+    case HS_RD_TIMEOUT:
+        hs_send_error(fd, 408, "request_timeout", "the request body stopped arriving");
+        break;
+    case HS_RD_OOM:
+        hs_send_error(fd, 500, "server_error", "out of memory reading the request body");
+        break;
+    default:   /* the client is gone */
+        break;
+    }
+}
+
 int hs_read_request(int client_fd, hs_request *req)
 {
     memset(req, 0, sizeof(*req));
+    int timeout_ms = hs_read_timeout_ms();
 
     size_t cap = 8192, len = 0;
     char *buf = malloc(cap);
@@ -134,12 +190,17 @@ int hs_read_request(int client_fd, hs_request *req)
             if (!grown) { free(buf); return -1; }
             buf = grown;
         }
-        ssize_t n = read(client_fd, buf + len, cap - len - 1);
+        ssize_t n = hs_read_timed(client_fd, buf + len, cap - len - 1, timeout_ms);
+        if (n == HS_RD_TIMEOUT)
+            hs_send_error(client_fd, 408, "request_timeout", "the request did not arrive in time");
         if (n <= 0) { free(buf); return -1; }
         len += (size_t)n;
         buf[len] = '\0';
         header_end = strstr(buf, "\r\n\r\n");
     }
+    /* End the string at the header block, so a header lookup never matches body
+     * bytes; the body starts at header_end + 4 and is untouched. */
+    header_end[2] = '\0';
 
     /* Parse the request line: METHOD SP TARGET SP VERSION. */
     char *sp1 = strchr(buf, ' ');
@@ -181,8 +242,45 @@ int hs_read_request(int client_fd, hs_request *req)
         req->content_type = strndup(ctype, e ? (size_t)(e - ctype) : strlen(ctype));
     }
 
-    /* Body: read Content-Length bytes past the header terminator. */
+    /* Body: chunked (Transfer-Encoding wins over Content-Length, RFC 9112 6.3),
+     * else Content-Length bytes past the header terminator. */
     size_t body_offset = (size_t)(header_end - buf) + 4;
+    size_t max_body = hs_max_body_bytes();
+    /* A client that sent "Expect: 100-continue" (curl does past 1 KiB, and for every
+     * chunked upload) holds the body back until told to go on; without this it
+     * stalls about a second first. */
+    const char *expect = find_header(buf, "Expect");
+    int expect_continue = expect && strncasecmp(expect, "100-continue", 12) == 0;
+    const char *te = find_header(buf, "Transfer-Encoding");
+    int coding = te ? hs_transfer_coding(te) : 0;
+
+    if (coding == 1) {
+        if (expect_continue && len == body_offset)
+            write_all(client_fd, "HTTP/1.1 100 Continue\r\n\r\n", 25);
+        hs_in in = { client_fd, buf, body_offset, len, cap, timeout_ms };
+        int rc = hs_read_chunked(&in, max_body, &req->body, &req->body_len);
+        if (rc != 0) {
+            refuse_body(client_fd, rc, max_body);
+            hs_request_free(req);
+            free(buf);
+            return -1;
+        }
+        free(buf);
+        return (req->method && req->path) ? 0 : -1;
+    }
+    if (coding < 0) {
+        if (coding == -2)
+            hs_send_error(client_fd, 501, "not_implemented",
+                          "only Transfer-Encoding: chunked is supported");
+        else
+            hs_send_error(client_fd, 400, "invalid_request_error",
+                          "Transfer-Encoding must end with chunked");
+        hs_drain_input(client_fd);
+        hs_request_free(req);
+        free(buf);
+        return -1;
+    }
+
     size_t content_length = 0;
     const char *cl = find_header(buf, "Content-Length");
     if (cl) content_length = (size_t)strtoul(cl, NULL, 10);
@@ -190,9 +288,9 @@ int hs_read_request(int client_fd, hs_request *req)
     /* Refuse an oversized body BEFORE allocating it: a hostile Content-Length
      * would otherwise malloc gigabytes on this connection thread and OOM the
      * host. Answer a clean 413 so a legit-but-too-large client gets a reason. */
-    if (content_length > HS_MAX_BODY_BYTES) {
-        hs_send_error(client_fd, 413, "payload_too_large",
-                      "request body exceeds the server limit");
+    if (content_length > max_body) {
+        refuse_body(client_fd, HS_RD_BIG, max_body);
+        hs_request_free(req);
         free(buf);
         return -1;
     }
@@ -203,15 +301,19 @@ int hs_read_request(int client_fd, hs_request *req)
         size_t have = len - body_offset;
         if (have > content_length) have = content_length;
         memcpy(req->body, buf + body_offset, have);
-        /* A client that sent "Expect: 100-continue" (curl does past 1 KiB) holds the body
-         * back until told to go on; without this it stalls about a second first. */
-        const char *expect = find_header(buf, "Expect");
-        if (have < content_length && expect && strncasecmp(expect, "100-continue", 12) == 0)
+        if (have < content_length && expect_continue)
             write_all(client_fd, "HTTP/1.1 100 Continue\r\n\r\n", 25);
         size_t got = have;
         while (got < content_length) {
-            ssize_t n = read(client_fd, req->body + got, content_length - got);
-            if (n <= 0) { hs_request_free(req); free(buf); return -1; }
+            ssize_t n = hs_read_timed(client_fd, req->body + got, content_length - got,
+                                   timeout_ms);
+            if (n <= 0) {
+                refuse_body(client_fd, n == HS_RD_TIMEOUT ? HS_RD_TIMEOUT : HS_RD_EOF,
+                            max_body);
+                hs_request_free(req);
+                free(buf);
+                return -1;
+            }
             got += (size_t)n;
         }
         req->body[content_length] = '\0';
@@ -247,10 +349,12 @@ static const char *reason_phrase(int status)
         case 403: return "Forbidden";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
+        case 408: return "Request Timeout";
         case 409: return "Conflict";
         case 413: return "Payload Too Large";
         case 429: return "Too Many Requests";
         case 500: return "Internal Server Error";
+        case 501: return "Not Implemented";
         case 503: return "Service Unavailable";
         case 507: return "Insufficient Storage";
         default:  return "OK";
@@ -484,6 +588,49 @@ int hs_end_sse(int client_fd)
      * dropped the terminating blank line of the final SSE event. */
     static const char done[] = "data: [DONE]\n\n";
     return write_all(client_fd, done, sizeof(done) - 1);
+}
+
+/* The SSE send timeout on a stream socket (see hs_begin_sse). */
+static void set_stream_timeout(int client_fd)
+{
+    int ms = hs_sse_send_timeout_ms();
+    if (ms > 0) {
+        struct timeval tv = { .tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000 };
+        if (setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0)
+            fprintf(stderr, "serve: SO_SNDTIMEO on a stream failed: %s\n", strerror(errno));
+    }
+}
+
+int hs_begin_chunked(int client_fd, const char *content_type)
+{
+    set_stream_timeout(client_fd);
+    char header[256 + HS_THREAD_HEADERS_MAX];
+    int hn = snprintf(header, sizeof(header),
+                      "HTTP/1.1 200 OK\r\n"
+                      "Content-Type: %s\r\n"
+                      "Transfer-Encoding: chunked\r\n"
+                      "Cache-Control: no-cache\r\n"
+                      "Access-Control-Allow-Origin: *\r\n"
+                      "Connection: close\r\n%s\r\n", content_type, t_response_headers);
+    if (hn <= 0 || (size_t)hn >= sizeof(header))
+        return -1;
+    return write_all(client_fd, header, (size_t)hn);
+}
+
+int hs_send_chunk(int client_fd, const void *data, size_t len)
+{
+    char head[24];
+    if (len == 0)
+        return 0;
+    int hn = snprintf(head, sizeof(head), "%zx\r\n", len);
+    if (write_all(client_fd, head, (size_t)hn) != 0 || write_all(client_fd, data, len) != 0)
+        return -1;
+    return write_all(client_fd, "\r\n", 2);
+}
+
+int hs_end_chunked(int client_fd)
+{
+    return write_all(client_fd, "0\r\n\r\n", 5);
 }
 
 void hs_close(int client_fd)

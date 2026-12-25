@@ -422,6 +422,29 @@ char* pn_transcribe(pn_model *model, pn_state *state,
                     const float *audio_samples, int n_samples,
                     int sample_rate);
 
+/* ---- Moltra Local in desktop mode: for a program on this machine ---- */
+
+typedef struct {
+    const char *listen_unix;      /* the socket (made 0600; keep its folder 0700) */
+    const char *store_dir;        /* model store; its state/ folder holds the session registry */
+    const char *catalog_url;      /* the signed catalog, as Moltra Local fetches it; NULL = the default */
+    const char *unit_type;        /* the host CPU unit's type, NULL = "mac-cpu" */
+    uint64_t mem_budget_bytes;    /* what loads may use, 0 = the RAM; a load that does not fit is refused */
+    int threads;
+} pn_local_desktop_opts;
+
+/*
+ * Serve Moltra Local's model routes (the /local/models/ family, /local/catalog, /local/hardware,
+ * /admin/models/unload and the /v1/ API) on a unix socket with no pairing, keys, people,
+ * relay, hosts or LAN discovery: the socket's mode is the access control (docs/local/README.md, Desktop
+ * mode). Blocks until pn_local_desktop_stop. 0, or -1 with the reason in err.
+ * Thread-safe: no (one per process). Reentrant: no. Signal-safe: no
+ */
+int pn_local_desktop_run(const pn_local_desktop_opts *opts, char *err, size_t err_cap);
+
+/* Ask a running desktop serve to stop (drains, then returns from pn_local_desktop_run). Signal-safe: yes */
+void pn_local_desktop_stop(void);
+
 /*
  * Text-to-speech: synthesize audio from text.
  * Writes audio samples to *out_samples (caller frees with free()).
@@ -431,6 +454,65 @@ char* pn_transcribe(pn_model *model, pn_state *state,
 int pn_synthesize(pn_model *model, pn_state *state,
                   const char *text, float **out_samples,
                   int *out_sample_rate);
+
+/* ============================================================
+ * Narration (text-to-speech models: Kokoro). Load with pn_load; pn_synthesize above is the
+ * one-call form (default voice, options and seed).
+ * ============================================================ */
+
+enum { PN_TTS_NORM_DEFAULT = 0, PN_TTS_NORM_ON = 1, PN_TTS_NORM_OFF = 2 };
+
+typedef struct {
+    const char *voice;          /* preset id ("af_heart", "af_bella,af_jessica" = mean); NULL = default */
+    const void *voice_data;     /* a voice file (cloned voices); unused by Kokoro */
+    size_t voice_len;
+    float speed;                /* Kokoro duration scale 0.5-2.0; 0 = 1.0 */
+    float exaggeration, cfg_weight, temperature;  /* cloning models; 0 = model default */
+    uint64_t seed;              /* 0 = random; chunk k uses splitmix64(seed + k) */
+    int pause_sentence_ms, pause_paragraph_ms;    /* 0 = defaults (300 / 700); < 0 = no pause */
+    int normalize_text;         /* PN_TTS_NORM_*: numbers etc. to words */
+    const char *lang;           /* "en-us" (default), "en-gb" */
+} pn_tts_opts;
+
+typedef struct {
+    int k, n;            /* chunk k of n */
+    const char *stage;   /* text | voice | synth | encode */
+} pn_tts_progress;
+
+/** One finished piece of audio (the pause before chunk k, then chunk k). Nonzero stops. */
+typedef int (*pn_tts_chunk_fn)(const float *pcm, size_t n, int rate, const pn_tts_progress *p, void *user);
+
+typedef struct {
+    float *pcm;          /* mono */
+    size_t n;
+    int rate;            /* 24000 */
+    int chunks, oov_words, retries;
+    double text_s, synth_s, audio_s;   /* RTF = synth_s / audio_s */
+} pn_tts_result;
+
+/**
+ * Narrate text with a loaded speech model: 0; 1 if on_chunk stopped it (out holds the audio so
+ * far); -1 with the reason in err (also for a model that is not a speech model). on_chunk may be
+ * NULL; o may be NULL (defaults). Free out with pn_tts_result_free.
+ * Thread-safe: one request per model at a time. Reentrant: no. Signal-safe: no
+ */
+int pn_tts_synthesize(pn_model *m, const char *text, const pn_tts_opts *o, pn_tts_chunk_fn on_chunk, void *user,
+                      pn_tts_result *out, char *err, size_t err_cap);
+void pn_tts_result_free(pn_tts_result *r);
+
+/**
+ * The model's preset voice ids: *ids malloc'd, each id malloc'd (free each, then the array).
+ * 0 (with *n = 0 for a model with no presets), or -1 for a model that is not a speech model.
+ */
+int pn_tts_voices(const pn_model *m, char ***ids, size_t *n);
+
+/*
+ * Resample mono float PCM from rate_in to rate_out (any pair; Kaiser-windowed sinc, src/audio/resample.h).
+ * *out is new (caller frees), *n_out = round(n * rate_out / rate_in). 0, or -1 on bad rates / no memory.
+ *
+ * Thread-safe: yes  Reentrant: yes  Signal-safe: no
+ */
+int pn_resample(const float *in, size_t n, int rate_in, int rate_out, float **out, size_t *n_out);
 
 /*
  * Attach a vision encoder (an llama.cpp-style "clip" mmproj GGUF) to a loaded
@@ -674,6 +756,66 @@ int pn_embed_tokens(pn_model *model, pn_state *state, const uint32_t *ids,
  */
 float* pn_embed(pn_model *model, pn_state *state,
                 const char *text, int *n_dims_out);
+
+/* ============================================================
+ * Embedding Moltra in another program
+ *
+ * Library rules: no exit() / abort() on the load and inference paths of the CPU and CUDA dense models (a
+ * failure returns NULL or an error with its reason); nothing printed to stdout; log lines go to the function
+ * set with pn_set_log_fn (default stderr). Process-wide state a program shares between loads: the CPU thread
+ * pool (one, created by the first load, sized by pn_open's threads or PN_THREADS, freed with the last model),
+ * host-RAM admission totals, the memory watch, the live load-progress slots (8) and the log sink. Several
+ * models may be loaded at once; loads run one per thread at a time (progress and cancel are per thread).
+ * Environment variables still tune the engine as they do for the CLI.
+ * ============================================================ */
+
+/** Receives every log line (no trailing newline). Called on the logging thread. */
+typedef void (*pn_log_fn)(const char *line, void *user);
+
+/**
+ * Send log lines to `fn` (NULL = back to stderr). Thread-safe: yes. Reentrant: yes. Signal-safe: no
+ */
+void pn_set_log_fn(pn_log_fn fn, void *user);
+
+/** Load progress: fraction 0..1 and a stage name ("open", "layers", "ready"). */
+typedef void (*pn_load_progress_fn)(double fraction, const char *stage, void *user);
+
+typedef struct {
+    const char *profile;          /* "mac-bf16", "cpu", ...: a "mac-" / "cpu" profile loads on the CPU only;
+                                   * NULL = the model's default placement */
+    int threads;                  /* CPU threads for the shared pool if this load creates it; 0 = default */
+    pn_load_progress_fn progress; /* may be NULL */
+    void *user;
+    const volatile int *cancel;   /* nonzero = stop: the load frees everything and returns NULL */
+} pn_open_opts;
+
+/**
+ * Load a model with options. NULL on failure (or cancel) with the reason in err. A cancel is seen before the
+ * load, at every layer a loader reports, and before returning.
+ * Thread-safe: yes (one load per thread). Reentrant: no. Signal-safe: no
+ */
+pn_model *pn_open(const char *path, const pn_open_opts *opts, char *err, size_t err_cap);
+
+#define PN_CAP_CHAT       1u
+#define PN_CAP_EMBED      2u
+#define PN_CAP_TRANSCRIBE 4u
+#define PN_CAP_SPEECH     8u   /* text to speech (pn_tts_synthesize) */
+
+/** What a loaded model can do (PN_CAP_*). */
+unsigned pn_model_caps(const pn_model *model);
+
+typedef struct {
+    const char *arch, *profile, *backend;  /* e.g. "qwen3", "mac-bf16", "cpu" */
+    uint64_t weights_bytes;                /* the model file on disk */
+    uint64_t host_bytes;                   /* host RAM the load admitted (weight copies) */
+    int busy;                              /* a request is running */
+    double decode_tok_s;                   /* last request (0 = none yet) */
+    double rtf_last, rtf_p50;              /* transcription: wall / audio seconds (0 = none) */
+    double audio_s_total;                  /* audio seconds transcribed since load */
+} pn_model_status;
+
+/** Fill `out` for `model`. 0, or -1 for a NULL model. */
+int pn_model_status_get(const pn_model *model, pn_model_status *out);
 
 #ifdef __cplusplus
 }
