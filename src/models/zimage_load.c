@@ -9,11 +9,19 @@
  * @issues None
  * @todo   None
  */
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
+#define _DEFAULT_SOURCE
+#endif
+
 #include "zimage.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "tokenizer/tokenizer.h"
 #include "../core/engine.h"
@@ -158,6 +166,17 @@ static int to_q8(pn_dit_weight *w, uint8_t **out) {
     return 0;
 }
 
+/* Give back the pages a mapped tensor's bytes hold in this process: its stored copy is not read again
+ * (quantised or uploaded). The file stays mapped; only whole pages inside the tensor are dropped. */
+static void drop_pages(const zim_model *m, const void *p, size_t n) {
+    if (!p || !n || pn_gguf_is_coded(m->gguf))
+        return;
+    const uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE), a = ((uintptr_t)p + pg - 1) / pg * pg,
+                    e = ((uintptr_t)p + n) / pg * pg;
+    if (pg > 0 && e > a)
+        madvise((void *)a, e - a, MADV_DONTNEED);
+}
+
 /* Move a weight into the backend (recorded for zim_close). */
 static int upload_weight(zim_model *m, pn_dit_weight *w) {
     if (m->n_dev_w == m->cap_dev_w) {
@@ -189,12 +208,15 @@ static int mat(zim_model *m, const char *base, int out, int in, int has_bias, pn
     w->type = t->type == GGUF_QUANT_F32 ? PN_DIT_W_F32 : PN_DIT_W_BF16;
     w->out = out, w->in = in;
     w->data = zim_tensor_acquire(m, name);   /* a coded file: decoded in place, kept unless quantised or uploaded */
+    const void *stored = w->data;
+    const size_t stored_bytes = (size_t)numel(t) * (t->type == GGUF_QUANT_F32 ? 4 : 2);
     if (!w->data)
         return -1;
     uint8_t *q8 = NULL;
     if (m->dit_q8 && strncmp(base, "dit.", 4) == 0 && in % 32 == 0) {
         if (to_q8(w, &q8) != 0)
             return -1;
+        drop_pages(m, stored, stored_bytes);
         zim_tensor_release(m, name);
     }
     if (has_bias) {
@@ -210,7 +232,7 @@ static int mat(zim_model *m, const char *base, int out, int in, int has_bias, pn
         if (q8)
             free(q8);
         else
-            zim_tensor_release(m, name);
+            drop_pages(m, stored, stored_bytes), zim_tensor_release(m, name);
         return rc;
     }
     return q8 ? own(m, q8) : 0;
