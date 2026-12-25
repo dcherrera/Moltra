@@ -316,6 +316,9 @@ static void check_missing(void)
     char err[256];
     CHECK(pn_voc_cuda_take_error(err, sizeof(err)) == 1 && strstr(err, "interp_linear"),
           "an op the die lacks sets the error");
+    CHECK(G->rms_norm && G->rope_neox && G->gather_rows, "the table has no NULL op");
+    G->rms_norm(1, 64, 1e-6f, &x.g, &x.g, &y.g);
+    CHECK(pn_voc_cuda_take_error(err, sizeof(err)) == 1 && strstr(err, "rms_norm"), "rms_norm sets the error");
     drop(&x); drop(&y);
 }
 

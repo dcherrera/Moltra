@@ -415,6 +415,7 @@ static int vc_act_code(pn_voc_act a)
     case PN_VOC_ACT_GELU_TANH: return FC_VA_GELU_TANH;
     case PN_VOC_ACT_EXP: return FC_VA_EXP;
     case PN_VOC_ACT_SIN: return FC_VA_SIN;
+    default: break;   /* SiLU, clamp: not on the die yet */
     }
     return -1;
 }
@@ -520,6 +521,26 @@ static void vc_group_norm(const pn_voc_norm *p, int groups, const pn_vbuf *x,
     vc_fail("group_norm is not on the die yet");
 }
 
+/* Ops of the codec models, not on the die yet (the table must never hold a NULL op). */
+static void vc_rms_norm(int rows, int dim, float eps, const pn_vbuf *x, const pn_vbuf *w, pn_vbuf *y)
+{
+    (void)rows; (void)dim; (void)eps; (void)x; (void)w; (void)y;
+    vc_fail("rms_norm is not on the die yet");
+}
+
+static void vc_rope_neox(int rows, int heads, int dim, int pos0, float theta, pn_vbuf *x)
+{
+    (void)rows; (void)heads; (void)dim; (void)pos0; (void)theta; (void)x;
+    vc_fail("rope_neox is not on the die yet");
+}
+
+static void vc_gather_rows(int rows, int dim, const pn_vbuf *table, const int *ids, int accumulate,
+                           pn_vbuf *y)
+{
+    (void)rows; (void)dim; (void)table; (void)ids; (void)accumulate; (void)y;
+    vc_fail("gather_rows is not on the die yet");
+}
+
 /* ---- the table ---- */
 
 const pn_voc_ops *pn_voc_ops_cuda(int device, char *err, size_t cap)
@@ -554,6 +575,7 @@ const pn_voc_ops *pn_voc_ops_cuda(int device, char *err, size_t cap)
         .pad_reflect = vc_pad_reflect, .concat_rows = vc_concat_rows,
         .sinegen = vc_sinegen, .stft_mag_phase = vc_stft_mag_phase,
         .istft_head = vc_istft_head,
+        .rms_norm = vc_rms_norm, .rope_neox = vc_rope_neox, .gather_rows = vc_gather_rows,
     };
     return &vc_ops;
 }
