@@ -20,7 +20,9 @@
 #include "../accel/tt/pn_tt_device.h"
 #include "../accel/tt/pn_tt_ikattn.h"
 #include "../accel/tt/pn_tt_ikres.h"
+#include "../accel/tt/pn_tt_late_mirrors.h"
 #include "../accel/tt/pn_tt_moe.h"
+#include "../accel/tt/pn_tt_replica_map.h"
 
 #define IK_TT_TILE 32
 #define IK_TT_TILE_BYTES 2048u
@@ -47,6 +49,9 @@ struct pn_ik_tt {
     uint64_t chk_n, chk_eq, chk_dn, chk_up, chk_other, chk_w_eq, chk_w_n;
     uint64_t chk_ties, chk_up_tie, chk_eq_tie; /* exact fp32 products halfway between two bf16 */
     uint64_t visits;
+    int moe_mirrors;       /* PN_IK_TT_MOE_MIRRORS: copies of the experts' A strips (1 off) */
+    int mirror_check;      /* PN_IK_TT_MOE_MIRRORS_CHECK: every mirror read back against its primary, every visit */
+    uint64_t mirror_checked, mirror_bad; /* strips compared, strips with a mirror unequal to the primary */
     double link_s, card_s; /* host wall: transfers + host staging, and the awaited card descriptors */
     double slot_s, act_s, stage_s, out_s; /* link_s by step: slot read, act down, host A + upload, out down */
     ik_tt_dense *dense;    /* PN_IK_TT_DENSE */
@@ -181,6 +186,17 @@ static const char *ik_tt_scale_check(pn_ik_tt *t, const float *weight) {
     return NULL;
 }
 
+/* PN_IK_TT_MOE_MIRRORS_CHECK: every mirror of `a` read back and compared with its primary, byte for byte. */
+static const char *ik_tt_mirror_check(pn_ik_tt *t, const pn_tt_activation *a) {
+    const int equal = pn_tt_activation_mirrors_equal(t->device, a);
+
+    if (equal < 0)
+        return "mirror check read";
+    t->mirror_checked++;
+    t->mirror_bad += equal == 0;
+    return NULL;
+}
+
 static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int *sel) {
     pn_ik_tt *t = user;
     const pn_ik_hparams *hp = &t->m->hp;
@@ -192,6 +208,7 @@ static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int
 
     (void)slot;
     if ((step = "upload", t->normed_ready ? 0 : pn_tt_activation_upload(t->device, &t->normed, x, (uint32_t)E)) != 0 ||
+        (t->mirror_check && t->normed.replica_count > 1u && (step = ik_tt_mirror_check(t, &t->normed)) != NULL) ||
         (step = "route", pn_tt_moe_route(t->device, &t->router[il], &t->normed)) != 0 ||
         (step = "gate/up", pn_tt_moe_gate_up_act(t->device, &t->gate_up[il], &t->normed, &t->act)) != 0 ||
         (step = "gate/up await", pn_tt_moe_await(t->device)) != 0)
@@ -237,7 +254,8 @@ static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int
         goto fail;
     t2 = ik_now();
 down:
-    if ((step = "down", pn_tt_moe_down(t->device, &t->down[il], &t->scaled, &t->out)) != 0 ||
+    if ((t->mirror_check && t->scaled.replica_count > 1u && (step = ik_tt_mirror_check(t, &t->scaled)) != NULL) ||
+        (step = "down", pn_tt_moe_down(t->device, &t->down[il], &t->scaled, &t->out)) != 0 ||
         (step = "down await", pn_tt_moe_await(t->device)) != 0)
         goto fail;
     t3 = ik_now();
@@ -836,6 +854,9 @@ int pn_ik_tt_stream(pn_ik_tt *t, int mode) {
     t->host_e = calloc((size_t)2u * (size_t)hp->n_embd, sizeof(float));
     if (!t->ikr || !t->host_e)
         return -1;
+    /* ikres writes the MoE's input: its writes fan out to the mirrors (an empty table without them) */
+    if (pn_tt_publish_replica_map_to(t->device, pn_tt_ikres_residency(t->ikr), "the ikres residency") != 0)
+        return -1;
     for (int il = 0; il < hp->n_layer && rc == 0; il++) {
         const pn_ik_layer *L = &m->layers[il];
 
@@ -1064,6 +1085,42 @@ static int ik_tt_bind_all_dense(pn_ik_tt *t) {
 /* The on-card families this run asks for: PN_IK_TT_SCALE the elementwise one (the one width k x expert tiles,
  * the down input's scale multiply), PN_IK_TT_HEAD the top-N over the `vocab_tiles` logit row; the others stay
  * off. Asked for and not armed is a refusal. */
+/* PN_IK_TT_MOE_MIRRORS=N (default 1, off): the experts' A strips in N banks, mirrored late with 16 MiB kept free a
+ * bank, so the 48 members (member m reads copy m % N) stop reading one bank. PN_IK_TT_MOE_MIRROR_STRIPS=down|up|both
+ * (default both): down's A (`scaled`, the scale multiply's output: the elementwise members fan out) and gate/up's
+ * (`normed`: written by ikres's FFN mix, the reduce residency's FFN norm on loop visits, or a host upload, each
+ * fanning out from the replica table). */
+static int ik_tt_moe_mirrors(pn_ik_tt *t) {
+    const char *env = getenv("PN_IK_TT_MOE_MIRRORS"), *which = getenv("PN_IK_TT_MOE_MIRROR_STRIPS");
+    const uint32_t wanted = env && *env ? (uint32_t)strtoul(env, NULL, 10) : 1u;
+    const int down = !which || !*which || strcmp(which, "up") != 0, up = !which || !*which || strcmp(which, "down") != 0;
+    const pn_tt_activation *strips[2];
+    uint32_t n = 0;
+    int copies[2] = {1, 1};
+
+    t->mirror_check = getenv("PN_IK_TT_MOE_MIRRORS_CHECK") != NULL;
+    if (wanted < 2u)
+        return 0;
+    if (down && t->card_scale) {
+        copies[0] = pn_tt_activation_mirror_late(t->device, &t->scaled, wanted, 16ull * 1024ull * 1024ull);
+        strips[n++] = &t->scaled;
+    }
+    if (up) {
+        copies[1] = pn_tt_activation_mirror_late(t->device, &t->normed, wanted, 16ull * 1024ull * 1024ull);
+        strips[n++] = &t->normed;
+    }
+    if (copies[0] < 0 || copies[1] < 0 ||
+        pn_tt_publish_replica_map(t->device, strips, n, down && t->card_scale ? &t->scaled : NULL) != 0 ||
+        (t->ikr && pn_tt_publish_replica_map_to(t->device, pn_tt_ikres_residency(t->ikr), "the ikres residency") != 0)) {
+        fprintf(stderr, "inkling2_tt: PN_IK_TT_MOE_MIRRORS=%u: the experts' A was not mirrored\n", wanted);
+        return -1;
+    }
+    t->moe_mirrors = (int)wanted;
+    fprintf(stderr, "inkling2_tt: the experts' A mirrored: down's in %d banks, gate/up's in %d (%u asked)\n",
+            copies[0], copies[1], wanted);
+    return 0;
+}
+
 static int ik_tt_arm_oncard(pn_ik_tt *t, uint32_t scale_tiles, uint32_t gate_tiles, uint32_t hidden_tiles,
                             uint32_t vocab_tiles) {
     const uint32_t counts[3] = {scale_tiles, gate_tiles, hidden_tiles};
@@ -1221,6 +1278,8 @@ pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags) {
         pn_tt_activation_alloc(t->device, shape.k * E_tiles, &t->scaled) != 0 ||
         pn_tt_activation_alloc(t->device, H_tiles, &t->out) != 0)
         goto fail;
+    if (t->card_scale && ik_tt_moe_mirrors(t) != 0)
+        goto fail;
     m->moe_fn = ik_tt_moe;
     m->moe_user = t;
     if (t->n_dense) {
@@ -1301,6 +1360,9 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
     fprintf(stderr, "inkling2_tt: %llu visits, %.4f s/token card (route + gate/up + down awaited), %.4f s/token link "
                     "(slot, act down, A up, out down)\n",
             (unsigned long long)t->visits, t->card_s / tokens, t->link_s / tokens);
+    if (t->mirror_check)
+        fprintf(stderr, "inkling2_tt: mirror check: %llu strips read back, %llu with a mirror unequal to its primary\n",
+                (unsigned long long)t->mirror_checked, (unsigned long long)t->mirror_bad);
     fprintf(stderr, "inkling2_tt: link by step, s/token: slot %.4f, act down %.4f, A %s %.4f, out down %.4f\n",
             t->slot_s / tokens, t->act_s / tokens, t->card_scale ? "card multiply" : "staged + up", t->stage_s / tokens,
             t->out_s / tokens);

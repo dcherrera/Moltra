@@ -48,6 +48,8 @@ struct pn_tt_ikattn {
     int pre;
     ft_tt_kv_cache_layout layout;
     pn_tt_residency member[IKATTN_MAX_GROUPS];
+    uint32_t core[IKATTN_MAX_GROUPS]; /* member g's core, for its re-arm */
+    uint64_t rearms;                  /* members re-armed after an idle retire (a serve between requests) */
     ikattn_layer layer[IKATTN_MAX_LAYERS];
     ikattn_slot *slot;
     uint16_t *row; /* one K or V row as bf16 */
@@ -102,38 +104,57 @@ static int ikattn_place_layer(pn_tt_ikattn *a, uint32_t il, const pn_tt_ikattn_l
     return rc;
 }
 
-static int ikattn_arm_members(pn_tt_ikattn *a) {
-    const char *env = getenv(IKATTN_CORES_ENV);
-    uint32_t cores[IKATTN_MAX_GROUPS];
+/* Member g on its core: the program, the circular buffers, started. */
+static int ikattn_arm_member(pn_tt_ikattn *a, uint32_t g) {
     ft_tt_op_ikattn_residency residency;
     ft_tt_launch_cb_entry placed[FT_TT_OP_IKATTN_CB_COUNT];
-    int n = pn_tt_core_list_parse(env && *env ? env : IKATTN_CORES_DEFAULT, cores, IKATTN_MAX_GROUPS, 139u);
+    pn_tt_residency *m = &a->member[g];
+
+    residency.q_rows = a->q_rows;
+    residency.dim_tiles = a->dim_tiles;
+    residency.block_tiles = a->block_tiles;
+    residency.tile_bytes = PN_TT_TILE_BF16;
+    if (!pn_tt_prepare_family_on_core(a->device, m, a->pre ? IKATTN_PRE_PROGRAM : IKATTN_PROGRAM, "ikattn",
+                                      IKATTN_CORES_ENV, a->core[g], PN_TT_ONCARD_TRIAD_MASK))
+        return -1;
+    if (ft_tt_op_ikattn_place_cbs(&residency, placed, m->cb_buffer, sizeof(m->cb_buffer), &m->cb_mask) != FT_TT_OK) {
+        fprintf(stderr, "pn_tt: the ikattn circular buffers do not fit at block_tiles %u (%zu B)\n", a->block_tiles,
+                ft_tt_op_ikattn_l1_bytes(&residency));
+        pn_tt_residency_release(m);
+        return -1;
+    }
+    return pn_tt_start_family(m) ? 0 : -1;
+}
+
+static int ikattn_arm_members(pn_tt_ikattn *a) {
+    const char *env = getenv(IKATTN_CORES_ENV);
+    int n = pn_tt_core_list_parse(env && *env ? env : IKATTN_CORES_DEFAULT, a->core, IKATTN_MAX_GROUPS, 139u);
 
     if (n < (int)a->kv_heads) {
         fprintf(stderr, "pn_tt: ikattn needs %u cores, %s names %d\n", a->kv_heads, IKATTN_CORES_ENV, n);
         return -1;
     }
-    residency.q_rows = a->q_rows;
-    residency.dim_tiles = a->dim_tiles;
-    residency.block_tiles = a->block_tiles;
-    residency.tile_bytes = PN_TT_TILE_BF16;
-    for (uint32_t g = 0; g < a->kv_heads; g++) {
-        pn_tt_residency *m = &a->member[g];
+    for (uint32_t g = 0; g < a->kv_heads; g++)
+        if (ikattn_arm_member(a, g) != 0)
+            return -1;
+    return 0;
+}
 
-        if (!pn_tt_prepare_family_on_core(a->device, m, a->pre ? IKATTN_PRE_PROGRAM : IKATTN_PROGRAM, "ikattn",
-                                          IKATTN_CORES_ENV, cores[g],
-                                          PN_TT_ONCARD_TRIAD_MASK))
-            return -1;
-        if (ft_tt_op_ikattn_place_cbs(&residency, placed, m->cb_buffer, sizeof(m->cb_buffer), &m->cb_mask) !=
-            FT_TT_OK) {
-            fprintf(stderr, "pn_tt: the ikattn circular buffers do not fit at block_tiles %u (%zu B)\n",
-                    a->block_tiles, ft_tt_op_ikattn_l1_bytes(&residency));
-            pn_tt_residency_release(m);
-            return -1;
-        }
-        if (!pn_tt_start_family(m))
-            return -1;
+/* Right before member g's descriptor: if it idle-retired (or is not running), it is released and armed again on its
+ * core, and counts as just armed (no idle retire before its first completion), so a serve that sat between requests
+ * past the idle limit keeps its attention (the MoE members' rule, pn_tt_moe moe_rearm). */
+static int ikattn_member_ready(pn_tt_ikattn *a, uint32_t g) {
+    pn_tt_residency *m = &a->member[g];
+
+    if (pn_tt_residency_enqueue_ready(m))
+        return 0;
+    pn_tt_residency_release(m);
+    if (ikattn_arm_member(a, g) != 0) {
+        fprintf(stderr, "pn_tt: ikattn: member %u (core %u) did not re-arm\n", g, a->core[g]);
+        return -1;
     }
+    m->last_alive_seconds = 0.0;
+    a->rearms++;
     return 0;
 }
 
@@ -307,7 +328,8 @@ int pn_tt_ikattn_run(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t po
         r.output = pn_tt_operand(a->device, output);
         r.output.address += g * group_tiles * PN_TT_TILE_BF16;
         memset(ext, 0, sizeof(ext));
-        if (ikattn_gate(a, &a->member[g], gate, &r, ext, 1) != 0 || ft_tt_op_ikattn_parameters(&r, words) != FT_TT_OK ||
+        if (ikattn_member_ready(a, g) != 0 || ikattn_gate(a, &a->member[g], gate, &r, ext, 1) != 0 ||
+            ft_tt_op_ikattn_parameters(&r, words) != FT_TT_OK ||
             pn_tt_residency_enqueue(&a->member[g], FT_TT_QUEUE_OP_ATTENTION, words, 1u) != 0) {
             fprintf(stderr, "pn_tt: ikattn: group %u at position %u did not issue\n", g, pos);
             return -1;
@@ -385,7 +407,8 @@ int pn_tt_ikattn_run_pre(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_
         p.tau = tau;
         p.position = pos;
         p.global = (uint32_t)(global != 0);
-        if (ft_tt_op_ikattn_pre_extension(&p, ext) != FT_TT_OK || ikattn_gate(a, &a->member[g], gate, &r, ext, 0) != 0 ||
+        if (ikattn_member_ready(a, g) != 0 || ft_tt_op_ikattn_pre_extension(&p, ext) != FT_TT_OK ||
+            ikattn_gate(a, &a->member[g], gate, &r, ext, 0) != 0 ||
             ft_tt_op_ikattn_parameters(&r, words) != FT_TT_OK ||
             pn_tt_residency_write_param_extension(&a->member[g], 1u, ext) != 0 ||
             pn_tt_residency_enqueue(&a->member[g], FT_TT_QUEUE_OP_ATTENTION, words, 1u) != 0) {
@@ -406,8 +429,9 @@ int pn_tt_ikattn_run_pre(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_
 void pn_tt_ikattn_report(const pn_tt_ikattn *a, double tokens) {
     if (!a || tokens <= 0.0)
         return;
-    fprintf(stderr, "pn_tt: ikattn — %llu visits, %.4f s/token attention (issue + await), %.4f s/token KV append\n",
-            (unsigned long long)a->runs, a->run_s / tokens, a->append_s / tokens);
+    fprintf(stderr, "pn_tt: ikattn — %llu visits, %.4f s/token attention (issue + await), %.4f s/token KV append, "
+                    "%llu member re-arms\n",
+            (unsigned long long)a->runs, a->run_s / tokens, a->append_s / tokens, (unsigned long long)a->rearms);
 }
 
 void pn_tt_ikattn_release(pn_tt_ikattn *a) {
