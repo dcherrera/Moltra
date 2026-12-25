@@ -827,6 +827,7 @@ pn_model *pn_open(const char *path, const pn_open_opts *opts, char *err, size_t 
 #define PN_CAP_CHAT       1u
 #define PN_CAP_EMBED      2u
 #define PN_CAP_TRANSCRIBE 4u
+#define PN_CAP_SPEECH     8u   /* text to speech (pn_tts_synthesize) */
 
 /** What a loaded model can do (PN_CAP_*). */
 unsigned pn_model_caps(const pn_model *model);

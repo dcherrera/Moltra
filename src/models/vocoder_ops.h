@@ -59,7 +59,9 @@ typedef enum {
     PN_VOC_ACT_GELU_ERF,
     PN_VOC_ACT_GELU_TANH,
     PN_VOC_ACT_EXP,
-    PN_VOC_ACT_SIN
+    PN_VOC_ACT_SIN,
+    PN_VOC_ACT_SILU,         /* x * sigmoid(x) */
+    PN_VOC_ACT_CLAMP         /* clamp to [-param, param] */
 } pn_voc_act;
 
 typedef struct {
@@ -179,6 +181,14 @@ typedef struct pn_voc_ops {
     /* x [b][2 * (n_fft/2 + 1)][frames]: rows [0, F) log-magnitude, rows [F, 2F) phase source;
      * spectrum = exp(lm) * e^(i sin(ph)) (iSTFTNet / HiFT heads) -> y [b][hop * (frames - 1)] */
     void (*istft_head)(const pn_voc_istft *p, const pn_vbuf *x, pn_vbuf *y);
+
+    /* sequence models (Qwen3-TTS codec transformer), channel-last rows */
+    /* y[r] = x[r] / sqrt(mean(x[r]^2) + eps) * w (in place allowed) */
+    void (*rms_norm)(int rows, int dim, float eps, const pn_vbuf *x, const pn_vbuf *w, pn_vbuf *y);
+    /* in place on x [rows][heads * dim]: NEOX (rotate-half) RoPE, row r at position pos0 + r, theta */
+    void (*rope_neox)(int rows, int heads, int dim, int pos0, float theta, pn_vbuf *x);
+    /* y[r][:] (+)= table[ids[r]][:] for r < rows (ids on the host; accumulate 0 overwrites) */
+    void (*gather_rows)(int rows, int dim, const pn_vbuf *table, const int *ids, int accumulate, pn_vbuf *y);
 } pn_voc_ops;
 
 /** The CPU backend (Accelerate / OpenBLAS GEMMs when built with USE_BLAS). */

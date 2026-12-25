@@ -369,6 +369,8 @@ static float act_one(pn_voc_act act, float param, float v)
         return 0.5f * v * (1.0f + tanhf(0.79788456080286536f * (v + 0.044715f * v * v * v)));
     case PN_VOC_ACT_EXP: return expf(v);
     case PN_VOC_ACT_SIN: return sinf(v);
+    case PN_VOC_ACT_SILU: return v / (1.0f + expf(-v));
+    case PN_VOC_ACT_CLAMP: return v > param ? param : v < -param ? -param : v;
     }
     return v;
 }
@@ -479,6 +481,9 @@ const pn_voc_ops *pn_voc_ops_cpu(void)
         .sinegen = pn_voc_cpu_sinegen,
         .stft_mag_phase = pn_voc_cpu_stft_mag_phase,
         .istft_head = pn_voc_cpu_istft_head,
+        .rms_norm = pn_voc_cpu_rms_norm,
+        .rope_neox = pn_voc_cpu_rope_neox,
+        .gather_rows = pn_voc_cpu_gather_rows,
     };
     return &ops;
 }
