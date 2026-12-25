@@ -2,6 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 #include "engine.h"
 #include "../models/qwen3_asr_load.h"
+#include "../models/qwen3tts_cp_dev.h"
 #include "../models/qwen3tts_model.h"
 #include "engine_pool.h"
 #include "pn_log.h"
@@ -1616,6 +1617,13 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         }
         /* The KV ring is eager f32: size it to one utterance, not the session default. */
         model->config.ctx_cap = pn_q3tts_ring_cap(model->config.ctx_cap, model->tts);
+        /* The talker on a die: the code predictor goes there too (a no-op otherwise). */
+        if (pn_q3tts_cuda_attach(model, tts_err, sizeof(tts_err)) != 0) {
+            pn_logf("engine: qwen3tts: %s\n", tts_err);
+            pn_model_free(model);
+            pn_gguf_close(gguf);
+            return NULL;
+        }
     }
     model->tokenizer = pn_tokenizer_from_gguf(gguf);
     if (!model->tokenizer) {

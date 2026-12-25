@@ -134,6 +134,8 @@ void llama_cuda_batch_free(llama_gpu_batch *b);
 
 /* llama_forward_cuda.c */
 tm_tensor *llama_cuda_logits_out(pn_llama_gpu *g);
+/* state->hidden_out (when set) <- the final-normed row; after llama_cuda_logits_out. */
+void llama_cuda_hidden_out(pn_llama_gpu *g, const pn_state *state);
 
 #endif /* USE_CUDA */
 #endif /* PN_LLAMA_CUDA_INTERNAL_H */

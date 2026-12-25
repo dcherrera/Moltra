@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "../formats/gguf_dequant.h"
+#include "qwen3tts_cp_dev.h"
 
 typedef struct {
     pn_gguf_file *g;
@@ -431,6 +432,10 @@ void pn_q3tts_free(void *model)
     pn_q3tts_model *m = model;
     if (!m)
         return;
+    if (m->cp_dev) {
+        m->cp_dev->free(m->cp_dev->ctx);
+        free((void *)m->cp_dev);
+    }
     for (int i = 0; i < m->n_owned; i++)
         m->ops->release(&m->owned[i]);
     free(m->owned);

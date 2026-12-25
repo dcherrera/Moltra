@@ -513,7 +513,7 @@ KOKORO_SRC = src/models/kokoro_load.c src/models/kokoro_blocks.c src/models/koko
 QWEN3TTS_SRC = src/models/qwen3tts_codec.c src/models/qwen3tts_voice.c src/models/qwen3tts_sample.c
 QWEN3TTS_TEST_SRC = $(QWEN3TTS_SRC) src/core/sampling_modifiers.c
 # The Qwen3-TTS attachment (GGUF -> weights); part of libmoltra only.
-QWEN3TTS_MODEL_SRC = src/models/qwen3tts_load.c src/models/qwen3tts_talker.c
+QWEN3TTS_MODEL_SRC = src/models/qwen3tts_load.c src/models/qwen3tts_talker.c src/models/qwen3tts_cuda.c
 TTS_HDR = $(wildcard src/audio/*.h src/text/*.h) src/models/vocoder_ops.h tests/audio_check.h
 # The vocoder table on a CUDA die (stubs without USE_CUDA); links fc_cuda through FOUNDRY_SRC.
 VOC_CUDA_SRC = src/models/vocoder_ops_cuda.c src/models/vocoder_ops_cuda_dsp.c src/models/vocoder_ops_cuda_conv.c
@@ -3282,6 +3282,11 @@ tests/test_local_desktop: tests/test_local_desktop.c $(PN_SRC) $(SERVE_SRC) $(FO
 tests/test_vocoder_ops_cuda: tests/test_vocoder_ops_cuda.c $(TTS_SRC) $(VOC_CUDA_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) $(if $(VC_RED),-DVC_RED=$(VC_RED)) -o $@ $< $(TTS_SRC) $(VOC_CUDA_SRC) \
 		$(if $(USE_CUDA),$(FOUNDRY)/cuda/fc_cuda.c) -lm $(LDFLAGS_BLAS) $(LDFLAGS_CUDA)
+
+# Qwen3-TTS talker + code predictor on one die vs the CPU oracle (--dump on a CPU box, --ref on the die).
+tests/qwen3tts_cuda_check: tests/qwen3tts_cuda_check.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen3tts_cuda_check.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Kokoro on one die vs the CPU oracle (by hand or as a job: needs the model and a die).
 tests/kokoro_cuda_check: tests/kokoro_cuda_check.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
