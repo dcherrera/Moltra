@@ -16,7 +16,8 @@ mut() {  # file name sed-expression expect(pass|fail)
     case " $ONLY " in "  " | *" $2 "*) ;; *) return ;; esac
     sed "$3" "src/models/$1" > "$D/$1"
     if [ "$4" = fail ] && cmp -s "src/models/$1" "$D/$1"; then echo "$2: not applied"; fail=1; return; fi
-    cp src/models/rife_model.h src/models/rife_cli.h src/models/rife.h src/models/rife_load.h src/models/rife_arch.h "$D/"
+    cp src/models/rife_model.h src/models/rife_cli.h src/models/rife.h src/models/rife_load.h src/models/rife_arch.h \
+       src/models/rife_ops_cuda.h "$D/"
     rm -f tests/test_rife_interp
     make -s ${VARS[@]+"${VARS[@]}"} FOUNDRY="$F" RIFE_INTERP_MUT="$D/$1" tests/test_rife_interp > "$D/make.txt" 2>&1 \
         || { echo "$2: does not build"; tail -5 "$D/make.txt"; fail=1; return; }
