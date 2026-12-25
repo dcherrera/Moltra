@@ -415,7 +415,9 @@ static int vc_act_code(pn_voc_act a)
     case PN_VOC_ACT_GELU_TANH: return FC_VA_GELU_TANH;
     case PN_VOC_ACT_EXP: return FC_VA_EXP;
     case PN_VOC_ACT_SIN: return FC_VA_SIN;
-    default: break;   /* SiLU, clamp: not on the die yet */
+    case PN_VOC_ACT_SILU: return FC_VA_SILU;
+    case PN_VOC_ACT_CLAMP: return FC_VA_CLAMP;
+    default: break;
     }
     return -1;
 }
@@ -467,8 +469,14 @@ static void vc_mul(size_t n, const pn_vbuf *x, const pn_vbuf *z, pn_vbuf *y)
 static void vc_channel_affine(int batch, int channels, int t, const pn_vbuf *x,
                               const pn_vbuf *scale, const pn_vbuf *shift, pn_vbuf *y)
 {
-    (void)batch; (void)channels; (void)t; (void)x; (void)scale; (void)shift; (void)y;
-    vc_fail("channel_affine is not on the die yet");
+    size_t n = (size_t)batch * channels * t;
+    int bad = 0;
+    fc_buffer *vx = vc_view(x, n, "channel_affine x"), *vy = vc_view(y, n, "channel_affine y");
+    fc_buffer *vs = vc_view_opt(scale, (size_t)channels, "channel_affine scale", &bad);
+    fc_buffer *vh = vc_view_opt(shift, (size_t)channels, "channel_affine shift", &bad);
+    if (vx && vy && !bad)
+        vc_rc(fc_voc_channel_affine_ctx(vc_g.fc, vx, vy, vs, vh, batch, channels, t), "channel_affine");
+    vc_put(vx); vc_put(vy); vc_put(vs); vc_put(vh);
 }
 
 /* ---- norms ---- */
@@ -521,24 +529,92 @@ static void vc_group_norm(const pn_voc_norm *p, int groups, const pn_vbuf *x,
     vc_fail("group_norm is not on the die yet");
 }
 
-/* Ops of the codec models, not on the die yet (the table must never hold a NULL op). */
+/* ---- the codec / speaker-encoder ops (foundry vocoder_codec.cuh) ---- */
+
 static void vc_rms_norm(int rows, int dim, float eps, const pn_vbuf *x, const pn_vbuf *w, pn_vbuf *y)
 {
-    (void)rows; (void)dim; (void)eps; (void)x; (void)w; (void)y;
-    vc_fail("rms_norm is not on the die yet");
+    size_t n = (size_t)rows * dim;
+    int bad = 0;
+    fc_buffer *vx = vc_view(x, n, "rms_norm x"), *vy = vc_view(y, n, "rms_norm y");
+    fc_buffer *vw = vc_view_opt(w, (size_t)dim, "rms_norm w", &bad);
+    if (vx && vy && !bad)
+        vc_rc(fc_voc_rms_norm_ctx(vc_g.fc, vx, vy, vw, rows, dim, eps), "rms_norm");
+    vc_put(vx); vc_put(vy); vc_put(vw);
+}
+
+/* 1 / theta^(2i / dim) in float (the CPU table's), on the die for the last (theta, dim). */
+static fc_buffer *vc_rope_freqs(int dim, float theta)
+{
+    static fc_buffer *freqs;
+    static int f_dim;
+    static float f_theta;
+    float inv[512];
+    if (freqs && f_dim == dim && f_theta == theta)
+        return freqs;
+    if (dim / 2 > 512)
+        return NULL;
+    for (int i = 0; i < dim / 2; i++)
+        inv[i] = 1.0f / powf(theta, (float)(2 * i) / (float)dim);
+    if (freqs && f_dim != dim) {
+        fc_buffer_free(freqs);
+        freqs = NULL;
+    }
+    if (!freqs)
+        freqs = fc_buffer_alloc_ctx(vc_g.fc, sizeof(float) * (size_t)(dim / 2));
+    if (freqs)
+        fc_buffer_from_cpu_n(freqs, inv, sizeof(float) * (size_t)(dim / 2));
+    f_dim = freqs ? dim : 0;
+    f_theta = theta;
+    return freqs;
 }
 
 static void vc_rope_neox(int rows, int heads, int dim, int pos0, float theta, pn_vbuf *x)
 {
-    (void)rows; (void)heads; (void)dim; (void)pos0; (void)theta; (void)x;
-    vc_fail("rope_neox is not on the die yet");
+    fc_buffer *vx = vc_view(x, (size_t)rows * heads * dim, "rope_neox x"), *fr = vc_rope_freqs(dim, theta);
+    if (!fr)
+        vc_fail("rope_neox: frequencies (dim %d) not on the die", dim);
+    if (vx && fr)
+        vc_rc(fc_voc_rope_neox_ctx(vc_g.fc, vx, fr, rows, heads, dim, pos0), "rope_neox");
+    vc_put(vx);
+}
+
+/* Host row ids on the die (kept, grown on demand). */
+static fc_buffer *vc_ids(const int *ids, int rows)
+{
+    static fc_buffer *buf;
+    static size_t cap;
+    size_t bytes = sizeof(int) * (size_t)rows;
+    if (cap < bytes) {
+        fc_buffer_free(buf);
+        buf = fc_buffer_alloc_ctx(vc_g.fc, bytes);
+        cap = buf ? bytes : 0;
+    }
+    if (buf)
+        fc_buffer_from_cpu_n(buf, ids, bytes);
+    return buf;
 }
 
 static void vc_gather_rows(int rows, int dim, const pn_vbuf *table, const int *ids, int accumulate,
                            pn_vbuf *y)
 {
-    (void)rows; (void)dim; (void)table; (void)ids; (void)accumulate; (void)y;
-    vc_fail("gather_rows is not on the die yet");
+    const int table_rows = table && dim > 0 ? (int)(table->count / (size_t)dim) : 0;
+    for (int r = 0; r < rows; r++)
+        if (ids[r] < 0 || ids[r] >= table_rows) {
+            vc_fail("gather_rows: id %d outside the table's %d rows", ids[r], table_rows);
+            return;
+        }
+    fc_buffer *vt = vc_view(table, (size_t)table_rows * dim, "gather_rows table");
+    fc_buffer *vy = vc_view(y, (size_t)rows * dim, "gather_rows y"), *vi = vc_ids(ids, rows);
+    if (!vi)
+        vc_fail("gather_rows: device out of memory");
+    if (vt && vy && vi)
+#if VC_RED == 6
+        (void)accumulate;
+        vc_rc(fc_voc_gather_rows_ctx(vc_g.fc, vt, table_rows, vi, vy, rows, dim, 0), "gather_rows");   /* red */
+#else
+        vc_rc(fc_voc_gather_rows_ctx(vc_g.fc, vt, table_rows, vi, vy, rows, dim, accumulate), "gather_rows");
+#endif
+    vc_put(vt); vc_put(vy);
 }
 
 /* ---- the table ---- */

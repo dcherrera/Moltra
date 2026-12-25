@@ -43,10 +43,19 @@ void vc_lstm_seq(int t, int hidden, int reverse, const pn_vbuf *gates_x, const p
 void vc_attn(const pn_voc_attn *p, const pn_vbuf *q, const pn_vbuf *k, const pn_vbuf *v,
              const pn_vbuf *bias, pn_vbuf *out)
 {
-    if ((bias && bias->ptr) || p->t_q != p->t_k || p->dim != 64) {
-        vc_fail("attn: the die runs self-attention, head dim 64, no bias "
-                "(got t_q %d t_k %d dim %d%s)",
-                p->t_q, p->t_k, p->dim, bias && bias->ptr ? ", a bias" : "");
+    if ((bias && bias->ptr) || p->t_q != p->t_k || p->dim != 64) {   /* a mask, cross or other head dims */
+        int ld = p->heads * p->dim, bad = 0;
+        fc_buffer *vq = vc_view(q, (size_t)p->t_q * ld, "attn q"), *vk = vc_view(k, (size_t)p->t_k * ld, "attn k");
+        fc_buffer *vv = vc_view(v, (size_t)p->t_k * ld, "attn v"), *vo = vc_view(out, (size_t)p->t_q * ld, "attn out");
+        fc_buffer *vb = vc_view_opt(bias, (size_t)p->heads * p->t_q * p->t_k, "attn bias", &bad);
+#if VC_RED == 7
+        vc_put(vb);   /* red: the bias dropped */
+        vb = NULL;
+#endif
+        if (vq && vk && vv && vo && !bad)
+            vc_rc(fc_voc_attn_bias_ctx(vc_g.fc, vq, vk, vv, vb, vo, p->heads, p->t_q, p->t_k, p->dim, p->scale),
+                  "attn bias");
+        vc_put(vq); vc_put(vk); vc_put(vv); vc_put(vo); vc_put(vb);
         return;
     }
     if (vc_g.cu_t != p->t_q) {   /* one window over the whole sequence */
