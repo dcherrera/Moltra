@@ -3,7 +3,8 @@
 /**
  * @file   test_arch_names.c
  * @brief  pn_model_status_get names every architecture by its own name (the enum and the name table cannot slip
- *         against each other), and a speech-recognition model, whose decoder runs as qwen3, as "qwen3asr".
+ *         against each other), and a speech-recognition model, whose decoder runs as qwen3, as "qwen3asr";
+ *         pn_model_caps says speech for Kokoro, transcription for a speech-recognition model, chat otherwise.
  *
  * @status Done.
  * @issues None
@@ -36,6 +37,20 @@ static void expect(pn_arch arch, void *asr, const char *want)
     }
 }
 
+/* pn_model_caps on the same kind of bare model (no file: no embedding pooling, so a text model is chat). */
+static void expect_caps(pn_arch arch, void *asr, unsigned want)
+{
+    static pn_model m;
+    memset(&m, 0, sizeof(m));
+    m.config.arch = arch;
+    m.asr = asr;
+    unsigned got = pn_model_caps(&m);
+    if (got != want) {
+        fprintf(stderr, "FAIL caps of arch %d: %u, want %u\n", (int)arch, got, want);
+        failures++;
+    }
+}
+
 int main(void)
 {
     static int asr_model;
@@ -47,6 +62,9 @@ int main(void)
     expect(PN_ARCH_ZIMAGE, NULL, "zimage");
     expect(PN_ARCH_UNKNOWN, NULL, "unknown");
     expect(PN_ARCH_QWEN3, &asr_model, "qwen3asr");
+    expect_caps(PN_ARCH_KOKORO, NULL, PN_CAP_SPEECH);
+    expect_caps(PN_ARCH_QWEN3, &asr_model, PN_CAP_TRANSCRIBE);
+    expect_caps(PN_ARCH_QWEN3, NULL, PN_CAP_CHAT);
     printf("test_arch_names: %s\n", failures ? "FAIL" : "ok");
     return failures ? 1 : 0;
 }
