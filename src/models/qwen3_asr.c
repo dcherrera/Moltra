@@ -1,0 +1,358 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   qwen3_asr.c
+ * @brief  Qwen3-ASR transcription on a loaded model: PCM -> 16 kHz, peak normalised, at least 0.5 s -> Whisper
+ *         log-mel -> audio encoder -> the reference prompt with one <|audio_pad|> row per audio token replaced by
+ *         its embedding -> batched prefill -> greedy decode to a stop token -> the reference repetition fix and
+ *         parse. Also pn_transcribe (the plain wrapper) and the audio helpers of moltra.h.
+ *
+ * Audio past 1200 s is split at a low-energy point near each 1200 s mark (the reference split_audio_into_chunks);
+ * the pieces' texts are joined.
+ *
+ * @status Done.
+ * @issues None
+ * @todo   None
+ */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "../../include/moltra.h"
+#include "../audio/log_mel.h"
+#include "../audio/resample.h"
+#include "../audio/wav.h"
+#include "../core/bpe_pretokenize.h"
+#include "../core/engine.h"
+#include "../core/pn_log.h"
+#include "llama.h"
+#include "qwen3_asr_load.h"
+#include "qwen3_asr_parse.h"
+
+#define MAX_SECONDS 1200.0
+#define MIN_SECONDS 0.5
+#define DEFAULT_MAX_NEW 1024
+
+static double now_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
+typedef struct {
+    uint32_t *v;
+    int n, cap;
+} tok_list;
+
+static int push(tok_list *t, uint32_t id)
+{
+    if (t->n == t->cap) {
+        int cap = t->cap ? t->cap * 2 : 256;
+        uint32_t *g = realloc(t->v, (size_t)cap * sizeof(uint32_t));
+        if (!g)
+            return -1;
+        t->v = g;
+        t->cap = cap;
+    }
+    t->v[t->n++] = id;
+    return 0;
+}
+
+static int push_text(pn_model *m, tok_list *t, const char *s)
+{
+    int n = 0, rc = 0;
+    int *ids = pn_bpe_encode(m->tokenizer, s, &n);
+    for (int i = 0; ids && i < n && rc == 0; i++)
+        rc = push(t, (uint32_t)ids[i]);
+    free(ids);
+    return ids || n == 0 ? rc : -1;
+}
+
+/* <|im_start|>system\n{context}<|im_end|>\n<|im_start|>user\n<|audio_start|> pad x n <|audio_end|><|im_end|>\n
+ * <|im_start|>assistant\n [language X<asr_text>]. *audio_at = the first pad position. */
+static int build_prompt(pn_model *m, const pn_asr_hparams *hp, int n_audio, const pn_asr_opts *o, tok_list *t,
+                        int *audio_at)
+{
+    int rc = push(t, hp->tok_im_start) || push_text(m, t, "system\n") ||
+             (o && o->context && o->context[0] && push_text(m, t, o->context)) || push(t, hp->tok_im_end) ||
+             push_text(m, t, "\n") || push(t, hp->tok_im_start) || push_text(m, t, "user\n") ||
+             push(t, hp->tok_audio_start);
+    *audio_at = t->n;
+    for (int i = 0; i < n_audio && rc == 0; i++)
+        rc = push(t, hp->tok_audio_pad);
+    rc = rc || push(t, hp->tok_audio_end) || push(t, hp->tok_im_end) || push_text(m, t, "\n") ||
+         push(t, hp->tok_im_start) || push_text(m, t, "assistant\n");
+    if (rc == 0 && o && o->language && o->language[0]) {
+        char forced[64];
+        snprintf(forced, sizeof(forced), "language %s", o->language);
+        rc = push_text(m, t, forced) || push(t, hp->tok_asr_text);
+    }
+    return rc ? -1 : 0;
+}
+
+/* 16 kHz, peak-normalised (the reference float_range_normalize). */
+static float *prepare_pcm(const float *pcm, size_t n, int rate, int want_rate, size_t *n_out)
+{
+    float *x = NULL;
+    size_t m = 0;
+    if (pn_resample(pcm, n, rate, want_rate, &x, &m) != 0)
+        return NULL;
+    float peak = 0.0f;
+    for (size_t i = 0; i < m; i++)
+        peak = fabsf(x[i]) > peak ? fabsf(x[i]) : peak;
+    for (size_t i = 0; peak > 1.0f && i < m; i++)
+        x[i] /= peak;
+    *n_out = m;
+    return x;
+}
+
+/* PN_ASR_DUMP=<dir>: raw f32 stage dumps for parity checks against a reference (mel, encoder output, step-0 logits). */
+static void dump_stage(const char *name, const float *v, size_t n)
+{
+    const char *dir = getenv("PN_ASR_DUMP");
+    if (!dir || !dir[0])
+        return;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        fwrite(v, sizeof(float), n, f);
+        fclose(f);
+    }
+}
+
+static int argmax(const float *v, int n)
+{
+    int best = 0;
+    for (int i = 1; i < n; i++)
+        if (v[i] > v[best])
+            best = i;
+    return best;
+}
+
+static int is_stop(const pn_asr_hparams *hp, uint32_t t)
+{
+    return t == hp->tok_stop[0] || t == hp->tok_stop[1] || t == hp->tok_im_end;
+}
+
+typedef struct {
+    char *raw;
+    size_t len, cap, streamed;   /* bytes of visible text already handed to on_delta */
+    int forced;
+} raw_text;
+
+static int append_raw(raw_text *r, const char *piece)
+{
+    size_t n = strlen(piece);
+    if (r->len + n + 1 > r->cap) {
+        size_t cap = (r->len + n + 1) * 2;
+        char *g = realloc(r->raw, cap);
+        if (!g)
+            return -1;
+        r->raw = g;
+        r->cap = cap;
+    }
+    memcpy(r->raw + r->len, piece, n + 1);
+    r->len += n;
+    return 0;
+}
+
+char *pn_asr_token_bytes(ft_tokenizer *tok, int id)
+{
+    char *sym = ft_decode(tok, &id, 1);
+    if (!sym || ft_get_model_type(tok) != 0)   /* 0: byte-level BPE */
+        return sym;
+    char *bytes = gpt2_bytes_decode(sym);
+    free(sym);
+    return bytes;
+}
+
+/* Hand on_delta the transcript text decoded since the last call (after "<asr_text>" unless forced), up to the last
+ * whole UTF-8 character. */
+static int stream_delta(raw_text *r, pn_asr_delta_fn fn, void *user)
+{
+    const char *tag = r->forced ? r->raw : strstr(r->raw, "<asr_text>");
+    if (!fn || !tag)
+        return 0;
+    size_t start = (size_t)(tag - r->raw) + (r->forced ? 0 : 10);
+    if (r->streamed < start)
+        r->streamed = start;
+    size_t end = r->streamed + pn_asr_utf8_whole(r->raw + r->streamed, r->len - r->streamed);
+    if (end <= r->streamed)
+        return 0;
+    char held = r->raw[end];
+    r->raw[end] = 0;
+    int stop = fn(r->raw + r->streamed, user);
+    r->raw[end] = held;
+    r->streamed = end;
+    return stop;
+}
+
+/* Prefill the prompt (audio rows from emb) and decode greedily. Returns tokens generated, or -1. */
+static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok_list *t, int audio_at, int n_audio,
+                  const float *emb, int max_new, pn_asr_delta_fn fn, void *user, raw_text *raw, double *prefill_s)
+{
+    pn_asr_decoder dec;
+    unsigned char *use = calloc((size_t)t->n, 1);
+    float *logits = malloc((size_t)m->config.n_vocab * sizeof(float));
+    if (!use || !logits || pn_asr_decoder_cpu(&dec, m, st) != 0) {
+        free(use);
+        free(logits);
+        return -1;
+    }
+    memset(use + audio_at, 1, (size_t)n_audio);
+    double t0 = now_s();
+    int ok = dec.reset(dec.ctx) == 0 && dec.prefill(dec.ctx, t->v, emb, use, t->n, logits, NULL) == 0;
+    free(use);
+    *prefill_s = now_s() - t0;
+    int n = ok ? 0 : -1;
+    if (ok)
+        dump_stage("logits0.f32", logits, (size_t)dec.n_vocab);
+    for (; ok && n < max_new; n++) {
+        int tok = argmax(logits, dec.n_vocab);
+        if (is_stop(hp, (uint32_t)tok))
+            break;
+        char *piece = pn_asr_token_bytes(m->tokenizer, tok);
+        int bad = !piece || append_raw(raw, piece) != 0;
+        free(piece);
+        if (bad || stream_delta(raw, fn, user) != 0 || dec.step(dec.ctx, (uint32_t)tok, logits, NULL) != 0)
+            break;
+    }
+    pn_asr_decoder_close(&dec);
+    free(logits);
+    return n;
+}
+
+
+/* One pass over prepared 16 kHz audio (at least 0.5 s). */
+static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr_model *a, const float *x, size_t m,
+                            const pn_asr_opts *opts, pn_asr_delta_fn on_delta, void *user, pn_asr_result *out)
+{
+    const pn_asr_hparams *hp = &a->hp;
+    float *mel = NULL, *emb = NULL;
+    tok_list t = { 0 };
+    raw_text raw = { calloc(1, 1), 0, 1, 0, opts && opts->language && opts->language[0] };
+    int rc = -1, frames = (int)pn_log_mel_frames(m, hp->hop), n_audio = 0, audio_at = 0;
+    double t0 = now_s();
+    int chunks = (frames + hp->chunk_frames - 1) / hp->chunk_frames;
+    mel = malloc((size_t)hp->n_mels * (size_t)frames * sizeof(float));
+    emb = malloc((size_t)chunks * PN_ASR_CHUNK_TOKENS * (size_t)hp->out_dim * sizeof(float));
+    if (!raw.raw || !mel || !emb || pn_log_mel(x, m, hp->sample_rate, hp->n_fft, hp->hop, hp->n_mels, mel) != 0 ||
+        pn_asr_encode(a->ops ? a->ops : pn_asr_ops_cpu(), hp, &a->enc, mel, frames, emb, &n_audio) != 0 ||
+        model->config.n_embd != hp->out_dim)
+        goto out;
+    dump_stage("mel.f32", mel, (size_t)hp->n_mels * (size_t)frames);
+    dump_stage("enc_out.f32", emb, (size_t)n_audio * (size_t)hp->out_dim);
+    out->encode_s = now_s() - t0;
+    if (build_prompt(model, hp, n_audio, opts, &t, &audio_at) != 0)
+        goto out;
+    double t1 = now_s();
+    int max_new = opts && opts->max_new_tokens > 0 ? opts->max_new_tokens : DEFAULT_MAX_NEW;
+    out->n_tokens = decode(model, state, hp, &t, audio_at, n_audio, emb, max_new, on_delta, user, &raw, &out->prefill_s);
+    out->decode_s = now_s() - t1 - out->prefill_s;
+    if (out->n_tokens < 0)
+        goto out;
+    const char *forced = raw.forced ? opts->language : NULL;
+    if (opts && opts->no_repetition_fix) {
+        out->text = strdup(raw.raw);
+        if (forced)
+            snprintf(out->language, sizeof(out->language), "%s", forced);
+    } else {
+        out->text = pn_asr_parse_output(raw.raw, forced, out->language, sizeof(out->language), &out->no_speech);
+    }
+    rc = out->text ? 0 : -1;
+out:
+    free(mel);
+    free(emb);
+    free(t.v);
+    free(raw.raw);
+    return rc;
+}
+
+/* Fold one piece into the whole: texts joined with no separator, languages as "A,B" without repeats in a row. */
+static int merge_piece(pn_asr_result *all, const pn_asr_result *p, int first)
+{
+    size_t a = all->text ? strlen(all->text) : 0, b = strlen(p->text);
+    char *g = realloc(all->text, a + b + 1);
+    if (!g)
+        return -1;
+    memcpy(g + a, p->text, b + 1);
+    all->text = g;
+    const char *last = strrchr(all->language, ',');
+    last = last ? last + 1 : all->language;
+    if (p->language[0] && strcmp(last, p->language) != 0) {
+        size_t l = strlen(all->language);
+        snprintf(all->language + l, sizeof(all->language) - l, "%s%s", l ? "," : "", p->language);
+    }
+    all->no_speech = (first || all->no_speech) && p->no_speech;
+    all->n_tokens += p->n_tokens;
+    all->encode_s += p->encode_s;
+    all->prefill_s += p->prefill_s;
+    all->decode_s += p->decode_s;
+    return 0;
+}
+
+int pn_asr_transcribe(pn_model *model, pn_state *state, const float *pcm, size_t n, int sample_rate,
+                      const pn_asr_opts *opts, pn_asr_delta_fn on_delta, void *user, pn_asr_result *out)
+{
+    memset(out, 0, sizeof(*out));
+    const pn_qwen3_asr_model *a = model ? model->asr : NULL;
+    if (!a || !state || !pcm || n == 0 || sample_rate <= 0) {
+        pn_logf("pn_asr_transcribe: %s", a ? "no audio" : "not a speech-recognition model");
+        return -1;
+    }
+    size_t m = 0, starts[256], min_n = (size_t)(MIN_SECONDS * a->hp.sample_rate);
+    float *x = prepare_pcm(pcm, n, sample_rate, a->hp.sample_rate, &m), *piece = NULL;
+    out->audio_s = (double)n / sample_rate;
+    size_t k = x ? pn_asr_split_points(x, m, a->hp.sample_rate, MAX_SECONDS, starts, 256) : 0;
+    int rc = x && k > 0 ? 0 : -1;
+    out->text = rc == 0 ? calloc(1, 1) : NULL;
+    for (size_t i = 0; rc == 0 && i < k; i++) {
+        size_t s = starts[i], e = i + 1 < k ? starts[i + 1] : m, len = e - s < min_n ? min_n : e - s;
+        pn_asr_result p;
+        memset(&p, 0, sizeof(p));
+        free(piece);
+        piece = calloc(len, sizeof(float));
+        rc = piece ? 0 : -1;
+        if (rc == 0) {
+            memcpy(piece, x + s, (e - s) * sizeof(float));
+            rc = transcribe_piece(model, state, a, piece, len, opts, on_delta, user, &p) || merge_piece(out, &p, i == 0);
+        }
+        free(p.text);
+    }
+    free(piece);
+    free(x);
+    if (rc != 0)
+        pn_asr_result_free(out);
+    return rc;
+}
+
+void pn_asr_result_free(pn_asr_result *r)
+{
+    if (r) {
+        free(r->text);
+        r->text = NULL;
+    }
+}
+
+char *pn_transcribe(pn_model *model, pn_state *state, const float *audio_samples, int n_samples, int sample_rate)
+{
+    pn_asr_result r;
+    if (n_samples <= 0 || pn_asr_transcribe(model, state, audio_samples, (size_t)n_samples, sample_rate, NULL, NULL,
+                                            NULL, &r) != 0)
+        return NULL;
+    return r.text;
+}
+
+int pn_audio_wav_decode(const void *bytes, size_t n, float **pcm, size_t *n_out, int *sample_rate)
+{
+    return pn_wav_decode(bytes, n, pcm, n_out, sample_rate);
+}
+
+int pn_audio_resample_16k(const float *in, size_t n, int rate, float **out, size_t *n_out)
+{
+    return pn_resample(in, n, rate, 16000, out, n_out);
+}

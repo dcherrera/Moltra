@@ -1,0 +1,244 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   test_qwen3_asr_decoder.c
+ * @brief  The CPU pn_asr_decoder on a tiny dense model it writes (F32, output_norm = 1): prefill and step logits
+ *         equal the LM head applied to the hidden_out they return, and that hidden state is RMS-normed; reset
+ *         replays bit-identically; an embedding-override row equals the token it copies, and a row unlike every
+ *         token changes the answer on the batched, per-token and all-F32 forwards alike; a Qwen3 model on the
+ *         all-F32 forward is refused; state->hidden_out is cleared.
+ *
+ * @status Done.
+ * @issues None
+ * @todo   None
+ */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "../include/moltra.h"
+#include "../src/core/engine.h"
+#include "../src/formats/gguf_kv_write.h"
+#include "../src/models/llama.h"
+#include "../src/models/qwen3_asr.h"
+#include "tt/convert/ft_gguf_write.h"
+
+#define DIR "build/test_qwen3_asr_decoder"
+#define D 32
+#define FF 64
+#define V 8
+#define L 2
+
+static int failures;
+
+#define CHECK(cond)                                                                                              \
+    do {                                                                                                         \
+        if (!(cond)) {                                                                                           \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                                      \
+            failures++;                                                                                          \
+        }                                                                                                        \
+    } while (0)
+
+static float *noise(size_t n, unsigned seed, float scale)
+{
+    float *v = malloc(n * sizeof(float));
+    for (size_t i = 0; v && i < n; i++) {
+        seed = seed * 1103515245u + 12345u;
+        v[i] = scale * ((float)((seed >> 8) & 0xffff) / 32768.0f - 1.0f);
+    }
+    return v;
+}
+
+static float *ones(size_t n)
+{
+    float *v = malloc(n * sizeof(float));
+    for (size_t i = 0; v && i < n; i++)
+        v[i] = 1.0f;
+    return v;
+}
+
+/* A two-layer llama-style model, F32 weights, an 8-token vocab; token_embd = noise(seed 1), output = noise(seed 2). */
+static int write_tiny(const char *path)
+{
+    static const char *const tok[V] = { "a", "b", "c", "d", " ", "<|endoftext|>", "x", "y" };
+    int32_t type[V] = { 1, 1, 1, 1, 1, 3, 1, 1 };
+    ft_gguf_kv_buffer kv = { 0 };
+    ft_gguf_kv_add_string(&kv, "general.architecture", "llama");
+    ft_gguf_kv_add_u32(&kv, "llama.vocab_size", V);
+    ft_gguf_kv_add_u32(&kv, "llama.embedding_length", D);
+    ft_gguf_kv_add_u32(&kv, "llama.attention.head_count", 4);
+    ft_gguf_kv_add_u32(&kv, "llama.attention.head_count_kv", 4);
+    ft_gguf_kv_add_u32(&kv, "llama.block_count", L);
+    ft_gguf_kv_add_u32(&kv, "llama.feed_forward_length", FF);
+    ft_gguf_kv_add_u32(&kv, "llama.context_length", 64);
+    ft_gguf_kv_add_f32(&kv, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+    ft_gguf_kv_add_string(&kv, "tokenizer.ggml.model", "gpt2");
+    pn_gguf_kv_add_arr_str(&kv, "tokenizer.ggml.tokens", tok, V);
+    pn_gguf_kv_add_arr(&kv, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, type, V);
+    pn_gguf_kv_add_arr_str(&kv, "tokenizer.ggml.merges", tok, 0);
+    ft_gguf_kv_add_u32(&kv, "tokenizer.ggml.eos_token_id", 5);
+    ft_gguf_write_tensor t[3 + 9 * L];
+    float *bufs[3 + 9 * L];
+    char names[9 * L][48];
+    int n = 0;
+#define TENSOR(nm, a, b, data)                                                                                   \
+    do {                                                                                                         \
+        bufs[n] = (data);                                                                                        \
+        t[n] = (ft_gguf_write_tensor){ (nm), (b) > 1 ? 2u : 1u, { (a), (b), 1, 1 }, 0u /* F32 */, bufs[n],     \
+                                       (uint64_t)(a) * (b) * 4, NULL, NULL };                                    \
+        n++;                                                                                                     \
+    } while (0)
+    TENSOR("token_embd.weight", D, V, noise((size_t)D * V, 1, 0.5f));
+    TENSOR("output_norm.weight", D, 1, ones(D));
+    TENSOR("output.weight", D, V, noise((size_t)D * V, 2, 0.5f));
+    static const char *const per[9] = { "attn_norm", "attn_q", "attn_k", "attn_v", "attn_output",
+                                        "ffn_norm", "ffn_gate", "ffn_up", "ffn_down" };
+    for (int l = 0; l < L; l++) {
+        for (int k = 0; k < 9; k++) {
+            char *nm = names[l * 9 + k];
+            snprintf(nm, 48, "blk.%d.%s.weight", l, per[k]);
+            uint64_t a = k == 8 ? FF : D, b = k == 0 || k == 5 ? 1 : k >= 6 && k <= 7 ? FF : D;
+            TENSOR(nm, a, b, k == 0 || k == 5 ? ones(D) : noise((size_t)(a * b), (unsigned)(10 + l * 9 + k), 0.2f));
+        }
+    }
+    int rc = ft_gguf_write_file(path, kv.bytes, kv.used, kv.count, t, (uint32_t)n, 32);
+    for (int i = 0; i < n; i++)
+        free(bufs[i]);
+    ft_gguf_kv_free(&kv);
+    return rc == FT_GGUF_WRITE_OK ? 0 : -1;
+}
+
+static float *g_head;   /* output.weight [V][D] */
+static int g_forward_calls;
+
+/* pn_llama_forward under another address: the batched prefill takes only pn_llama_forward, so this one forces the
+ * per-token path. */
+static tm_tensor *counting_forward(pn_model *m, uint32_t token, pn_state *st)
+{
+    g_forward_calls++;
+    return pn_llama_forward(m, token, st);
+}
+
+/* logits == head . hidden, and hidden has unit RMS (output_norm is all ones). */
+static int head_of_hidden(const float *logits, const float *hidden)
+{
+    double ss = 0;
+    for (int c = 0; c < D; c++)
+        ss += (double)hidden[c] * hidden[c];
+    if (fabs(sqrt(ss / D) - 1.0) > 1e-3)
+        return 0;
+    for (int v = 0; v < V; v++) {
+        double dot = 0;
+        for (int c = 0; c < D; c++)
+            dot += (double)g_head[(size_t)v * D + c] * hidden[c];
+        if (fabs(dot - logits[v]) > 1e-4)
+            return 0;
+    }
+    return 1;
+}
+
+static float max_diff(const float *a, const float *b, int n)
+{
+    float m = 0;
+    for (int i = 0; i < n; i++)
+        m = fmaxf(m, fabsf(a[i] - b[i]));
+    return m;
+}
+
+int main(void)
+{
+    mkdir("build", 0755);
+    mkdir(DIR, 0755);
+    const char *path = DIR "/tiny.gguf";
+    g_head = noise((size_t)D * V, 2, 0.5f);
+    float *embd = noise((size_t)D * V, 1, 0.5f);
+    CHECK(g_head && embd && write_tiny(path) == 0);
+    char err[256];
+    pn_open_opts o = { "cpu", 1, NULL, NULL, NULL };
+    pn_model *m = pn_open(path, &o, err, sizeof(err));
+    pn_state *st = m ? pn_state_new(m) : NULL;
+    pn_asr_decoder dec;
+    CHECK(st && pn_asr_decoder_cpu(&dec, m, st) == 0);
+    if (!st)
+        return 1;
+    CHECK(dec.n_vocab == V && dec.d_model == D);
+    pn_state *probe = pn_state_new(m);   /* the batched prefill takes this model, so both paths are covered */
+    const uint32_t one = 1;
+    tm_tensor *batched = probe ? pn_llama_prefill(m, &one, NULL, 1, probe) : NULL;
+    CHECK(batched != NULL);
+    tm_free(batched);
+    pn_state_free(probe);
+
+    const uint32_t toks[3] = { 1, 2, 3 };
+    float l1[V], h1[D], l2[V], h2[D], again[V], over[V], h_over[D], slow[V], h_slow[D];
+    memset(h1, 0, sizeof(h1));
+    CHECK(dec.reset(dec.ctx) == 0 && dec.prefill(dec.ctx, toks, NULL, NULL, 3, l1, h1) == 0);
+    CHECK(head_of_hidden(l1, h1));
+    CHECK(st->hidden_out == NULL);
+    CHECK(dec.step(dec.ctx, 4, l2, h2) == 0 && head_of_hidden(l2, h2));
+    CHECK(dec.step(dec.ctx, 6, l2, NULL) == 0 && st->hidden_out == NULL);
+
+    CHECK(dec.reset(dec.ctx) == 0 && dec.prefill(dec.ctx, toks, NULL, NULL, 3, again, NULL) == 0);
+    CHECK(memcmp(again, l1, sizeof(l1)) == 0);
+
+    /* Row 1 from embd (token 2's table row), packed as the only flagged row. */
+    const uint32_t holes[3] = { 1, 0, 3 };
+    const unsigned char use[3] = { 0, 1, 0 };
+    CHECK(dec.reset(dec.ctx) == 0 && dec.prefill(dec.ctx, holes, embd + (size_t)2 * D, use, 3, over, h_over) == 0);
+    CHECK(max_diff(over, l1, V) < 1e-5f && max_diff(h_over, h1, D) < 1e-5f);
+
+    pn_forward_fn fast = m->forward;
+    m->forward = counting_forward;
+    CHECK(dec.reset(dec.ctx) == 0 && dec.prefill(dec.ctx, holes, embd + (size_t)2 * D, use, 3, slow, h_slow) == 0);
+    CHECK(g_forward_calls == 3);
+    CHECK(head_of_hidden(slow, h_slow) && max_diff(slow, l1, V) < 1e-4f);
+    m->forward = fast;
+
+    /* A row unlike every token's: a dropped override would give the placeholder token's answer instead. */
+    float *fresh = noise(D, 99, 0.5f), lx[V], hx[D], lx_slow[V], lx32[V], hx32[D], lt[V];
+    CHECK(fresh != NULL);
+    CHECK(dec.reset(dec.ctx) == 0 && dec.prefill(dec.ctx, holes, fresh, use, 3, lx, hx) == 0 && head_of_hidden(lx, hx));
+    for (uint32_t t = 0; t < V; t++) {
+        const uint32_t row[3] = { 1, t, 3 };
+        CHECK(dec.reset(dec.ctx) == 0 && dec.prefill(dec.ctx, row, NULL, NULL, 3, lt, NULL) == 0);
+        CHECK(max_diff(lx, lt, V) > 1e-3f);
+    }
+    m->forward = counting_forward;
+    CHECK(dec.reset(dec.ctx) == 0 && dec.prefill(dec.ctx, holes, fresh, use, 3, lx_slow, NULL) == 0);
+    CHECK(max_diff(lx_slow, lx, V) < 1e-4f);
+    m->forward = fast;
+
+    /* The all-F32 forward (the path a weight type off the quantized list takes) on the same file. */
+    pn_gguf_file *g = pn_gguf_open(path);
+    pn_config cfg32 = m->config;
+    pn_llama_weights *w32 = g ? pn_llama_load_gguf(g, &cfg32) : NULL;
+    CHECK(w32 != NULL);
+    if (w32) {
+        void *qw = m->weights;
+        m->weights = w32;
+        m->forward = pn_llama_forward_f32;
+        CHECK(dec.reset(dec.ctx) == 0 && dec.prefill(dec.ctx, holes, fresh, use, 3, lx32, hx32) == 0);
+        CHECK(head_of_hidden(lx32, hx32) && max_diff(lx32, lx, V) < 1e-4f);
+        pn_asr_decoder refused;
+        m->config.arch = PN_ARCH_QWEN3;   /* no q/k norm on this path: a Qwen3 decoder is refused, not run wrong */
+        CHECK(pn_asr_decoder_cpu(&refused, m, st) == -1);
+        m->config.arch = PN_ARCH_LLAMA;
+        m->weights = qw;
+        m->forward = fast;
+        pn_llama_weights_free(w32);
+    }
+    if (g)
+        pn_gguf_close(g);
+    free(fresh);
+
+    pn_asr_decoder_close(&dec);
+    CHECK(dec.ctx == NULL);
+    pn_state_free(st);
+    pn_model_free(m);
+    free(g_head);
+    free(embd);
+    printf("test_qwen3_asr_decoder: %s\n", failures ? "FAIL" : "ok");
+    return failures ? 1 : 0;
+}

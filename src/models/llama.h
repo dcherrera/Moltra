@@ -275,7 +275,8 @@ tm_tensor* pn_llama_prefill_tt(pn_model *model, const uint32_t *tokens,
  *
  * Returns NULL (without mutating state) if the model is not supported by the
  * batched path (e.g. MoE, F32 legacy weights, ternary). Callers should fall
- * back to the per-token loop in that case. */
+ * back to the per-token loop in that case. When state->hidden_out is set, the last
+ * position's final-RMSNorm hidden state (n_embd floats) is written there too. */
 tm_tensor* pn_llama_prefill(pn_model *model, const uint32_t *tokens,
                             const float *const *embd_rows, int n_tokens,
                             pn_state *state);

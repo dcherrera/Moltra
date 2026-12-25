@@ -156,16 +156,25 @@ unsigned pn_model_caps(const pn_model *model)
 {
     if (!model)
         return 0;
-    if (model->config.arch == PN_ARCH_KOKORO)
+    if (model->config.arch == PN_ARCH_KOKORO || model->tts)
         return PN_CAP_SPEECH;
+    if (model->asr)
+        return PN_CAP_TRANSCRIBE;
     return pn_embed_dim(model) > 0 ? PN_CAP_EMBED : PN_CAP_CHAT;
 }
 
 static const char *arch_name(pn_arch arch)
 {
-    static const char *const names[] = { "llama", "qwen2", "phi", "mistral", "mixtral", "rwkvx", "qwen35moe",
-                                         "qwen3", "bonsai", "qwen4exp", "inkling2", "kokoro" };
-    return (int)arch >= 0 && (size_t)arch < sizeof(names) / sizeof(names[0]) ? names[arch] : "unknown";
+    static const char *const names[] = {
+        [PN_ARCH_LLAMA] = "llama",         [PN_ARCH_QWEN2] = "qwen2",       [PN_ARCH_PHI] = "phi",
+        [PN_ARCH_MISTRAL] = "mistral",     [PN_ARCH_MIXTRAL] = "mixtral",   [PN_ARCH_RWKVX] = "rwkvx",
+        [PN_ARCH_QWEN35MOE] = "qwen35moe", [PN_ARCH_QWEN3] = "qwen3",       [PN_ARCH_BONSAI] = "bonsai",
+        [PN_ARCH_QWEN4EXP] = "qwen4exp",   [PN_ARCH_INKLING2] = "inkling2", [PN_ARCH_QWEN3_ASR] = "qwen3asr",
+        [PN_ARCH_KOKORO] = "kokoro",       [PN_ARCH_ZIMAGE] = "zimage",     [PN_ARCH_QWEN3_TTS] = "qwen3tts",
+    };
+    /* One name per architecture: a pn_arch appended without its name here fails the build. */
+    _Static_assert(sizeof(names) / sizeof(names[0]) == PN_ARCH_UNKNOWN, "arch_name: a pn_arch has no name");
+    return (int)arch >= 0 && (size_t)arch < sizeof(names) / sizeof(names[0]) && names[arch] ? names[arch] : "unknown";
 }
 
 int pn_model_status_get(const pn_model *model, pn_model_status *out)
@@ -174,7 +183,8 @@ int pn_model_status_get(const pn_model *model, pn_model_status *out)
         return -1;
     memset(out, 0, sizeof(*out));
     struct stat st;
-    out->arch = arch_name(model->config.arch);
+    /* ASR and Qwen3-TTS run their decoders as qwen3 */
+    out->arch = model->asr ? "qwen3asr" : model->tts ? "qwen3tts" : arch_name(model->config.arch);
     out->profile = model->profile[0] ? model->profile : "default";
     out->backend = pn_model_on_accelerator(model) ? "accelerator" : "cpu";
     out->weights_bytes = model->path && stat(model->path, &st) == 0 ? (uint64_t)st.st_size : 0;
