@@ -414,6 +414,125 @@ static void attend_c3(const pn_ik_probe *pb, unsigned f, int block, float *out, 
     free(q3), free(k3), free(r3), free(b3), free(o), free(p3), free(v3), free(one3), free(sc), free(wacc), free(keep);
 }
 
+/* the SFPU's 16-row reduce of the residues (resident_ikattn_compute.c's order): each lane row's four register groups
+ * in turn, then the lane rows ((0 + 1) + 2) + 3 */
+static float reduce16(const float *res) {
+    float lr[4];
+
+    for (int r = 0; r < 4; r++) {
+        lr[r] = res[r];
+        for (int g = 1; g < 4; g++)
+            lr[r] += res[4 * g + r];
+    }
+    return ((lr[0] + lr[1]) + lr[2]) + lr[3];
+}
+
+/* The six products of split values a . b over n terms, term i onto residue i % 16 in fp32 (one product a 16-term sum,
+ * exact; Dst += it), in the card's order: each 32-wide chunk, the six piece pairs, the two 16-term halves. */
+static void dot_c3s(const float *a, const float *b, int n, float *res) {
+    static const int pa[6] = {0, 0, 1, 0, 1, 2}, pbi[6] = {0, 1, 0, 2, 1, 0};
+
+    for (int c0 = 0; c0 < n; c0 += 32)
+        for (int t = 0; t < 6; t++)
+            for (int i = c0; i < c0 + 32 && i < n; i++)
+                res[i % 16] += a[3 * i + pa[t]] * b[3 * i + pbi[t]];
+}
+
+/* PN_IK_PROBE_C3 | PN_IK_PROBE_C3S: the three-piece card form with spread sums (inkling2_attnprobe.h). */
+static void attend_c3s(const pn_ik_probe *pb, int block, float *out, double *s, double *w) {
+    const int n = pb->n, hd = pb->hd, nr = pb->n_rel;
+    float *q3 = calloc((size_t)hd * 3, sizeof(float)), *k3 = calloc((size_t)hd * 3, sizeof(float));
+    float *r3 = calloc((size_t)nr * 3 + 3, sizeof(float)), *b3 = calloc((size_t)nr * 3 + 3, sizeof(float));
+    float *ores = calloc((size_t)hd * 16, sizeof(float)), *p3 = calloc((size_t)block * 3, sizeof(float));
+    float *v3 = calloc((size_t)block * 3, sizeof(float)), *one3 = calloc((size_t)block * 3, sizeof(float));
+    float *sc = calloc((size_t)block, sizeof(float));
+    double *wacc = calloc((size_t)n + 1, sizeof(double));
+    unsigned char *keep = calloc((size_t)block, 1);
+    float sk[3], lres[16] = {0}, mx, ws;
+
+    if (!q3 || !k3 || !r3 || !b3 || !ores || !p3 || !v3 || !one3 || !sc || !wacc || !keep)
+        abort();
+    for (int i = 0; i < hd; i++)
+        split3(pb->q[i] * pb->scale, q3 + 3 * i);
+    for (int t = 0; t < nr; t++)
+        split3(pb->r[t], r3 + 3 * t);
+    for (int t = 0; t < block; t++)
+        one3[3 * t] = 1.0f;
+    split3(pb->sink, sk);
+    mx = sk[0];
+    lres[0] = expf(pb->sink - sk[0]); /* the seed: residue 0 of the sum */
+    ws = lres[0];
+    for (int b0 = 0; b0 < n; b0 += block) {
+        const int nb = n - b0 < block ? n - b0 : block;
+        float mn = mx, c, part[16];
+
+        for (int t = 0; t < nb; t++) {
+            const int j = b0 + t, dist = (n - 1) - j;
+            float res[16] = {0};
+
+            keep[t] = (unsigned char)live(pb, j);
+            p3[3 * t] = p3[3 * t + 1] = p3[3 * t + 2] = 0.0f;
+            sc[t] = 0.0f;
+            if (!keep[t])
+                continue;
+            for (int i = 0; i < hd; i++)
+                split3(pb->k[(size_t)j * (size_t)pb->kd + (size_t)i], k3 + 3 * i);
+            dot_c3s(q3, k3, hd, res);
+            if (pb->bias && dist < pb->rel_rows) {
+                for (int t2 = 0; t2 < nr; t2++)
+                    split3(pb->bias[(size_t)dist * (size_t)nr + (size_t)t2], b3 + 3 * t2);
+                dot_c3s(r3, b3, nr, res);
+            }
+            sc[t] = reduce16(res);
+            if (s)
+                s[j] = sc[t];
+            mn = fmaxf(mn, bf16_rne(sc[t]));
+        }
+        for (int t = 0; t < nb; t++) {
+            float sp[3];
+
+            if (!keep[t]) {
+                if (s)
+                    s[b0 + t] = 0.0;
+                continue;
+            }
+            split3(sc[t], sp);
+            split3(expf(((sp[0] - mn) + sp[1]) + sp[2]), p3 + 3 * t);
+        }
+        c = expf(mx - mn);
+        memset(part, 0, sizeof part);
+        dot_c3s(p3, one3, nb, part);
+        for (int k = 0; k < 16; k++)
+            lres[k] = lres[k] * c + part[k];
+        for (int i = 0; i < hd; i++) {
+            for (int t = 0; t < nb; t++)
+                split3(pb->v[(size_t)(b0 + t) * (size_t)pb->kd + (size_t)i], v3 + 3 * t);
+            memset(part, 0, sizeof part);
+            dot_c3s(p3, v3, nb, part);
+            for (int k = 0; k < 16; k++)
+                ores[16 * i + k] = ores[16 * i + k] * c + part[k];
+        }
+        for (int j = 0; j < b0; j++)
+            wacc[j] *= (double)c;
+        for (int t = 0; t < nb; t++)
+            wacc[b0 + t] = (double)p3[3 * t] + (double)p3[3 * t + 1] + (double)p3[3 * t + 2];
+        ws *= c;
+        mx = mn;
+    }
+    {
+        const float l = reduce16(lres), inv = 1.0f / l;
+
+        for (int i = 0; i < hd; i++)
+            out[i] = reduce16(ores + 16 * i) * inv;
+        if (w) {
+            for (int j = 0; j < n; j++)
+                w[j] = wacc[j] / (double)l;
+            w[n] = (double)ws / (double)l;
+        }
+    }
+    free(q3), free(k3), free(r3), free(b3), free(ores), free(p3), free(v3), free(one3), free(sc), free(wacc), free(keep);
+}
+
 void pn_ik_probe_attend(const pn_ik_probe *pb, unsigned f, int block, float *out, double *s, double *w) {
     const int n = pb->n, hd = pb->hd, nr = pb->n_rel;
     const int tdot = (f & PN_IK_PROBE_TREE_DOT) != 0, tsum = (f & PN_IK_PROBE_TREE_SUM) != 0;
@@ -431,6 +550,10 @@ void pn_ik_probe_attend(const pn_ik_probe *pb, unsigned f, int block, float *out
         block = 256;
     if (f & PN_IK_PROBE_LL) {
         attend_ll(pb, f, block, out, s, w);
+        return;
+    }
+    if ((f & PN_IK_PROBE_C3) && (f & PN_IK_PROBE_C3S)) {
+        attend_c3s(pb, block, out, s, w);
         return;
     }
     if (f & PN_IK_PROBE_C3) {

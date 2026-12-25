@@ -268,10 +268,10 @@ int main(int argc, char **argv) {
            flips(vindex("fix3-P"), k, -1, 0, MAX_POS, 0), flips(vindex("fix3-CY"), k, -1, 0, MAX_POS, 0),
            flips(vindex("fix3card"), k, -1, 0, MAX_POS, 0));
     /* the three-piece card form (build 17): exact 16-term matmul sums, then the FPU's sums at B bits */
-    printf("three-piece card form: c3 %d; FPU sums at 24 bits %d, 20 %d, 16 %d, 12 %d\n",
+    printf("three-piece card form: c3 %d; FPU sums at 24 bits %d, 20 %d, 16 %d, 12 %d; spread sums (c3s) %d\n",
            flips(vindex("c3"), k, -1, 0, MAX_POS, 0), flips(vindex("c3b24"), k, -1, 0, MAX_POS, 0),
            flips(vindex("c3b20"), k, -1, 0, MAX_POS, 0), flips(vindex("c3b16"), k, -1, 0, MAX_POS, 0),
-           flips(vindex("c3b12"), k, -1, 0, MAX_POS, 0));
+           flips(vindex("c3b12"), k, -1, 0, MAX_POS, 0), flips(vindex("c3s"), k, -1, 0, MAX_POS, 0));
 
     /* the FFN depth mix (+ norm) perturbed alone, on ref64's attention; then the card stream (card attention + mix) */
     {

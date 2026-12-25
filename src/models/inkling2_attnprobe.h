@@ -27,6 +27,9 @@
  * MVMUL inner sum, exact, or at B bits with PN_IK_PROBE_FPU(B): every product truncated, or rounded with
  * PN_IK_PROBE_FPU_RNE, to the grid B bits below the block's largest); the max from S h, P = exp(((Sh - m) + Sm) + Sl),
  * the sum ph + pm + pl, the sink's seed exp(sink - h); l and O carried in fp32 (three pieces are exact).
+ * With PN_IK_PROBE_C3S the sums are spread (build 17 F1: MVMUL's 16-term sums keep about 11 bits, one product a sum is
+ * exact): term i of each dot onto residue i % 16 in fp32 in the card's order, l and O carried per residue, the 16
+ * residues reduced in the SFPU's order (four register groups a lane row, then the lane rows).
  *
  */
 #ifndef PN_INKLING2_ATTNPROBE_H
@@ -57,7 +60,8 @@ enum {
     PN_IK_PROBE_LL = 1048576u,    /* the card's hi / lo products (lo x lo dropped), max from S hi */
     PN_IK_PROBE_C3 = 2097152u,    /* the three-piece card form, the carry fp32 (inkling2_attnprobe.c attend_c3) */
     PN_IK_PROBE_FPU_SHIFT = 22,   /* with C3: bits 22-26 = B, each matmul's 16-term sums at B bits (0: exact) */
-    PN_IK_PROBE_FPU_RNE = 134217728u /* with B: the products rounded to the grid nearest-even, not truncated */
+    PN_IK_PROBE_FPU_RNE = 134217728u, /* with B: the products rounded to the grid nearest-even, not truncated */
+    PN_IK_PROBE_C3S = 268435456u /* with C3: spread sums (one product a 16-term sum, residues reduced on the SFPU) */
 };
 #define PN_IK_PROBE_FPU(b) ((unsigned)(b) << PN_IK_PROBE_FPU_SHIFT)
 
@@ -125,6 +129,7 @@ static const pn_ik_probe_variant pn_ik_probe_variants[] = {
     {"c3b20", 0, PN_IK_PROBE_C3 | PN_IK_PROBE_FPU(20), 256},
     {"c3b16", 0, PN_IK_PROBE_C3 | PN_IK_PROBE_FPU(16), 256},
     {"c3b12", 0, PN_IK_PROBE_C3 | PN_IK_PROBE_FPU(12), 256},
+    {"c3s", 0, PN_IK_PROBE_C3 | PN_IK_PROBE_C3S, 256},
     {"base", 3, 0, 0},
     {"mixself", 4, 0, 0},
     {"mix64", 4, PN_IK_MIX_F64, 0},
