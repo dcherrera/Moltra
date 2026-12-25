@@ -53,28 +53,49 @@ static int cpu_fill(void *be, float *dst, float v, size_t n)
     return 0;
 }
 
-void pn_rife_cpu_im2col3x3(float *col, const float *x, int c_in, int h, int w, int stride, int oh, int ow)
+void pn_rife_cpu_im2col3x3_rows(float *col, const float *x, int c_in, int h, int w, int stride, int oh, int ow,
+                                int k0, int k1)
 {
+    (void)c_in;
     size_t p = (size_t)oh * ow;
-    for (int ci = 0; ci < c_in; ci++)
-        for (int ky = 0; ky < 3; ky++)
-            for (int kx = 0; kx < 3; kx++) {
-                float *row = col + ((size_t)ci * 9 + ky * 3 + kx) * p;
-                const float *src = x + (size_t)ci * h * w;
-                for (int oy = 0; oy < oh; oy++) {
-                    int iy = oy * stride - 1 + ky;
-                    for (int ox = 0; ox < ow; ox++) {
-                        int ix = ox * stride - 1 + kx;
-                        row[(size_t)oy * ow + ox] =
-                            (iy >= 0 && iy < h && ix >= 0 && ix < w) ? src[(size_t)iy * w + ix] : 0.0f;
-                    }
-                }
+    for (int k = k0; k < k1; k++) {
+        int ci = k / 9, ky = k % 9 / 3, kx = k % 3;
+        float *row = col + (size_t)k * p;
+        const float *src = x + (size_t)ci * h * w;
+        /* ix = ox * stride - 1 + kx is inside [0, w) for ox in [lo, hi) */
+        int lo = kx == 0 ? 1 : 0, hi = w - kx < 0 ? 0 : (w - kx) / stride + 1;
+        hi = hi > ow ? ow : (hi < lo ? lo : hi);
+        for (int oy = 0; oy < oh; oy++) {
+            int iy = oy * stride - 1 + ky;
+            float *r = row + (size_t)oy * ow;
+            if (iy < 0 || iy >= h) {
+                memset(r, 0, (size_t)ow * sizeof(float));
+                continue;
             }
+            const float *s = src + (size_t)iy * w;
+            for (int ox = 0; ox < lo; ox++)
+                r[ox] = 0.0f;
+            if (stride == 1)
+                memcpy(r + lo, s + lo - 1 + kx, (size_t)(hi - lo) * sizeof(float));
+            else
+                for (int ox = lo; ox < hi; ox++) {
+                    int ix = ox * stride - 1 + kx;
+                    r[ox] = s[ix];
+                }
+            for (int ox = hi; ox < ow; ox++)
+                r[ox] = 0.0f;
+        }
+    }
 }
 
-void pn_rife_cpu_bias_act(float *y, const float *bias, int c_out, size_t np, int act)
+void pn_rife_cpu_im2col3x3(float *col, const float *x, int c_in, int h, int w, int stride, int oh, int ow)
 {
-    for (int co = 0; co < c_out; co++) {
+    pn_rife_cpu_im2col3x3_rows(col, x, c_in, h, w, stride, oh, ow, 0, c_in * 9);
+}
+
+void pn_rife_cpu_bias_act_rows(float *y, const float *bias, size_t np, int act, int co0, int co1)
+{
+    for (int co = co0; co < co1; co++) {
         float b = bias ? bias[co] : 0.0f;
         float *yr = y + (size_t)co * np;
         for (size_t j = 0; j < np; j++) {
@@ -84,28 +105,40 @@ void pn_rife_cpu_bias_act(float *y, const float *bias, int c_out, size_t np, int
     }
 }
 
-void pn_rife_cpu_col2im4x4s2(float *y, const float *cols, const float *bias, int c_out, int h, int w)
+void pn_rife_cpu_bias_act(float *y, const float *bias, int c_out, size_t np, int act)
+{
+    pn_rife_cpu_bias_act_rows(y, bias, np, act, 0, c_out);
+}
+
+void pn_rife_cpu_col2im4x4s2_rows(float *y, const float *cols, const float *bias, int h, int w, int r0, int r1)
 {
     size_t np = (size_t)h * w;
     int oh = 2 * h, ow = 2 * w;
-    for (int co = 0; co < c_out; co++)
-        for (int oy = 0; oy < oh; oy++)
-            for (int ox = 0; ox < ow; ox++) {
-                float acc = 0.0f;
-                for (int ky = (oy + 1) & 1; ky < 4; ky += 2) {
-                    int iy = (oy + 1 - ky) / 2;
-                    if (iy < 0 || iy >= h)
+    for (int r = r0; r < r1; r++) {
+        int co = r / oh, oy = r % oh;
+        for (int ox = 0; ox < ow; ox++) {
+            float acc = 0.0f;
+            for (int ky = (oy + 1) & 1; ky < 4; ky += 2) {
+                int iy = (oy + 1 - ky) / 2;
+                if (iy < 0 || iy >= h)
+                    continue;
+                for (int kx = (ox + 1) & 1; kx < 4; kx += 2) {
+                    int ix = (ox + 1 - kx) / 2;
+                    if (ix < 0 || ix >= w)
                         continue;
-                    for (int kx = (ox + 1) & 1; kx < 4; kx += 2) {
-                        int ix = (ox + 1 - kx) / 2;
-                        if (ix < 0 || ix >= w)
-                            continue;
-                        acc = acc + cols[((size_t)co * 16 + ky * 4 + kx) * np + (size_t)iy * w + ix];
-                    }
+                    acc = acc + cols[((size_t)co * 16 + ky * 4 + kx) * np + (size_t)iy * w + ix];
                 }
-                y[((size_t)co * oh + oy) * ow + ox] = acc + (bias ? bias[co] : 0.0f);
             }
+            y[((size_t)co * oh + oy) * ow + ox] = acc + (bias ? bias[co] : 0.0f);
+        }
+    }
 }
+
+void pn_rife_cpu_col2im4x4s2(float *y, const float *cols, const float *bias, int c_out, int h, int w)
+{
+    pn_rife_cpu_col2im4x4s2_rows(y, cols, bias, h, w, 0, c_out * 2 * h);
+}
+
 
 int pn_rife_cpu_conv_check(const pn_rife_conv *p, const float *y, const float *x, const float *wt)
 {
@@ -230,42 +263,66 @@ static void src_index(int o, int n_in, float scale, int *i0, int *i1, float *l0,
     *l0 = 1.0f - *l1;
 }
 
+void pn_rife_cpu_src_index(int o, int n_in, float scale, int *i0, int *i1, float *l0, float *l1)
+{
+    src_index(o, n_in, scale, i0, i1, l0, l1);
+}
+
+void pn_rife_cpu_resize_table(int *xi, float *xl, int w_in, int w_out)
+{
+    float sx = (float)w_in / (float)w_out;
+    for (int ox = 0; ox < w_out; ox++)
+        src_index(ox, w_in, sx, &xi[2 * ox], &xi[2 * ox + 1], &xl[2 * ox], &xl[2 * ox + 1]);
+}
+
+void pn_rife_cpu_resize_rows(float *y, const float *x, int h_in, int w_in, int h_out, int w_out, float mul,
+                             const int *xi, const float *xl, int r0, int r1)
+{
+    float sy = (float)h_in / (float)h_out;
+    for (int r = r0; r < r1; r++) {
+        int ch = r / h_out, oy = r % h_out, y0, y1;
+        float h0, h1;
+        src_index(oy, h_in, sy, &y0, &y1, &h0, &h1);
+        const float *src = x + (size_t)ch * h_in * w_in;
+        const float *row0 = src + (size_t)y0 * w_in, *row1 = src + (size_t)y1 * w_in;
+        float *dst = y + ((size_t)ch * h_out + oy) * w_out;
+        for (int ox = 0; ox < w_out; ox++) {
+            int x0 = xi[2 * ox], x1 = xi[2 * ox + 1];
+            float w0 = xl[2 * ox], w1 = xl[2 * ox + 1];
+            float top = w0 * row0[x0] + w1 * row0[x1];
+            float bot = w0 * row1[x0] + w1 * row1[x1];
+            float v = h0 * top + h1 * bot;
+            dst[ox] = v * mul;
+        }
+    }
+}
+
+int pn_rife_cpu_resize_check(const float *y, const float *x, int c, int h_in, int w_in, int h_out, int w_out)
+{
+    return y && x && y != x && c > 0 && h_in > 0 && w_in > 0 && h_out > 0 && w_out > 0 ? 0 : -1;
+}
+
 static int cpu_resize(void *be, float *y, const float *x, int c, int h_in, int w_in, int h_out, int w_out,
                       float mul)
 {
     (void)be;
-    if (!y || !x || y == x || c <= 0 || h_in <= 0 || w_in <= 0 || h_out <= 0 || w_out <= 0)
+    if (pn_rife_cpu_resize_check(y, x, c, h_in, w_in, h_out, w_out))
         return -1;
-    float sy = (float)h_in / (float)h_out, sx = (float)w_in / (float)w_out;
-    for (int ch = 0; ch < c; ch++) {
-        const float *src = x + (size_t)ch * h_in * w_in;
-        float *dst = y + (size_t)ch * h_out * w_out;
-        for (int oy = 0; oy < h_out; oy++) {
-            int y0, y1;
-            float h0, h1;
-            src_index(oy, h_in, sy, &y0, &y1, &h0, &h1);
-            for (int ox = 0; ox < w_out; ox++) {
-                int x0, x1;
-                float w0, w1;
-                src_index(ox, w_in, sx, &x0, &x1, &w0, &w1);
-                const float *r0 = src + (size_t)y0 * w_in, *r1 = src + (size_t)y1 * w_in;
-                float top = w0 * r0[x0] + w1 * r0[x1];
-                float bot = w0 * r1[x0] + w1 * r1[x1];
-                float v = h0 * top + h1 * bot;
-                dst[(size_t)oy * w_out + ox] = v * mul;
-            }
-        }
+    int *xi = malloc((size_t)w_out * 2 * sizeof(int));
+    float *xl = malloc((size_t)w_out * 2 * sizeof(float));
+    if (xi && xl) {
+        pn_rife_cpu_resize_table(xi, xl, w_in, w_out);
+        pn_rife_cpu_resize_rows(y, x, h_in, w_in, h_out, w_out, mul, xi, xl, 0, c * h_out);
     }
-    return 0;
+    int rc = xi && xl ? 0 : -1;
+    free(xi), free(xl);
+    return rc;
 }
 
-static int cpu_warp(void *be, float *y, const float *x, const float *flow, int c, int h, int w)
+void pn_rife_cpu_warp_rows(float *y, const float *x, const float *flow, int c, int h, int w, int i0, int i1)
 {
-    (void)be;
-    if (!y || !x || !flow || y == x || c <= 0 || h <= 0 || w <= 0)
-        return -1;
     const float *fx = flow, *fy = flow + (size_t)h * w;
-    for (int i = 0; i < h; i++)
+    for (int i = i0; i < i1; i++)
         for (int j = 0; j < w; j++) {
             size_t at = (size_t)i * w + j;
             float sx = (float)j + fx[at], sy = (float)i + fy[at];
@@ -285,8 +342,22 @@ static int cpu_warp(void *be, float *y, const float *x, const float *flow, int c
                 y[(size_t)ch * h * w + at] = v;
             }
         }
+}
+
+int pn_rife_cpu_warp_check(const float *y, const float *x, const float *flow, int c, int h, int w)
+{
+    return y && x && flow && y != x && c > 0 && h > 0 && w > 0 ? 0 : -1;
+}
+
+static int cpu_warp(void *be, float *y, const float *x, const float *flow, int c, int h, int w)
+{
+    (void)be;
+    if (pn_rife_cpu_warp_check(y, x, flow, c, h, w))
+        return -1;
+    pn_rife_cpu_warp_rows(y, x, flow, c, h, w, 0, h);
     return 0;
 }
+
 
 static int cpu_blend(void *be, float *out, const float *a, const float *b, const float *mask, int c, int hw)
 {

@@ -3083,6 +3083,18 @@ tests/test_rife_ops: tests/test_rife_ops.c $(RIFE_OPS_SRC) src/models/rife.h src
 	$(CC) $(RIFE_CFLAGS) -o $@ tests/test_rife_ops.c $(RIFE_OPS_SRC) -lm
 tests/test_rife_net: tests/test_rife_net.c $(RIFE_OPS_SRC) src/models/rife.h src/models/rife_arch.h
 	$(CC) $(RIFE_CFLAGS) -o $@ tests/test_rife_net.c $(RIFE_OPS_SRC) -lm
+# The BLAS backend against the reference (always built with BLAS: Accelerate on macOS, OpenBLAS elsewhere).
+ifeq ($(shell uname -s),Darwin)
+  RIFE_BLAS = -DUSE_BLAS -DACCELERATE_NEW_LAPACK -framework Accelerate
+else
+  RIFE_BLAS = -DUSE_BLAS -lopenblas
+endif
+RIFE_HOST_SRC = src/models/rife_ops_blas.c src/models/rife_ops_neon.c
+tests/test_rife_ops_blas: tests/test_rife_ops_blas.c $(RIFE_OPS_SRC) $(RIFE_HOST_SRC) src/models/rife.h \
+		src/models/rife_ops_cpu_internal.h src/models/rife_ops_neon.h
+	$(CC) $(RIFE_CFLAGS) -o $@ tests/test_rife_ops_blas.c $(RIFE_OPS_SRC) $(RIFE_HOST_SRC) -lm $(RIFE_BLAS)
+tests/bench_rife_ops: tests/bench_rife_ops.c $(RIFE_OPS_SRC) $(RIFE_HOST_SRC) src/models/rife.h src/models/rife_ops_neon.h
+	$(CC) $(RIFE_CFLAGS) -o $@ tests/bench_rife_ops.c $(RIFE_OPS_SRC) $(RIFE_HOST_SRC) -lm $(RIFE_BLAS)
 
 # Clean. Test/bench/debug binaries go by pattern (sources are .c/.h), the same rule as
 # .gitignore, so a new test cannot be missed.

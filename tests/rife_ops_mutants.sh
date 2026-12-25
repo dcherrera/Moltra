@@ -26,7 +26,9 @@ mut resconv   's/float pr = conv\[at\] \* beta\[ch\];/float pr = conv[at];/' fai
 mut shuffle   's/(4 \* k + 2 \* a + b)/(4 * k + a + 2 * b)/' fail
 mut corners   's/((float)o + 0.5f) \* scale - 0.5f/(float)o * scale/' fail
 mut edge      's/\*i1 = i < n_in - 1 ? i + 1 : i;/*i1 = i + 1;/' fail
-mut mul       's/dst\[(size_t)oy \* w_out + ox\] = v \* mul;/dst[(size_t)oy * w_out + ox] = v;/' fail
+mut mul       's/dst\[ox\] = v \* mul;/dst[ox] = v;/' fail
+mut im2col_lo 's/int lo = kx == 0 ? 1 : 0,/int lo = 0,/' fail
+mut im2col_hi 's/(w - kx) \/ stride + 1;/(w - kx) \/ stride + 2;/' fail
 mut border    's/sx = sx < 0.0f ? 0.0f : (sx > (float)(w - 1) ? (float)(w - 1) : sx);//' fail
 mut warp_y    's/float sx = (float)j + fx\[at\], sy = (float)i + fy\[at\];/float sx = (float)j + fx[at], sy = (float)i + fx[at];/' fail
 mut blend     's/float pa = a\[at\] \* s, pb = b\[at\] \* r;/float pa = a[at] * r, pb = b[at] * s;/' fail
