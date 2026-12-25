@@ -2,23 +2,23 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   acestep_convert.h
- * @brief  ACE-Step 1.5 Hugging Face checkpoint (BF16 safetensors + silence_latent.pt) -> four GGUFs:
- *
- *           acestep-v15-turbo.gguf      arch `acestep-dit`: every DiT / condition encoder / (de)tokenizer tensor
- *                                       BF16 as stored under its HF name, plus `silence_latent` F32 [15000, 64]
- *                                       (the .pt's [1, 64, 15000] transposed), `acestep.*` hyper-parameters
- *           acestep-5Hz-lm-1.7B.gguf    arch `qwen3` (llama.cpp names), the 5 Hz LM planner, BF16, tied head,
- *                                       its byte-BPE tokenizer (217,204 ids incl. the audio-code tokens)
- *           qwen3-embedding-0.6B.gguf   arch `qwen3`, the caption text encoder, BF16, tied head, tokenizer
- *           oobleck-vae.gguf            arch `oobleck-vae`: weight norm folded to F32 `<conv>.weight`
- *                                       (g * v / ||v||, norm over all but dim 0, in double), biases and Snake
- *                                       alpha / beta BF16 as stored; encoder + decoder
- *
- *         Every file carries the sha256 of the source files it was made from. Deterministic.
+ * @brief  ACE-Step 1.5 Hugging Face checkpoint (BF16 safetensors + silence_latent.pt) -> the four GGUFs below,
+ *         each carrying the sha256 of the source files it was made from. Deterministic.
  *
  * @status Done.
  * @issues None
  * @todo   None
+ */
+/*
+ *  acestep-v15-turbo.gguf      arch `acestep-dit`: every DiT / condition encoder / (de)tokenizer tensor
+ *                              BF16 as stored under its HF name, plus `silence_latent` F32 [15000, 64]
+ *                              (the .pt's [1, 64, 15000] transposed), `acestep.*` hyper-parameters
+ *  acestep-5Hz-lm-1.7B.gguf    arch `qwen3` (llama.cpp names), the 5 Hz LM planner, BF16, tied head,
+ *                              its byte-BPE tokenizer (217,204 ids incl. the audio-code tokens)
+ *  qwen3-embedding-0.6B.gguf   arch `qwen3`, the caption text encoder, BF16, tied head, tokenizer
+ *  oobleck-vae.gguf            arch `oobleck-vae`: weight norm folded to F32 `<conv>.weight`
+ *                              (g * v / ||v||, norm over all but dim 0, in double), biases and Snake
+ *                              alpha / beta BF16 as stored; encoder + decoder
  */
 #ifndef PN_ACESTEP_CONVERT_H
 #define PN_ACESTEP_CONVERT_H
