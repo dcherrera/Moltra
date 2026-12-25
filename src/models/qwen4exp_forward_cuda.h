@@ -214,6 +214,10 @@ void pn_qwen4exp_cuda_graph_stats(const pn_qwen4exp_cuda *g, unsigned long long 
                                   unsigned long long *replays, unsigned long long *fails);
 /** The largest one capture's device bytes on one die (free memory before minus after). */
 size_t pn_qwen4exp_cuda_graph_cost(const pn_qwen4exp_cuda *g);
+/** 1 when MTP verify passes run in graphs on this handle: every trunk stage holds a verify key's
+ * graphs, or keeps room for one more capture (the reserve plus the largest capture so far) after
+ * its row snapshots grow to a full one-sequence verify; else 0 (the verifies run direct). */
+int pn_qwen4exp_cuda_verify_graphs_fit(pn_qwen4exp_cuda *g);
 
 /**
  * Decode megakernel segments on or off (off by default; PN_QWEN4_MEGAK=1 starts them on). A

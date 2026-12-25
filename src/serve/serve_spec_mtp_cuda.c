@@ -93,7 +93,7 @@ int sg_mtp_cuda_begin(sg_mtp_cuda *mtp, const pn_model *model, int max_recent)
     if (pn_qwen35moe_dense_ffn(model))
         pn_spec_depth_dense_priors(&mtp->depth);
     else if (pn_qwen4exp_owns_state(model) && q4_own_priors_on())
-        pn_spec_depth_qwen4_priors(&mtp->depth);
+        pn_spec_depth_qwen4_priors(&mtp->depth, pn_qwen4exp_verify_graphs_fit(model));
     return 0;
 }
 

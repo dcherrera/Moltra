@@ -85,9 +85,10 @@ void pn_spec_depth_dense_priors(pn_spec_depth *c);
  * plain step there against ~0.27 for qwen35 (served). With d0_plain the first 3 choices are
  * D = 0 and the fastest of those steps prices the plain step. Call after
  * pn_spec_depth_init (before or after pn_spec_depth_d0_is_plain, whose plain prior it keeps);
- * QWEN35_SPEC_COST still wins.
+ * QWEN35_SPEC_COST still wins. verify_graphs: this handle's verify passes run in CUDA graphs
+ * (pn_qwen4exp_verify_graphs_fit), so a verify row costs less; 0 prices them direct.
  */
-void pn_spec_depth_qwen4_priors(pn_spec_depth *c);
+void pn_spec_depth_qwen4_priors(pn_spec_depth *c, int verify_graphs);
 
 /** Expected tokens per ms when the next verify drafts D tokens at position pos. */
 double pn_spec_depth_rate(const pn_spec_depth *c, int d, int pos);

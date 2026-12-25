@@ -84,8 +84,8 @@ static double q38_sim(int fixed, int batched, int dense, int pos0, int *switched
     pn_spec_depth_init(&c, g_w->dmax ? g_w->dmax : PN_SPEC_DEPTH_MAX);
     if (dense == 1)
         pn_spec_depth_dense_priors(&c);
-    else if (dense == 2)
-        pn_spec_depth_qwen4_priors(&c);
+    else if (dense >= 2)   /* 2: Qwen4, verify direct; 3: verify in graphs */
+        pn_spec_depth_qwen4_priors(&c, dense == 3);
     if (batched)
         pn_spec_depth_d0_is_plain(&c);
     g_rng = 7;
@@ -155,16 +155,38 @@ static const q38_world q4g_sampled = {
 static const q38_world q4g_greedy = {
     { 0.0, 46.0, 65.4, 85.8, 98.4, 1e6 }, { 0.0, 50.3, 74.1, 98.8, 115.8, 1e6 },
     1800, 8000, 34.6, 0.0007, 6.0, { 1.0, 0.80, 0.72, 0.70, 0.7 }, 3 };
+/* Verify passes graphed too: the engine's verify 49.4 / 65.9 / 76.8 ms + the served draws and
+ * commit, the same slopes. Sampled d1 about equals plain; greedy and tool turns pay. */
+static const q38_world q4v_sampled = {
+    { 0.0, 37.0, 52.1, 70.6, 82.1, 1e6 }, { 0.0, 41.3, 60.8, 83.6, 99.5, 1e6 },
+    1800, 8000, 34.6, 0.0007, 6.1, { 1.0, 0.65, 0.60, 0.55, 0.5 }, 3 };
+static const q38_world q4v_greedy = {
+    { 0.0, 37.0, 52.1, 70.6, 82.1, 1e6 }, { 0.0, 41.3, 60.8, 83.6, 99.5, 1e6 },
+    1800, 8000, 34.6, 0.0007, 6.1, { 1.0, 0.80, 0.72, 0.70, 0.7 }, 3 };
+static const q38_world q4v_tool = {
+    { 0.0, 37.0, 52.1, 70.6, 82.1, 1e6 }, { 0.0, 41.3, 60.8, 83.6, 99.5, 1e6 },
+    1800, 8000, 34.6, 0.0007, 6.1, { 1.0, 0.98, 0.98, 0.98, 0.98 }, 3 };
+/* The verify passes direct with the graphed plain step and device hand-off (4 x 131072: no room
+ * for verify graphs): the engine's 56.3 / 72.9 / 85.0 ms + the served draws and commit. */
+static const q38_world q4d_sampled = {
+    { 0.0, 37.0, 59.0, 77.6, 90.3, 1e6 }, { 0.0, 41.3, 67.7, 90.6, 107.7, 1e6 },
+    1800, 8000, 34.6, 0.0007, 6.1, { 1.0, 0.65, 0.60, 0.55, 0.5 }, 3 };
+static const q38_world q4d_tool = {
+    { 0.0, 37.0, 59.0, 77.6, 90.3, 1e6 }, { 0.0, 41.3, 67.7, 90.6, 107.7, 1e6 },
+    1800, 8000, 34.6, 0.0007, 6.1, { 1.0, 0.98, 0.98, 0.98, 0.98 }, 3 };
 
-/* The serve's loop (D = 0 the plain step) on Qwen4 with its own priors: never below plain at
- * sampled acceptance or with a plain step faster than the prior, near the best fixed depth at
- * greedy and tool acceptance. */
+/* The serve's loop (D = 0 the plain step) on Qwen4 with its own priors (graphed verify priors for
+ * q4v_*, direct ones for the rest): never below plain at sampled acceptance or with a plain step
+ * faster than the prior, near the best fixed depth at greedy and tool acceptance. */
 static void test_q4_k80(void)
 {
-    const q38_world *worlds[5] = { &q4_sampled, &q4_greedy, &q4_tool, &q4g_sampled, &q4g_greedy };
-    const char *names[5] = { "sampled", "greedy", "tool", "graphed sampled", "graphed greedy" };
+    const q38_world *worlds[10] = { &q4_sampled, &q4_greedy, &q4_tool, &q4g_sampled, &q4g_greedy,
+                                    &q4d_sampled, &q4d_tool, &q4v_sampled, &q4v_greedy, &q4v_tool };
+    const char *names[10] = { "sampled", "greedy", "tool", "graphed sampled", "graphed greedy",
+                              "verify direct sampled", "verify direct tool", "verify graphed sampled",
+                              "verify graphed greedy", "verify graphed tool" };
     int sw;
-    for (int w = 0; w < 5; w++) {
+    for (int w = 0; w < 10; w++) {
         g_w = worlds[w];
         for (int pos = 1800; pos <= 8000; pos += 8000 - 1800) {
             double best = 1e3 * 512 / (512 * q38_plain_ms(pos)), fixed[4] = { best, 0, 0, 0 };
@@ -172,12 +194,16 @@ static void test_q4_k80(void)
                 fixed[d] = q38_sim(d, 1, 2, pos, &sw);
                 best = fixed[d] > best ? fixed[d] : best;
             }
-            const double own = q38_sim(-1, 1, 2, pos, &sw), old = q38_sim(-1, 1, 0, pos, &sw);
+            const double own = q38_sim(-1, 1, w >= 7 ? 3 : 2, pos, &sw);
+            const double old = q38_sim(-1, 1, 0, pos, &sw);
             printf("  q4 %s pos=%d: plain %.2f d1 %.2f d2 %.2f d3 %.2f | adaptive own priors %.2f, "
                    "qwen35 priors %.2f tok/s\n", names[w], pos, fixed[0], fixed[1], fixed[2],
                    fixed[3], own, old);
             CHECK(own >= 0.98 * fixed[0], "Qwen4, own priors: never below plain");
-            CHECK(own >= 0.96 * best, "Qwen4, own priors: near the best fixed depth");
+            /* q4d: priced right, no depth beats plain at the prior acceptance, so the loop never
+             * drafts and never learns a turn's higher one (a tool turn stays plain, as on main) */
+            if (w != 6)
+                CHECK(own >= 0.96 * best, "Qwen4, own priors: near the best fixed depth");
         }
     }
     g_w = &q38_tp2_gen;

@@ -23,6 +23,14 @@
  *         every logits row of the on arms must hash as the off arm's, the replay arm must replay
  *         and capture / refuse nothing. "GRAPH phase=.. off_ms=.. on_ms=.. speedup=..",
  *         "GRAPH_RULE PASS|FAIL".
+ *   vgraph decode graphs on the MTP verify (qwen4exp_cuda_verify.c): two sequences prefilled and
+ *         checkpointed; per arm (on with the snapshot buffer growing mid-arm, off, on x 3) the
+ *         same schedule of verifies of 2 / 4 / 3 / 2 rows (the 4-row ones of sequence 0 across the
+ *         dense edge; the 2-row ones of sequence 1 before and after the snapshot buffer grows),
+ *         2 + 2 rows of both, and verifies with one-token steps between, each
+ *         committed: every logits row and each phase's state digests must equal the off arm's; the
+ *         last arm must replay and capture nothing. "VGRAPH phase=.. rows=.. off_ms=.. replay_ms=..
+ *         speedup=..", "VGRAPH_RULE PASS|FAIL".
  *   fit   each die's used MiB at one sequence, then grow the sequences until one does not fit
  *         (pn_qwen4exp_cuda_seqs keeps 64 MiB free per die after each):
  *         "FIT cap=.. seqs=.. seq_mib=..".
@@ -62,8 +70,9 @@
  * agg_tps / slot_tps / step_ms at step=N; solo_tps; fit_seqs, seq_mib, die<i>_mib (results);
  * pipe: slots_tps / pipe_tps at step=N, pipe_diff (result).
  * Usage: qwen4exp_slots_k80 <model.gguf> <engram.gguf> <prompt_ids>
- *        <mode gate|tput|fit|pipe|graph|pgraph|megak|pmegak|dx> <cap>
+ *        <mode gate|tput|fit|pipe|graph|vgraph|pgraph|megak|pmegak|dx> <cap>
  *        <lens a,b,..> <n_gen> <slots a,b,..> <chunk> <dies a,b,c,d,e,f>
+ *   vgraph: lens = sequence 0's and 1's prompt lengths (lens[0] = 2045, lens[1] < 2000);
  *   gate, graph, megak: lens = the conversations' prompt lengths; tput, pipe, pgraph, pmegak:
  *   lens[0] = L_TP;
  *   fit: lens unused.
@@ -610,6 +619,142 @@ static int run_graph(run_ctx *r, const int *lens, int most) {
     for (int c = 0; c < 16; c++)
         pn_qwen4exp_snap_free(cp[c]);
     for (int a = 0; a < 3; a++)
+        free(h[a]);
+    free(ids);
+    free(rows);
+    return pass ? 0 : -1;
+}
+
+/* ---- vgraph mode: decode graphs on the MTP verify (qwen4exp_cuda_verify.c) ---- */
+
+#define VG_PHASES 6
+#define VG_ARMS 5
+
+/* Schedule part p's verify: rows w of one sequence (v2 and v2_after: sequence 1, always dense;
+ * v2x2: two rows each of sequences 0 and 1; else sequence 0), the rows its first sequence keeps
+ * at cycle t, and whether a one-token step on sequence 0 follows the commit. */
+static int vg_phase(int p, int t, int *seqs, int *keep0, int *step) {
+    static const int w[VG_PHASES] = { 2, 4, 3, 2, 4, 2 };
+    *step = p == 5;
+    *keep0 = p == 2 ? t % 3 + 1 : p == 4 ? t % 2 + 1 : 1;
+    if (p == 4) {
+        seqs[0] = seqs[1] = 0;
+        seqs[2] = seqs[3] = 1;
+        return 4;
+    }
+    for (int u = 0; u < w[p]; u++)
+        seqs[u] = p == 0 || p == 3;
+    return w[p];
+}
+
+/* One arm from the checkpoints: every phase's n_gen cycles (verify, commit, [step]) teacher-forced
+ * on fixed ids; the FNV of every logits row into h, each sequence's state digest at each phase's
+ * end into dg, each phase's ms per verify into ms. Rows hashed, or -1. */
+static int vg_arm(run_ctx *r, pn_qwen4exp_snap **cp, uint64_t *h, uint64_t *dg, double *ms,
+                  float *rows) {
+    int at = 0;
+    for (int c = 0; c < 2; c++)
+        if (pn_qwen4exp_cuda_select(r->g, c) || pn_qwen4exp_cuda_restore(r->g, cp[c]))
+            return -1;
+    for (int p = 0; p < VG_PHASES; p++) {
+        double dt = 0;
+        for (int t = 0; t < r->n_gen; t++) {
+            int seqs[4], keep0, step;
+            uint32_t tok[4];
+            const int n = vg_phase(p, t, seqs, &keep0, &step);
+            for (int u = 0; u < n; u++)
+                tok[u] = (uint32_t)((p * 7919 + t * 104729 + u * 31 + seqs[u] * 613 + 1000) % 200000);
+            const double t0 = now();
+            if (pn_qwen4exp_cuda_verify(r->g, seqs, tok, n, rows, NULL, NULL) != 0)
+                return -1;
+            dt += now() - t0;
+            for (int u = 0; u < n; u++)
+                h[at++] = row_hash(rows + (size_t)u * (size_t)r->V, r->V);
+            if (pn_qwen4exp_cuda_commit(r->g, seqs[0], keep0) != 0 ||
+                (p == 4 && pn_qwen4exp_cuda_commit(r->g, 1, 3 - keep0) != 0))
+                return -1;
+            if (step) {
+                if (pn_qwen4exp_cuda_select(r->g, 0) ||
+                    pn_qwen4exp_cuda_step(r->g, tok[0] ^ 1u, rows, NULL))
+                    return -1;
+                h[at++] = row_hash(rows, r->V);
+            }
+        }
+        ms[p] = 1e3 * dt / r->n_gen;
+        dg[2 * p] = pn_qwen4exp_cuda_seq_digest(r->g, 0);
+        dg[2 * p + 1] = pn_qwen4exp_cuda_seq_digest(r->g, 1);
+        if (!dg[2 * p] || !dg[2 * p + 1])
+            return -1;
+    }
+    return at;
+}
+
+/* lens[0], lens[1]: sequence 0's and 1's prompt lengths. Put lens[0] at 2045: v4_edge keeps one
+ * row a cycle, so its 4-row verifies start at 2045 and their rows cross the 2,051-token dense
+ * edge one at a time; lens[1] under the edge (sequence 1 stays dense). Arms: graphs on (keys'
+ * first pass direct, then capture; v4_edge grows the snapshot buffer, which flushes the graphs,
+ * so v2_after's key, v2's, is captured again), off, on (first passes), on
+ * (captures of the keys seen once an arm), on (replay only). Every
+ * row and digest of every arm must equal the off arm's; the last arm must replay and capture
+ * nothing; no capture may fail. */
+static int run_vgraph(run_ctx *r, const int *lens, int nl) {
+    const size_t V = (size_t)r->V, n_h = (size_t)VG_PHASES * 5 * (size_t)r->n_gen;
+    uint32_t *ids = malloc((size_t)65536 * sizeof(uint32_t));
+    float *rows = malloc(4 * V * sizeof(float));
+    uint64_t *h[VG_ARMS], dg[VG_ARMS][2 * VG_PHASES];
+    pn_qwen4exp_snap *cp[2] = { 0 };
+    double ms[VG_ARMS][VG_PHASES] = { { 0 } };
+    unsigned long long st[VG_ARMS + 1][3] = { { 0 } };
+    int ok = ids && rows && nl >= 2 && pn_qwen4exp_cuda_seqs(r->g, 2) == 0;
+    for (int a = 0; a < VG_ARMS; a++)
+        ok &= (h[a] = calloc(n_h, 8)) != NULL;
+    for (int c = 0; ok && c < 2; c++)
+        ok = lens[c] <= 65536 && prefill_seq(r, c, c, lens[c], ids, rows) == 0 &&
+             pn_qwen4exp_cuda_checkpoint(r->g, &cp[c]) == 0;
+    int n_rows[VG_ARMS] = { 0 };
+    for (int a = 0; ok && a < VG_ARMS; a++) {
+        const int on = a != 1;
+        if (a < 3)
+            ok = pn_qwen4exp_cuda_set_graphs(r->g, on) == on;
+        pn_qwen4exp_cuda_graph_stats(r->g, &st[a][0], &st[a][1], &st[a][2]);
+        ok = ok && (n_rows[a] = vg_arm(r, cp, h[a], dg[a], ms[a], rows)) > 0;
+    }
+    pn_qwen4exp_cuda_graph_stats(r->g, &st[VG_ARMS][0], &st[VG_ARMS][1], &st[VG_ARMS][2]);
+    int diff = 0, ddiff = 0;
+    for (int a = 0; ok && a < VG_ARMS; a++) {
+        ok = n_rows[a] == n_rows[1];
+        for (int i = 0; ok && a != 1 && i < n_rows[1]; i++)
+            diff += h[a][i] != h[1][i];
+        for (int i = 0; ok && a != 1 && i < 2 * VG_PHASES; i++)
+            ddiff += dg[a][i] != dg[1][i];
+    }
+    const unsigned long long rep_cap = st[VG_ARMS][0] - st[VG_ARMS - 1][0],
+                             rep_rep = st[VG_ARMS][1] - st[VG_ARMS - 1][1];
+    const unsigned long long fails = st[VG_ARMS][2];
+    if (ok) {
+        static const char *const name[VG_PHASES] = { "v2", "v4_edge", "v3", "v2_after", "v2x2",
+                                                     "v2_step" };
+        for (int p = 0; p < VG_PHASES; p++) {
+            int seqs[4], keep0, step;
+            const int n = vg_phase(p, 0, seqs, &keep0, &step);
+            printf("VGRAPH phase=%s rows=%d off_ms=%.2f capture_ms=%.2f on_ms=%.2f replay_ms=%.2f "
+                   "speedup=%.3f\n", name[p], n, ms[1][p], ms[0][p], ms[2][p], ms[VG_ARMS - 1][p],
+                   ms[1][p] / ms[VG_ARMS - 1][p]);
+            printf("@assay metric step=%d rows=%d off_ms=%.3f on_ms=%.3f\n", p, n, ms[1][p],
+                   ms[VG_ARMS - 1][p]);
+        }
+        printf("VGRAPH rows=%d diff=%d digest_diff=%d captures=%llu replays=%llu fails=%llu "
+               "replay_arm_captures=%llu replay_arm_replays=%llu cost_mib=%.1f\n", n_rows[1], diff,
+               ddiff, st[VG_ARMS][0], st[VG_ARMS][1], fails, rep_cap, rep_rep,
+               pn_qwen4exp_cuda_graph_cost(r->g) / 1048576.0);
+        printf("@assay result vgraph_diff=%d vgraph_digest_diff=%d vgraph_replays=%llu "
+               "vgraph_fails=%llu\n", diff, ddiff, rep_rep, fails);
+    }
+    const int pass = ok && !diff && !ddiff && rep_cap == 0 && rep_rep > 0 && fails == 0;
+    printf("VGRAPH_RULE %s\n", pass ? "PASS" : "FAIL");
+    for (int c = 0; c < 2; c++)
+        pn_qwen4exp_snap_free(cp[c]);
+    for (int a = 0; a < VG_ARMS; a++)
         free(h[a]);
     free(ids);
     free(rows);
@@ -1166,6 +1311,8 @@ int main(int argc, char **argv) {
         rc = run_pipe(&r, lens[0], slots, ns);
     else if (strcmp(mode, "graph") == 0)
         rc = run_graph(&r, lens, nl);
+    else if (strcmp(mode, "vgraph") == 0)
+        rc = run_vgraph(&r, lens, nl);
     else if (strcmp(mode, "pgraph") == 0)
         rc = run_pgraph(&r, lens[0], slots, ns);
     else if (strcmp(mode, "megak") == 0)

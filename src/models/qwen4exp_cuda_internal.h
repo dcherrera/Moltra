@@ -484,12 +484,17 @@ int pn_q4c_gr_init(struct pn_qwen4exp_cuda *g);
 void pn_q4c_gr_free(struct pn_qwen4exp_cuda *g);
 /** Drop every graph (sequences allocated or freed: recorded addresses changed). */
 void pn_q4c_gr_flush(struct pn_qwen4exp_cuda *g);
+/** Drop the verify keys' graphs (the row snapshots moved; decode steps never touch them). */
+void pn_q4c_gr_flush_verify(struct pn_qwen4exp_cuda *g);
 /** Before a decode group runs stages [s0, s1): its key (seqs NULL = the one-sequence step on
  * g->sq; n > 1 with seqs NULL is prefill: no graphs). The pipelined step begins its two groups on
  * their own stages. */
 void pn_q4c_gr_pass_begin(struct pn_qwen4exp_cuda *g, const int *seqs, int n, int s0, int s1);
+/** Before a verify pass on every stage (after verify_plan: rows at g->v_pos): its own key kind,
+ * each row's dense-edge bit from the row's position. */
+void pn_q4c_gr_verify_begin(struct pn_qwen4exp_cuda *g, const int *seqs, int n);
 /** After a pass: no stage runs graphs until the next begin (an entry that does not begin, such as
- * prefill or an MTP verify, runs direct). */
+ * prefill, runs direct). */
 void pn_q4c_gr_pass_end(struct pn_qwen4exp_cuda *g);
 /** 1 when stage s of this pass runs graphs. */
 int pn_q4c_gr_active(const struct pn_qwen4exp_cuda *g, int s);
@@ -590,6 +595,9 @@ void pn_q4c_verify_keep(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, int p, int i
                         int which);
 /** -1 (stderr names what) while a verify waits for its commits, else 0. */
 int pn_q4c_verify_refuse(const struct pn_qwen4exp_cuda *g, const char *what);
+/** The bytes stage s's row snapshots would still grow by on each of its dies to hold one
+ * sequence's deepest verify. */
+size_t pn_q4c_verify_snap_grow(const struct pn_qwen4exp_cuda *g, int s);
 
 /* MTP block (qwen4exp_cuda_mtp.c). */
 /** Device bytes the MTP block puts on engram die i besides its KV (weights, front, scratch),

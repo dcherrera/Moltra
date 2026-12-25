@@ -615,6 +615,16 @@ bool pn_qwen4exp_mtp_ready(const pn_model *model) {
 #endif
 }
 
+bool pn_qwen4exp_verify_graphs_fit(const pn_model *model) {
+#ifdef USE_CUDA
+    const pn_qwen4exp_engine *e = pn_qwen4exp_owns_state(model) ? model->weights : NULL;
+    return e && e->cuda && pn_qwen4exp_cuda_verify_graphs_fit(e->cuda);
+#else
+    (void)model;
+    return false;
+#endif
+}
+
 int pn_qwen4exp_mtp_draft(pn_model *model, pn_state *state, uint32_t seed, int k, uint32_t *drafts) {
 #ifdef USE_CUDA
     pn_qwen4exp_engine *e;
