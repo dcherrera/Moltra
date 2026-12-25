@@ -1249,6 +1249,8 @@ int pn_serve_main(int argc, char **argv)
         pn_session_watch_install_backstop_hooks(watch);
     /* Narration: the engine speaks with any speech model pn_load opened (openai_speech.h). */
     oai_speech_set_backend(oai_speech_engine_backend());
+    /* In-betweens: the engine interpolates with any frame model pn_load opened (openai_frames.h). */
+    oai_frames_set_backend(oai_frames_engine_backend());
     serve_ctx ctx = { .reg = &reg, .watch = watch };
     oai_audio_set_backend(pn_asr_audio_backend());   /* POST /v1/audio/transcriptions */
 
