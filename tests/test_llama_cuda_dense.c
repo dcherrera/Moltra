@@ -10,6 +10,8 @@
  *   C. GPU, the prompt token by token through model->forward;
  *   D. GPU, batched prefill with embedding-override rows equal to the token embeddings:
  *      the same logits as B, bit for bit;
+ *   (the host arm, PN_LLAMA_CUDA_HOST_ATTN=1, declines the batched prefill: B and D go token by
+ *   token there, with D's rows as embedding overrides;)
  *   E. snapshot of B's state (read from the die through kv_move), restored into a fresh
  *      state on the host, continued on the GPU: the same tokens as B continued.
  * With --strict (f32 weights) every GPU run's tokens must equal A's; otherwise the
@@ -103,6 +105,30 @@ static tm_tensor *per_token(pn_model *m, forward_fn f, pn_state *st, const uint3
         if (logits)
             tm_free(logits);
         logits = f(m, p[i], st);
+        if (!logits)
+            return NULL;
+    }
+    return logits;
+}
+
+/* The batched prefill with override rows (rows may be NULL). The host arm declines the batched
+ * path, as callers expect (NULL, state untouched): there the prompt goes token by token with the
+ * same rows, as the ASR decoder and the serve do. */
+static tm_tensor *prefill_rows(pn_model *m, pn_state *st, const uint32_t *p, const float **rows, int n)
+{
+    if (pn_llama_cuda_attention_on_die(m))
+        return pn_llama_prefill(m, p, rows, n, st);
+    tm_tensor *declined = pn_llama_prefill(m, p, rows, n, st);
+    CHECK(!declined && st->pos == 0, "host arm: the batched prefill declines and leaves the state");
+    if (declined)
+        tm_free(declined);
+    tm_tensor *logits = NULL;
+    for (int i = 0; i < n; i++) {
+        if (logits)
+            tm_free(logits);
+        st->embd_override = rows ? rows[i] : NULL;
+        logits = m->forward(m, p[i], st);
+        st->embd_override = NULL;
         if (!logits)
             return NULL;
     }
@@ -258,13 +284,13 @@ static void run_gpu(pn_model *m, const cpu_ref *ref, int strict)
     const uint32_t *prompt = ref->prompt;
     uint32_t gb[MAX_GEN], gt[MAX_GEN], go[MAX_GEN];
     pn_state *sb = pn_state_new(m), *sc = pn_state_new(m), *sd = pn_state_new(m);
-    tm_tensor *lb = pn_llama_prefill(m, prompt, NULL, n, sb);
+    tm_tensor *lb = prefill_rows(m, sb, prompt, NULL, n);
     tm_tensor *lc = per_token(m, m->forward, sc, prompt, n);
     const pn_llama_qweights *qw = (const pn_llama_qweights *)m->weights;
     const float **rows = calloc((size_t)n, sizeof *rows);
     for (int i = 0; i < n; i += 2)   /* every other row through the override path */
         rows[i] = qw->tok_embd + (size_t)prompt[i] * m->config.n_embd;
-    tm_tensor *ld = pn_llama_prefill(m, prompt, rows, n, sd);
+    tm_tensor *ld = prefill_rows(m, sd, prompt, rows, n);
     CHECK(lb && lc && ld, "B-D: every run produced logits");
     if (!lb || !lc || !ld)
         return;
