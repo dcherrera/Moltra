@@ -220,8 +220,67 @@ typedef struct {
     long agree, total, frames;
     double max_d, wall, talker, cp, audio_s;
     int lines, free_ok, identical;
+    int codec_lines, xvec_lines, codec_bad;   /* K4: codec + speaker encoder vs the dump */
+    double snr_min, cos_min, codec_s, codec_audio_s;
 } totals_t;
 
+
+/* K4: the dump's codes through this model's codec vs the dump's waveform (SNR, max |d|), and the speaker encoder
+ * on the dump's waveform vs the dump's x-vector (cosine, max |d| / max |x|). Skipped when the dump lacks them. */
+static void codec_line(pn_model *m, const char *dir, int n, const int *codes, int frames, totals_t *T)
+{
+    const pn_q3tts_model *tm = m->tts;
+    char path[1024];
+    size_t np = 0, nx = 0;
+    snprintf(path, sizeof(path), "%s/%03d.pcm", dir, n);
+    float *ref = slurp(path, &np);
+    snprintf(path, sizeof(path), "%s/%03d.xvec", dir, n);
+    float *rx = slurp(path, &nx);
+    const size_t ns = (size_t)frames * (size_t)pn_q3tts_codec_upsample(&tm->codec);
+    float *pcm = ref && np == sizeof(float) * ns ? calloc(ns, sizeof(float)) : NULL;
+    if (pcm) {
+        double t0 = now_s();
+        if (pn_q3tts_codec_decode_chunked(tm->ops, &tm->codec, codes, frames, Q3C_CHUNK, Q3C_LEFT_CONTEXT, pcm) != 0) {
+            printf("     codec: decode failed\n");
+            T->codec_bad++;
+        } else {
+            double t = now_s() - t0, sig = 0, err = 0, worst = 0;
+            for (size_t i = 0; i < ns; i++) {
+                double d = (double)pcm[i] - ref[i];
+                sig += (double)ref[i] * ref[i];
+                err += d * d;
+                worst = fabs(d) > worst ? fabs(d) : worst;
+            }
+            double snr = err > 0 ? 10 * log10(sig / err) : 999.0;
+            printf("     codec: SNR %.1f dB, max |d| %.3g, %.1f ms per audio second\n", snr, worst, 1e3 * t / (ns / 24000.0));
+            T->snr_min = T->codec_lines++ == 0 || snr < T->snr_min ? snr : T->snr_min;
+            T->codec_s += t;
+            T->codec_audio_s += ns / 24000.0;
+        }
+    }
+    const int dim = tm->spk.dim;
+    size_t nf = ref ? pn_q3tts_spk_mel_frames(np / sizeof(float)) : 0;
+    float *mel = rx && nx == sizeof(float) * (size_t)dim && nf ? malloc(sizeof(float) * 128 * nf) : NULL;
+    float *xv = mel ? malloc(sizeof(float) * (size_t)dim) : NULL;
+    if (xv && pn_q3tts_spk_mel(ref, np / sizeof(float), mel) == 0 &&
+        pn_q3tts_spk_embed(tm->ops, &tm->spk, mel, (int)nf, xv) == 0) {
+        double dot = 0, a = 0, b = 0, worst = 0, mx = 0;
+        for (int i = 0; i < dim; i++) {
+            dot += (double)xv[i] * rx[i];
+            a += (double)xv[i] * xv[i];
+            b += (double)rx[i] * rx[i];
+            worst = fabs((double)xv[i] - rx[i]) > worst ? fabs((double)xv[i] - rx[i]) : worst;
+            mx = fabs(rx[i]) > mx ? fabs(rx[i]) : mx;
+        }
+        double cs = dot / (sqrt(a * b) + 1e-30);
+        printf("     x-vector: cosine %.7f, max |d| / max |x| %.3g\n", cs, worst / (mx + 1e-30));
+        T->cos_min = T->xvec_lines++ == 0 || cs < T->cos_min ? cs : T->cos_min;
+    } else if (mel) {
+        printf("     x-vector: speaker encoder failed\n");
+        T->codec_bad++;
+    }
+    free(ref); free(rx); free(pcm); free(mel); free(xv);
+}
 static int ref_line(pn_model *m, const char *text, int max_frames, const char *dir, int n, totals_t *T)
 {
     char path[1024];
@@ -294,6 +353,7 @@ static int ref_line(pn_model *m, const char *text, int max_frames, const char *d
     T->total += r.total;
     T->max_d = r.max_d > T->max_d ? r.max_d : T->max_d;
     ok = 1;
+    codec_line(m, dir, n, ref, rf, T);
 out:
     T->lines++;
     free(codes);
@@ -347,6 +407,14 @@ int main(int argc, char **argv)
     if (!dump) {
         double agree = T.total ? (double)T.agree / (double)T.total : 0.0;
         pass = pass && T.free_ok == T.lines && agree >= 0.999;
+        const char *ms = getenv("Q3T_MIN_SNR_DB");   /* G1c bound (a red run raises it) */
+        const double min_snr = ms ? atof(ms) : 35.0;
+        if (T.codec_lines || T.xvec_lines || T.codec_bad) {
+            pass = pass && !T.codec_bad && (!T.codec_lines || T.snr_min >= min_snr) && (!T.xvec_lines || T.cos_min >= 0.9999);
+            printf("CODEC %d lines: worst SNR %.1f dB (bound %.0f), %.1f ms per audio second; x-vector %d, worst cosine "
+                   "%.7f (bound 0.9999)\n", T.codec_lines, T.snr_min, min_snr,
+                   T.codec_audio_s > 0 ? 1e3 * T.codec_s / T.codec_audio_s : 0.0, T.xvec_lines, T.cos_min);
+        }
         printf("TOTAL %d lines: free identical %d, near tie %d, differ %d; forced %.4f%% of %ld steps, max |logit d| "
                "%.3g; %ld frames, talker %.1f ms/frame, code predictor %.1f ms/frame, RTF %.3f -> %s\n",
                T.lines, T.identical, T.free_ok - T.identical, T.lines - T.free_ok, 100.0 * agree, T.total, T.max_d,

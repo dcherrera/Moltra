@@ -11,7 +11,9 @@
 #   2. f32 weights (PN_LLAMA_GPU_WEIGHTS=f32) and f16 weights (f16; a tensor with a value f16 does not hold stays
 #      f32) must PASS: greedy codes identical to the dump (or up to a near tie), teacher-forced agreement >= 99.9 %;
 #   3. native weights (the talker's BF16 kernels): reported, no bar;
-#   4. every red build must FAIL on the first RED_LINES lines (default 3), f32.
+#   4. every red build must FAIL on the first RED_LINES lines (default 3), f32; so must the clean build with a
+#      200 dB codec bound (Q3T_MIN_SNR_DB). With the codec on the die the tool also checks the codec waveform
+#      (SNR >= 35 dB) and the speaker encoder's x-vector (cosine >= 0.9999) against the dump.
 #
 #   bash tests/run_qwen3tts_cuda_gate.sh <out dir> <model.gguf> <lines.txt> <cpu dump dir> [max_frames]
 # Writes <out>/DONE or <out>/FAILED, <out>/summary.txt, <out>/metrics.txt (@assay lines).
@@ -50,7 +52,7 @@ run() {   # name, weights, binary, lines
 for w in f32 f16 native; do
     run "$w" "$w" check "$LINES"
     rc=$?
-    note "$w rc=$rc: $(grep -E '^loaded|^TOTAL' "$OUT/$w.txt" | tr '\n' ';')"
+    note "$w rc=$rc: $(grep -E '^loaded|^CODEC|^TOTAL' "$OUT/$w.txt" | tr '\n' ';')"
     grep -E 'launches per|upload|f16|refus' "$OUT/$w.err" | sort -u | head -8 >> "$OUT/summary.txt"
     grep -E 'DIFFERS|near tie|failed' "$OUT/$w.txt" | head -10 >> "$OUT/summary.txt"
     tot=$(grep '^TOTAL' "$OUT/$w.txt")
@@ -69,5 +71,10 @@ for r in $REDS; do
     note "red $n rc=$rrc: $(grep '^TOTAL' "$OUT/red_$n.txt")"
     [ "$rrc" = 1 ] || fail "red $n did not fail (rc=$rrc)"
 done
+# the codec bound: no two builds meet 200 dB (the codec and speaker encoder run on the die in this build)
+Q3T_MIN_SNR_DB=200 run red_snr f32 check "$OUT/lines_red.txt"
+rrc=$?
+note "red codec bound 200 dB rc=$rrc: $(grep '^CODEC' "$OUT/red_snr.txt")"
+[ "$rrc" = 1 ] || fail "codec red did not fail (rc=$rrc)"
 echo "@assay done"
 echo DONE > "$OUT/DONE"

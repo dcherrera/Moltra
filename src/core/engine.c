@@ -1609,7 +1609,8 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
     if (arch == PN_ARCH_QWEN3_TTS) {
         model->config.arch = PN_ARCH_QWEN3;
         char tts_err[256];
-        if (!(model->tts = pn_q3tts_attach(gguf, pn_voc_ops_cpu(), tts_err, sizeof(tts_err)))) {
+        const pn_voc_ops *tts_ops = pn_q3tts_attach_ops(model, tts_err, sizeof(tts_err));   /* the die's, or CPU */
+        if (!tts_ops || !(model->tts = pn_q3tts_attach(gguf, tts_ops, tts_err, sizeof(tts_err)))) {
             pn_logf("engine: qwen3tts: %s\n", tts_err);
             pn_model_free(model);
             pn_gguf_close(gguf);

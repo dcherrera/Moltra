@@ -32,4 +32,13 @@ typedef struct q3t_cp_backend {
  */
 int pn_q3tts_cuda_attach(struct pn_model *model, char *err, size_t err_cap);
 
+struct pn_voc_ops;
+/**
+ * The op table for the attachment (text projection, codec, speaker encoder): the CUDA table on the die the talker
+ * was uploaded to, else (talker on the CPU, or PN_Q3T_CODEC_CPU=1) the CPU table. NULL with a reason in err when
+ * the die's table does not start.
+ * Thread-safe: no. Reentrant: no. Signal-safe: no
+ */
+const struct pn_voc_ops *pn_q3tts_attach_ops(struct pn_model *model, char *err, size_t err_cap);
+
 #endif /* PN_MODELS_QWEN3TTS_CP_DEV_H */

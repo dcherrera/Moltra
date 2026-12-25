@@ -54,6 +54,7 @@ typedef struct {
 
 typedef struct {
     fc_cuda_ctx *ctx;
+    const pn_voc_ops *ops;   /* the attachment's table (where its copies live) */
     int layers, d, td, heads, kv_heads, hd, ffn, vocab;
     float eps, theta;
     cp_layer L[Q3T_MAX_CP_LAYERS];
@@ -97,30 +98,50 @@ static void cp_cuda_free(void *vc)
     free(c);
 }
 
-/* A host f32 [rows][cols] the attachment made, as a dense weight. */
-static pn_qweight host_weight(const pn_vbuf *b, int rows, int cols)
+/* The attachment's copy of b as host floats: its own memory on the CPU table, else read back through the
+ * table (the codec's CUDA table runs in its own context; its device memory is not this one's). Caller frees
+ * *tmp. */
+static const float *host_of(cp_cuda *c, const pn_vbuf *b, float **tmp)
 {
-    return (pn_qweight){ .data = b->ptr, .type = GGUF_QUANT_F32, .rows = rows, .cols = cols,
-                         .row_stride = (size_t)cols * sizeof(float) };
+    *tmp = NULL;
+    if (c->ops == pn_voc_ops_cpu())
+        return b->ptr;
+    if (!(*tmp = malloc(sizeof(float) * b->count)) || c->ops->download(*tmp, b, b->count) != 0) {
+        free(*tmp);
+        *tmp = NULL;
+    }
+    return *tmp;
 }
 
 static int up_w(cp_cuda *c, llama_gpu_weight *g, pn_qweight *h, const pn_vbuf *b, int rows, int cols,
                 pn_llama_gpu_format fmt)
 {
-    if (!b->ptr || b->count != (size_t)rows * cols)
+    float *tmp = NULL;
+    const float *src = b->ptr && b->count == (size_t)rows * cols ? host_of(c, b, &tmp) : NULL;
+    if (!src)
         return -1;
-    *h = host_weight(b, rows, cols);
-    return llama_gpu_weight_upload(c->ctx, g, h, fmt) == 0 && g->bytes ? 0 : -1;
+    *h = (pn_qweight){ .data = src, .type = GGUF_QUANT_F32, .rows = rows, .cols = cols,
+                       .row_stride = (size_t)cols * sizeof(float) };
+    int rc = llama_gpu_weight_upload(c->ctx, g, h, fmt) == 0 && g->bytes ? 0 : -1;
+    if (tmp) {
+        free(tmp);
+        h->data = NULL;
+    }
+    return rc;
 }
 
 static fc_buffer *up_v(cp_cuda *c, const pn_vbuf *b, int n)
 {
-    return b->ptr && b->count == (size_t)n ? llama_gpu_vec_upload(c->ctx, b->ptr, n) : NULL;
+    float *tmp = NULL;
+    const float *src = b->ptr && b->count == (size_t)n ? host_of(c, b, &tmp) : NULL;
+    fc_buffer *d = src ? llama_gpu_vec_upload(c->ctx, src, n) : NULL;
+    free(tmp);
+    return d;
 }
 
-/* The attachment's host copy of a matrix, released once the die holds it (generation never reads it again: the
- * code predictor runs on the die); its upload's host view is cleared with it. */
-static void drop_host(pn_q3tts_model *m, pn_vbuf *b, pn_qweight *h)
+/* The attachment's copy of a matrix, released once this die holds it (generation never reads it again: the
+ * code predictor runs here); its upload's host view is cleared with it. */
+static void drop_copy(pn_q3tts_model *m, pn_vbuf *b, pn_qweight *h)
 {
     for (int i = 0; b->ptr && i < m->n_owned; i++)
         if (m->owned[i].ptr == b->ptr) {
@@ -220,10 +241,6 @@ int pn_q3tts_cuda_attach(pn_model *model, char *err, size_t err_cap)
     if (!m || !tg || model->forward != pn_llama_forward_cuda || !tg->loaded)
         return 0;
     const q3t_code_predictor *cp = &m->cp;
-    if (m->ops != pn_voc_ops_cpu()) {
-        snprintf(err, err_cap, "code predictor on the die: the attachment's weights are not host f32");
-        return -1;
-    }
     cp_cuda *c = calloc(1, sizeof(*c));
     q3t_cp_backend *be = calloc(1, sizeof(*be));
     if (!c || !be) {
@@ -232,7 +249,7 @@ int pn_q3tts_cuda_attach(pn_model *model, char *err, size_t err_cap)
         snprintf(err, err_cap, "out of memory");
         return -1;
     }
-    *c = (cp_cuda){ .ctx = tg->ctx, .layers = cp->layers, .d = cp->d, .td = m->d, .heads = cp->heads,
+    *c = (cp_cuda){ .ctx = tg->ctx, .ops = m->ops, .layers = cp->layers, .d = cp->d, .td = m->d, .heads = cp->heads,
                     .kv_heads = cp->kv_heads, .hd = cp->head_dim, .ffn = cp->ffn, .vocab = cp->vocab,
                     .eps = cp->eps, .theta = cp->theta };
     pn_llama_gpu_format fmt = tg->format == PN_LLAMA_GPU_NATIVE ? PN_LLAMA_GPU_F32 : tg->format;
@@ -284,20 +301,20 @@ int pn_q3tts_cuda_attach(pn_model *model, char *err, size_t err_cap)
         free(be);
         return -1;
     }
-    for (int i = 0; i < c->layers; i++) {   /* ~700 MB of host f32 the die now holds */
+    for (int i = 0; i < c->layers; i++) {   /* ~700 MB of f32 the die now holds */
         q3t_cp_layer *H = &m->cp.layer[i];
         cp_layer *L = &c->L[i];
-        drop_host(m, &H->q, &L->hq);
-        drop_host(m, &H->k, &L->hk);
-        drop_host(m, &H->v, &L->hv);
-        drop_host(m, &H->o, &L->ho);
-        drop_host(m, &H->gate, &L->hgate);
-        drop_host(m, &H->up, &L->hup);
-        drop_host(m, &H->down, &L->hdown);
+        drop_copy(m, &H->q, &L->hq);
+        drop_copy(m, &H->k, &L->hk);
+        drop_copy(m, &H->v, &L->hv);
+        drop_copy(m, &H->o, &L->ho);
+        drop_copy(m, &H->gate, &L->hgate);
+        drop_copy(m, &H->up, &L->hup);
+        drop_copy(m, &H->down, &L->hdown);
     }
-    drop_host(m, &m->cp.proj_w, &c->hproj);
+    drop_copy(m, &m->cp.proj_w, &c->hproj);
     for (int k = 0; k < Q3T_CODEBOOKS - 1; k++)
-        drop_host(m, &m->cp.head[k], &c->hhead[k]);
+        drop_copy(m, &m->cp.head[k], &c->hhead[k]);
     *be = (q3t_cp_backend){ .ctx = c, .step = cp_cuda_step, .free = cp_cuda_free };
     m->cp_dev = be;
     return 0;
@@ -314,3 +331,22 @@ int pn_q3tts_cuda_attach(pn_model *model, char *err, size_t err_cap)
 }
 
 #endif /* USE_CUDA */
+
+#ifdef USE_CUDA
+#include "vocoder_ops_cuda.h"
+#endif
+
+const pn_voc_ops *pn_q3tts_attach_ops(pn_model *model, char *err, size_t err_cap)
+{
+#ifdef USE_CUDA
+    pn_llama_gpu *tg = model ? model->gpu : NULL;
+    const char *cpu = getenv("PN_Q3T_CODEC_CPU");
+    if (tg && tg->loaded && model->forward == pn_llama_forward_cuda && !(cpu && cpu[0] == '1'))
+        return pn_voc_ops_cuda(fc_cuda_ctx_device_id(tg->ctx), err, err_cap);
+#else
+    (void)model;
+    (void)err;
+    (void)err_cap;
+#endif
+    return pn_voc_ops_cpu();
+}
