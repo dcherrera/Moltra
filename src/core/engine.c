@@ -1288,8 +1288,16 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
 
     /* Only the Qwen4 loader decodes a coded GGUF's tensors (layer by layer at upload); every other
      * loader reads the mapping directly, whose coded bytes fault. */
-    /* Qwen3-ASR decodes every tensor once here (it computes from the decoded weights on the CPU). */
-    if (pn_gguf_is_coded(gguf) && arch == PN_ARCH_QWEN3_ASR && pn_gguf_acquire(gguf, NULL, NULL, 4) != 0) {
+    /* Qwen3-ASR decodes every tensor once here (it computes from the decoded weights on the CPU).
+     * A CUDA build that may upload decodes only what loading reads on the host: the GPU uploads
+     * decode, upload and release the rest a layer at a time, and the ASR block below decodes
+     * the rest if the model stays on the CPU. */
+    pn_gguf_tensor_pick asr_pick = NULL;
+#if defined(USE_CUDA) && defined(PN_HAVE_ASR_CUDA)
+    if (!(opts && opts->cpu_only))
+        asr_pick = pn_qwen3_asr_host_pick;
+#endif
+    if (pn_gguf_is_coded(gguf) && arch == PN_ARCH_QWEN3_ASR && pn_gguf_acquire(gguf, asr_pick, gguf, 4) != 0) {
         pn_load_guard_refuse(path, "the .ingot weights did not decode");
         pn_gguf_close(gguf);
         return NULL;
@@ -1582,6 +1590,16 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
     if (arch == PN_ARCH_QWEN3_ASR) {
         model->config.arch = PN_ARCH_QWEN3;
         char asr_err[256];
+#if defined(USE_CUDA) && defined(PN_HAVE_ASR_CUDA)
+        /* A coded GGUF whose decoder stayed on the CPU: decode what the die would have taken. */
+        if (asr_pick && pn_gguf_is_coded(gguf) && !pn_llama_model_gpu_loaded(model) &&
+            pn_gguf_acquire(gguf, NULL, NULL, 4) != 0) {
+            pn_load_guard_refuse(path, "the .ingot weights did not decode");
+            pn_model_free(model);
+            pn_gguf_close(gguf);
+            return NULL;
+        }
+#endif
         if (!(model->asr = pn_qwen3_asr_attach(gguf, asr_err, sizeof(asr_err)))) {
             pn_logf("engine: qwen3asr: %s", asr_err);
             pn_model_free(model);
