@@ -4,7 +4,7 @@
 #
 # Red proof for tests/test_acestep_vae.c: each mutation of the ACE-Step Oobleck VAE decoder, applied to a copy
 # under build/acestep_vae_red/, must make the test fail; the unmutated copy must pass.
-# Usage: sh tests/host/acestep_vae_red.sh
+# Usage: sh tests/host/acestep_vae_red.sh  (USE_BLAS=1 PORTABLE=1 in the environment: the CI build)
 set -u
 D=build/acestep_vae_red
 MUTANTS='
@@ -16,6 +16,7 @@ src/models/acestep_vae.c|s/\(k - 1\) \/ 2 \* dil, t \}/(k - 1) \/ 2, t }/
 src/models/acestep_vae.c|s/o->axpbz\(\(size_t\)ch \* len, 1\.0f, &x, 1\.0f, &y, &x\)/o->axpbz((size_t)ch * len, 0.0f, \&x, 1.0f, \&y, \&x)/
 src/models/acestep_vae.c|s/b->stride = s\[n - 1 - i\];/b->stride = s[i];/
 src/models/acestep_vae.c|s/keep0 = \(size_t\)\(core - w0\) \* hop;/keep0 = 0;/
+src/models/acestep_vae.c|s/core_end \+ overlap < T \? core_end \+ overlap : T/core_end + overlap \/ 2 < T ? core_end + overlap \/ 2 : T/
 src/models/acestep_vae.c|s/in\[\(size_t\)c \* T \+ i\] = latent\[\(size_t\)i \* v->latent_ch \+ c\];/in[(size_t)c * T + i] = latent[(size_t)c * T + i];/
 src/models/acestep_vae.c|s/reach \+= 3\.0 \* \(1 \+ 3 \+ 9\) \/ rate;/reach += (1 + 3 + 9) \/ rate;/
 src/models/acestep_vae.c|s/snake\(v, ch, len, &v->alpha, &v->beta, &x, &y\);/o->axpbz((size_t)ch * len, 1.0f, \&x, 0.0f, NULL, \&y);/
