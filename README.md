@@ -293,6 +293,7 @@ A `moltra router` subcommand fans across separate serve processes.
 | **Pixtral** | vision-language, continuous-batch decoder for bulk OCR |
 | **Qwen3-Embedding** | text embeddings over `/v1/embeddings` (last-token pooling, unit vectors) |
 | **Kokoro-82M** | text to speech on the CPU: `moltra speak --model kokoro-82m.gguf --voice af_heart --text "..." --out x.wav` (54 preset voices, WAV / FLAC / MP3) |
+| **ACE-Step 1.5** | songs with vocals and lyrics (`moltra music`, `pn_music_generate`, `/v1/audio/generations`) — see [Music](#music) |
 
 **Formats:** GGUF (v2/v3, K-quants and legacy) and safetensors, mmap'd zero-copy.
 Per-model quants, measured throughput and a runnable command:
@@ -350,6 +351,25 @@ scripts/assert_backend.sh ./moltra cuda  # deploy-time assertion; exit 1 on mism
 visible die count as its second, and it **refuses to start** when `--dies` names dies this
 binary has no backend for. To serve on the CPU deliberately, simply do not pass `--dies`.
 
+## Music
+
+ACE-Step 1.5 turbo (MIT) makes 48 kHz stereo songs from a caption, optional lyrics and a length (10 s to 10 min).
+A model directory holds four parts made by `moltra-convert acestep` (each a `.gguf` or its kept `.ingot`): the DiT
+(`acestep-v15-turbo`), the text encoder (`qwen3-embedding-0.6B`), the Oobleck VAE (`oobleck-vae`) and the 5 Hz
+planner LM (`acestep-5Hz-lm-1.7B`). The planner writes the song's bpm, key, time signature and length when you leave
+them out, then the audio codes the DiT follows; `--no-plan` runs the DiT alone (30 s unless `--duration`).
+
+```sh
+moltra music --model models/acestep-1.5-turbo --prompt "warm acoustic folk, fingerpicked guitar" \
+    --lyrics-file song.txt --duration 60 --seed 7 -o song.flac      # .wav / .flac / .mp3
+moltra music --model models/acestep-1.5-turbo --request request.json -o song.wav   # an acestep.cpp request
+```
+
+From C, `pn_open` the directory (`pn_model_caps` reports `PN_CAP_MUSIC`) and call `pn_music_generate` with a
+`pn_music_req`; progress comes by stage (`plan`, `encode`, `diffuse`, `decode`) and a nonzero return stops the song.
+The CPU path is the reference implementation (f32 math on the BF16 weights); the K80 and Metal backends are checked
+against it.
+
 ## Embedding
 
 Moltra is a library first and a CLI second. The public API is
@@ -362,7 +382,7 @@ volatile int cancel = 0;
 pn_open_opts o = { .profile = "cpu", .threads = 4, .progress = on_progress, .user = ui, .cancel = &cancel };
 char err[256];
 pn_model *m = pn_open("model.gguf", &o, err, sizeof err);   // NULL + reason on failure or cancel
-unsigned caps = pn_model_caps(m);              // PN_CAP_CHAT | PN_CAP_EMBED | PN_CAP_TRANSCRIBE
+unsigned caps = pn_model_caps(m);              // PN_CAP_CHAT | PN_CAP_EMBED | PN_CAP_TRANSCRIBE | PN_CAP_MUSIC
 pn_model_status st; pn_model_status_get(m, &st);
 pn_model_free(m);
 ```

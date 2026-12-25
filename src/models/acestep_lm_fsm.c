@@ -16,6 +16,7 @@
 
 #include "../core/bpe_pretokenize.h"
 #include "../core/engine.h"
+#include "../core/pn_log.h"
 
 #define MASKED (-1e9f)
 #define PN_ACE_FSM_MAX_NEXT 1024  /* distinct next tokens of a value set (591 durations at most) */
@@ -125,7 +126,7 @@ int pn_ace_fsm_init(pn_ace_fsm *m, ft_tokenizer *tok, int vocab)
         rc = !m->name[f].tok || m->name[f].n <= 0 || (f != PN_ACE_F_CAPTION && build_values(m, (pn_ace_field)f));
     }
     if (rc) {
-        fprintf(stderr, "acestep lm: the CoT state machine does not build on this tokenizer\n");
+        pn_logf("acestep lm: the CoT state machine does not build on this tokenizer\n");
         pn_ace_fsm_free(m);
         return -1;
     }

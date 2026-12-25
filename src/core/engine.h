@@ -37,6 +37,7 @@ typedef enum {
     PN_ARCH_INKLING2,     /* Inkling 2 Mini (GGUF arch "inkling2_loop"): looped core, attention residuals, sigmoid MoE */
     PN_ARCH_KOKORO,       /* Kokoro-82M (GGUF arch "kokoro"): text-to-speech (tts.h); no token forward */
     PN_ARCH_ZIMAGE,       /* Z-Image (GGUF arch "zimage"): text-to-image DiT + text encoder + VAE; no token forward */
+    PN_ARCH_ACESTEP,      /* ACE-Step 1.5 (a model directory: DiT, text encoder, VAE, LM): songs; no token forward */
     PN_ARCH_UNKNOWN,
 } pn_arch;
 

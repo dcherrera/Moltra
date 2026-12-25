@@ -800,6 +800,7 @@ pn_model *pn_open(const char *path, const pn_open_opts *opts, char *err, size_t 
 #define PN_CAP_EMBED      2u
 #define PN_CAP_TRANSCRIBE 4u
 #define PN_CAP_SPEECH     8u   /* text to speech (pn_tts_synthesize) */
+#define PN_CAP_MUSIC      16u   /* songs: pn_music_generate (ACE-Step) */
 
 /** What a loaded model can do (PN_CAP_*). */
 unsigned pn_model_caps(const pn_model *model);
@@ -816,6 +817,52 @@ typedef struct {
 
 /** Fill `out` for `model`. 0, or -1 for a NULL model. */
 int pn_model_status_get(const pn_model *model, pn_model_status *out);
+
+/* ============================================================
+ * Music (PN_CAP_MUSIC): one song per call. A model directory opened with pn_open (ACE-Step 1.5: its DiT, text
+ * encoder, VAE and LM parts) makes 48 kHz stereo. Status: rtf_last / rtf_p50 are wall over audio seconds (s per
+ * minute of audio = rtf * 60), audio_s_total the audio made since load.
+ * ============================================================ */
+
+/** One song request (0 / NULL = the model decides). */
+typedef struct {
+    const char *prompt;           /* the caption: style, instruments, mood (required) */
+    const char *lyrics;           /* NULL or "" = instrumental */
+    const char *language, *key;   /* "en", "G major"; NULL = the planner picks */
+    double duration_s;            /* 10 .. 600; 0 = the planner picks (30 s without a plan) */
+    int bpm, time_sig;            /* 0 = the planner picks */
+    uint64_t seed;
+    int plan;                     /* 1: the LM plans the song; 0: DiT only */
+    int steps;                    /* 0 = 8 */
+    double shift;                 /* 0 = 3 */
+} pn_music_req;
+
+typedef struct {
+    float *pcm;                   /* interleaved [n_frames][channels] */
+    size_t n_frames;
+    int channels, rate;
+    char plan_yaml[512];          /* the fields the song was made with (CoT YAML) */
+    int bpm, time_sig, n_codes;
+    char key[32], language[16];
+    double plan_s, encode_s, diffuse_s, decode_s;
+} pn_music_result;
+
+/** Progress: stage "plan" | "encode" | "diffuse" | "decode", done of total (0 = unknown). Nonzero stops. */
+typedef int (*pn_music_progress_fn)(const char *stage, int done, int total, void *user);
+
+#define PN_MUSIC_GEN_OK 0
+#define PN_MUSIC_GEN_ERROR (-1)     /* err says why */
+#define PN_MUSIC_GEN_STOPPED (-2)   /* the progress callback stopped it */
+#define PN_MUSIC_GEN_INVALID (-3)   /* a field out of range (err says which) */
+
+/**
+ * Make one song. Returns a PN_MUSIC_GEN_* code; `out` is filled on PN_MUSIC_GEN_OK (free with
+ * pn_music_result_free). One request at a time per model.
+ * Thread-safe: no (one caller per model)  Reentrant: no  Signal-safe: no
+ */
+int pn_music_generate(pn_model *model, const pn_music_req *req, pn_music_progress_fn progress, void *user,
+                      pn_music_result *out, char *err, size_t err_cap);
+void pn_music_result_free(pn_music_result *r);
 
 #ifdef __cplusplus
 }

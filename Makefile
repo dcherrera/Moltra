@@ -541,6 +541,12 @@ ZIMAGE_LIB    = $(ZIMAGE_OBJDIR)/libpn_zimage.a
 ZIMAGE_SRC    = $(filter-out %_cuda.c %_metal.c,$(wildcard src/models/zimage*.c))
 ZIMAGE_OBJS   = $(addprefix $(ZIMAGE_OBJDIR)/,$(notdir $(ZIMAGE_SRC:.c=.o)))
 ZIMAGE_CFLAGS = $(filter-out -ffast-math -Ofast -O3,$(CFLAGS)) -O2 -fno-fast-math -ffp-contract=off
+# ACE-Step 1.5 (src/models/acestep*.c): the song model's CPU oracle, planner and CLI, with the same strict FP flags.
+ACESTEP_OBJDIR  = build/acestep
+ACESTEP_LIB     = $(ACESTEP_OBJDIR)/libpn_acestep.a
+ACESTEP_LIB_SRC = $(filter-out %_cuda.c %_metal.c,$(wildcard src/models/acestep*.c))
+ACESTEP_OBJS    = $(addprefix $(ACESTEP_OBJDIR)/,$(notdir $(ACESTEP_LIB_SRC:.c=.o)))
+PN_SRC += $(ACESTEP_LIB)
 # The DiT op table and Z-Image's VAE ops on a CUDA die (stubs without USE_CUDA); fc_cuda through FOUNDRY_SRC.
 ZIMAGE_CUDA_SRC = src/diffusion/pn_dit_ops_cuda.c src/models/zimage_ops_cuda.c
 PN_SRC += $(ZIMAGE_CUDA_SRC)
@@ -837,7 +843,7 @@ ifdef USE_METAL
 LIB_OBJS  += $(patsubst %,$(LIB_OBJDIR)/%.o,$(METAL_SRC))
 endif
 # The Ingot objects (safetensors comes from FOUNDRY_SRC), and the oracle objects.
-LIB_OBJS  += $(INGOT_OBJS) $(ORACLE_OBJS) $(DIFFUSION_OBJS) $(ZIMAGE_OBJS)
+LIB_OBJS  += $(INGOT_OBJS) $(ORACLE_OBJS) $(DIFFUSION_OBJS) $(ZIMAGE_OBJS) $(ACESTEP_OBJS)
 LIB_DEPS   = $(LIB_OBJS:.o=.d)
 
 # Real depfiles: these are the only separately-compiled objects in the build,
@@ -920,6 +926,19 @@ $(ZIMAGE_LIB): $(ZIMAGE_OBJS)
 	@mkdir -p $(ZIMAGE_OBJDIR)
 	@rm -f $@
 	ar rcs $@ $(ZIMAGE_OBJS)
+
+# The ACE-Step archive (ACESTEP_LIB_SRC above).
+define ACESTEP_OBJ_RULE
+$(ACESTEP_OBJDIR)/$(notdir $(1:.c=.o)): $(1) $(ALL_HDR)
+	@mkdir -p $(ACESTEP_OBJDIR)
+	$$(CC) $$(ZIMAGE_CFLAGS) -c $(1) -o $$@
+endef
+$(foreach s,$(ACESTEP_LIB_SRC),$(eval $(call ACESTEP_OBJ_RULE,$(s))))
+
+$(ACESTEP_LIB): $(ACESTEP_OBJS)
+	@mkdir -p $(ACESTEP_OBJDIR)
+	@rm -f $@
+	ar rcs $@ $(ACESTEP_OBJS)
 
 # Pantheon Local tests that link the whole serve (their link rule is below); the suite finds them by
 # pattern like every other test.
@@ -2992,14 +3011,14 @@ tests/test_acestep_cond: tests/test_acestep_cond.c tests/acestep_ref_ops.inc src
 # (red proof: tests/host/acestep_te_red.sh)
 tests/test_acestep_te: tests/test_acestep_te.c tests/acestep_ref_ops.inc src/models/acestep_te.c src/models/acestep_wload.c \
 		$(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_acestep_te.c src/models/acestep_te.c src/models/acestep_wload.c $(PN_SRC) $(FOUNDRY_SRC) \
+	$(CC) $(CFLAGS) -o $@ tests/test_acestep_te.c $(PN_SRC) $(FOUNDRY_SRC) \
 		$(FOUNDRY)/tt/convert/ft_gguf_write.c -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # ACE-Step stage dumps for the reference comparison: one acestep.cpp request JSON through the C oracle.
 ACESTEP_SRC = $(wildcard src/models/acestep*.c)
 build/acestep_stage_run: tests/acestep_stage_run.c $(ACESTEP_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	@mkdir -p build
-	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tests/acestep_stage_run.c $(ACESTEP_SRC) src/serve/json_reader.c src/serve/json_writer.c \
+	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tests/acestep_stage_run.c src/serve/json_reader.c src/serve/json_writer.c \
 		$(PN_SRC) $(FOUNDRY_SRC) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # The ACE-Step turbo sampler loop on toy velocity fields (red proof: tests/host/acestep_sample_red.sh)
@@ -3284,11 +3303,17 @@ tests/kokoro_text_ids: tests/kokoro_text_ids.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HD
 # (red proofs: tests/host/acestep_lm_fsm_red.sh, tests/host/acestep_lm_red.sh)
 ACESTEP_LM_SRC = src/models/acestep_lm.c src/models/acestep_lm_fsm.c src/models/acestep_lm_prompt.c src/models/acestep_prompt.c
 tests/test_acestep_lm_fsm: tests/test_acestep_lm_fsm.c tests/acestep_lm_tiny.inc $(ACESTEP_LM_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_acestep_lm_fsm.c $(ACESTEP_LM_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+	$(CC) $(CFLAGS) -o $@ tests/test_acestep_lm_fsm.c $(PN_SRC) $(FOUNDRY_SRC) \
 		$(FOUNDRY)/tt/convert/ft_gguf_write.c -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 tests/test_acestep_lm: tests/test_acestep_lm.c tests/acestep_lm_tiny.inc $(ACESTEP_LM_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_acestep_lm.c $(ACESTEP_LM_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+	$(CC) $(CFLAGS) -o $@ tests/test_acestep_lm.c $(PN_SRC) $(FOUNDRY_SRC) \
 		$(FOUNDRY)/tt/convert/ft_gguf_write.c -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The ACE-Step engine glue: model directory, caps, status, pn_music_generate's refusals, a bad directory load
+# (red proof: tests/host/acestep_engine_red.sh)
+tests/test_acestep_engine: tests/test_acestep_engine.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_acestep_engine.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Desktop mode with a real model over the socket: refusal, cancel (held open by the test-only hook), serving.
 tests/test_local_desktop_load: CFLAGS += -DPN_LOCAL_TEST_CATALOG_KEY -DPN_LOCAL_TEST_LOAD_HOLD
