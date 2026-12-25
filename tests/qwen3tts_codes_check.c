@@ -52,12 +52,22 @@ typedef struct {
     int frames, steps, n;
     long agree_c0, agree_cp, agree_all, total_cp;
     double max_d;
-    int first_c0_miss;
+    int first_c0_miss, frame_ok;
 } forced_t;
 
-static void on_step(void *user, int step, const float *logits, int n, const int *codes)
+static void on_step(void *user, int step, int k, const float *logits, int n, int picked)
 {
     forced_t *t = user;
+    if (k > 0) {   /* the code predictor: the reference gives its picks, not its logits */
+        if (step < t->frames) {
+            int ok = picked == t->ref[(size_t)step * CB + k];
+            t->agree_cp += ok;
+            t->total_cp++;
+            t->frame_ok &= ok;
+            t->agree_all += k == CB - 1 && t->frame_ok;
+        }
+        return;
+    }
     if (n != t->n || step >= t->steps)
         return;
     int best = 0, rbest = 0;
@@ -70,16 +80,7 @@ static void on_step(void *user, int step, const float *logits, int n, const int 
     t->agree_c0 += best == rbest;
     if (best != rbest && t->first_c0_miss < 0)
         t->first_c0_miss = step;
-    if (codes && step < t->frames) {
-        int all = best == rbest;
-        for (int k = 1; k < CB; k++) {
-            int ok = codes[k] == t->ref[(size_t)step * CB + k];
-            t->agree_cp += ok;
-            all &= ok;
-        }
-        t->total_cp += CB - 1;
-        t->agree_all += all;
-    }
+    t->frame_ok = best == rbest;
 }
 
 static double ref_margin(const char *steps_path, int step)
@@ -191,10 +192,10 @@ int main(int argc, char **argv)
         }
         free(ours);
         /* teacher forced on the reference codes */
-        forced_t t = { ref, rlog, frames, steps, tm->codec_vocab, 0, 0, 0, 0, 0.0, -1 };
+        forced_t t = { ref, rlog, frames, steps, tm->codec_vocab, 0, 0, 0, 0, 0.0, -1, 0 };
         pn_q3tts_gen_opts fo2 = { .text = line, .lang = "english", .greedy = 1, .non_streaming = 1,
-                                  .repetition_penalty = 1.0f, .max_frames = frames + 1, .force = ref,
-                                  .n_force = frames, .trace = on_step, .trace_user = &t };
+                                  .repetition_penalty = 1.0f, .max_frames = frames + 1, .force_codes = ref,
+                                  .n_force_frames = frames, .on_step = on_step, .step_user = &t };
         int *fc = NULL, ffc = 0;
         if (pn_q3tts_generate(m, &fo2, &fc, &ffc, err, sizeof(err)) != 0) {
             printf("  forced: generate failed: %s\n", err);

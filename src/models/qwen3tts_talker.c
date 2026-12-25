@@ -202,9 +202,9 @@ static void cp_forward(cp_run *r, int n)
 }
 
 /* Codebooks 1-15 of one frame from the talker's hidden state and codebook 0 (into codes[1..15]); each step is fed
- * the previous pick, or forced[] when given. */
+ * the previous pick, or forced[] when given; each step reported to o->on_step. */
 static int cp_frame(cp_run *r, const float *hidden, int c0, const pn_q3t_sampling *s, uint64_t *rng, int *codes,
-                    const int *forced)
+                    const int *forced, const pn_q3tts_gen_opts *o, int frame)
 {
     const pn_q3tts_model *m = r->m;
     const q3t_code_predictor *c = &m->cp;
@@ -226,6 +226,8 @@ static int cp_frame(cp_run *r, const float *hidden, int c0, const pn_q3t_samplin
         ops->download(logits, &r->logits, (size_t)c->vocab);
         if ((codes[k + 1] = pn_q3t_sample(logits, c->vocab, s, NULL, 0, rng)) < 0)
             return -1;
+        if (o->on_step)
+            o->on_step(o->step_user, frame, k + 1, logits, c->vocab, codes[k + 1]);
     }
     return 0;
 }
@@ -344,9 +346,10 @@ int pn_q3tts_generate(pn_model *model, const pn_q3tts_gen_opts *o, int **codes_o
         snprintf(err, err_cap, "the text did not tokenize");
         goto out;
     }
-    for (int i = 0; o->force && i < o->n_force * Q3T_CODEBOOKS; i++)
-        if (o->force[i] < 0 || o->force[i] >= m->cp.vocab) {
-            snprintf(err, err_cap, "forced code %d (frame %d) is not a codebook entry", o->force[i], i / Q3T_CODEBOOKS);
+    for (int i = 0; o->force_codes && i < o->n_force_frames * Q3T_CODEBOOKS; i++)
+        if (o->force_codes[i] < 0 || o->force_codes[i] >= m->cp.vocab) {
+            snprintf(err, err_cap, "forced code %d (frame %d) is not a codebook entry", o->force_codes[i],
+                     i / Q3T_CODEBOOKS);
             goto out;
         }
     const int ring = model->config.ctx_cap;
@@ -375,28 +378,28 @@ int pn_q3tts_generate(pn_model *model, const pn_q3tts_gen_opts *o, int **codes_o
         goto out;
     }
     const float *tts_pad = p.rows + (size_t)p.n * d;
-    const int n_steps = o->force ? (o->n_force < max_frames ? o->n_force : max_frames) : max_frames;
+    const int n_steps = o->force_codes ? (o->n_force_frames < max_frames ? o->n_force_frames : max_frames) : max_frames;
     for (int f = 0; f <= n_steps; f++) {
         int codes[Q3T_CODEBOOKS];
-        const int *forced = o->force && f < n_steps ? o->force + (size_t)f * Q3T_CODEBOOKS : NULL;
+        const int *forced = o->force_codes && f < n_steps ? o->force_codes + (size_t)f * Q3T_CODEBOOKS : NULL;
         if (f == n_steps) {   /* past the last frame: the forced run's closing step (its eos logit) */
-            if (o->force && o->trace)
-                o->trace(o->trace_user, f, logits, m->codec_vocab, NULL);
+            if (o->force_codes && o->on_step)
+                o->on_step(o->step_user, f, 0, logits, m->codec_vocab, -1);
             break;
         }
         if ((codes[0] = pn_q3t_sample(logits, m->codec_vocab, &ts, hist.v, hist.n, &rng)) < 0) {
             snprintf(err, err_cap, "every codec id was masked");
             goto out;
         }
+        if (o->on_step)
+            o->on_step(o->step_user, f, 0, logits, m->codec_vocab, codes[0]);
         if (codes[0] == m->codec_eos && !forced)
             break;
         const int c0 = forced ? forced[0] : codes[0];
-        if (cp_frame(&cp, hidden, c0, &cs, &rng, codes, forced) != 0 || push_id(&hist, c0)) {
+        if (cp_frame(&cp, hidden, c0, &cs, &rng, codes, forced, o, f) != 0 || push_id(&hist, c0)) {
             snprintf(err, err_cap, "the code predictor failed");
             goto out;
         }
-        if (o->trace)
-            o->trace(o->trace_user, f, logits, m->codec_vocab, codes);
         for (int k = 0; k < Q3T_CODEBOOKS; k++)
             if (push_id(&all, codes[k])) {
                 snprintf(err, err_cap, "out of memory");

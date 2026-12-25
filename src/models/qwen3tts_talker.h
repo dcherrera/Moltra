@@ -30,14 +30,15 @@ typedef struct {
     int greedy;                /* 1: argmax for both the talker and the code predictor */
     int non_streaming;         /* 1: the whole text in the prompt (the reference's non_streaming_mode; llama.cpp) */
     float repetition_penalty;  /* talker penalty; 0 = the model's (1.05) */
-    /* Teacher forcing (G1a): frame f is fed force[f * 16 ..] instead of our draws (the code predictor's steps
-     * too), for n_force frames, then one more talker step; *codes then holds our own picks under that forcing. */
-    const int *force;
-    int n_force;
-    /* Per step (NULL = off): the talker's raw codec logits (n of them) and our 16 picks (NULL on the last forced
-     * step, which runs no code predictor). */
-    void (*trace)(void *user, int step, const float *logits, int n, const int *codes);
-    void *trace_user;
+    /* Teacher forcing (G1a / G1c): frame f is fed force_codes[f * 16 ..] instead of our draws (the code
+     * predictor's steps too), for n_force_frames frames, then one more talker step; *codes then holds our own picks
+     * under that forcing. */
+    const int *force_codes;
+    int n_force_frames;
+    /* Per step (NULL = off): frame, k = 0 the talker (raw codec logits, n_vocab of them) or k = 1..15 the code
+     * predictor's step for codebook k, and our pick there (-1 on the forced run's closing talker step). */
+    void (*on_step)(void *user, int frame, int k, const float *logits, int n_vocab, int picked);
+    void *step_user;
 } pn_q3tts_gen_opts;
 
 /**
