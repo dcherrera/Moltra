@@ -3,8 +3,10 @@
 /**
  * @file   zimage_cli.c
  * @brief  `moltra image`: text-to-image from a Z-Image GGUF, with per-stage timing and an optional
- *         dump (prompt ids, caption features, noise, latent per step, image) as .npy for comparing
- *         against a reference; caption features and noise can be read from .npy instead.
+ *         dump (caption features, init latent, latent mask, latent per step, image) as .npy for
+ *         comparing against a reference; caption features and noise can be read from .npy instead.
+ *         Step latents are named by schedule index: lat_K is the latent after step K of 8, so image-to-image
+ *         from start index S writes lat_{S+1}..lat_8, as the reference does.
  *
  * @status None
  * @issues None
@@ -101,7 +103,7 @@ static float *npy_load(const char *path, size_t *count) {
 
 typedef struct {
     const char *dir;
-    int lh, lw, c;
+    int lh, lw, c, start;        /* start: the schedule index image-to-image begins at (0 for text-to-image) */
 } dump_ctx;
 
 static int dump_step(int done, int total, const float *latent, size_t n, void *user) {
@@ -112,7 +114,7 @@ static int dump_step(int done, int total, const float *latent, size_t n, void *u
         return 0;
     char p[1200];
     const long sh[4] = { 1, d->c, d->lh, d->lw };
-    snprintf(p, sizeof(p), "%s/lat_%d.npy", d->dir, done);
+    snprintf(p, sizeof(p), "%s/lat_%d.npy", d->dir, d->start + done);
     return npy_save(p, latent, sh, 4) == 0 ? 0 : 1;
 }
 
@@ -298,11 +300,20 @@ int pn_zimage_cli_main(int argc, char **argv) {
     }
     lat = malloc(ln * sizeof(float));
     rgb = malloc((size_t)3 * w * h);
-    dump_ctx dc = { dump, lh, lw, m->in_ch };
     zim_sample_req req = { .cap = cap, .n_cap = n_cap, .width = w, .height = h, .seed = (uint64_t)seed, .noise = noise,
-                           .on_step = dump_step, .user = &dc };
+                           .on_step = dump_step };
     req.init = init_lat, req.mask = mask_lat;
     req.strength = strength > 0.0 ? strength : mask_lat ? 1.0 : 0.6;
+    dump_ctx dc = { dump, lh, lw, m->in_ch, init_lat ? zim_img2img_start(m, req.strength) : 0 };
+    req.user = &dc;
+    if (dump && init_lat) {
+        const long sh[4] = { 1, m->in_ch, lh, lw }, shm[4] = { 1, 1, lh, lw };
+        snprintf(p, sizeof(p), "%s/init_lat.npy", dump);
+        int ok = npy_save(p, init_lat, sh, 4) == 0;
+        snprintf(p, sizeof(p), "%s/mask_lat.npy", dump);
+        if (!ok || (mask_lat && npy_save(p, mask_lat, shm, 4) != 0))
+            goto done;
+    }
     t0 = now_s();
     if (!lat || !rgb || zim_sample(m, &req, lat, NULL) != 0)
         goto done;
