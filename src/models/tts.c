@@ -270,18 +270,25 @@ void pn_tts_result_free(pn_tts_result *r)
     memset(r, 0, sizeof(*r));
 }
 
-/* Trim + fade one chunk, append the pause and it to all, hand the piece out. */
-static int join_chunk(pn_pcm_buf *all, const float *pcm, size_t n, int rate, int pause_ms, const pn_tts_progress *pr,
-                      pn_tts_chunk_fn on_chunk, void *user, int *stopped)
+/* Trim + fade one chunk, append the pause and it to all, hand the piece out. The quiet kept at
+ * both edges (the last piece's tail, this one's lead) counts toward the pause, so the silence a
+ * listener hears between two chunks is the pause asked for. *tail carries this chunk's kept
+ * tail to the next join. */
+static int join_chunk(pn_pcm_buf *all, const float *pcm, size_t n, int rate, int pause_ms, size_t *tail,
+                      const pn_tts_progress *pr, pn_tts_chunk_fn on_chunk, void *user, int *stopped)
 {
-    size_t a, z, start = all->frames, fade = pn_audio_ms_frames(rate, PN_TTS_FADE_MS);
+    size_t a, z, first, last, start = all->frames, fade = pn_audio_ms_frames(rate, PN_TTS_FADE_MS);
+    size_t pause = pn_audio_ms_frames(rate, pause_ms), quiet;
 
     pn_audio_trim_span(pcm, n, 1, rate, PN_TTS_SILENCE_DBFS, PN_TTS_KEEP_MS, &a, &z);
-    if (pn_pcm_append_silence(all, pn_audio_ms_frames(rate, pause_ms)) != 0 ||
+    pn_audio_trim_span(pcm, n, 1, rate, PN_TTS_SILENCE_DBFS, 0.0, &first, &last);
+    quiet = *tail + (z > a ? first - a : 0);
+    if (pn_pcm_append_silence(all, pause > quiet ? pause - quiet : 0) != 0 ||
         (z > a && pn_pcm_append(all, pcm + a, z - a) != 0))
         return -1;
     if (z > a)
         pn_audio_fade(all->data + all->frames - (z - a), z - a, 1, fade, fade);
+    *tail = z > a ? z - last : 0;
     if (on_chunk && on_chunk(all->data + start, all->frames - start, rate, pr, user) != 0)
         *stopped = 1;
     return 0;
@@ -294,6 +301,7 @@ int pn_tts_drive(const pn_tts_backend *b, const char *text, const pn_tts_opts *o
     pn_tts_chunk *c = NULL;
     pn_pcm_buf all = { .channels = 1 };
     double t0 = now_s(), t1;
+    size_t tail = 0;
     int n, stopped = 0, rc = 0;
 
     memset(out, 0, sizeof(*out));
@@ -319,7 +327,7 @@ int pn_tts_drive(const pn_tts_backend *b, const char *text, const pn_tts_opts *o
             break;
         }
         out->synth_s += now_s() - ts;
-        rc = join_chunk(&all, pcm, np, b->rate, c[k].pause_ms, &pr, on_chunk, user, &stopped);
+        rc = join_chunk(&all, pcm, np, b->rate, c[k].pause_ms, &tail, &pr, on_chunk, user, &stopped);
         free(pcm);
         out->chunks++;
         if (rc != 0) {

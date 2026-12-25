@@ -3,8 +3,11 @@
 /**
  * @file   zimage_cli.c
  * @brief  `moltra image`: text-to-image from a Z-Image GGUF, with per-stage timing and an optional
- *         dump (prompt ids, caption features, noise, latent per step, image) as .npy for comparing
- *         against a reference; caption features and noise can be read from .npy instead.
+ *         dump (caption features, init latent, latent mask, latent per step, image) as .npy for
+ *         comparing against a reference, plus decode.png (the VAE's image before an inpaint paste-back);
+ *         caption features and noise can be read from .npy instead.
+ *         Step latents are named by schedule index: lat_K is the latent after step K of 8, so image-to-image
+ *         from start index S writes lat_{S+1}..lat_8, as the reference does.
  *
  * @status None
  * @issues None
@@ -28,6 +31,7 @@
 #include <sys/qos.h>
 #endif
 
+#include "../diffusion/pn_dit_ops_cuda.h"
 #include "../image/png.h"
 #include "../image/rgb.h"
 
@@ -101,7 +105,7 @@ static float *npy_load(const char *path, size_t *count) {
 
 typedef struct {
     const char *dir;
-    int lh, lw, c;
+    int lh, lw, c, start;        /* start: the schedule index image-to-image begins at (0 for text-to-image) */
 } dump_ctx;
 
 static int dump_step(int done, int total, const float *latent, size_t n, void *user) {
@@ -112,7 +116,7 @@ static int dump_step(int done, int total, const float *latent, size_t n, void *u
         return 0;
     char p[1200];
     const long sh[4] = { 1, d->c, d->lh, d->lw };
-    snprintf(p, sizeof(p), "%s/lat_%d.npy", d->dir, done);
+    snprintf(p, sizeof(p), "%s/lat_%d.npy", d->dir, d->start + done);
     return npy_save(p, latent, sh, 4) == 0 ? 0 : 1;
 }
 
@@ -174,15 +178,17 @@ static uint8_t *load_png(const char *path, int *w, int *h, int mask) {
 static void usage(void) {
     fprintf(stderr, "usage: moltra image --model Z.gguf --prompt TEXT [--size WxH] [--seed N] [-o out.png]\n"
                     "                    [--profile oracle|q8] [--te f32|q8] [--threads N] [--dump DIR] [--cap te.npy] [--noise noise.npy]\n"
+                    "                    [--backend cpu|cuda] [--device N]\n"
                     "                    [--init base.png [--strength S] [--mask repaint.png]]\n"
-                    "  --init / --mask are resized to --size (Lanczos); without --size, the init image's size floored to 16\n");
+                    "  --init / --mask are resized to --size (Lanczos); without --size, the init image's size floored to 16\n"
+                    "  --backend cuda: the DiT and VAE on one CUDA die (the q8 profile); the text encoder stays on the CPU\n");
 }
 
 int pn_zimage_cli_main(int argc, char **argv) {
     const char *model = NULL, *prompt = NULL, *out = "out.png", *dump = NULL, *cap_in = NULL, *noise_in = NULL;
     const char *init_in = NULL, *mask_in = NULL;
-    int q8 = 0;
-    float strength = -1.0f;
+    int q8 = 0, cuda = 0, device = 0;
+    double strength = -1.0;
     int w = 512, h = 512, threads = 0, size_set = 0;
     unsigned long long seed = 42;
     zim_te_format tef = ZIM_TE_F32;
@@ -204,7 +210,10 @@ int pn_zimage_cli_main(int argc, char **argv) {
         else if (strcmp(a, "--noise") == 0 && v) noise_in = v;
         else if (strcmp(a, "--init") == 0 && v) init_in = v;
         else if (strcmp(a, "--mask") == 0 && v) mask_in = v;
-        else if (strcmp(a, "--strength") == 0 && v) strength = strtof(v, NULL);
+        else if (strcmp(a, "--strength") == 0 && v) strength = strtod(v, NULL);
+        else if (strcmp(a, "--backend") == 0 && v && (strcmp(v, "cpu") == 0 || strcmp(v, "cuda") == 0))
+            cuda = strcmp(v, "cuda") == 0;
+        else if (strcmp(a, "--device") == 0 && v) device = atoi(v);
         else used = 0;
         if (!used) {
             usage();
@@ -212,7 +221,7 @@ int pn_zimage_cli_main(int argc, char **argv) {
         }
     }
     if (!model || (!prompt && !cap_in) || w < 16 || h < 16 || w % 16 || h % 16 || (mask_in && !init_in) ||
-        (strength != -1.0f && !(strength > 0.0f && strength <= 1.0f))) {
+        (strength != -1.0 && !(strength > 0.0 && strength <= 1.0))) {
         usage();
         return 2;
     }
@@ -234,13 +243,38 @@ int pn_zimage_cli_main(int argc, char **argv) {
 #ifdef __APPLE__
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);   /* threads started from here inherit it */
 #endif
-    zim_model *m = q8 ? zim_open_q8(model) : zim_open(model, tef);
+    zim_model *m = NULL;
+    if (cuda) {   /* the DiT (Q8_0) and the VAE (f32) on one die; nothing of either kept on the host */
+        char why[256] = "";
+        const pn_dit_ops *ops = pn_dit_ops_cuda(device, why, sizeof(why));
+        if (!ops)
+            fprintf(stderr, "zimage: no CUDA backend: %s\n", why);
+        else if (!q8)
+            fprintf(stderr, "zimage: --backend cuda runs the q8 profile (the oracle's DiT does not fit a die)\n");
+        else
+            m = zim_open_ops(model, 1, ZIM_TE_Q8_0, ops, zim_vae_ops_cuda());
+        if (!m && pn_dit_cuda_take_error(why, sizeof(why)))
+            fprintf(stderr, "zimage: cuda: %s\n", why);
+    } else {
+        m = q8 ? zim_open_q8(model) : zim_open(model, tef);
+    }
     if (!m) {
         free(init_rgb), free(mask_full);
         return 1;
     }
     pn_dit_ops_cpu(threads);
     fprintf(stderr, "zimage: loaded in %.1f s\n", now_s() - t0);
+    if (cuda) {
+        size_t fr = 0, tot = 0;
+        pn_dit_cuda_mem(&fr, &tot);
+        fprintf(stderr, "zimage: cuda device %d: %.0f MiB held, %.0f of %.0f MiB free\n", device,
+                (double)pn_dit_cuda_bytes(NULL) / 1048576.0, (double)fr / 1048576.0, (double)tot / 1048576.0);
+        pn_dit_cuda_decode_stats ds;
+        pn_dit_cuda_decode_stats_get(&ds);
+        if (ds.die_tensors || ds.cpu_tensors)
+            fprintf(stderr, "zimage: coded tensors: %llu decoded on the die (%.2f GB, %.1f s), %llu on the CPU\n",
+                    ds.die_tensors, (double)ds.die_bytes / 1e9, ds.die_s, ds.cpu_tensors);
+    }
     float *cap = NULL, *noise = NULL, *lat = NULL;
     uint8_t *rgb = NULL;
     float *init_lat = NULL, *mask_lat = NULL;
@@ -298,11 +332,20 @@ int pn_zimage_cli_main(int argc, char **argv) {
     }
     lat = malloc(ln * sizeof(float));
     rgb = malloc((size_t)3 * w * h);
-    dump_ctx dc = { dump, lh, lw, m->in_ch };
     zim_sample_req req = { .cap = cap, .n_cap = n_cap, .width = w, .height = h, .seed = (uint64_t)seed, .noise = noise,
-                           .on_step = dump_step, .user = &dc };
+                           .on_step = dump_step };
     req.init = init_lat, req.mask = mask_lat;
-    req.strength = strength > 0.0f ? strength : mask_lat ? 1.0f : 0.6f;
+    req.strength = strength > 0.0 ? strength : mask_lat ? 1.0 : 0.6;
+    dump_ctx dc = { dump, lh, lw, m->in_ch, init_lat ? zim_img2img_start(m, req.strength) : 0 };
+    req.user = &dc;
+    if (dump && init_lat) {
+        const long sh[4] = { 1, m->in_ch, lh, lw }, shm[4] = { 1, 1, lh, lw };
+        snprintf(p, sizeof(p), "%s/init_lat.npy", dump);
+        int ok = npy_save(p, init_lat, sh, 4) == 0;
+        snprintf(p, sizeof(p), "%s/mask_lat.npy", dump);
+        if (!ok || (mask_lat && npy_save(p, mask_lat, shm, 4) != 0))
+            goto done;
+    }
     t0 = now_s();
     if (!lat || !rgb || zim_sample(m, &req, lat, NULL) != 0)
         goto done;
@@ -313,7 +356,11 @@ int pn_zimage_cli_main(int argc, char **argv) {
     const double vae_s = now_s() - t0;
     if (dec == 0) {
         pn_rgb_from_planar(img, w, h, rgb);
-        if (mask_full)
+        if (dump) {   /* the VAE's image, before an inpaint paste-back */
+            snprintf(p, sizeof(p), "%s/decode.png", dump);
+            dec = write_png(p, rgb, w, h);
+        }
+        if (dec == 0 && mask_full)
             zim_inpaint_paste(rgb, init_rgb, mask_full, w, h, 8);
         if (dump) {
             const long sh[4] = { 1, 3, h, w };
@@ -327,6 +374,14 @@ int pn_zimage_cli_main(int argc, char **argv) {
         rc = 0;
     }
 done:
+    if (cuda) {
+        char why[256];
+        size_t peak = 0;
+        pn_dit_cuda_bytes(&peak);
+        if (pn_dit_cuda_take_error(why, sizeof(why)))
+            fprintf(stderr, "zimage: cuda: %s\n", why), rc = 1;
+        fprintf(stderr, "zimage: cuda peak %.0f MiB\n", (double)peak / 1048576.0);
+    }
     free(cap), free(noise), free(lat), free(rgb), free(init_lat), free(mask_lat), free(init_rgb), free(mask_full);
     zim_close(m);
     return rc;

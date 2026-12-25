@@ -17,6 +17,7 @@
 #define PN_LOCAL_SERVING_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "../serve/http_server.h"
 #include "../serve/json_writer.h"
@@ -37,5 +38,8 @@ int pn_local_serving_of(pn_local_ctx *ctx, const char *capability, char *out, si
  * registry or its model reports no capability.
  */
 int pn_local_write_row_stats(json_writer *jw, pn_local_ctx *ctx, const char *catalog_id);
+
+/** The memory a loaded model holds (its row's mem_bytes), 0 when `name` is not in the registry. */
+uint64_t pn_local_model_mem_bytes(pn_local_ctx *ctx, const char *name);
 
 #endif /* PN_LOCAL_SERVING_H */
