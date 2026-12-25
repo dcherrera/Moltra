@@ -318,6 +318,12 @@ int main(void)
     CHECK(pn_q3tts_generate(m, &o, &b, &fb, err, sizeof(err)) == 0 && fa == fb &&
               memcmp(a, b, sizeof(int) * 16 * (size_t)fa) == 0,
           "greedy repeats");
+    pn_q3tts_gen_opts ns = { .text = "hello", .lang = "english", .max_frames = 4, .greedy = 1, .non_streaming = 1,
+                             .repetition_penalty = 1.0f };
+    int *nb = NULL, fn = 0;
+    CHECK(pn_q3tts_generate(m, &ns, &nb, &fn, err, sizeof(err)) == 0 && fn >= 1 && codes_ok(nb, fn),
+          "non-streaming prompt, penalty 1.0: %s", err);
+    free(nb);
     free(b);
     b = NULL;
 

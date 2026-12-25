@@ -260,16 +260,19 @@ static int build_prompt(pn_model *model, const pn_q3tts_model *m, const pn_q3tts
         codec[nc++] = m->think_eos;
     }
     const int n_codec = nc + (o->xvec ? 1 : 0) + 2;   /* prefix, speaker, pad, bos */
-    p->n = role.n + (n_codec - 1) + 1;
-    p->n_trail = text.n;                               /* text[1:] + tts_eos */
-    p->rows = malloc(sizeof(float) * (size_t)p->n * d);
-    p->trail = malloc(sizeof(float) * (size_t)p->n_trail * d);
+    /* streaming: the first text token + codec bos closes the prompt, the rest of the text trails one row per
+     * frame; non-streaming: every text row + codec pad, tts_eos + codec pad, tts_pad + codec bos, frames add
+     * tts_pad. One extra row past the prompt stashes tts_pad for the frames. */
+    const int tail = o->non_streaming ? text.n + 2 : 1;
+    p->n = role.n + (n_codec - 1) + tail;
+    p->n_trail = o->non_streaming ? 0 : text.n;        /* text[1:] + tts_eos */
+    p->rows = malloc(sizeof(float) * (size_t)(p->n + 1) * d);
+    p->trail = malloc(sizeof(float) * (size_t)(p->n_trail ? p->n_trail : 1) * d);
     if (!p->rows || !p->trail || text_rows(m, role.v, role.n, p->rows) != 0)
         goto out;
-    float *r = p->rows + (size_t)role.n * d;
+    float *r = p->rows + (size_t)role.n * d, row[4096];
     for (int i = 0; i < n_codec - 1; i++, r += d) {   /* tts_pad x (n_codec - 2), tts_bos, + codec rows */
         memcpy(r, i < n_codec - 2 ? tts_pad : tts_bos, sizeof(float) * (size_t)d);
-        float row[4096];
         if (i < nc)
             codec_row(m, codec[i], row);
         else if (o->xvec && i == nc)
@@ -278,17 +281,25 @@ static int build_prompt(pn_model *model, const pn_q3tts_model *m, const pn_q3tts
             codec_row(m, m->codec_pad, row);
         add_row(r, row, d);
     }
-    if (text_rows(m, text.v, 1, r) != 0)   /* the first text token + codec bos */
-        goto out;
-    float bos[4096];
-    codec_row(m, m->codec_bos, bos);
-    add_row(r, bos, d);
-    if (text.n > 1 && text_rows(m, text.v + 1, text.n - 1, p->trail) != 0)
-        goto out;
-    memcpy(p->trail + (size_t)(text.n - 1) * d, tts_eos, sizeof(float) * (size_t)d);
-    p->rows = realloc(p->rows, sizeof(float) * (size_t)(p->n + 1) * d);
-    if (!p->rows)
-        goto out;
+    if (o->non_streaming) {
+        if (text_rows(m, text.v, text.n, r) != 0)
+            goto out;
+        codec_row(m, m->codec_pad, row);
+        for (int i = 0; i < text.n; i++, r += d)
+            add_row(r, row, d);
+        memcpy(r, tts_eos, sizeof(float) * (size_t)d);
+        add_row(r, row, d);
+        r += d;
+        memcpy(r, tts_pad, sizeof(float) * (size_t)d);
+    } else {
+        if (text_rows(m, text.v, 1, r) != 0)   /* the first text token + codec bos */
+            goto out;
+        if (text.n > 1 && text_rows(m, text.v + 1, text.n - 1, p->trail) != 0)
+            goto out;
+        memcpy(p->trail + (size_t)(text.n - 1) * d, tts_eos, sizeof(float) * (size_t)d);
+    }
+    codec_row(m, m->codec_bos, row);
+    add_row(r, row, d);
     memcpy(p->rows + (size_t)p->n * d, tts_pad, sizeof(float) * (size_t)d);   /* stashed past the prompt */
     rc = 0;
 out:
@@ -323,6 +334,8 @@ int pn_q3tts_generate(pn_model *model, const pn_q3tts_gen_opts *o, int **codes_o
     pn_q3t_sampling ts = m->talker_sampling, cs = m->cp_sampling;
     if (o->greedy)
         ts.temperature = cs.temperature = 0.0f;
+    if (o->repetition_penalty > 0.0f)
+        ts.repetition_penalty = o->repetition_penalty;
     uint64_t rng = o->seed ? o->seed : 0x9e3779b97f4a7c15ull;
     const int max_frames = o->max_frames > 0 ? o->max_frames : m->max_frames, d = m->d;
     if (build_prompt(model, m, o, &p) != 0) {

@@ -28,6 +28,8 @@ typedef struct {
     uint64_t seed;             /* the draw stream; same seed, same codes */
     int max_frames;            /* 0 = the model's default */
     int greedy;                /* 1: argmax for both the talker and the code predictor */
+    int non_streaming;         /* 1: the whole text in the prompt (the reference's non_streaming_mode; llama.cpp) */
+    float repetition_penalty;  /* talker penalty; 0 = the model's (1.05) */
 } pn_q3tts_gen_opts;
 
 /**
