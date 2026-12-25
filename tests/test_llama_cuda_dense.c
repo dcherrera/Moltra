@@ -315,7 +315,10 @@ int main(int argc, char **argv)
         printf("test_llama_cuda_dense: cannot read the reference %s -- FAIL\n", ref_in);
         return 1;
     }
-    pn_model *m = pn_load(path);
+    /* --cpu-ref: the host forward only (a CPU box has no die to place the model on). */
+    pn_load_opts lo = { 0 };
+    lo.cpu_only = true;
+    pn_model *m = pn_load_ex(path, ref_out ? &lo : NULL);
     if (!m) {
         printf("test_llama_cuda_dense: cannot load %s -- FAIL\n", path);
         return 1;
