@@ -29,6 +29,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "../serve/json_writer.h"
 #include "../serve/model_registry.h"
@@ -123,7 +124,9 @@ int pn_hw_report_read_device(pn_hw_family family, int die, pn_hw_dev_mem *out);
 
 /**
  * A unit a new load may take: nothing of ours on it and not held by another
- * program. (Whether its memory suffices is the caller's check on mem_free.)
+ * program. Desktop mode's "mac-cpu" unit is shared: models load beside each
+ * other while they fit its budget (pn_local_desktop_fits). (Whether its memory
+ * suffices is the caller's check on mem_free.)
  *
  * Thread-safe: yes
  * Reentrant:   yes
@@ -131,7 +134,7 @@ int pn_hw_report_read_device(pn_hw_family family, int die, pn_hw_dev_mem *out);
  */
 static inline bool pn_hw_unit_available(const pn_hw_unit *u)
 {
-    return u->n_models == 0 && !u->in_use_other;
+    return (u->n_models == 0 || strcmp(u->type, "mac-cpu") == 0) && !u->in_use_other;
 }
 
 /**

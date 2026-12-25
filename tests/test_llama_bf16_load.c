@@ -7,6 +7,8 @@
  *         reuses token_embd, and pn_qmv over a BF16 weight equals an fp32 matvec of the widened
  *         values (within float summation order).
  *
+ * The F32 loader's struct carries is_quantized == 0 at the offset pn_model_free reads.
+ *
  * The file is a one-layer synthetic model written here. The comparison can fail: one widened
  * value changed in the reference must break the matvec check.
  *
@@ -193,6 +195,18 @@ static void test_widened_exactly(void) {
     ASSERT_INT_EQ(0, bad);
 }
 
+/* The F32 loader's struct reads is_quantized == 0 where pn_model_free looks (a pointer there
+ * made it free the F32 weights as quantized ones). */
+static void test_f32_struct_tag(void) {
+    pn_config cfg = { .arch = PN_ARCH_QWEN3 };
+    pn_llama_weights *w = g_gguf ? pn_llama_load_gguf(g_gguf, &cfg) : NULL;
+    ASSERT_NOT_NULL(w);
+    if (!w)
+        return;
+    ASSERT_INT_EQ(0, ((pn_llama_qweights *)w)->is_quantized);
+    pn_llama_weights_free(w);
+}
+
 static void test_qmv_matches(void) {
     if (!g_qw)
         return;
@@ -215,6 +229,7 @@ int main(void) {
     RUN_TEST(loads_quantized);
     RUN_TEST(widened_exactly);
     RUN_TEST(qmv_matches);
+    RUN_TEST(f32_struct_tag);
     pn_llama_qweights_free(g_qw);
     pn_gguf_close(g_gguf);
     for (int s = 0; s < N_SPECS; s++)

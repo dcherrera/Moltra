@@ -49,5 +49,12 @@
 int pn_tt_activation_mirror_late(pn_tt_device *device, pn_tt_activation *strip,
                                  uint32_t replicas, uint64_t reserve_bytes);
 
+/**
+ * Read `strip`'s primary and every mirror back and compare them byte for byte (a check arm: two reads a copy).
+ * @return 1 every mirror equals the primary, 0 one does not, -1 a read failed
+ * Thread-safe: no    Reentrant: no    Signal-safe: no
+ */
+int pn_tt_activation_mirrors_equal(pn_tt_device *device, const pn_tt_activation *strip);
+
 #endif /* USE_TT */
 #endif /* PN_TT_LATE_MIRRORS_H */

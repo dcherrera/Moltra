@@ -27,7 +27,7 @@ static int engine_is_speech(const pn_model *model)
 }
 
 static const pn_speech_backend k_engine = { engine_is_speech, NULL, pn_tts_voices, pn_tts_synthesize,
-                                            pn_tts_result_free };
+                                            pn_tts_result_free, NULL /* encode: comes with pn_voice_encode */ };
 
 const pn_speech_backend *oai_speech_engine_backend(void)
 {
