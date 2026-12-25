@@ -58,18 +58,33 @@ static const char *bare_name(const char *name)
     return strncmp(name, "module.", 7) == 0 ? name + 7 : name;
 }
 
-/* src[i] = the checkpoint tensor for spec i; every spec matched exactly once, nothing extra. */
+/* IFNet_HDv3.py builds two modules its forward never calls (training-time distillation: teacher, caltime); the
+ * official checkpoint carries their 40 tensors, the GGUF leaves them out. */
+static int training_only(const char *name)
+{
+    return strncmp(name, "teacher.", 8) == 0 || strncmp(name, "caltime.", 8) == 0;
+}
+
+/* src[i] = the checkpoint tensor for spec i; every spec matched exactly once, nothing extra but the
+ * training-only modules. */
 static int match_tensors(const pt_file *f, const pn_rife_tensor_spec *spec, const pt_tensor **src, char *err,
                          size_t cap)
 {
-    int n = pt_tensor_count(f);
-    if (n != PN_RIFE_TENSORS)
-        return fail(err, cap, "checkpoint has %d tensors, RIFE %s has %d", n, RIFE_VERSION, PN_RIFE_TENSORS);
+    int n = pt_tensor_count(f), skipped = 0;
+    for (int k = 0; k < n; k++)
+        skipped += training_only(bare_name(pt_tensor_at(f, k)->name));
+    if (n - skipped != PN_RIFE_TENSORS)
+        return fail(err, cap, "checkpoint has %d tensors besides %d training-only, RIFE %s has %d", n - skipped,
+                    skipped, RIFE_VERSION, PN_RIFE_TENSORS);
+    if (skipped)
+        fprintf(stderr, "rife_convert: leaving out %d training-only tensors (teacher, caltime)\n", skipped);
     for (int i = 0; i < PN_RIFE_TENSORS; i++)
         src[i] = NULL;
     for (int k = 0; k < n; k++) {
         const pt_tensor *t = pt_tensor_at(f, k);
         const char *name = bare_name(t->name);
+        if (training_only(name))
+            continue;
         int i = 0;
         while (i < PN_RIFE_TENSORS && strcmp(spec[i].name, name) != 0)
             i++;

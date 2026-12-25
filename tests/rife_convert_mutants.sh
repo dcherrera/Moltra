@@ -27,5 +27,8 @@ mut prefix  's/return strncmp(name, "module.", 7) == 0 ? name + 7 : name;/return
 mut shape   's/ok = t->shape\[d\] == spec\[i\].shape\[d\];/ok = 1;/' fail
 mut f32     's/if (t->dtype != FS_DTYPE_F32)/if (0)/' fail
 mut strict  's/pt_open_ex(pkl, PT_OPEN_STRICT,/pt_open_ex(pkl, 0,/' fail
+mut train_off  's/return strncmp(name, "teacher.", 8) == 0 || strncmp(name, "caltime.", 8) == 0;/return 0;/' fail
+mut train_any  's/return strncmp(name, "teacher.", 8) == 0 ||/return 1 ||/' fail
+mut train_skip 's/^        if (training_only(name))$/        if (0)/' fail
 rm -rf "$D"
 [ "$fail" = 0 ] && echo "all mutants behaved" || { echo "MUTANTS FAILED"; exit 1; }
