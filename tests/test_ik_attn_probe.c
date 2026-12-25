@@ -52,6 +52,7 @@ int main(void) {
     const int swa_cases[2] = {0, 40};
     double worst_fp32 = 0.0, e_card = 0.0, e_bf[4] = {0}, e_hl[4] = {0}, e_h3[4] = {0}, sink_bf = 0.0, sink_x = 0.0;
     double ll_fix = 0.0, fix_ref = 0.0, llfix_ref = 0.0;
+    double e_fp32 = 0.0, e_c3[5] = {0};
     int differ1 = 0, bitexact = 1, ll_same = 1, ll_moves = 0;
 
     for (int trial = 0; trial < 40; trial++) {
@@ -125,6 +126,17 @@ int main(void) {
             fix_ref += rel(a, ref, HD);
             llfix_ref += rel(b, ref, HD);
         }
+        /* the three-piece card form: exact 16-term sums, then the FPU at 24 / 20 / 16 / 12 bits */
+        {
+            static const int bits[5] = {0, 24, 20, 16, 12};
+
+            pn_ik_probe_attend(&pb, 0, 256, out, NULL, NULL);
+            e_fp32 += rel(out, ref, HD);
+            for (int c = 0; c < 5; c++) {
+                pn_ik_probe_attend(&pb, PN_IK_PROBE_C3 | PN_IK_PROBE_FPU(bits[c]), 256, out, NULL, NULL);
+                e_c3[c] += rel(out, ref, HD);
+            }
+        }
         pn_ik_probe_attend(&pb, PN_IK_PROBE_IN, 256, out, NULL, w);
         sink_bf += fabs(w[N] - wref[N]);
         pn_ik_probe_attend(&pb, PN_IK_PROBE_IN | PN_IK_PROBE_SINKX, 256, out, NULL, w);
@@ -148,6 +160,10 @@ int main(void) {
     check(ll_same, "the card's form == the plain probe bit for bit with no hi / lo point");
     check(ll_moves >= 30 && llfix_ref < 1.5 * fix_ref,
           "the card's form moves the fix, and stays within 1.5x of its error (the lo x lo products cost little)");
+    printf("three-piece card form vs the reference: fp32 %.3g; exact sums %.3g, B=24 %.3g, 20 %.3g, 16 %.3g, 12 %.3g\n",
+           e_fp32 / 40, e_c3[0] / 40, e_c3[1] / 40, e_c3[2] / 40, e_c3[3] / 40, e_c3[4] / 40);
+    check(e_c3[0] < 1.5 * e_fp32, "the three-piece form with exact sums is fp32 (within 1.5x of the fp32 probe)");
+    check(e_c3[4] > 30.0 * e_c3[0] && e_c3[3] > 3.0 * e_c3[0], "16- and 12-bit FPU sums move it (the knob can fail)");
     printf("%s\n", failures ? "FAIL" : "PASS");
     return failures != 0;
 }

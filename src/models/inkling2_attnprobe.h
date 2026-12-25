@@ -21,6 +21,12 @@
  * product of two split values is hi.hi + hi.lo + lo.hi (the lo x lo product, about 2^-18, dropped), a 32-wide chunk's
  * three passes in turn, the max from the scores' hi, P = exp((S hi - m) + S lo), the sum ph + pl. Without it the
  * hi / lo points multiply as their exact sums.
+ * PN_IK_PROBE_C3 is the three-piece card form (build 17): every input, S and P as three bf16 (h, m, l: exact fp32);
+ * each product of two split values the six pieces above 2^-24 (hh, hm, mh, hl, mm, lh, in that order, a 32-wide chunk
+ * at a time as the card's matmuls), each matmul's two 16-term sums formed whole and added to an fp32 accumulator (the
+ * MVMUL inner sum, exact, or at B bits with PN_IK_PROBE_FPU(B): every product truncated, or rounded with
+ * PN_IK_PROBE_FPU_RNE, to the grid B bits below the block's largest); the max from S h, P = exp(((Sh - m) + Sm) + Sl),
+ * the sum ph + pm + pl, the sink's seed exp(sink - h); l and O carried in fp32 (three pieces are exact).
  *
  */
 #ifndef PN_INKLING2_ATTNPROBE_H
@@ -48,8 +54,12 @@ enum {
     PN_IK_PROBE_H3_S = 131072u,
     PN_IK_PROBE_H3_P = 262144u,
     PN_IK_PROBE_H3 = 491520u,
-    PN_IK_PROBE_LL = 1048576u     /* the card's hi / lo products (lo x lo dropped), max from S hi */
+    PN_IK_PROBE_LL = 1048576u,    /* the card's hi / lo products (lo x lo dropped), max from S hi */
+    PN_IK_PROBE_C3 = 2097152u,    /* the three-piece card form, the carry fp32 (inkling2_attnprobe.c attend_c3) */
+    PN_IK_PROBE_FPU_SHIFT = 22,   /* with C3: bits 22-26 = B, each matmul's 16-term sums at B bits (0: exact) */
+    PN_IK_PROBE_FPU_RNE = 134217728u /* with B: the products rounded to the grid nearest-even, not truncated */
 };
+#define PN_IK_PROBE_FPU(b) ((unsigned)(b) << PN_IK_PROBE_FPU_SHIFT)
 
 /* The shadow probe's variants (inkling2_fwd_dump --shadow), in record order. kind 0: this probe with
  * `flags` and `block`; 1: pn_ik_flash_order order `flags` (the online orders); 2: variant 0's attention with
@@ -110,6 +120,11 @@ static const pn_ik_probe_variant pn_ik_probe_variants[] = {
     {"fix3-P", 0, PN_IK_FIX3 & ~PN_IK_PROBE_P, 256},
     {"fix3-CY", 0, PN_IK_FIX3 & ~PN_IK_PROBE_CARRY, 256},
     {"fix3card", 0, PN_IK_FIX3 | PN_IK_PROBE_LL, 256},
+    {"c3", 0, PN_IK_PROBE_C3, 256},
+    {"c3b24", 0, PN_IK_PROBE_C3 | PN_IK_PROBE_FPU(24), 256},
+    {"c3b20", 0, PN_IK_PROBE_C3 | PN_IK_PROBE_FPU(20), 256},
+    {"c3b16", 0, PN_IK_PROBE_C3 | PN_IK_PROBE_FPU(16), 256},
+    {"c3b12", 0, PN_IK_PROBE_C3 | PN_IK_PROBE_FPU(12), 256},
     {"base", 3, 0, 0},
     {"mixself", 4, 0, 0},
     {"mix64", 4, PN_IK_MIX_F64, 0},
