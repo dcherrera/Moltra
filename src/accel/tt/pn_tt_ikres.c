@@ -10,6 +10,7 @@
 #ifdef USE_TT
 
 #include "pn_tt_ikres.h"
+#include "pn_tt_replica_map.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +29,8 @@ struct pn_tt_ikres {
     pn_tt_device *device;
     uint32_t strip_tiles, vector_tiles, vectors;
     pn_tt_residency member;
+    uint32_t core;   /* the member's core (its re-arm) */
+    uint64_t rearms; /* re-arms after an idle retire */
     ft_tt_buffer pool, constants, vbuf; /* vbuf: ADD's uploaded v */
     uint16_t *host;                     /* one vector's (or the largest constant's) tiles */
     size_t host_values;
@@ -80,9 +83,38 @@ static int ikr_place(pn_tt_ikres *r, const uint16_t *tiles, uint32_t count, pn_t
     return 0;
 }
 
+/* The program on its core, the circular buffers, started (the arm's, and an idle retire's re-arm). */
+static int ikr_arm_member(pn_tt_ikres *r) {
+    ft_tt_op_ikres_residency residency;
+    ft_tt_launch_cb_entry placed[FT_TT_OP_IKRES_CB_COUNT];
+
+    residency.strip_tiles = r->strip_tiles;
+    if (!pn_tt_prepare_family_on_core(r->device, &r->member, IKRES_PROGRAM, "ikres", IKRES_CORE_ENV, r->core,
+                                      PN_TT_ONCARD_TRIAD_MASK))
+        return -1;
+    if (ft_tt_op_ikres_place_cbs(&residency, placed, r->member.cb_buffer, sizeof(r->member.cb_buffer),
+                                 &r->member.cb_mask) != FT_TT_OK) {
+        fprintf(stderr, "pn_tt: the ikres circular buffers do not fit (%zu B)\n", ft_tt_op_ikres_l1_bytes(&residency));
+        pn_tt_residency_release(&r->member);
+        return -1;
+    }
+    return pn_tt_start_family(&r->member) ? 0 : -1;
+}
+
 static int ikr_run(pn_tt_ikres *r, const uint32_t words[FT_TT_OP_IKRES_WORDS]) {
     const double t0 = ikr_now();
 
+    /* idle-retired (a serve between requests): armed again on its core, its replica table put back */
+    if (!pn_tt_residency_enqueue_ready(&r->member)) {
+        pn_tt_residency_release(&r->member);
+        if (ikr_arm_member(r) != 0 ||
+            pn_tt_publish_replica_map_to(r->device, &r->member, "the ikres residency") != 0) {
+            fprintf(stderr, "pn_tt: ikres did not re-arm on core %u\n", r->core);
+            return -1;
+        }
+        r->member.last_alive_seconds = 0.0; /* just armed: no idle retire before its first completion */
+        r->rearms++;
+    }
     if (pn_tt_residency_enqueue(&r->member, FT_TT_QUEUE_OP_ATTENTION, words, 1u) != 0 ||
         pn_tt_residency_await(&r->member, PN_TT_OP_TIMEOUT_MS) != 0) {
         fprintf(stderr, "pn_tt: ikres: a descriptor (mode %u) did not complete\n", words[0] & 0xFFu);
@@ -95,8 +127,6 @@ static int ikr_run(pn_tt_ikres *r, const uint32_t words[FT_TT_OP_IKRES_WORDS]) {
 
 pn_tt_ikres *pn_tt_ikres_arm(pn_tt_device *device, uint32_t strip_tiles, uint32_t vectors, float eps_norm,
                              float conv_scale) {
-    ft_tt_op_ikres_residency residency;
-    ft_tt_launch_cb_entry placed[FT_TT_OP_IKRES_CB_COUNT];
     pn_tt_ikres *r;
     const char *env = getenv(IKRES_CORE_ENV);
     const uint32_t core = env && *env ? (uint32_t)strtoul(env, NULL, 0) : IKRES_CORE_DEFAULT;
@@ -128,17 +158,8 @@ pn_tt_ikres *pn_tt_ikres_arm(pn_tt_device *device, uint32_t strip_tiles, uint32_
         pn_tt_write_dram(device, r->constants.logical_bank, (uint32_t)r->constants.address, r->host,
                          (size_t)ft_tt_op_ikres_const_tiles() * PN_TT_TILE_BF16) != 0)
         goto fail;
-    residency.strip_tiles = strip_tiles;
-    if (!pn_tt_prepare_family_on_core(device, &r->member, IKRES_PROGRAM, "ikres", IKRES_CORE_ENV, core,
-                                      PN_TT_ONCARD_TRIAD_MASK))
-        goto fail;
-    if (ft_tt_op_ikres_place_cbs(&residency, placed, r->member.cb_buffer, sizeof(r->member.cb_buffer),
-                                 &r->member.cb_mask) != FT_TT_OK) {
-        fprintf(stderr, "pn_tt: the ikres circular buffers do not fit (%zu B)\n", ft_tt_op_ikres_l1_bytes(&residency));
-        pn_tt_residency_release(&r->member);
-        goto fail;
-    }
-    if (!pn_tt_start_family(&r->member))
+    r->core = core;
+    if (ikr_arm_member(r) != 0)
         goto fail;
     fprintf(stderr, "pn_tt: ikres on the card — core %u, E %u, a pool of %u stream vectors (%.1f MiB)\n", core,
             32u * strip_tiles, vectors,
@@ -148,6 +169,10 @@ fail:
     fprintf(stderr, "pn_tt: ikres did not arm\n");
     pn_tt_ikres_release(r);
     return NULL;
+}
+
+const pn_tt_residency *pn_tt_ikres_residency(const pn_tt_ikres *r) {
+    return r ? &r->member : NULL;
 }
 
 void pn_tt_ikres_release(pn_tt_ikres *r) {

@@ -128,6 +128,8 @@ Read through `pn_env()` (`src/core/pn_env.h`): `MOLTRA_<name>` first; when it is
 | Flag | Values | Default | Effect | Source |
 |------|--------|---------|--------|--------|
 | `MOLTRA_HEAP_TUNE` | `0` | on | `0` turns off the glibc heap tuning. | `pn_host_heap.c` |
+| `MOLTRA_MAX_BODY_MB` | MiB, 1–65536 | `512` | `strtoull`; invalid = default (noted on stderr) | Largest request body, Content-Length or chunked; 413 past it. `serve --max-body-mb` wins. | `http_body.c` |
+| `MOLTRA_READ_TIMEOUT_MS` | ms, 0–86400000 | `60000` | `strtol`; invalid = default | A client that sends nothing this long while its request is read gets 408 and is dropped (0 = wait forever). | `http_body.c` |
 | `MOLTRA_NO_THINK` | `1` | off | A hybrid reasoning model gets a closed empty think block unless the request asks otherwise. Read once. | `serve_prompt_tokens.c` |
 | `MOLTRA_REGISTRY_URL` | URL | unset (off) | Dispatch registry the serve process registers its models with. | `registry_client.c` |
 | `MOLTRA_NODE_ID` | string | `node0` | Node id sent to the registry. | `serve_registry.c` |

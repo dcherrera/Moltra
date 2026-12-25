@@ -295,3 +295,5 @@ tests/asr_g1c
 tests/test_llama_cuda_dense
 tests/test_qwen3_asr_ingot
 tests/kokoro_text_ids
+tests/test_vocoder_ops_cuda
+tests/kokoro_cuda_check
