@@ -133,6 +133,10 @@ typedef struct {
     /* Called by pn_llama_kv_cache_free while kv_device is set: the forward that owns the
      * device copy forgets this cache (it must not write to it again). NULL = nothing to do. */
     void (*kv_forget)(void *device, void *cache);
+    /* Non-NULL for a lazy ring (pn_llama_kv_cache_new_lazy): every tensor's data is a slice of
+     * this one anonymous mapping, whose pages cost host RAM only once written. */
+    void *lazy_map;
+    size_t lazy_bytes;
 } pn_llama_kv_cache;
 
 /* ============================================================
@@ -470,6 +474,12 @@ void pn_llama_qweights_free(pn_llama_qweights *qw);
 /* KV cache */
 pn_llama_kv_cache* pn_llama_kv_cache_new(int n_layers, int n_kv_head, int max_seq, int head_dim);
 void pn_llama_kv_cache_free(pn_llama_kv_cache *cache);
+/* The same ring as zero-on-demand pages (llama_kv_lazy.c): for a state whose attention runs on
+ * a die, where the host ring is only a hand-back target. */
+pn_llama_kv_cache* pn_llama_kv_cache_new_lazy(int n_layers, int n_kv_head, int max_seq, int head_dim);
+/* Zero every row: a lazy ring gives its written pages back (zero again on the next read), an
+ * eager one is memset. 0, or -1 when the remap fails (the ring is then memset). */
+int pn_llama_kv_cache_zero(pn_llama_kv_cache *cache);
 
 /* ============================================================
  * Session snapshot — llama-family KV cache at a token position

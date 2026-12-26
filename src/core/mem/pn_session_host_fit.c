@@ -30,7 +30,9 @@ uint64_t pn_session_host_bytes(const pn_config *cfg)
     if (!cfg || !arch_state_is_dense(cfg->arch))
         return 0;
     uint64_t ctx = (uint64_t)pn_dense_session_max_seq(cfg);
-    uint64_t kv = 2ull * (uint64_t)cfg->n_layer * (uint64_t)cfg->n_kv_head *
+    /* A zero-on-demand ring (host_kv_lazy, attention on a die) is written only on a hand-back,
+     * up to the rows the device held: not charged. */
+    uint64_t kv = cfg->host_kv_lazy ? 0 : 2ull * (uint64_t)cfg->n_layer * (uint64_t)cfg->n_kv_head *
                   ctx * (uint64_t)pn_head_dim(cfg) * sizeof(float);
     return kv + (uint64_t)pn_dense_arena_bytes(cfg);
 }

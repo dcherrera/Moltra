@@ -1656,6 +1656,10 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
             pn_gguf_close(gguf);
             return NULL;
         }
+        /* Attention on the die: the device holds the KV, the host ring is only a hand-back target. */
+        model->config.host_kv_lazy = pn_llama_cuda_attention_on_die(model);
+        if (model->config.host_kv_lazy)
+            pn_logf("engine: qwen3asr: host KV ring zero-on-demand (attention on the die)\n");
 #endif
     }
     model->tokenizer = pn_tokenizer_from_gguf(gguf);
@@ -1909,7 +1913,8 @@ pn_state* pn_state_new(pn_model *model) {
     }
     state->host_admitted = session_bytes;
 
-    pn_llama_kv_cache *cache = pn_llama_kv_cache_new(
+    /* host_kv_lazy (a die-resident speech model): the same ring as zero-on-demand pages. */
+    pn_llama_kv_cache *cache = (model->config.host_kv_lazy ? pn_llama_kv_cache_new_lazy : pn_llama_kv_cache_new)(
         model->config.n_layer,
         model->config.n_kv_head,
         max_seq,
@@ -2009,13 +2014,8 @@ void pn_state_reset(pn_state *state) {
     if (state->config && (state->config->arch == PN_ARCH_KOKORO || state->config->arch == PN_ARCH_RIFE))
         return;
     state->pos = 0;
-    pn_llama_kv_cache *kv = (pn_llama_kv_cache *)state->kv_cache;
-    if (kv) {
-        for (int i = 0; i < kv->n_layers; i++) {
-            if (kv->k_cache[i]) tm_zero_(kv->k_cache[i]);
-            if (kv->v_cache[i]) tm_zero_(kv->v_cache[i]);
-        }
-    }
+    /* An eager ring is memset; a lazy one gives its written pages back. */
+    pn_llama_kv_cache_zero((pn_llama_kv_cache *)state->kv_cache);
 }
 
 /* ============================================================
