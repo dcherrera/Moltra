@@ -27,7 +27,7 @@ extern "C" {
  *
  * Text generation: pn_generate(), pn_stream(), pn_stream_tokens()
  * Multi-modal:    pn_infer(), pn_transcribe(), pn_synthesize(),
- *                 pn_describe(), pn_detect(), pn_embed()
+ *                 pn_describe(), pn_detect(), pn_embed(), pn_interp_frames()
  */
 
 /* Opaque types */
@@ -818,11 +818,14 @@ typedef void (*pn_load_progress_fn)(double fraction, const char *stage, void *us
 
 typedef struct {
     const char *profile;          /* "mac-bf16", "cpu", ...: a "mac-" / "cpu" profile loads on the CPU only;
+                                   * "cpu-q8" makes the decoder's matrices Q8_0 at load (a "mac-" q8 one is refused);
                                    * NULL = the model's default placement */
     int threads;                  /* CPU threads for the shared pool if this load creates it; 0 = default */
     pn_load_progress_fn progress; /* may be NULL */
     void *user;
     const volatile int *cancel;   /* nonzero = stop: the load frees everything and returns NULL */
+    int ctx_cap;                  /* context (KV ring) cap in tokens, 0 = the model's default; a speech model
+                                   * cuts audio into passes that fit it */
 } pn_open_opts;
 
 /**
@@ -836,6 +839,7 @@ pn_model *pn_open(const char *path, const pn_open_opts *opts, char *err, size_t 
 #define PN_CAP_EMBED      2u
 #define PN_CAP_TRANSCRIBE 4u
 #define PN_CAP_SPEECH     8u   /* text to speech (pn_tts_synthesize) */
+#define PN_CAP_INTERPOLATE 32u  /* frame interpolation: pn_interp_frames (RIFE) */
 
 /** What a loaded model can do (PN_CAP_*). */
 unsigned pn_model_caps(const pn_model *model);
@@ -848,10 +852,37 @@ typedef struct {
     double decode_tok_s;                   /* last request (0 = none yet) */
     double rtf_last, rtf_p50;              /* transcription: wall / audio seconds (0 = none) */
     double audio_s_total;                  /* audio seconds transcribed since load */
+    double s_per_frame_last;               /* frame interpolation: last request's wall seconds per frame */
+    uint64_t frames_total;                 /* frames interpolated since load */
 } pn_model_status;
 
 /** Fill `out` for `model`. 0, or -1 for a NULL model. */
 int pn_model_status_get(const pn_model *model, pn_model_status *out);
+
+/*
+ * Frame interpolation (RIFE 4.25, arch "rife"; PN_CAP_INTERPOLATE).
+ */
+typedef struct {
+    const uint8_t *rgb0, *rgb1;  /* the two keyframes: RGB8 interleaved, width * height * 3 bytes each */
+    int width, height;           /* 1 .. 4096 each */
+    const float *times;          /* n_times in-between times, each in (0, 1) */
+    int n_times;
+    float scale;                 /* 1.0 (0 = 1.0); 0.5 for big motion */
+} pn_interp_opts;
+
+/** One in-between: frame i at time t (RGB8, valid during the call). Nonzero = cancel. */
+typedef int (*pn_interp_frame_fn)(int i, float t, const uint8_t *rgb, void *user);
+
+/**
+ * The in-betweens of rgb0 -> rgb1 at opts->times, in order, to on_frame. The last two keyframes' Head
+ * features are kept (by content), so consecutive gaps sharing a keyframe compute it once. One request at
+ * a time per model; others wait.
+ * @return 0, 1 when on_frame cancelled, or -1 with the reason in err (not an interpolation model, size,
+ *         times or scale out of range, a backend failure)
+ * Thread-safe: yes. Reentrant: no. Signal-safe: no
+ */
+int pn_interp_frames(pn_model *model, const pn_interp_opts *opts, pn_interp_frame_fn on_frame, void *user,
+                     char *err, size_t err_cap);
 
 #ifdef __cplusplus
 }

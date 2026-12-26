@@ -172,6 +172,7 @@ tests/test_embed_model
 tests/test_embeddings_request
 tests/test_multipart
 tests/test_openai_audio
+tests/test_asr_backend
 tests/test_music_request
 tests/test_openai_music
 
