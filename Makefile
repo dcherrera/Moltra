@@ -3334,6 +3334,11 @@ tests/qwen3tts_codes_check: tests/qwen3tts_codes_check.c $(PN_SRC) $(FOUNDRY_SRC
 	$(CC) $(CFLAGS) -o $@ tests/qwen3tts_codes_check.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# Qwen3-TTS greedy margins per frame (G1a debugging: how close each talker / code predictor pick is).
+tests/qwen3tts_margins: tests/qwen3tts_margins.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen3tts_margins.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # Qwen3-TTS G1a intelligibility: Qwen3-ASR transcripts + WER of rendered WAVs against their lines.
 tests/qwen3tts_asr_check: tests/qwen3tts_asr_check.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/qwen3tts_asr_check.c $(PN_SRC) $(FOUNDRY_SRC) \

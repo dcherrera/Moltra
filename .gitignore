@@ -233,6 +233,7 @@ tests/test_*
 tests/bench_*
 tests/gen_golden_*
 tests/*_check
+tests/qwen3tts_margins
 !tests/*.c
 !tests/*.h
 !tests/*.py
