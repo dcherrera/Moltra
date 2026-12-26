@@ -30,6 +30,11 @@
 #else
 #define LLAMA_CUDA_ROPE_POS0(p) (p)
 #endif
+#if defined(PN_LLAMA_CUDA_RED) && PN_LLAMA_CUDA_RED == 6   /* red: prefill attention scale wrong */
+#define LLAMA_CUDA_PREFILL_SCALE(hd) (1.0f / sqrtf((float)(hd) * 1.5f))
+#else
+#define LLAMA_CUDA_PREFILL_SCALE(hd) (1.0f / sqrtf((float)(hd)))
+#endif
 
 static int prefill_chunk_rows(void)
 {
@@ -114,7 +119,7 @@ static int prefill_layer(pn_model *model, pn_llama_gpu *g, int layer, int pos0, 
                           g->kv_cap, pos0, n);
     if (fc_attn_flash_prefill_ctx(ctx, b->q, d->k_cache, d->v_cache, b->attn, g->n_head,
                                   g->n_kv_head, g->head_dim, g->kv_cap, pos0, n, 0, 0,
-                                  1.0f / sqrtf((float)g->head_dim)) != 0)
+                                  LLAMA_CUDA_PREFILL_SCALE(g->head_dim)) != 0)
         return -1;
     llama_gpu_matvec_nx(ctx, &d->wo, b->attn, b->proj, n);
     fc_add_ctx(ctx, b->x, b->proj, b->x, n * g->n_embd);
