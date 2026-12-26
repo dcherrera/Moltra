@@ -131,6 +131,8 @@ ifdef USE_CUDA
     PN_PTX_DIR    := build/ptx
     PN_PTX_HEADER := $(PN_PTX_DIR)/cuda/fc_cuda_ptx.h
     CFLAGS += -iquote $(PN_PTX_DIR)
+    # Entry points the regenerated header and libmoltra.a must carry.
+    PN_PTX_KERNELS ?= fc_hc_down_q80 fc_hc_down_nx_q80 fc_hc_up_mix_q80 fc_moe_gateup_q80 ingot_cuda_q8
   endif
 else
   LDFLAGS_CUDA =
@@ -741,7 +743,7 @@ $(PN_PTX_HEADER): $(wildcard $(FOUNDRY)/cuda_kernels/*.cu $(FOUNDRY)/cuda_kernel
 	rm -f $(PN_PTX_DIR)/cuda_kernels/*.ptx
 	$(MAKE) -C $(PN_PTX_DIR)/cuda_kernels > $(PN_PTX_DIR)/regen.log 2>&1 || \
 		{ tail -20 $(PN_PTX_DIR)/regen.log; rm -f $@; exit 1; }
-	@for k in fc_hc_down_q80 fc_hc_down_nx_q80 fc_hc_up_mix_q80 fc_moe_gateup_q80 ingot_cuda_q8; do \
+	@for k in $(PN_PTX_KERNELS); do \
 		grep -q "entry $$k" $@ || { echo "regenerated PTX lacks $$k" >&2; rm -f $@; exit 1; }; \
 	done
 	@echo "regenerated $@ from $(FOUNDRY)/cuda_kernels"
@@ -878,8 +880,20 @@ $(LIB_OBJDIR)/%.m.o: %.m
 
 -include $(LIB_DEPS)
 
+# The regenerated PTX header exists before any object compiles: fc_cuda.c includes it through
+# -iquote, and without it there the include falls back to foundry's checked-in copy (which can
+# lack kernels). The depfiles then rebuild what includes it when it is regenerated.
+ifneq ($(PN_PTX_HEADER),)
+$(LIB_OBJS): | $(PN_PTX_HEADER)
+endif
+
 libmoltra.a: $(LIB_OBJS)
 	ar rcs $@ $(LIB_OBJS)
+ifneq ($(PN_PTX_HEADER),)
+	@for k in $(PN_PTX_KERNELS); do \
+		grep -q "entry $$k" $@ || { echo "$@ lacks $$k: built against a stale PTX header" >&2; rm -f $@; exit 1; }; \
+	done
+endif
 	@rm -f libpantheon.a
 	@ln -s libmoltra.a libpantheon.a
 	@echo "built $@ (public header: include/moltra.h)"
