@@ -325,7 +325,7 @@ int pn_q3tts_generate(pn_model *model, const pn_q3tts_gen_opts *o, int **codes_o
     cp_run cp;
     ids_t hist = { 0 }, all = { 0 };
     int rc = -1, have_cp = 0, have_dec = 0;
-    float *logits = NULL, *hidden = NULL, *row = NULL;
+    float *logits = NULL, *raw = NULL, *hidden = NULL, *row = NULL;
     uint32_t *zero = NULL;
     unsigned char *use = NULL;
 
@@ -358,11 +358,12 @@ int pn_q3tts_generate(pn_model *model, const pn_q3tts_gen_opts *o, int **codes_o
         goto out;
     }
     logits = malloc(sizeof(float) * (size_t)m->codec_vocab);
+    raw = malloc(sizeof(float) * (size_t)m->codec_vocab);   /* on_step sees the logits before the sampler masks them */
     hidden = malloc(sizeof(float) * (size_t)d);
     row = malloc(sizeof(float) * (size_t)d);
     zero = calloc((size_t)p.n, sizeof(uint32_t));
     use = malloc((size_t)p.n);
-    if (!logits || !hidden || !row || !zero || !use || !(st = pn_state_new(model)) || cp_init(&cp, m) != 0) {
+    if (!logits || !raw || !hidden || !row || !zero || !use || !(st = pn_state_new(model)) || cp_init(&cp, m) != 0) {
         snprintf(err, err_cap, "out of memory");
         goto out;
     }
@@ -387,12 +388,13 @@ int pn_q3tts_generate(pn_model *model, const pn_q3tts_gen_opts *o, int **codes_o
                 o->on_step(o->step_user, f, 0, logits, m->codec_vocab, -1);
             break;
         }
+        memcpy(raw, logits, sizeof(float) * (size_t)m->codec_vocab);
         if ((codes[0] = pn_q3t_sample(logits, m->codec_vocab, &ts, hist.v, hist.n, &rng)) < 0) {
             snprintf(err, err_cap, "every codec id was masked");
             goto out;
         }
         if (o->on_step)
-            o->on_step(o->step_user, f, 0, logits, m->codec_vocab, codes[0]);
+            o->on_step(o->step_user, f, 0, raw, m->codec_vocab, codes[0]);
         if (codes[0] == m->codec_eos && !forced)
             break;
         const int c0 = forced ? forced[0] : codes[0];
@@ -432,6 +434,7 @@ out:
     free(p.rows);
     free(p.trail);
     free(logits);
+    free(raw);
     free(hidden);
     free(row);
     free(zero);
