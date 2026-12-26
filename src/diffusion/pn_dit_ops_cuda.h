@@ -51,6 +51,11 @@ typedef struct {
     unsigned long long die_tensors, die_bytes; /* decoded on the die (BF16 plain and Q8_0 entries) */
     unsigned long long cpu_tensors;            /* left to the CPU (other modes, no room, no kernels) */
     double die_s;                              /* the die decodes' wall time */
+    unsigned long long match_tensors, match_bytes; /* BF16 match entries decoded on the die */
+    unsigned long long match_walks;            /* their launches (one per layer batch) */
+    double match_s;                            /* build + put + kernel + gather + get */
+    double match_kernel_s;
+    unsigned long long match_pool_peak, match_held_peak; /* die bytes: partner rows; all */
 } pn_dit_cuda_decode_stats;
 
 void pn_dit_cuda_decode_stats_get(pn_dit_cuda_decode_stats *out);

@@ -78,6 +78,10 @@ typedef struct {
                                  * saber's (they share the global env otherwise). */
     int pooling_type;           /* pn_pooling_type from GGUF <arch>.pooling_type;
                                  * PN_POOLING_NONE for a generative model */
+    int host_kv_lazy;           /* 1: each state's host KV ring is zero-on-demand pages
+                                 * (pn_llama_kv_cache_new_lazy) and host admission does not
+                                 * count it: set at load for a die-resident speech model,
+                                 * whose host ring is only a hand-back target */
 } pn_config;
 
 /* GGUF <arch>.pooling_type values (the llama.cpp numbering). Pantheon embeds
