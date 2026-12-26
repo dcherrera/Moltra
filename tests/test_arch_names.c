@@ -3,8 +3,9 @@
 /**
  * @file   test_arch_names.c
  * @brief  pn_model_status_get names every architecture by its own name (the enum and the name table cannot slip
- *         against each other), and a speech-recognition model, whose decoder runs as qwen3, as "qwen3asr";
- *         pn_model_caps says speech for Kokoro, transcription for a speech-recognition model, chat otherwise.
+ *         against each other), and the models whose decoder runs as qwen3 by their attachment: "qwen3asr",
+ *         "qwen3tts"; pn_model_caps says speech for Kokoro and Qwen3-TTS, transcription for speech recognition, chat
+ *         otherwise.
  *
  * @status Done.
  * @issues None
@@ -18,6 +19,8 @@
 
 static int failures;
 
+static void *tts_attach;   /* set: the model carries a Qwen3-TTS attachment */
+
 static const char *status_arch(pn_arch arch, void *asr)
 {
     static pn_model m;
@@ -25,6 +28,7 @@ static const char *status_arch(pn_arch arch, void *asr)
     memset(&m, 0, sizeof(m));
     m.config.arch = arch;
     m.asr = asr;
+    m.tts = tts_attach;
     return pn_model_status_get(&m, &st) == 0 ? st.arch : "(error)";
 }
 
@@ -44,6 +48,7 @@ static void expect_caps(pn_arch arch, void *asr, unsigned want)
     memset(&m, 0, sizeof(m));
     m.config.arch = arch;
     m.asr = asr;
+    m.tts = tts_attach;
     unsigned got = pn_model_caps(&m);
     if (got != want) {
         fprintf(stderr, "FAIL caps of arch %d: %u, want %u\n", (int)arch, got, want);
@@ -53,7 +58,7 @@ static void expect_caps(pn_arch arch, void *asr, unsigned want)
 
 int main(void)
 {
-    static int asr_model;
+    static int asr_model, tts_model;
     expect(PN_ARCH_LLAMA, NULL, "llama");
     expect(PN_ARCH_QWEN3, NULL, "qwen3");
     expect(PN_ARCH_INKLING2, NULL, "inkling2");
@@ -62,6 +67,11 @@ int main(void)
     expect(PN_ARCH_ZIMAGE, NULL, "zimage");
     expect(PN_ARCH_UNKNOWN, NULL, "unknown");
     expect(PN_ARCH_QWEN3, &asr_model, "qwen3asr");
+    expect(PN_ARCH_QWEN3_TTS, NULL, "qwen3tts");
+    tts_attach = &tts_model;
+    expect(PN_ARCH_QWEN3, NULL, "qwen3tts");   /* the talker runs as qwen3 */
+    expect_caps(PN_ARCH_QWEN3, NULL, PN_CAP_SPEECH);
+    tts_attach = NULL;
     expect_caps(PN_ARCH_KOKORO, NULL, PN_CAP_SPEECH);
     expect_caps(PN_ARCH_QWEN3, &asr_model, PN_CAP_TRANSCRIBE);
     expect_caps(PN_ARCH_QWEN3, NULL, PN_CAP_CHAT);
