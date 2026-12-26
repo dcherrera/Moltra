@@ -27,7 +27,8 @@ else
   ARCH_FLAGS = -march=native
 endif
 CFLAGS = -Wall -Wextra -std=c11 -O3 $(ARCH_FLAGS) -ffast-math
-CFLAGS += -I$(FOUNDRY) -I.
+# -I$(INGOT_ROOT) before -I$(FOUNDRY): "ingot/..." is the Ingot submodule, never Foundry's frozen ingot/.
+CFLAGS += -I$(INGOT_ROOT) -I$(FOUNDRY) -I.
 ifneq ($(shell uname -s),Darwin)
   CFLAGS += -D_GNU_SOURCE
 endif
@@ -45,10 +46,18 @@ ifeq ($(wildcard $(FOUNDRY)/tensor/tensor.h),)
 symlink a checkout to ./foundry, clone it as ../foundry, or pass FOUNDRY=/path/to/foundry)
 endif
 
+# Ingot (github.com/dcherrera/Ingot): the submodule third_party/ingot, pinned to the commit
+# Foundry's own third_party/ingot pins (tools/ingot_pin_check.sh). Foundry's ingot/ is frozen.
+INGOT_ROOT ?= third_party/ingot
+INGOT_DIR   = $(INGOT_ROOT)/ingot
+ifeq ($(wildcard $(INGOT_DIR)/core/ingot_version.h),)
+  $(error third_party/ingot is empty: run git submodule update --init)
+endif
+
 # Debug build
 ifdef DEBUG
 CFLAGS = -Wall -Wextra -std=c11 -O0 -g -DDEBUG
-CFLAGS += -I$(FOUNDRY) -I.
+CFLAGS += -I$(INGOT_ROOT) -I$(FOUNDRY) -I.
 endif
 
 # ============================================================
@@ -638,28 +647,25 @@ SERVE_SRC = \
 	src/serve/router.c \
 	src/serve/router_command.c
 
-# Foundry's Ingot codec (foundry ingot/): Pantheon Local decodes catalog .ingot downloads
+# The Ingot codec (the submodule, INGOT_DIR): Pantheon Local decodes catalog .ingot downloads
 # (src/local/ingot_fetch.c). An archive compiled with the codec's own flags — never
 # -ffast-math — and listed last in SERVE_SRC so every link of the serve resolves against it.
-# The codec calls foundry's safetensors.c, which is NOT in the archive: GNU ld pulls archive members
-# in command-line order, so a copy here clashed with FOUNDRY_SRC's (multiple definition of
-# fs_writer_save). Links that use the archive without FOUNDRY_SRC add safetensors.c themselves.
+# Ingot's safetensors and SHA-256 copies are ingot_fs_* / ingot_sha256_*, so they sit in the
+# archive without clashing with FOUNDRY_SRC's safetensors.c (fs_*) or ft_sha256.c.
 # Switching build configs needs `rm -rf build`, as for libmoltra.a.
 INGOT_OBJDIR = build/ingot
 INGOT_LIB    = $(INGOT_OBJDIR)/libpn_ingot.a
-# Every codec source foundry's ingot/ has (a new foundry file links without a Makefile change).
-INGOT_SRC = $(wildcard $(FOUNDRY)/ingot/core/*.c $(FOUNDRY)/ingot/codec/*.c \
-	$(FOUNDRY)/ingot/container/*.c) $(FOUNDRY)/tt/convert/ft_sha256.c
+# Every codec source Ingot has (a new Ingot file links without a Makefile change).
+INGOT_SRC = $(wildcard $(INGOT_DIR)/core/*.c $(INGOT_DIR)/codec/*.c $(INGOT_DIR)/container/*.c)
 # CUDA: a coded Qwen4 trunk decodes on the dies at load (ingot_fc_decode through fc_cuda; the
-# kernels are embedded in the regenerated PTX header).
+# kernels are embedded in the regenerated PTX header). The fc_cuda adapter is Foundry's.
 ifdef USE_CUDA
-  INGOT_SRC += $(FOUNDRY)/ingot/cuda/ingot_cuda_image.c $(FOUNDRY)/ingot/cuda/ingot_cuda_fc.c
-  INGOT_SRC += $(wildcard $(FOUNDRY)/ingot/cuda/ingot_cuda_walk_host.c)   # ingot_cuda_fc's walk (newer foundry)
+  INGOT_SRC += $(INGOT_DIR)/cuda/ingot_cuda_image.c $(INGOT_DIR)/cuda/ingot_cuda_walk_host.c \
+	$(FOUNDRY)/cuda/ingot_cuda_fc.c
 endif
 INGOT_OBJS = $(addprefix $(INGOT_OBJDIR)/,$(notdir $(INGOT_SRC:.c=.o)))
-INGOT_HDR  = $(wildcard $(FOUNDRY)/ingot/*/*.h) $(FOUNDRY)/tt/convert/ft_sha256.h \
-	$(FOUNDRY)/safetensors/safetensors.h
-INGOT_CFLAGS = -std=c11 -O2 $(ARCH_FLAGS) -Wall -Wextra -pedantic -pthread -I$(FOUNDRY) \
+INGOT_HDR  = $(wildcard $(INGOT_DIR)/*/*.h) $(FOUNDRY)/cuda/ingot_cuda_fc.h
+INGOT_CFLAGS = -std=c11 -O2 $(ARCH_FLAGS) -Wall -Wextra -pedantic -pthread -I$(INGOT_ROOT) -I$(FOUNDRY) \
 	-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE
 
 # Pantheon Local (appliance mode, `pantheon local`). Its own folder; linked into
@@ -726,20 +732,24 @@ endif
 # cannot see) from silently reusing a binary built with different flags.
 # ============================================================
 PN_HDR      := $(shell find -L src include cli tests -name '*.h' 2>/dev/null)
-FOUNDRY_HDR := $(shell find -L $(FOUNDRY) -name '.git' -prune -o -name '*.h' -print 2>/dev/null)
-ALL_HDR     := $(PN_HDR) $(FOUNDRY_HDR) $(PN_PTX_HEADER)
+# Foundry's frozen ingot/ and its own third_party/ (an Ingot checkout Moltra does not build) are pruned.
+FOUNDRY_HDR := $(shell find -L $(FOUNDRY) \( -name '.git' -o -path '$(FOUNDRY)/ingot' -o -path '$(FOUNDRY)/third_party' \) \
+	-prune -o -name '*.h' -print 2>/dev/null)
+INGOT_ALL_HDR := $(shell find -L $(INGOT_DIR) -name '*.h' -print 2>/dev/null)
+ALL_HDR     := $(PN_HDR) $(FOUNDRY_HDR) $(INGOT_ALL_HDR) $(PN_PTX_HEADER)
 
 # The regenerated PTX header (USE_CUDA=1, PN_PTX_REGEN on; see the CUDA block). A copy of
 # foundry's cuda_kernels is built with foundry's own Makefile, which writes ../cuda/fc_cuda_ptx.h,
-# i.e. $(PN_PTX_HEADER). Fails the build when nvcc is missing or the Qwen4 kernels are absent.
+# i.e. $(PN_PTX_HEADER). Ingot's kernels are copied to the path ingot_decode.cu and ple_engram.cu
+# include them from (../third_party/ingot/ingot/cuda). Fails the build when nvcc is missing or the Qwen4 kernels are absent.
 ifneq ($(PN_PTX_HEADER),)
 $(PN_PTX_HEADER): $(wildcard $(FOUNDRY)/cuda_kernels/*.cu $(FOUNDRY)/cuda_kernels/*.cuh) \
-		$(wildcard $(FOUNDRY)/ingot/cuda/*.cu $(FOUNDRY)/ingot/cuda/*.h) \
+		$(wildcard $(INGOT_DIR)/cuda/*.cu $(INGOT_DIR)/cuda/*.cuh $(INGOT_DIR)/cuda/*.h) \
 		$(FOUNDRY)/cuda_kernels/Makefile
 	rm -rf $(PN_PTX_DIR)
-	mkdir -p $(PN_PTX_DIR)/cuda $(PN_PTX_DIR)/ingot
+	mkdir -p $(PN_PTX_DIR)/cuda $(PN_PTX_DIR)/third_party/ingot/ingot
 	cp -R $(FOUNDRY)/cuda_kernels $(PN_PTX_DIR)/cuda_kernels
-	cp -R $(FOUNDRY)/ingot/cuda $(PN_PTX_DIR)/ingot/cuda
+	cp -R $(INGOT_DIR)/cuda $(PN_PTX_DIR)/third_party/ingot/ingot/cuda
 	rm -f $(PN_PTX_DIR)/cuda_kernels/*.ptx
 	$(MAKE) -C $(PN_PTX_DIR)/cuda_kernels > $(PN_PTX_DIR)/regen.log 2>&1 || \
 		{ tail -20 $(PN_PTX_DIR)/regen.log; rm -f $@; exit 1; }
@@ -807,14 +817,41 @@ PN_ALL_BINS := $(foreach b,$(PN_BACKENDS),moltra-$(b) pantheon-$(b))
 # Targets
 # ============================================================
 
-.PHONY: all clean test moltra pantheon moltra-convert pantheon-convert $(PN_BIN) $(PN_OLD_BIN)
+.PHONY: all clean test moltra pantheon moltra-convert pantheon-convert $(PN_BIN) $(PN_OLD_BIN) \
+	ingot-pin-check ingot-shadow-check
 
 all: moltra
+
+# Moltra's third_party/ingot and Foundry's must pin one Ingot commit (tools/ingot_pin_check.sh).
+# Order-only before every Ingot object, the binary, libmoltra.a and test; its own CI step too.
+ingot-pin-check:
+	@FOUNDRY=$(FOUNDRY) sh tools/ingot_pin_check.sh
+
+# Every TU that includes an Ingot header reads it from $(INGOT_ROOT), never Foundry's frozen
+# $(FOUNDRY)/ingot/ (an -I order slip would compile the frozen copy silently). Part of `make test`.
+INGOT_SHADOW_TU := $(shell grep -l -E '^[[:space:]]*\#[[:space:]]*include "(ingot/|cuda/ingot_cuda_fc\.h)' \
+	src/*.c src/*/*.c src/*/*/*.c tests/*.c 2>/dev/null)
+INGOT_SHADOW_FROZEN := $(patsubst ./%,%,$(FOUNDRY))/ingot/
+ingot-shadow-check:
+	@mkdir -p build
+	@d=build/ingot_shadow.deps; : > $$d; \
+	for f in $(INGOT_SHADOW_TU); do \
+	    $(CC) $(CFLAGS) -MM -MG $$f >> $$d || { echo "ingot-shadow-check: -MM failed: $$f" >&2; exit 1; }; \
+	done; \
+	for f in $(INGOT_SRC); do \
+	    $(CC) $(INGOT_CFLAGS) -MM -MG $$f >> $$d || { echo "ingot-shadow-check: -MM failed: $$f" >&2; exit 1; }; \
+	done; \
+	bad=$$(tr ' \\' '\n\n' < $$d | sed 's|^\./||' | grep -F '$(INGOT_SHADOW_FROZEN)' | sort -u); \
+	if [ -n "$$bad" ]; then \
+	    echo "ingot-shadow-check: FAIL, these resolve to Foundry's frozen ingot/ (put -I$(INGOT_ROOT) before -I$(FOUNDRY)):" >&2; \
+	    echo "$$bad" >&2; exit 1; \
+	fi; \
+	echo "ingot-shadow-check: ok ($(words $(INGOT_SHADOW_TU) $(INGOT_SRC)) TUs, every Ingot header from $(INGOT_ROOT))"
 
 # CLI binary, named for its backend.  PHONY (as `pantheon` always was): make
 # cannot see a flag change, so a rebuild is the only thing that keeps
 # USE_CUDA=1 from silently reusing a CPU object graph.
-$(PN_BIN): cli/main.c cli/transcribe.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(PN_PTX_HEADER)
+$(PN_BIN): cli/main.c cli/transcribe.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(PN_PTX_HEADER) | ingot-pin-check
 	$(CC) $(CFLAGS) -o $@ cli/main.c cli/transcribe.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 	@echo "built $@ (backend $(PN_BACKEND_SUFFIX:-%=%), commit $(PN_BUILD_COMMIT)$(PN_BUILD_DIRTY))"
@@ -887,7 +924,7 @@ ifneq ($(PN_PTX_HEADER),)
 $(LIB_OBJS): | $(PN_PTX_HEADER)
 endif
 
-libmoltra.a: $(LIB_OBJS)
+libmoltra.a: $(LIB_OBJS) | ingot-pin-check
 	ar rcs $@ $(LIB_OBJS)
 ifneq ($(PN_PTX_HEADER),)
 	@for k in $(PN_PTX_KERNELS); do \
@@ -910,7 +947,7 @@ libpantheon.a: libmoltra.a
 
 # The Ingot archive (INGOT_SRC above), with the codec's own flags.
 define INGOT_OBJ_RULE
-$(INGOT_OBJDIR)/$(notdir $(1:.c=.o)): $(1) $(INGOT_HDR)
+$(INGOT_OBJDIR)/$(notdir $(1:.c=.o)): $(1) $(INGOT_HDR) | ingot-pin-check
 	@mkdir -p $(INGOT_OBJDIR)
 	$$(CC) $$(INGOT_CFLAGS) -c $(1) -o $$@
 endef
@@ -1090,7 +1127,7 @@ define newline
 
 endef
 
-test: $(HOST_TESTS)
+test: ingot-pin-check ingot-shadow-check $(HOST_TESTS)
 	$(foreach t,$(HOST_TEST_RUNS),$(call test_runs,$(t))$(newline))
 
 tests/test_build: tests/test_build.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
