@@ -2,6 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 #include "engine.h"
 #include "../models/qwen3_asr_load.h"
+#include "../models/llama_q8_load.h"
 #include "../models/qwen3tts_cp_dev.h"
 #include "../models/qwen3tts_model.h"
 #include "engine_pool.h"
@@ -28,6 +29,7 @@
 #include "../models/bonsai.h"
 #include "../models/tts.h"
 #include "../models/zimage.h"
+#include "../models/rife_model.h"
 #include "../models/qwen4exp.h"
 #include "../models/qwen4exp_serve.h"
 #include "../models/inkling2_engine.h"
@@ -274,6 +276,13 @@ static tm_tensor *zimage_no_token_forward(pn_model *model, uint32_t token, pn_st
     return NULL;
 }
 
+/* A frame interpolation model has no token forward. */
+static tm_tensor *rife_no_token_forward(pn_model *model, uint32_t token, pn_state *state) {
+    (void)model, (void)token, (void)state;
+    pn_logf("engine: a RIFE model interpolates frames (pn_interp_frames, moltra interpolate), not tokens");
+    return NULL;
+}
+
 static pn_arch detect_arch_from_gguf(pn_gguf_file *gguf) {
     const char *arch = pn_gguf_get_str(gguf, "general.architecture");
     if (!arch) return PN_ARCH_UNKNOWN;
@@ -289,6 +298,7 @@ static pn_arch detect_arch_from_gguf(pn_gguf_file *gguf) {
     if (strcmp(arch, "qwen3asr") == 0) return PN_ARCH_QWEN3_ASR;
     if (strcmp(arch, "qwen3tts") == 0) return PN_ARCH_QWEN3_TTS;
     if (strcmp(arch, "zimage") == 0) return PN_ARCH_ZIMAGE;
+    if (strcmp(arch, "rife") == 0) return PN_ARCH_RIFE;
     if (strcmp(arch, "phi") == 0)   return PN_ARCH_PHI;
     if (strcmp(arch, "phi3") == 0)  return PN_ARCH_PHI;
     if (strcmp(arch, "mistral") == 0) return PN_ARCH_MISTRAL;
@@ -1288,6 +1298,25 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         model->forward = kokoro_no_token_forward;
         return model;
     }
+    /* RIFE: its own loader reads the file (plain GGUF or a kept .ingot) on the CPU (rife_model.h). */
+    if (arch == PN_ARCH_RIFE) {
+        char why[256] = "out of memory";
+        pn_model *model = calloc(1, sizeof(pn_model));
+        pn_rife_model *r = NULL;
+
+        pn_gguf_close(gguf);
+        if (!model || !(model->path = strdup(path)) || !(r = pn_rife_model_open(path, why, sizeof(why)))) {
+            pn_logf("pn_load: %s", why);
+            pn_load_guard_refuse(path, why);
+            if (model) free(model->path);
+            free(model);
+            return NULL;
+        }
+        model->config.arch = arch;
+        model->weights = r;
+        model->forward = rife_no_token_forward;
+        return model;
+    }
 
     /* Only the Qwen4 loader decodes a coded GGUF's tensors (layer by layer at upload); every other
      * loader reads the mapping directly, whose coded bytes fault. */
@@ -1531,6 +1560,18 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
             model->weights = qw;
             model->forward = pn_llama_forward;
             pn_logf("engine: using quantized weights (zero-copy mmap)\n");
+            if (opts && opts->q8_weights) {
+                int n_q8 = pn_llama_qweights_to_q8(qw);
+                if (n_q8 < 0) {
+                    pn_logf("engine: out of memory making the Q8_0 weights\n");
+                    model->weights = NULL;
+                    pn_llama_qweights_free(qw);
+                    pn_model_free(model);
+                    pn_gguf_close(gguf);
+                    return NULL;
+                }
+                pn_logf("engine: %d matrices to Q8_0 at load\n", n_q8);
+            }
 #ifdef USE_CUDA
             /* Plain-Llama GPU forward: upload the (non-MoE) weights to a single
              * die and select the CUDA forward. No GPU or a failed upload is
@@ -1742,6 +1783,8 @@ void pn_model_free(pn_model *model) {
             if (gguf) pn_gguf_close(gguf);
         } else if (model->config.arch == PN_ARCH_KOKORO) {
             pn_tts_close((pn_tts *)model->weights);
+        } else if (model->config.arch == PN_ARCH_RIFE) {
+            pn_rife_model_close((pn_rife_model *)model->weights);
         } else if (model->config.arch == PN_ARCH_QWEN4EXP) {
             pn_qwen4exp_engine_close((pn_qwen4exp_engine *)model->weights);
         } else if (model->config.arch == PN_ARCH_INKLING2) {
@@ -1831,8 +1874,8 @@ pn_state* pn_state_new(pn_model *model) {
         return state;
     }
 
-    /* Kokoro: a speech model keeps no token state. */
-    if (model->config.arch == PN_ARCH_KOKORO) {
+    /* Kokoro (speech) and RIFE (frames) keep no token state. */
+    if (model->config.arch == PN_ARCH_KOKORO || model->config.arch == PN_ARCH_RIFE) {
         state->arena = NULL;
         return state;
     }
@@ -1923,7 +1966,7 @@ pn_state* pn_state_new(pn_model *model) {
 
 void pn_state_free(pn_state *state) {
     if (!state) return;
-    if (state->config && state->config->arch == PN_ARCH_KOKORO) {
+    if (state->config && (state->config->arch == PN_ARCH_KOKORO || state->config->arch == PN_ARCH_RIFE)) {
         free(state);
         return;
     }
@@ -1991,7 +2034,7 @@ void pn_state_reset(pn_state *state) {
         pn_inkling2_state_reset(state);
         return;
     }
-    if (state->config && state->config->arch == PN_ARCH_KOKORO)
+    if (state->config && (state->config->arch == PN_ARCH_KOKORO || state->config->arch == PN_ARCH_RIFE))
         return;
     state->pos = 0;
     pn_llama_kv_cache *kv = (pn_llama_kv_cache *)state->kv_cache;

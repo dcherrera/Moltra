@@ -12,7 +12,7 @@
  *         last row is the eos step), NNN.cplogits f32 [frames][15][2048], NNN.steps (frame k pick margin; talker
  *         margins over the ids our sampler can pick: codes 0-2047 and eos), NNN.pcm f32 24 kHz (the codes through
  *         the model's codec, chunked as the reference: the codec gate's oracle), NNN.xvec (the speaker encoder
- *         on that waveform).
+ *         on that waveform). A line whose NNN.xvec (written last) is there at full size is kept: a dump resumes.
  *         --ref runs, per line: FREE, greedy on the die vs the dump's picks: identical, or identical up to the first
  *         step whose top-2 margin (either side) is < 1e-4 (a near tie: reported), else a failure; FORCED, the dump's
  *         codes fed in: argmax agreement of every step (talker over the pickable ids, code predictor over its
@@ -165,6 +165,15 @@ static int dump_line(pn_model *m, const char *text, int max_frames, const char *
     rec_t r;
     int *codes = NULL, frames = 0, rc = -1;
     char path[1024];
+    snprintf(path, sizeof(path), "%s/%03d.xvec", dir, n);
+    FILE *done = fopen(path, "rb");
+    long have = done && fseek(done, 0, SEEK_END) == 0 ? ftell(done) : -1;
+    if (done)
+        fclose(done);
+    if (have == (long)(sizeof(float) * (size_t)((const pn_q3tts_model *)m->tts)->spk.dim)) {
+        printf("%03d: kept (dumped before)\n", n);
+        return 0;
+    }
     if (rec_init(&r, m->tts, max_frames) == 0 && run(m, text, max_frames, &r, NULL, 0, &codes, &frames) == 0) {
         snprintf(path, sizeof(path), "%s/%03d.codes", dir, n);
         rc = spit(path, codes, sizeof(int) * (size_t)frames * CB);

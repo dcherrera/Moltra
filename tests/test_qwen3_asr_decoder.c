@@ -177,7 +177,7 @@ int main(void)
     float *embd = noise((size_t)D * V, 1, 0.5f);
     CHECK(g_head && embd && write_tiny(path, 0) == 0);
     char err[256];
-    pn_open_opts o = { "cpu", 1, NULL, NULL, NULL };
+    pn_open_opts o = { "cpu", 1, NULL, NULL, NULL, 0 };
     pn_model *m = pn_open(path, &o, err, sizeof(err));
     pn_state *st = m ? pn_state_new(m) : NULL;
     pn_asr_decoder dec;
@@ -294,6 +294,20 @@ int main(void)
     CHECK(ring >= pn_asr_encoder_tokens(1210 * 100) + 1024 && ring <= 20000);
     c.ctx_cap = pn_asr_ring_cap(4096, &hp);
     CHECK(pn_dense_session_max_seq(&c) == 4096);
+
+    /* Passes follow the ring: the default holds the reference's 1200 s, a ring made for 300 s holds 300 s, and each
+     * pass is the longest whole-second piece whose rows (cut slack 10 s, prompt 256, new tokens 1024) fit. */
+    CHECK(pn_asr_pass_seconds(pn_asr_ring_cap(0, &hp), &hp) == 1200.0);
+    int ring300 = pn_asr_encoder_tokens(310 * 100 + 1) + 256 + 1024;
+    CHECK(pn_asr_pass_seconds(ring300, &hp) == 300.0);
+    int rings[] = { 2000, 4096, ring300, 9000 };
+    for (int i = 0; i < 4; i++) {
+        double s = pn_asr_pass_seconds(rings[i], &hp);
+        int fits = pn_asr_encoder_tokens((int)(s + 10) * 100 + 1) + 1280 <= rings[i];
+        int next = pn_asr_encoder_tokens((int)(s + 11) * 100 + 1) + 1280 <= rings[i];
+        CHECK(s > 0 && fits && !next);
+    }
+    CHECK(pn_asr_pass_seconds(1280, &hp) <= 0);
 
     pn_asr_decoder_close(&dec);
     CHECK(dec.ctx == NULL);

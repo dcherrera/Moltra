@@ -23,6 +23,7 @@
 #include "load_progress.h"
 #include "pn_log.h"
 #include "qweight.h"
+#include "../models/rife_model.h"
 #ifdef USE_THREADS
 #include "threadpool/threadpool.h"
 #endif
@@ -113,6 +114,13 @@ static int cpu_profile(const char *profile)
                        strncmp(profile, "cpu-", 4) == 0);
 }
 
+/* "cpu-q8", "k80-q8": matrices to Q8_0 at load. A Mac q8 profile is not offered (refused in pn_open). */
+static int q8_profile(const char *profile)
+{
+    size_t n = profile ? strlen(profile) : 0;
+    return n >= 3 && strcmp(profile + n - 3, "-q8") == 0;
+}
+
 pn_model *pn_open(const char *path, const pn_open_opts *o, char *err, size_t err_cap)
 {
     struct stat st;
@@ -122,6 +130,11 @@ pn_model *pn_open(const char *path, const pn_open_opts *o, char *err, size_t err
     pn_log_clear();
     if (!path || stat(path, &st) != 0) {
         snprintf(err, err_cap, "cannot open %s: %s", path ? path : "(null)", path ? strerror(errno) : "no path");
+        return NULL;
+    }
+    if (o && o->profile && strncmp(o->profile, "mac-", 4) == 0 && q8_profile(o->profile)) {
+        snprintf(err, err_cap, "profile %s is not offered: Q8_0 is slower and larger than mac-bf16 on the Mac CPU",
+                 o->profile);
         return NULL;
     }
     if (cancel_requested(o)) {
@@ -134,8 +147,10 @@ pn_model *pn_open(const char *path, const pn_open_opts *o, char *err, size_t err
     pn_load_opts lo;
     memset(&lo, 0, sizeof(lo));
     lo.cpu_only = o && cpu_profile(o->profile);
+    lo.q8_weights = o && q8_profile(o->profile);
+    lo.ctx_cap = o && o->ctx_cap > 0 ? o->ctx_cap : 0;
     pn_load_progress_hook(layer_hook, &ctx);
-    pn_model *m = pn_load_ex(path, lo.cpu_only ? &lo : NULL);
+    pn_model *m = pn_load_ex(path, lo.cpu_only || lo.q8_weights || lo.ctx_cap ? &lo : NULL);
     pn_load_progress_hook(NULL, NULL);
     if (m && cancel_requested(o)) {
         pn_model_free(m);
@@ -158,6 +173,8 @@ unsigned pn_model_caps(const pn_model *model)
         return 0;
     if (model->config.arch == PN_ARCH_KOKORO || model->tts)
         return PN_CAP_SPEECH;
+    if (model->config.arch == PN_ARCH_RIFE)
+        return PN_CAP_INTERPOLATE;
     if (model->asr)
         return PN_CAP_TRANSCRIBE;
     return pn_embed_dim(model) > 0 ? PN_CAP_EMBED : PN_CAP_CHAT;
@@ -170,7 +187,8 @@ static const char *arch_name(pn_arch arch)
         [PN_ARCH_MISTRAL] = "mistral",     [PN_ARCH_MIXTRAL] = "mixtral",   [PN_ARCH_RWKVX] = "rwkvx",
         [PN_ARCH_QWEN35MOE] = "qwen35moe", [PN_ARCH_QWEN3] = "qwen3",       [PN_ARCH_BONSAI] = "bonsai",
         [PN_ARCH_QWEN4EXP] = "qwen4exp",   [PN_ARCH_INKLING2] = "inkling2", [PN_ARCH_QWEN3_ASR] = "qwen3asr",
-        [PN_ARCH_KOKORO] = "kokoro",       [PN_ARCH_ZIMAGE] = "zimage",     [PN_ARCH_QWEN3_TTS] = "qwen3tts",
+        [PN_ARCH_KOKORO] = "kokoro",       [PN_ARCH_ZIMAGE] = "zimage",     [PN_ARCH_RIFE] = "rife",
+        [PN_ARCH_QWEN3_TTS] = "qwen3tts",
     };
     /* One name per architecture: a pn_arch appended without its name here fails the build. */
     _Static_assert(sizeof(names) / sizeof(names[0]) == PN_ARCH_UNKNOWN, "arch_name: a pn_arch has no name");
@@ -189,5 +207,9 @@ int pn_model_status_get(const pn_model *model, pn_model_status *out)
     out->backend = pn_model_on_accelerator(model) ? "accelerator" : "cpu";
     out->weights_bytes = model->path && stat(model->path, &st) == 0 ? (uint64_t)st.st_size : 0;
     out->host_bytes = model->host_admitted;
+    if (model->config.arch == PN_ARCH_RIFE && model->weights) {
+        out->arch = "rife";
+        pn_rife_model_stats((pn_rife_model *)model->weights, &out->s_per_frame_last, &out->frames_total, &out->busy);
+    }
     return 0;
 }
