@@ -29,6 +29,7 @@
 
 #include "gguf.h"
 #include "ingot/container/ingot_format.h"
+#include "ingot/container/ingot_reader.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -51,6 +52,13 @@ pn_gguf_file *pn_gguf_open_any(const char *path);
 
 /** Whether `file` decodes its tensors at load (opened from a .ingot). */
 bool pn_gguf_is_coded(const pn_gguf_file *file);
+
+/**
+ * A coded file's reader (its directory and payloads; the decode fn's entries point into it), or
+ * NULL for a plain GGUF. A die decoder that decodes whole groups of entries (match tensors and
+ * their sources) finds them here. Valid until pn_gguf_close.
+ */
+const ingot_reader *pn_gguf_coded_reader(const pn_gguf_file *file);
 
 /** Picks tensors by name; NULL picks every tensor. */
 typedef bool (*pn_gguf_tensor_pick)(const char *name, void *ctx);

@@ -1,3 +1,6 @@
 [submodule "foundry"]
 	path = foundry
 	url = https://github.com/dcherrera/Foundry.git
+[submodule "third_party/ingot"]
+	path = third_party/ingot
+	url = https://github.com/dcherrera/Ingot.git
