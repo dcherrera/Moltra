@@ -34,7 +34,7 @@
 #include "ingot/codec/ingot_q8.h"
 #include "ingot/codec/ingot_qtensor.h"
 #include "ingot/core/ingot_error.h"
-#include "ingot/cuda/ingot_cuda_fc.h"
+#include "cuda/ingot_cuda_fc.h"
 
 typedef struct pn_qwen4exp_cuda pn_q4c;
 

@@ -53,7 +53,7 @@ void pn_dit_cuda_decode_stats_get(pn_dit_cuda_decode_stats *out) {
 
 #include "../formats/gguf_ingot.h"
 #include "ingot/core/ingot_error.h"
-#include "ingot/cuda/ingot_cuda_fc.h"
+#include "cuda/ingot_cuda_fc.h"
 #include "pn_dit_ops_cuda_internal.h"
 
 #ifndef ZC_RED
