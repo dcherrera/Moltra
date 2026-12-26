@@ -141,7 +141,8 @@ ifdef USE_CUDA
     PN_PTX_HEADER := $(PN_PTX_DIR)/cuda/fc_cuda_ptx.h
     CFLAGS += -iquote $(PN_PTX_DIR)
     # Entry points the regenerated header and libmoltra.a must carry.
-    PN_PTX_KERNELS ?= fc_hc_down_q80 fc_hc_down_nx_q80 fc_hc_up_mix_q80 fc_moe_gateup_q80 ingot_cuda_q8
+    PN_PTX_KERNELS ?= fc_hc_down_q80 fc_hc_down_nx_q80 fc_hc_up_mix_q80 fc_moe_gateup_q80 ingot_cuda_q8 \
+                      ingot_cuda_match_walk ingot_cuda_gather_rows
   endif
 else
   LDFLAGS_CUDA =
