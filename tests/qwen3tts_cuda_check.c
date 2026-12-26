@@ -128,6 +128,8 @@ static void on_step(void *user, int frame, int k, const float *logits, int n, in
     r->agree += pick(logits, n, k, r->eos, &mg) == want;
     r->total++;
     for (int i = 0; i < n; i++) {
+        if (logits[i] <= -1e29f || ref[i] <= -1e29f)   /* a masked id (the eos step): the pick above counts it */
+            continue;
         double d = fabs((double)logits[i] - ref[i]);
         r->max_d = d > r->max_d ? d : r->max_d;
     }
