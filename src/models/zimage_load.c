@@ -389,6 +389,9 @@ static int load_config(zim_model *m) {
     m->t_scale = pn_gguf_get_f32(g, "zimage.dit.t_scale", 1000.0f);
     m->eps = pn_gguf_get_f32(g, "zimage.dit.attention.layer_norm_rms_epsilon", 1e-5f);
     m->qk_eps = m->eps;     /* diffusers: the q / k RMSNorm takes the blocks' eps */
+    /* probe only (branch zimage-qk-eps-probe, not for main): sd.cpp 43c763e8 builds its q/k RMSNorm with 1e-6 */
+    if (getenv("PN_ZIMAGE_QK_EPS"))
+        m->qk_eps = strtof(getenv("PN_ZIMAGE_QK_EPS"), NULL);
     m->final_eps = 1e-6f;   /* final LayerNorm (no affine) */
     m->sched_shift = pn_gguf_get_f32(g, "zimage.sched.shift", 3.0f);
     m->steps = (int)pn_gguf_get_u32(g, "zimage.sched.steps", 8);
