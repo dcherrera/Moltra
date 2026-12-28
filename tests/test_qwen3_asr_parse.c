@@ -2,8 +2,9 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   test_qwen3_asr_parse.c
- * @brief  Qwen3-ASR output handling: the tagged / "language None" / untagged / forced-language parse and the
- *         repetition fix (character runs, patterns, recursion, code points not bytes).
+ * @brief  Qwen3-ASR output handling: the tagged / "language None" / untagged / forced-language parse, the
+ *         repetition fix (character runs, patterns, recursion, code points not bytes), and the whole-UTF-8 prefix
+ *         a streamed delta stops at.
  *
  * @status Done.
  * @issues None
@@ -29,6 +30,16 @@ static void check_parse(const char *raw, const char *forced, const char *want_te
         failures++;
     }
     free(text);
+}
+
+/* pn_asr_utf8_whole(s, n) == want */
+static void check_whole(const char *s, size_t n, size_t want)
+{
+    size_t got = pn_asr_utf8_whole(s, n);
+    if (got != want) {
+        fprintf(stderr, "FAIL utf8_whole(%zu bytes) = %zu, want %zu\n", n, got, want);
+        failures++;
+    }
 }
 
 static char *repeat(const char *unit, int times, const char *tail)
@@ -77,6 +88,14 @@ int main(void)
         failures++;
     }
     free(mixed);
+    check_whole("ab", 2, 2);
+    check_whole("ab\xc3", 3, 2);          /* \xc3\xa4 = ä, its second byte not decoded yet */
+    check_whole("ab\xc3\xa4", 4, 4);
+    check_whole("\xe4\xbd", 2, 0);        /* half of a 3-byte character */
+    check_whole("\xe4\xbd\xa0", 3, 3);
+    check_whole("x\xf0\x9f\x98", 4, 1);   /* 3 of a 4-byte character */
+    check_whole("\xf0\x9f\x98\x80", 4, 4);
+    check_whole("", 0, 0);
     if (failures) {
         fprintf(stderr, "test_qwen3_asr_parse: %d failure(s)\n", failures);
         return 1;

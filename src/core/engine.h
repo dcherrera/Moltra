@@ -35,8 +35,11 @@ typedef enum {
     PN_ARCH_BONSAI,       /* PrismML Bonsai-27B: qwen35-family hybrid, dense SwiGLU FFN + native ternary (own forward entry, shares qwen35moe blocks) */
     PN_ARCH_QWEN4EXP,     /* Qwen4 (GGUF arch "qwen4exp"): hyper-connection streams, sparse attention, n-gram engram */
     PN_ARCH_INKLING2,     /* Inkling 2 Mini (GGUF arch "inkling2_loop"): looped core, attention residuals, sigmoid MoE */
+    PN_ARCH_QWEN3_ASR,    /* Qwen3-ASR (GGUF arch "qwen3asr"): audio encoder + a Qwen3 dense decoder (loaded as qwen3) */
     PN_ARCH_KOKORO,       /* Kokoro-82M (GGUF arch "kokoro"): text-to-speech (tts.h); no token forward */
     PN_ARCH_ZIMAGE,       /* Z-Image (GGUF arch "zimage"): text-to-image DiT + text encoder + VAE; no token forward */
+    PN_ARCH_RIFE,         /* RIFE 4.25 (GGUF arch "rife"): frame interpolation (pn_interp_frames); no token forward */
+    PN_ARCH_QWEN3_TTS,    /* Qwen3-TTS (GGUF arch "qwen3tts"): talker = a Qwen3 LM over codec ids (loaded as qwen3) */
     PN_ARCH_UNKNOWN,
 } pn_arch;
 
@@ -75,6 +78,10 @@ typedef struct {
                                  * saber's (they share the global env otherwise). */
     int pooling_type;           /* pn_pooling_type from GGUF <arch>.pooling_type;
                                  * PN_POOLING_NONE for a generative model */
+    int host_kv_lazy;           /* 1: each state's host KV ring is zero-on-demand pages
+                                 * (pn_llama_kv_cache_new_lazy) and host admission does not
+                                 * count it: set at load for a die-resident speech model,
+                                 * whose host ring is only a hand-back target */
 } pn_config;
 
 /* GGUF <arch>.pooling_type values (the llama.cpp numbering). Pantheon embeds
@@ -128,6 +135,8 @@ struct pn_model {
     int chat_add_bos;           /* template prepends bos_token (e.g. MiniCPM5) */
     int chat_trim_content;      /* template |trims message content (Qwen3.5+) */
     void *vision;               /* pn_vision_model* for VLMs (NULL otherwise) */
+    void *asr;                  /* pn_qwen3_asr_model* for a speech-recognition model (NULL otherwise) */
+    void *tts;                  /* pn_q3tts_model* for a Qwen3-TTS model (NULL otherwise) */
     uint64_t host_admitted;     /* host bytes admitted while loading (anonymous
                                  * weight copies; pn_host_admission.h), released
                                  * by pn_model_free */
@@ -156,7 +165,9 @@ struct pn_state {
     pn_config *config;          /* Reference to model config */
     struct pn_arena *arena;     /* Per-token scratch arena */
     const float *embd_override; /* if set, forward uses this embedding (image token) */
-    uint64_t host_admitted;     /* host bytes admitted for this state
+    float *hidden_out;          /* if set, the CPU dense path (pn_llama_forward, pn_llama_prefill) writes the
+                                 * last row's final-normed hidden state here (n_embd floats) */
+    uint64_t host_admitted;    /* host bytes admitted for this state
                                  * (pn_host_admission.h); released on free */
 };
 
@@ -262,6 +273,8 @@ typedef struct {
                                * in the model file. */
     const char *mtp_path;     /* qwen4exp: the MTP block's GGUF or .ingot (serve --mtp-file):
                                * the K80 forward drafts with it. NULL = no head. */
+    bool q8_weights;          /* dense llama-family GGUF: matrices to Q8_0 at load (the *-q8
+                               * profiles, llama_q8_load.h) */
 } pn_load_opts;
 
 /* Extended model loading with options (safetensors + GGUF) */

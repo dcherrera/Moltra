@@ -249,3 +249,16 @@ out:
     free(fixed);
     return text;
 }
+
+size_t pn_asr_utf8_whole(const char *s, size_t n)
+{
+    size_t i = n;
+    while (i > 0 && n - i < 4 && ((unsigned char)s[i - 1] & 0xC0) == 0x80)   /* back over continuation bytes */
+        i--;
+    if (i == 0)
+        return n < 4 ? 0 : n;   /* continuation bytes only: wait for their lead, or pass 4+ on as malformed */
+    unsigned char lead = (unsigned char)s[i - 1];
+    size_t want = lead < 0x80 ? 1 : (lead & 0xE0) == 0xC0 ? 2 : (lead & 0xF0) == 0xE0 ? 3
+                : (lead & 0xF8) == 0xF0 ? 4 : 1;
+    return n - (i - 1) < want ? i - 1 : n;
+}

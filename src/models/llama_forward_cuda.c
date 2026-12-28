@@ -50,6 +50,7 @@
 #include "cuda/fc_cuda.h"
 #include "tensor/tensor.h"
 #include "../formats/gguf.h"
+#include "../formats/gguf_ingot.h"
 
 #ifdef USE_CUDA
 
@@ -86,8 +87,16 @@ static void llama_gpu_drop_weight_pages(const pn_model *model)
     if (!qw)
         return;
     pn_gguf_file *gf = qw->gguf;
+    /* A coded GGUF (.ingot) decodes into anonymous memory: DONTNEED would zero the tensors
+     * still acquired (the audio tower, read after this upload). The upload released each
+     * layer instead. */
+#if defined(PN_LLAMA_CUDA_RED) && PN_LLAMA_CUDA_RED == 4   /* red: a coded file dropped too */
     if (!gf || !gf->data || gf->data_size == 0)
         return;
+#else
+    if (!gf || !gf->data || gf->data_size == 0 || pn_gguf_is_coded(gf))
+        return;
+#endif
     long pg = sysconf(_SC_PAGESIZE);
     if (pg <= 0)
         return;
@@ -106,6 +115,27 @@ static void llama_gpu_drop_weight_pages(const pn_model *model)
     else
         fprintf(stderr, "llama: MADV_DONTNEED on weight pages failed "
                 "(errno %d); host cache not dropped\n", errno);
+}
+
+/* A coded GGUF (.ingot) uploads layer by layer: decode a layer's tensors, upload them,
+ * give the decoded bytes back, so the host holds one layer. A plain GGUF: no-ops. */
+static bool pick_layer(const char *name, void *ctx)
+{
+    char p[24];
+    int n = snprintf(p, sizeof p, "blk.%d.", *(const int *)ctx);
+    return strncmp(name, p, (size_t)n) == 0;
+}
+
+static bool pick_head(const char *name, void *ctx)
+{
+    (void)ctx;
+    return strcmp(name, "output.weight") == 0 || strcmp(name, "token_embd.weight") == 0;
+}
+
+static bool pick_embd(const char *name, void *ctx)
+{
+    (void)ctx;
+    return strcmp(name, "token_embd.weight") == 0;
 }
 
 int pn_llama_gpu_upload(pn_model *model)
@@ -160,6 +190,8 @@ int pn_llama_gpu_upload_fmt(pn_model *model, pn_llama_gpu_format fmt)
     for (int i = 0; i < qw->n_layers; i++) {
         pn_llama_qlayer *l = &qw->layers[i];
         llama_gpu_layer *d = &g->layers[i];
+        if (pn_gguf_acquire(qw->gguf, pick_layer, &i, 0) != 0)
+            goto fail;
         d->attn_norm = llama_gpu_vec_upload(g->ctx, l->attn_norm, cfg->n_embd);
         d->ffn_norm  = llama_gpu_vec_upload(g->ctx, l->ffn_norm, cfg->n_embd);
         if (llama_gpu_weight_upload(g->ctx, &d->wq, &l->wq, fmt) != 0 ||
@@ -179,8 +211,18 @@ int pn_llama_gpu_upload_fmt(pn_model *model, pn_llama_gpu_format fmt)
                             "aborting GPU upload\n", i);
             goto fail;
         }
+#if !(defined(PN_LLAMA_CUDA_RED) && PN_LLAMA_CUDA_RED == 3)   /* red: layers stay decoded */
+        pn_gguf_release(qw->gguf, pick_layer, &i);   /* every weight is on the die */
+#endif
     }
 
+    /* The head: token_embd's bytes are only the head's when tied (the lookup reads the
+     * f32 copy), so an untied head's file gives them back before decoding output.weight. */
+    pn_gguf_tensor_info *embd = pn_gguf_find_tensor(qw->gguf, "token_embd.weight");
+    if (embd && qw->output.data != (const char *)qw->gguf->data + embd->offset)
+        pn_gguf_release(qw->gguf, pick_embd, NULL);
+    if (pn_gguf_acquire(qw->gguf, pick_head, NULL, 0) != 0)
+        goto fail;
     g->output_norm = llama_gpu_vec_upload(g->ctx, qw->output_norm, cfg->n_embd);
     if (llama_gpu_weight_upload(g->ctx, &g->output, &qw->output, fmt) != 0)
         goto fail;
@@ -188,6 +230,7 @@ int pn_llama_gpu_upload_fmt(pn_model *model, pn_llama_gpu_format fmt)
         fprintf(stderr, "llama: LM head not GPU-resident; aborting GPU upload\n");
         goto fail;
     }
+    pn_gguf_release(qw->gguf, pick_head, NULL);
 
     /* Persistent per-token scratch. */
     g->q_rows = q_rows;
@@ -244,6 +287,11 @@ int pn_llama_model_gpu_loaded(const pn_model *model)
     if (!model || !model->gpu)
         return 0;
     return ((const pn_llama_gpu *)model->gpu)->loaded;
+}
+
+void *pn_llama_cuda_ctx(const pn_model *model)
+{
+    return pn_llama_model_gpu_loaded(model) ? ((const pn_llama_gpu *)model->gpu)->ctx : NULL;
 }
 
 int pn_llama_cuda_attention_on_die(const pn_model *model)

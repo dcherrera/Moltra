@@ -15,6 +15,7 @@
 #include "../src/local/local_command.h"
 #include "../src/models/speak_command.h"
 #include "../src/models/zimage.h"
+#include "../src/models/rife_cli.h"
 #include "tensor/tensor.h"
 
 #define PN_VERSION "0.4.0"
@@ -63,6 +64,8 @@ static void note_old_name(int argc, char **argv) {
     fprintf(stderr, "pantheon is now moltra; this name keeps working\n");
 }
 
+int pn_transcribe_main(int argc, char **argv);
+
 static void stream_print_cb(const char *token, void *user_data) {
     (void)user_data;
     printf("%s", token);
@@ -83,12 +86,18 @@ int main(int argc, char **argv) {
     /* `pantheon local ...` is the appliance mode of the serve (src/local/). */
     if (argc > 1 && strcmp(argv[1], "local") == 0)
         return pn_local_main(argc - 1, argv + 1);
+    /* `moltra transcribe ...`: WAVs through a speech-recognition model, one or a --batch list (cli/transcribe.c). */
+    if (argc > 1 && strcmp(argv[1], "transcribe") == 0)
+        return pn_transcribe_main(argc - 1, argv + 1);
     /* `moltra speak ...` narrates text with a speech model (src/models/tts.c). */
     if (argc > 1 && strcmp(argv[1], "speak") == 0)
         return pn_speak_main(argc - 1, argv + 1);
     /* `moltra image ...`: text-to-image from a Z-Image GGUF (src/models/zimage_cli.c). */
     if (argc > 1 && strcmp(argv[1], "image") == 0)
         return pn_zimage_cli_main(argc - 1, argv + 1);
+    /* `moltra interpolate ...`: in-betweens of two PNG keyframes from a RIFE model (src/models/rife_cli.c). */
+    if (argc > 1 && strcmp(argv[1], "interpolate") == 0)
+        return pn_rife_cli_main(argc - 1, argv + 1);
 
     const char *model_path = NULL;
     const char *config_path = NULL;
