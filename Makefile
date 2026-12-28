@@ -571,12 +571,12 @@ ZIMAGE_CFLAGS = $(filter-out -ffast-math -Ofast -O3,$(CFLAGS)) -O2 -fno-fast-mat
 ZIMAGE_CUDA_SRC = src/diffusion/pn_dit_ops_cuda.c src/models/zimage_ops_cuda.c
 PN_SRC += $(ZIMAGE_CUDA_SRC)
 PN_SRC += $(ZIMAGE_LIB)
-# RIFE (src/models/rife*.c, CPU parts): frame interpolation, with the strict FP flags of its C reference
-# (RIFE_CFLAGS below: products rounded before their adds) and the build's feature flags (rife_model.c
-# reads the engine's pn_model). Ahead of DIFFUSION_LIB, whose PNG codec the CLI uses.
+# RIFE (src/models/rife*.c; rife_ops_cuda.c in a CUDA build): frame interpolation, with the strict FP
+# flags of its C reference (RIFE_CFLAGS below: products rounded before their adds) and the build's feature
+# flags (rife_model.c reads the engine's pn_model). Ahead of DIFFUSION_LIB, whose PNG codec the CLI uses.
 RIFE_OBJDIR = build/rife
 RIFE_LIB    = $(RIFE_OBJDIR)/libpn_rife.a
-RIFE_SRC    = $(filter-out %_cuda.c %_metal.c,$(wildcard src/models/rife*.c))
+RIFE_SRC    = $(filter-out $(if $(USE_CUDA),,%_cuda.c) %_metal.c,$(wildcard src/models/rife*.c))
 RIFE_OBJS   = $(addprefix $(RIFE_OBJDIR)/,$(notdir $(RIFE_SRC:.c=.o)))
 PN_SRC += $(RIFE_LIB)
 PN_SRC += $(DIFFUSION_LIB)
@@ -1036,6 +1036,7 @@ LOCAL_TESTS_FULL += tests/test_local_desktop_fit
 # commands in TEST_RUNS_<name>, in order, joined with &&.
 TESTS_NOT_IN_SUITE = \
 	test_qwen3_asr_ops_cuda \
+	test_rife_ops_cuda \
 	test_llama_cuda_dense \
 	test_2die_swap \
 	test_batch_decode_correct \
@@ -3143,6 +3144,19 @@ tests/test_rife_interp: tests/test_rife_interp.c libmoltra.a $(FOUNDRY)/tt/conve
 	$(CC) $(CFLAGS) -o $@ tests/test_rife_interp.c $(RIFE_INTERP_MUT_O) $(FOUNDRY)/tt/convert/ft_gguf_write.c libmoltra.a \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# Seconds per in-between through pn_interp_frames on a converted model (R-G3): build/rife_bench --help
+build/rife_bench: tests/rife_bench.c libmoltra.a
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ tests/rife_bench.c libmoltra.a -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Gate R-G1c: pn_interp_frames vs the CPU oracle's frames, PSNR per case: build/rife_g1c (usage in the file).
+# G1C_SRC / G1C_BIN: tests/rife_g1c_mutants.sh builds mutated copies elsewhere.
+G1C_SRC ?= tests/rife_g1c.c
+G1C_BIN ?= build/rife_g1c
+$(G1C_BIN): $(G1C_SRC) libmoltra.a
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -o $@ $(G1C_SRC) libmoltra.a -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # The RIFE converter on synthetic torch checkpoints the test writes under build/scratch/
 tests/test_rife_convert: tests/test_rife_convert.c $(RIFE_CONVERT_SRC) src/models/rife_load.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_rife_convert.c $(RIFE_CONVERT_SRC) src/models/rife_load.c -lm
@@ -3152,11 +3166,33 @@ pantheon-convert: moltra-convert
 # RIFE ops: the C reference is built without fast-math or FMA contraction (products rounded before
 # their adds), so GPU kernels can be checked against it bit for bit. Red-proof: tests/rife_ops_mutants.sh.
 RIFE_CFLAGS = $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -ffp-contract=off
+# The blend's sigmoid is foundry's (cuda_kernels/rife_math.h), so every backend gets its bits.
 RIFE_OPS_SRC = src/models/rife_ops_cpu.c src/models/rife.c src/models/rife_arch.c
-tests/test_rife_ops: tests/test_rife_ops.c $(RIFE_OPS_SRC) src/models/rife.h src/models/rife_ops_cpu_internal.h
+RIFE_OPS_HDR = src/models/rife.h src/models/rife_ops_cpu_internal.h $(FOUNDRY)/cuda_kernels/rife_math.h \
+	$(FOUNDRY)/cuda_kernels/encoder_math.h
+tests/test_rife_ops: tests/test_rife_ops.c $(RIFE_OPS_SRC) $(RIFE_OPS_HDR)
 	$(CC) $(RIFE_CFLAGS) -o $@ tests/test_rife_ops.c $(RIFE_OPS_SRC) -lm
-tests/test_rife_net: tests/test_rife_net.c $(RIFE_OPS_SRC) src/models/rife.h src/models/rife_arch.h
+tests/test_rife_net: tests/test_rife_net.c $(RIFE_OPS_SRC) $(RIFE_OPS_HDR) src/models/rife_arch.h
 	$(CC) $(RIFE_CFLAGS) -o $@ tests/test_rife_net.c $(RIFE_OPS_SRC) -lm
+# The CUDA op table against the reference on ONE K80 die (USE_CUDA=1; not in `test`). RIFE_CUDA_SRC is
+# overridden by the red proof, tests/rife_ops_cuda_mutants.sh.
+RIFE_CUDA_SRC ?= src/models/rife_ops_cuda.c
+tests/test_rife_ops_cuda: tests/test_rife_ops_cuda.c $(RIFE_OPS_SRC) $(RIFE_CUDA_SRC) $(RIFE_OPS_HDR) \
+		src/models/rife_ops_cuda.h $(PN_PTX_HEADER)
+	$(CC) $(RIFE_CFLAGS) -o $@ tests/test_rife_ops_cuda.c $(RIFE_OPS_SRC) $(RIFE_CUDA_SRC) $(CUDA_SRC) -lm \
+		$(LDFLAGS_CUDA)
+# The BLAS backend against the reference (always built with BLAS: Accelerate on macOS, OpenBLAS elsewhere).
+ifeq ($(shell uname -s),Darwin)
+  RIFE_BLAS = -DUSE_BLAS -DACCELERATE_NEW_LAPACK -framework Accelerate
+else
+  RIFE_BLAS = -DUSE_BLAS -lopenblas
+endif
+RIFE_HOST_SRC = src/models/rife_ops_blas.c src/models/rife_ops_neon.c
+tests/test_rife_ops_blas: tests/test_rife_ops_blas.c $(RIFE_OPS_SRC) $(RIFE_HOST_SRC) src/models/rife.h \
+		src/models/rife_ops_cpu_internal.h src/models/rife_ops_neon.h
+	$(CC) $(RIFE_CFLAGS) -o $@ tests/test_rife_ops_blas.c $(RIFE_OPS_SRC) $(RIFE_HOST_SRC) -lm $(RIFE_BLAS)
+tests/bench_rife_ops: tests/bench_rife_ops.c $(RIFE_OPS_SRC) $(RIFE_HOST_SRC) src/models/rife.h src/models/rife_ops_neon.h
+	$(CC) $(RIFE_CFLAGS) -o $@ tests/bench_rife_ops.c $(RIFE_OPS_SRC) $(RIFE_HOST_SRC) -lm $(RIFE_BLAS)
 
 # Clean. Test/bench/debug binaries go by pattern (sources are .c/.h), the same rule as
 # .gitignore, so a new test cannot be missed.

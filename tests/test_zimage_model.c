@@ -847,6 +847,82 @@ static void test_cli_modes_dump(void) {
     free(dec), free(out);
 }
 
+typedef struct {
+    char names[64][48];
+    int rows[64], cols[64], n;
+    const char *stop_at;
+} tap_log;
+
+static int log_tap(void *user, const char *name, const float *v, int rows, int cols) {
+    tap_log *t = user;
+    (void)v;
+    if (t->n < 64) {
+        snprintf(t->names[t->n], sizeof(t->names[0]), "%s", name);
+        t->rows[t->n] = rows, t->cols[t->n] = cols, t->n++;
+    }
+    return t->stop_at && strcmp(name, t->stop_at) == 0;
+}
+
+static void test_dit_tap(void) {
+    zim_model *m = zim_open(ZPATH, ZIM_TE_F32);
+    ASSERT_NOT_NULL(m);
+    enum { LH = 8, LW = 12, NC = 7 };
+    float x[TZ_IN * LH * LW], cap[NC * TZ_CAP], plain[TZ_IN * LH * LW], tapped[TZ_IN * LH * LW];
+    fill(x, sizeof(x) / 4, 11), fill(cap, sizeof(cap) / 4, 12);
+    ASSERT_INT_EQ(0, zim_dit_forward(m, x, LH, LW, 0.75f, cap, NC, plain));
+    static tap_log t;
+    memset(&t, 0, sizeof(t));
+    zim_dit_set_tap(m, log_tap, &t);
+    ASSERT_INT_EQ(0, zim_dit_forward(m, x, LH, LW, 0.75f, cap, NC, tapped));
+    ASSERT_TRUE(memcmp(plain, tapped, sizeof(plain)) == 0);   /* the tap only reads */
+    const int n_img = (LH / 2) * (LW / 2), capP = (NC + m->seq_multi - 1) / m->seq_multi * m->seq_multi,
+              imgP = (n_img + m->seq_multi - 1) / m->seq_multi * m->seq_multi;
+    ASSERT_INT_EQ(3 + 2 * m->n_refiners + 1 + m->n_layers, t.n);
+    ASSERT_TRUE(!strcmp(t.names[0], "prelude.t_emb") && t.rows[0] == 1 && t.cols[0] == 256);
+    ASSERT_TRUE(!strcmp(t.names[1], "prelude.txt") && t.rows[1] == NC && t.cols[1] == m->dim);
+    ASSERT_TRUE(!strcmp(t.names[2], "prelude.img") && t.rows[2] == n_img);
+    ASSERT_TRUE(!strcmp(t.names[3], "context_refiner.0.txt") && t.rows[3] == capP);
+    ASSERT_TRUE(!strcmp(t.names[3 + m->n_refiners], "noise_refiner.0.img") && t.rows[3 + m->n_refiners] == imgP);
+    const int k = 3 + 2 * m->n_refiners;
+    ASSERT_TRUE(!strcmp(t.names[k], "prelude.txt_img") && t.rows[k] == capP + imgP);
+    char last[48];
+    snprintf(last, sizeof(last), "layers.%d.txt_img", m->n_layers - 1);
+    ASSERT_TRUE(!strcmp(t.names[t.n - 1], last) && t.rows[t.n - 1] == capP + imgP && t.cols[t.n - 1] == m->dim);
+    /* nonzero from the tap stops the forward there */
+    memset(&t, 0, sizeof(t));
+    t.stop_at = "noise_refiner.0.img";
+    ASSERT_INT_EQ(-1, zim_dit_forward(m, x, LH, LW, 0.75f, cap, NC, tapped));
+    ASSERT_TRUE(t.n == 4 + m->n_refiners && !strcmp(t.names[t.n - 1], "noise_refiner.0.img"));
+    /* off again: the plain forward */
+    zim_dit_set_tap(m, NULL, NULL);
+    ASSERT_INT_EQ(0, zim_dit_forward(m, x, LH, LW, 0.75f, cap, NC, tapped));
+    ASSERT_TRUE(memcmp(plain, tapped, sizeof(plain)) == 0);
+    zim_close(m);
+}
+
+static void test_cli_dump_blocks(void) {
+    char p[256], last[64];
+    remove(DIR "/bdump/prelude.txt.npy");
+    remove(DIR "/bcli.png");
+    char *argv[] = { "image", "--model", ZPATH, "--prompt", "a red fox", "--size", "32x32", "--dump-blocks", DIR "/bdump",
+                     "-o", DIR "/bcli.png" };
+    ASSERT_INT_EQ(0, pn_zimage_cli_main((int)(sizeof(argv) / sizeof(argv[0])), argv));
+    zim_model *m = zim_open(ZPATH, ZIM_TE_F32);
+    ASSERT_NOT_NULL(m);
+    snprintf(last, sizeof(last), "layers.%d.txt_img", m->n_layers - 1);
+    const int dim = m->dim;
+    zim_close(m);
+    size_t n = 0;
+    snprintf(p, sizeof(p), DIR "/bdump/%s.npy", last);
+    remove(p);   /* written again below by a second run: a stale file proves nothing */
+    ASSERT_INT_EQ(0, pn_zimage_cli_main((int)(sizeof(argv) / sizeof(argv[0])), argv));
+    float *got = get_npy(p, &n);
+    ASSERT_TRUE(got && n > 0 && n % (size_t)dim == 0);
+    free(got);
+    ASSERT_TRUE(file_exists(DIR "/bdump/prelude.txt.npy"));
+    ASSERT_INT_EQ(0, file_exists(DIR "/bcli.png"));   /* stopped after the first forward: no image */
+}
+
 int main(void) {
     printf("Z-Image model tests (tiny synthetic GGUF)\n");
     mkdir("build", 0755);
@@ -857,6 +933,7 @@ int main(void) {
         return 1;
     }
     RUN_TEST(dit_matches_reference);
+    RUN_TEST(dit_tap);
     RUN_TEST(vae_matches_reference);
     RUN_TEST(encoder_matches_reference);
     RUN_TEST(img2img);
@@ -871,6 +948,7 @@ int main(void) {
     RUN_TEST(engine_arch_hook);
     RUN_TEST(cli_init_resize);
     RUN_TEST(cli_modes_dump);
+    RUN_TEST(cli_dump_blocks);
     tz_free(&TZ);
     TEST_REPORT();
     return __ft_failed > 0 ? 1 : 0;

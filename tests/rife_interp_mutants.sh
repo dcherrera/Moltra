@@ -2,19 +2,24 @@
 # Red-proof for tests/test_rife_interp: each mutant breaks src/models/rife_model.c (pn_interp_frames, the
 # Head cache) or src/models/rife_cli.c (moltra interpolate) in a copy linked ahead of libmoltra.a; the
 # test must fail on every one (the control mutant changes nothing and must pass). Run from the repo root
-# after `make tests/test_rife_interp` (same make variables): FOUNDRY=<foundry> bash tests/rife_interp_mutants.sh
+# after `make [VARS] tests/test_rife_interp`, with the same VARS: FOUNDRY=<foundry> bash tests/rife_interp_mutants.sh [VARS]
+# RIFE_MUT_ONLY="name ..." runs only those mutants (the die gate runs the die ones; the rest run on a CPU box).
 set -u
 ulimit -u $(($(ps -A | wc -l) + 200))
 F=${FOUNDRY:-foundry}
+VARS=("$@")
 D=build/scratch/rife_interp_mutants
 mkdir -p "$D"
 fail=0
+ONLY=${RIFE_MUT_ONLY:-}  # space-separated mutant names to run (all when empty)
 mut() {  # file name sed-expression expect(pass|fail)
+    case " $ONLY " in "  " | *" $2 "*) ;; *) return ;; esac
     sed "$3" "src/models/$1" > "$D/$1"
     if [ "$4" = fail ] && cmp -s "src/models/$1" "$D/$1"; then echo "$2: not applied"; fail=1; return; fi
-    cp src/models/rife_model.h src/models/rife_cli.h src/models/rife.h src/models/rife_load.h src/models/rife_arch.h "$D/"
+    cp src/models/rife_model.h src/models/rife_cli.h src/models/rife.h src/models/rife_load.h src/models/rife_arch.h \
+       src/models/rife_ops_cuda.h "$D/"
     rm -f tests/test_rife_interp
-    make -s FOUNDRY="$F" RIFE_INTERP_MUT="$D/$1" tests/test_rife_interp > "$D/make.txt" 2>&1 \
+    make -s ${VARS[@]+"${VARS[@]}"} FOUNDRY="$F" RIFE_INTERP_MUT="$D/$1" tests/test_rife_interp > "$D/make.txt" 2>&1 \
         || { echo "$2: does not build"; tail -5 "$D/make.txt"; fail=1; return; }
     if ./tests/test_rife_interp > "$D/run.txt" 2>&1; then got=pass; else got=fail; fi
     if [ "$got" = "$4" ]; then echo "$2: $got (ok)"; else echo "$2: $got, expected $4"; fail=1; fi
@@ -40,6 +45,11 @@ mut $M frames    's/^        m->frames++;$//' fail
 mut $M spf       's/m->s_per_frame = (now_s() - t0) \/ made;/m->s_per_frame = 0;/' fail
 mut $M busy_on   's/^    set_busy(m, 1);$//' fail
 mut $M busy_off  's/^    set_busy(m, 0);$//' fail
+case " ${VARS[*]-} " in *" USE_CUDA=1 "*)  # the die path (test_die)
+    mut $M die_skip  's/    if (die >= 0 \&\& to_die(m, die, err, err_cap) != 0)/    if (0)/' fail
+    mut $M die_wts   's/        m->t\[i\] = m->dev_w\[i\];//' fail
+    mut $M die_resident 's/    return m->cuda != NULL;/    return 0;/' fail ;;
+esac
 C=rife_cli.c
 mut $C control   's/x/x/' pass
 mut $C spacing   's/(float)(i + 1) \/ (float)(n + 1)/(float)(i + 1) \/ (float)n/' fail
@@ -47,6 +57,6 @@ mut $C naming    's/frame_%02d.png", k->dir, i + 1)/frame_%02d.png", k->dir, i)/
 mut $C exclusive 's/(n > 0) == (times_s != NULL)/!(n > 0) \&\& !times_s/' fail
 mut $C mismatch  's/w0 != w1 || h0 != h1/0/' fail
 rm -f tests/test_rife_interp build/scratch/rife_interp_mut.o
-make -s FOUNDRY="$F" tests/test_rife_interp > /dev/null 2>&1 || { echo "clean rebuild failed"; fail=1; }
+make -s ${VARS[@]+"${VARS[@]}"} FOUNDRY="$F" tests/test_rife_interp > /dev/null 2>&1 || { echo "clean rebuild failed"; fail=1; }
 rm -rf "$D"
 [ "$fail" = 0 ] && echo "all mutants behaved" || { echo "MUTANTS FAILED"; exit 1; }
