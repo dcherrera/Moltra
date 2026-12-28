@@ -39,6 +39,7 @@
 
 #define CP_KV_CAP Q3T_CODEBOOKS   /* 2 frame-start rows + 14 steps */
 #define CP_KPS Q3T_CODEBOOKS      /* one decode split holds every position */
+#define CP_N_OPS 19               /* PN_Q3T_CP_PROF=2 slots: the body's launch kinds + an empty sync */
 
 #if defined(PN_Q3T_CP_CUDA_RED) && PN_Q3T_CP_CUDA_RED == 1
 #define CP_SCALE(hd) (1.0f / sqrtf((float)(hd) * 1.5f))
@@ -65,10 +66,16 @@ typedef struct {
     fc_graph *graph;
     int graph_tried;
     int pos_host;
-    int prof;                                         /* PN_Q3T_CP_PROF: time each phase (syncs added) */
+    int prof;   /* PN_Q3T_CP_PROF: 1 = time each phase, 2 = also each launch of the body (no graph); syncs added */
     double t_in, t_body, t_head, t_out, t_gap, t_end;
     long n_steps, n_bodies;
+    double t_op[CP_N_OPS], t_last;
 } cp_cuda;
+
+static const char *const cp_op_name[CP_N_OPS] = { "proj", "bias add", "in norm", "q", "k", "v", "qk norm rope",
+                                                  "kv append", "flash decode", "o", "residual add", "post norm",
+                                                  "gate", "up", "silu mul", "down", "residual add 2",
+                                                  "final norm", "empty sync" };
 
 static double cp_now(void)
 {
@@ -93,6 +100,15 @@ static void cp_cuda_free(void *vc)
                 c->n_bodies, 1e3 * c->t_gap / (double)c->n_steps, 1e3 * c->t_in / (double)c->n_steps,
                 1e3 * c->t_body / (double)c->n_steps, 1e3 * c->t_body / (double)c->n_bodies,
                 1e3 * c->t_head / (double)c->n_steps, 1e3 * c->t_out / (double)c->n_steps);
+    if (c->prof > 1 && c->n_bodies > 0) {
+        const double sync = c->t_op[CP_N_OPS - 1] / (double)c->n_bodies;   /* one empty sync per body */
+        for (int i = 0; i < CP_N_OPS; i++) {
+            const int per = i == 0 || i == 1 || i >= CP_N_OPS - 2 ? 1 : c->layers;   /* launches per body */
+            const double us = 1e6 * c->t_op[i] / (double)c->n_bodies;
+            fprintf(stderr, "qwen3tts: code predictor op %-15s %8.1f us per body (%d launches, %.1f us each "
+                    "less the sync)\n", cp_op_name[i], us, per, (us - (i < CP_N_OPS - 1 ? 1e6 * sync * per : 0.0)) / per);
+        }
+    }
     for (int i = 0; i < c->layers; i++) {
         cp_layer *L = &c->L[i];
         fc_buffer *b[] = { L->in_norm, L->post_norm, L->q_norm, L->k_norm, L->k_cache, L->v_cache,
@@ -149,35 +165,58 @@ static void drop_host(pn_q3tts_model *m, pn_vbuf *b, pn_qweight *h)
 }
 
 /* The step body: row in c->in at position c->pos -> final-normed hidden in c->xn. No host sync inside. */
+/* PN_Q3T_CP_PROF=2: the launch just made, synced and charged to slot `op`. */
+static void cp_tick(cp_cuda *c, int op)
+{
+    if (c->prof < 2)
+        return;
+    fc_sync_ctx(c->ctx);
+    double t = cp_now();
+    c->t_op[op] += t - c->t_last;
+    c->t_last = t;
+}
+
+#define CP_OP(op, call) \
+    do {                \
+        call;           \
+        cp_tick(c, op); \
+    } while (0)
+
 static void cp_body(cp_cuda *c)
 {
     fc_cuda_ctx *ctx = c->ctx;
-    llama_gpu_matvec(ctx, &c->proj, c->in, c->x, c->host, c->host);
+    if (c->prof > 1) {   /* the queue drained, then one empty sync timed */
+        fc_sync_ctx(ctx);
+        c->t_last = cp_now();
+        cp_tick(c, CP_N_OPS - 1);
+    }
+    CP_OP(0, llama_gpu_matvec(ctx, &c->proj, c->in, c->x, c->host, c->host));
 #if !(defined(PN_Q3T_CP_CUDA_RED) && PN_Q3T_CP_CUDA_RED == 2)
-    fc_add_ctx(ctx, c->x, c->proj_b, c->x, c->d);
+    CP_OP(1, fc_add_ctx(ctx, c->x, c->proj_b, c->x, c->d));
 #endif
     for (int i = 0; i < c->layers; i++) {
         cp_layer *L = &c->L[i];
-        fc_rms_norm_ctx(ctx, c->x, L->in_norm, c->xn, c->d, c->eps);
-        llama_gpu_matvec(ctx, &L->q, c->xn, c->q, c->host, c->host);
-        llama_gpu_matvec(ctx, &L->k, c->xn, c->k, c->host, c->host);
-        llama_gpu_matvec(ctx, &L->v, c->xn, c->v, c->host, c->host);
-        fc_attn_qknorm_rope_dpos_ctx(ctx, c->q, c->k, L->q_norm, L->k_norm, c->heads, c->kv_heads, c->hd, c->eps,
-                                     c->hd, c->pos, c->theta);
-        fc_attn_kv_append_dev_ctx(ctx, c->k, c->v, L->k_cache, L->v_cache, c->kv_heads, c->hd, CP_KV_CAP, c->pos);
-        fc_attn_flash_decode_dev_ctx(ctx, c->q, L->k_cache, L->v_cache, c->m_scr, c->l_scr, c->acc_scr, c->a,
-                                     c->heads, c->kv_heads, c->hd, CP_KV_CAP, c->pos, CP_KPS, 1, 0, 0,
-                                     CP_SCALE(c->hd));
-        llama_gpu_matvec(ctx, &L->o, c->a, c->ao, c->host, c->host);
-        fc_add_ctx(ctx, c->x, c->ao, c->x, c->d);
-        fc_rms_norm_ctx(ctx, c->x, L->post_norm, c->xn, c->d, c->eps);
-        llama_gpu_matvec(ctx, &L->gate, c->xn, c->g, c->host, c->host);
-        llama_gpu_matvec(ctx, &L->up, c->xn, c->u, c->host, c->host);
-        fc_moe_silu_mul_ctx(ctx, c->g, c->u, c->g, c->ffn);
-        llama_gpu_matvec(ctx, &L->down, c->g, c->f, c->host, c->host);
-        fc_add_ctx(ctx, c->x, c->f, c->x, c->d);
+        CP_OP(2, fc_rms_norm_ctx(ctx, c->x, L->in_norm, c->xn, c->d, c->eps));
+        CP_OP(3, llama_gpu_matvec(ctx, &L->q, c->xn, c->q, c->host, c->host));
+        CP_OP(4, llama_gpu_matvec(ctx, &L->k, c->xn, c->k, c->host, c->host));
+        CP_OP(5, llama_gpu_matvec(ctx, &L->v, c->xn, c->v, c->host, c->host));
+        CP_OP(6, fc_attn_qknorm_rope_dpos_ctx(ctx, c->q, c->k, L->q_norm, L->k_norm, c->heads, c->kv_heads, c->hd,
+                                              c->eps, c->hd, c->pos, c->theta));
+        CP_OP(7, fc_attn_kv_append_dev_ctx(ctx, c->k, c->v, L->k_cache, L->v_cache, c->kv_heads, c->hd, CP_KV_CAP,
+                                           c->pos));
+        CP_OP(8, fc_attn_flash_decode_dev_ctx(ctx, c->q, L->k_cache, L->v_cache, c->m_scr, c->l_scr, c->acc_scr,
+                                              c->a, c->heads, c->kv_heads, c->hd, CP_KV_CAP, c->pos, CP_KPS, 1, 0,
+                                              0, CP_SCALE(c->hd)));
+        CP_OP(9, llama_gpu_matvec(ctx, &L->o, c->a, c->ao, c->host, c->host));
+        CP_OP(10, fc_add_ctx(ctx, c->x, c->ao, c->x, c->d));
+        CP_OP(11, fc_rms_norm_ctx(ctx, c->x, L->post_norm, c->xn, c->d, c->eps));
+        CP_OP(12, llama_gpu_matvec(ctx, &L->gate, c->xn, c->g, c->host, c->host));
+        CP_OP(13, llama_gpu_matvec(ctx, &L->up, c->xn, c->u, c->host, c->host));
+        CP_OP(14, fc_moe_silu_mul_ctx(ctx, c->g, c->u, c->g, c->ffn));
+        CP_OP(15, llama_gpu_matvec(ctx, &L->down, c->g, c->f, c->host, c->host));
+        CP_OP(16, fc_add_ctx(ctx, c->x, c->f, c->x, c->d));
     }
-    fc_rms_norm_ctx(ctx, c->x, c->norm, c->xn, c->d, c->eps);
+    CP_OP(17, fc_rms_norm_ctx(ctx, c->x, c->norm, c->xn, c->d, c->eps));
 }
 
 /* The body through its graph (captured once, at the first step past position 0), else directly. */
@@ -188,7 +227,7 @@ static void cp_body_graph(cp_cuda *c)
     if (c->graph) {   /* a replay that fails: run directly from now on */
         fc_graph_free(c->graph);
         c->graph = NULL;
-    } else if (!c->graph_tried && c->pos_host >= 1 && !getenv("PN_Q3T_CP_NO_GRAPH")) {
+    } else if (!c->graph_tried && c->pos_host >= 1 && !getenv("PN_Q3T_CP_NO_GRAPH") && c->prof < 2) {
         c->graph_tried = 1;
         if (fc_graph_begin_ctx(c->ctx) == 0) {
             cp_body(c);
@@ -277,7 +316,7 @@ int pn_q3tts_cuda_attach(pn_model *model, char *err, size_t err_cap)
     *c = (cp_cuda){ .ctx = tg->ctx, .layers = cp->layers, .d = cp->d, .td = m->d, .heads = cp->heads,
                     .kv_heads = cp->kv_heads, .hd = cp->head_dim, .ffn = cp->ffn, .vocab = cp->vocab,
                     .eps = cp->eps, .theta = cp->theta,
-                    .prof = getenv("PN_Q3T_CP_PROF") != NULL };
+                    .prof = getenv("PN_Q3T_CP_PROF") ? atoi(getenv("PN_Q3T_CP_PROF")) : 0 };
     pn_llama_gpu_format fmt = tg->format == PN_LLAMA_GPU_NATIVE ? PN_LLAMA_GPU_F32 : tg->format;
     const int qd = c->heads * c->hd, kd = c->kv_heads * c->hd, D = c->d;
     if (c->layers < 1 || c->layers > Q3T_MAX_CP_LAYERS || c->hd % 16 != 0 || c->kv_heads < 1 ||
