@@ -31,6 +31,11 @@ void oai_audio_set_backend(const pn_audio_backend *backend)
     mr_set_transcriber_fn(backend ? oai_audio_model_transcribes : NULL);
 }
 
+const pn_audio_backend *oai_audio_backend(void)
+{
+    return g_backend;
+}
+
 int oai_audio_model_transcribes(const pn_model *model)
 {
     return g_backend && g_backend->is_transcriber && model && g_backend->is_transcriber(model);
@@ -179,7 +184,7 @@ const char *oai_audio_answer(int client_fd, const oai_audio_target *target,
 
 /* The named model; one loaded model also answers for any name outside gateway mode (the
  * chat and embeddings rule). Sends the error and returns NULL. */
-static mr_entry *tx_route(int client_fd, mr_registry *reg, const char *name)
+mr_entry *oai_audio_route(int client_fd, mr_registry *reg, const char *name)
 {
     mr_entry *entry = name[0] ? mr_acquire(reg, name) : mr_acquire(reg, NULL);
     if (!entry && name[0] && !pn_gateway_enabled() && mr_count(reg) == 1)
@@ -211,7 +216,7 @@ void oai_handle_transcriptions(int client_fd, mr_registry *reg, const hs_request
         free(txreq);
         return;
     }
-    mr_entry *entry = tx_route(client_fd, reg, txreq->model);
+    mr_entry *entry = oai_audio_route(client_fd, reg, txreq->model);
     if (!entry) {
         pn_usage_line_log(id, tenant, txreq->model, &usage, "error");
         free(txreq);
