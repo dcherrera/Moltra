@@ -94,4 +94,9 @@ int pn_tts_presets(const pn_tts *t, const char ***ids, size_t *n);
 /** Kokoro backend over a loaded model file on ops (NULL = CPU; tts_kokoro.c). NULL with a reason. */
 pn_tts_backend *pn_tts_kokoro_backend(const char *path, const struct pn_voc_ops *ops, char *err, size_t cap);
 
+struct pn_model;
+/** Qwen3-TTS backend over a model pn_load opened (model->tts; tts_qwen3tts.c): x-vector voices from its voices
+ *  dir. Borrows the model. NULL with a reason. */
+pn_tts_backend *pn_tts_qwen3tts_backend(struct pn_model *m, char *err, size_t cap);
+
 #endif /* PN_MODELS_TTS_H */

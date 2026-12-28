@@ -216,6 +216,8 @@ static void test_plain(fake_target *t)
           strstr(r.data, "Content-Length: 72044\r\n") && strncmp(b, "RIFF", 4) == 0, "A: wav file, 1.5 s");
     CHECK(strstr(r.data, "X-Audio-Duration: 1.500\r\n") && strstr(r.data, "X-Synth-Seconds: 0.250\r\n") &&
           strstr(r.data, "X-Seed: 42\r\n"), "A: duration, synth time and seed headers");
+    CHECK(strstr(r.data, "X-Sample-Rate: 24000\r\n") && strstr(r.data, "X-Audio-Channels: 1\r\n"),
+          "A: sample rate and channel headers");
     CHECK(g_finish && strcmp(g_finish, "stop") == 0 && g_sum.chunks == 3 && g_sum.input_chars == 12, "A: summary");
     free(r.data);
 
@@ -288,6 +290,8 @@ static void test_sse(fake_target *t)
     expected_pcm(&want);
     CHECK(strstr(r.data, "Content-Type: text/event-stream") && p1 && d1 && p3 && d1 < p3 && done && p3 < done,
           "C: progress then delta per chunk, in order, then done");
+    CHECK(strstr(r.data, "X-Sample-Rate: 24000\r\n") && strstr(r.data, "X-Sample-Rate: 24000\r\n") < p1,
+          "C: the sample rate header comes before the first event");
     CHECK(got.len == want.len && memcmp(got.data, want.data, want.len) == 0, "C: the deltas are the whole stream");
     CHECK(ev && strcmp(jr_as_string(jr_object_get(ev, "type")), "speech.audio.done") == 0 &&
           strcmp(jr_as_string(jr_object_get(ev, "format")), "pcm") == 0 &&
@@ -333,6 +337,7 @@ static void test_audio_stream(fake_target *t)
     expected_pcm(&want);
     CHECK(strstr(r.data, "HTTP/1.1 200") && strstr(r.data, "Transfer-Encoding: chunked") &&
           !strstr(r.data, "Content-Length"), "D: chunked transfer");
+    CHECK(strstr(r.data, "X-Sample-Rate: 24000\r\n") != NULL, "D: sample rate header on a chunked stream");
     CHECK(pieces >= 3 && last && got.len == want.len && memcmp(got.data, want.data, want.len) == 0,
           "D: the chunks join to the whole stream, then the zero chunk");
     pn_bytes_free(&got);

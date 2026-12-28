@@ -6,7 +6,8 @@
  * frames equal the network run directly (pn_rife_net on the C reference) at every time, rounded to RGB8;
  * a keyframe's Head is computed once while it stays in a slot (by content, wherever it lives); a cancel
  * stops at the frame that asked; every bad argument is refused before any frame; a kept .ingot of the
- * GGUF gives the same frames; the CLI writes the same frames as PNGs. The reference runs on the op table
+ * GGUF gives the same frames; the CLI writes the same frames as PNGs; in a CUDA build the default placement
+ * runs on one die within 50 dB PSNR of the host. The reference runs on the op table
  * the model chose (the host backend with USE_BLAS), so it checks the API, not the numerics (test_rife_ops*).
  */
 #include <math.h>
@@ -310,14 +311,44 @@ static int frame_is(const char *path, const uint8_t *want)
     return same;
 }
 
+#ifdef USE_CUDA
+/* The default placement in a CUDA build: one die (backend "cuda"), its frames within 50 dB PSNR of the host's. */
+static void test_die(pn_model *host)
+{
+    static sink s;
+    static uint8_t want[NT][H * W * 3];
+    char err[256] = "";
+    pn_model_status st;
+    pn_model *m = pn_open(GGUF, NULL, err, sizeof(err));
+    CHECK(m != NULL);
+    if (!m) {
+        printf("die: %s\n", err);
+        return;
+    }
+    CHECK(pn_model_status_get(m, &st) == 0 && strcmp(st.backend, "cuda") == 0);
+    CHECK(gap(host, img[0], img[1], &s, err) == 0 && s.calls == NT);
+    memcpy(want, s.got, sizeof(want));
+    CHECK(gap(m, img[0], img[1], &s, err) == 0 && s.calls == NT && !s.not_busy);
+    double se = 0.0;
+    for (size_t p = 0; p < sizeof(want); p++) {
+        const double d = (double)s.got[0][p] - (double)want[0][p];
+        se += d * d;
+    }
+    const double psnr = se == 0.0 ? 99.0 : 10.0 * log10(255.0 * 255.0 / (se / (double)sizeof(want)));
+    printf("die vs host: %.2f dB\n", psnr);
+    CHECK(psnr >= 50.0);
+    pn_model_free(m);
+}
+#endif
+
 static void test_cli(void)
 {
     static uint8_t want[NT][H * W * 3];
-    char *ok[] = { "interpolate", "--model", GGUF, "--a", DIR "/a.png", "--b", DIR "/b.png", "--n", "3",
+    char *ok[] = { "interpolate", "--cpu", "--model", GGUF, "--a", DIR "/a.png", "--b", DIR "/b.png", "--n", "3",
                    "--out", DIR "/out", NULL };
-    char *both[] = { "interpolate", "--model", GGUF, "--a", DIR "/a.png", "--b", DIR "/b.png", "--n", "3",
+    char *both[] = { "interpolate", "--cpu", "--model", GGUF, "--a", DIR "/a.png", "--b", DIR "/b.png", "--n", "3",
                      "--times", "0.5", "--out", DIR "/out", NULL };
-    char *small[] = { "interpolate", "--model", GGUF, "--a", DIR "/a.png", "--b", DIR "/s.png", "--times",
+    char *small[] = { "interpolate", "--cpu", "--model", GGUF, "--a", DIR "/a.png", "--b", DIR "/s.png", "--times",
                       "0.5", "--out", DIR "/out", NULL };
     static uint8_t tiny[H * W * 3];
     unsigned char *png = NULL;
@@ -328,12 +359,12 @@ static void test_cli(void)
           fwrite(png, 1, n, f) == n && fclose(f) == 0);
     free(png);
     expected(img[0], img[1], want);
-    CHECK(pn_rife_cli_main(11, ok) == 0);
+    CHECK(pn_rife_cli_main(12, ok) == 0);
     CHECK(frame_is(DIR "/out/frame_01.png", want[0]));
     CHECK(frame_is(DIR "/out/frame_02.png", want[1]));
     CHECK(frame_is(DIR "/out/frame_03.png", want[2]));
-    CHECK(pn_rife_cli_main(13, both) == 2);
-    CHECK(pn_rife_cli_main(11, small) == 1);
+    CHECK(pn_rife_cli_main(14, both) == 2);
+    CHECK(pn_rife_cli_main(12, small) == 1);
     unlink(DIR "/a.png");
     unlink(DIR "/b.png");
     unlink(DIR "/s.png");
@@ -367,6 +398,9 @@ int main(void)
     test_frames_and_heads(m);
     test_cancel(m);
     test_refusals(m);
+#ifdef USE_CUDA
+    test_die(m);
+#endif
     pn_model_free(m);
     test_ingot();
     test_cli();

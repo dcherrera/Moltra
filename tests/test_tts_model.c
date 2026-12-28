@@ -88,6 +88,14 @@ static void real_model(const char *path)
     CHECK(pn_tts_synthesize(m, "Hello there.", &o, NULL, NULL, &r, err, sizeof(err)) == 0, "narrated: %s", err);
     CHECK(r.rate == 24000 && r.n > 24000 / 2 && r.chunks == 1, "audio %zu samples at %d, %d chunk(s)", r.n, r.rate,
           r.chunks);
+    {   /* the loaded row's live speed: noted by the request that just ran */
+        pn_model_status st;
+        double audio_s = (double)r.n / r.rate;
+
+        CHECK(pn_model_status_get(m, &st) == 0 && st.rtf_last > 0 && st.rtf_p50 == st.rtf_last &&
+                  st.audio_s_total > audio_s - 1e-6 && st.audio_s_total < audio_s + 1e-6,
+              "status: rtf %.3f over %.2f s of audio", st.rtf_last, st.audio_s_total);
+    }
     pn_tts_result_free(&r);
     got = pn_synthesize(m, NULL, "Hello there.", &pcm, &rate);
     CHECK(got > 24000 / 2 && rate == 24000 && pcm != NULL, "pn_synthesize %d samples", got);

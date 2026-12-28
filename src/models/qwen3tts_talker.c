@@ -19,6 +19,7 @@
 #include "../core/bpe_pretokenize.h"
 #include "../core/engine.h"
 #include "qwen3_asr.h"
+#include "qwen3tts_cp_dev.h"
 #include "qwen3tts_model.h"
 
 #define CP_POS (Q3T_CODEBOOKS)   /* positions the code predictor ever holds: 2 prefill rows + 14 steps */
@@ -219,11 +220,16 @@ static int cp_frame(cp_run *r, const float *hidden, int c0, const pn_q3t_samplin
         int n = k == 0 ? 2 : 1;
         if (k > 0)
             pn_q3tts_bf16_row(c->emb[k - 1] + (size_t)(forced ? forced[k] : codes[k]) * m->d, m->d, rows);
-        ops->upload(&r->in, rows, (size_t)n * m->d);
-        ops->linear(n, m->d, c->d, &r->in, &c->proj_w, &c->proj_b, &r->proj);
-        cp_forward(r, n);
-        ops->linear(1, c->d, c->vocab, &r->xn, &c->head[k], NULL, &r->logits);
-        ops->download(logits, &r->logits, (size_t)c->vocab);
+        if (m->cp_dev) {   /* the code predictor on a device (qwen3tts_cp_dev.h) */
+            if (m->cp_dev->step(m->cp_dev->ctx, k, rows, n, logits) != 0)
+                return -1;
+        } else {
+            ops->upload(&r->in, rows, (size_t)n * m->d);
+            ops->linear(n, m->d, c->d, &r->in, &c->proj_w, &c->proj_b, &r->proj);
+            cp_forward(r, n);
+            ops->linear(1, c->d, c->vocab, &r->xn, &c->head[k], NULL, &r->logits);
+            ops->download(logits, &r->logits, (size_t)c->vocab);
+        }
         if ((codes[k + 1] = pn_q3t_sample(logits, c->vocab, s, NULL, 0, rng)) < 0)
             return -1;
         if (o->on_step)

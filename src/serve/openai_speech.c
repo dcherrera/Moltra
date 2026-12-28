@@ -50,12 +50,26 @@ typedef struct {
     pn_audio_encoder *enc;
 } sp_stream;
 
+/* X-Sample-Rate / X-Audio-Channels on the response: a streamed body's player starts before any done event. */
+static void add_rate_headers(int rate)
+{
+    char extra[HS_THREAD_HEADERS_MAX], mine[64];
+    const char *had = hs_thread_response_headers();
+
+    snprintf(mine, sizeof(mine), "X-Sample-Rate: %d\r\nX-Audio-Channels: 1\r\n", rate);
+    if (strlen(had) + strlen(mine) < sizeof(extra)) {
+        snprintf(extra, sizeof(extra), "%s%s", had, mine);
+        hs_set_thread_response_headers(extra);
+    }
+}
+
 static int sp_open(sp_stream *s, int rate)
 {
     int err = 0;
 
     if (s->opened || s->gone)
         return s->gone ? -1 : 0;
+    add_rate_headers(rate);
     if (!(s->enc = pn_audio_encoder_begin(s->format, 1, rate, NULL, &err))) {
         s->failed = 1;   /* not opened yet: the error goes out as plain HTTP */
         return -1;
@@ -172,6 +186,8 @@ static int send_whole(sp_stream *s, const pn_tts_result *r, const pn_sp_summary 
         pn_bytes_free(&b);
         return -1;
     }
+    add_rate_headers(r->rate);
+    had = hs_thread_response_headers();
     snprintf(mine, sizeof(mine), "X-Audio-Duration: %.3f\r\nX-Synth-Seconds: %.3f\r\nX-Seed: %llu\r\n",
              sum->duration_s, sum->synth_s, (unsigned long long)sum->seed);
     if (strlen(had) + strlen(mine) < sizeof(extra)) {

@@ -29,6 +29,8 @@
 #define Q3T_MAX_CP_LAYERS 8
 #define Q3T_MAX_LANGS 32
 
+struct q3t_cp_backend;
+
 typedef struct {
     pn_vbuf in_norm, q, k, v, o, q_norm, k_norm, post_norm, gate, up, down;
 } q3t_cp_layer;
@@ -59,6 +61,7 @@ typedef struct pn_q3tts_model {
     pn_q3tts_spk spk;
     pn_q3tts_codec codec;
     q3c_layer codec_layers[16];
+    const struct q3t_cp_backend *cp_dev;                   /* code predictor on a device (qwen3tts_cp_dev.h), or NULL */
     pn_vbuf *owned;                                        /* every buffer attach allocated */
     int n_owned, cap_owned;
 } pn_q3tts_model;

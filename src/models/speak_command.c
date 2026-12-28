@@ -3,7 +3,8 @@
 /**
  * @file   speak_command.c
  * @brief  `moltra speak --model <gguf|.ingot> [--voice V] (--text T | --file F) --out x.wav`:
- *         the narration driver end to end on the CPU; the output format comes from the --out
+ *         the narration driver end to end (Kokoro on the CPU; Qwen3-TTS on a die when one is free, voices
+ *         from its voices dir); the output format comes from the --out
  *         extension (.wav .flac .mp3 .pcm) or --format. Prints chunks, audio seconds and RTF.
  *
  * @status None
@@ -23,7 +24,7 @@
 static void usage(void)
 {
     fprintf(stderr,
-            "usage: moltra speak --model <kokoro.gguf|.ingot> (--text T | --file F) --out <x.wav|flac|mp3|pcm>\n"
+            "usage: moltra speak --model <gguf|.ingot> (--text T | --file F) --out <x.wav|flac|mp3|pcm>\n"
             "         [--voice af_heart] [--speed 1.0] [--seed N] [--lang en-us|en-gb] [--format F]\n"
             "         [--pause-sentence MS] [--pause-paragraph MS] [--raw-text] [--list-voices]\n");
 }
@@ -67,7 +68,7 @@ int pn_speak_main(int argc, char **argv)
     pn_bytes bytes = { 0 };
     char err[512] = "", *owned = NULL;
     int list = 0, rc;
-    pn_tts *t;
+    pn_model *m;
     FILE *f;
 
     for (int i = 1; i < argc; i++) {
@@ -124,25 +125,31 @@ int pn_speak_main(int argc, char **argv)
         fprintf(stderr, "speak: cannot read %s\n", file);
         return 1;
     }
-    if (!(t = pn_tts_open(model, err, sizeof(err)))) {
-        fprintf(stderr, "speak: %s\n", err);
+    if (!(m = pn_load(model))) {
+        fprintf(stderr, "speak: cannot load %s\n", model);
         free(owned);
         return 1;
     }
     if (list) {
-        const char **ids;
+        char **ids;
         size_t n;
-        pn_tts_presets(t, &ids, &n);
-        for (size_t i = 0; i < n; i++)
+        rc = pn_tts_voices(m, &ids, &n);
+        for (size_t i = 0; rc == 0 && i < n; i++) {
             printf("%s\n", ids[i]);
-        pn_tts_close(t);
-        return 0;
+            free(ids[i]);
+        }
+        if (rc == 0)
+            free(ids);
+        else
+            fprintf(stderr, "speak: %s is not a speech model\n", model);
+        pn_model_free(m);
+        return rc != 0;
     }
-    rc = pn_tts_run(t, text, &o, NULL, NULL, &r, err, sizeof(err));
+    rc = pn_tts_synthesize(m, text, &o, NULL, NULL, &r, err, sizeof(err));
     free(owned);
     if (rc != 0) {
         fprintf(stderr, "speak: %s\n", err);
-        pn_tts_close(t);
+        pn_model_free(m);
         return 1;
     }
     rc = pn_audio_encode(r.pcm, r.n, 1, r.rate, fmt, NULL, &bytes);
@@ -159,6 +166,6 @@ int pn_speak_main(int argc, char **argv)
                r.audio_s, r.text_s, r.synth_s, r.audio_s > 0 ? r.synth_s / r.audio_s : 0.0, r.oov_words);
     pn_bytes_free(&bytes);
     pn_tts_result_free(&r);
-    pn_tts_close(t);
+    pn_model_free(m);
     return rc != 0;
 }
