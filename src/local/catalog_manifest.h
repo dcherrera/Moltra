@@ -72,11 +72,15 @@ typedef struct {
     pn_cat_ingot ingot;                /* optional .ingot download */
 } pn_cat_file;
 
+/* A chat model's profile ships with decode tok/s, a TTFT and its context window; a transcription model's
+ * (capability "transcription") with RTF (wall / audio seconds) p50 / p95 and WER (%) clean / other instead. */
 typedef struct {
     double decode_tok_s_8k, decode_tok_s_14k, decode_tok_s_32k;   /* 0 = not measured */
     int    ttft_prompt_tokens;
     double ttft_s;
     int    context_window;
+    double rtf_p50, rtf_p95;                                      /* transcription; 0 = not measured */
+    double wer_clean, wer_other;
 } pn_cat_measured;
 
 /* Smart load options (Phase L): the device-memory model of a profile and the
@@ -191,6 +195,13 @@ bool pn_cat_kv_type_allowed(const char *unit_type, const char *kv_type);
  * Thread-safe: yes. Reentrant: yes. Signal-safe: yes
  */
 bool pn_cat_file_needed(const pn_cat_file *f, unsigned units);
+
+/**
+ * Whether the model lists the capability (e.g. "transcription", whose profiles carry RTF / WER).
+ *
+ * Thread-safe: yes. Reentrant: yes. Signal-safe: yes
+ */
+bool pn_cat_model_has_capability(const pn_cat_model *m, const char *cap);
 
 /**
  * Copy of `model` holding only the files `units` need: what an
