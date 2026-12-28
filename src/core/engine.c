@@ -2025,6 +2025,7 @@ void pn_state_free(pn_state *state) {
 
 void pn_state_reset(pn_state *state) {
     if (!state) return;
+    state->asr_tag = 0;
     if (state->config && state->config->arch == PN_ARCH_RWKVX) {
         pn_rwkvx_state_reset(state->kv_cache);
         state->pos = 0;

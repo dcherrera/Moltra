@@ -15,17 +15,20 @@
 
 #include "../../include/moltra.h"
 
+struct pn_asr_cache;
+
 /**
  * Transcribe `n` samples of 16 kHz mono float PCM, used as given (no resampling or peak normalisation; the caller
  * prepared them), in one pass. `prefix` (NULL or "" = none) is text appended after the prompt's assistant turn
  * (special tokens such as <asr_text> recognised), as the reference streaming re-feed does; the model continues it.
  * `out` gets the parsed transcript of prefix + generated text; `*raw` (when not NULL) that raw text (caller frees).
- * Audio shorter than 0.5 s is zero-padded to it. 0, or -1 with the reason logged.
+ * Audio shorter than 0.5 s is zero-padded to it. With `cache` (qwen3_asr_cache.h; NULL = none) the pass reuses what
+ * the cache's previous pass computed and stays bit-identical to an uncached one. 0, or -1 with the reason logged.
  *
  * Thread-safe: no (one caller per state). Reentrant: no. Signal-safe: no
  */
 int pn_asr_pass(pn_model *model, pn_state *state, const float *pcm16k, size_t n, const pn_asr_opts *opts,
-                const char *prefix, pn_asr_result *out, char **raw);
+                const char *prefix, struct pn_asr_cache *cache, pn_asr_result *out, char **raw);
 
 /**
  * The live stream's prefix for chunk `chunk_id` (qwen3_asr_stream.c), the reference rule: "" for the first 2 chunks,

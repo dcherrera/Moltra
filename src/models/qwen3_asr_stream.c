@@ -14,7 +14,9 @@
  * nothing for the first 2 chunks, then the previous raw output's tokens minus the last 5 (more while the decoded
  * prefix is not whole UTF-8). The raw output is prefix + generated text; the transcript is its parse. A tail
  * shorter than a chunk waits; finish decodes everything offline (pn_asr_transcribe: peak normalised, split past the
- * longest pass). The reference feeds streaming audio as given, so the re-decodes do not normalise.
+ * longest pass). The reference feeds streaming audio as given, so the re-decodes do not normalise. A dictation's
+ * re-decodes share a cache (qwen3_asr_cache.h): each recomputes only the mel frames, encoder windows and decoder rows
+ * the new audio changes, with the same result.
  * Wake: every interval_s of new audio one re-decode of the last window_s seconds, no prefix; older audio is dropped.
  */
 #include <math.h>
@@ -29,6 +31,7 @@
 #include "../core/bpe_specials.h"
 #include "../core/engine.h"
 #include "llama.h"
+#include "qwen3_asr_cache.h"
 #include "qwen3_asr_load.h"
 #include "qwen3_asr_parse.h"
 #include "qwen3_asr_pass.h"
@@ -54,6 +57,7 @@ struct pn_asr_stream {
     size_t stable;
     int updates;
     double decode_ms;
+    pn_asr_cache *cache;      /* dictation: what the last re-decode computed (qwen3_asr_cache.h) */
 };
 
 static double now_ms(void)
@@ -166,7 +170,8 @@ static int redecode(pn_asr_stream *s, size_t from, size_t len, const char *prefi
         return -1;
     pn_asr_result r;
     char *raw = NULL;
-    int rc = pn_asr_pass(s->model, s->state, x, m, &s->opts, prefix, &r, &raw);
+    pn_asr_cache *cache = s->mode == PN_ASR_STREAM_DICTATE ? s->cache : NULL;
+    int rc = pn_asr_pass(s->model, s->state, x, m, &s->opts, prefix, cache, &r, &raw);
     free(x);
     if (rc != 0)
         return -1;
@@ -215,7 +220,8 @@ pn_asr_stream *pn_asr_stream_open(pn_model *model, pn_state *state, int sample_r
     s->window = (size_t)llround(window * sample_rate);
     s->max_keep = (size_t)(pass * sample_rate);
     s->text = strdup("");
-    if (!s->text) {
+    s->cache = pn_asr_cache_new();
+    if (!s->text || !s->cache) {
         pn_asr_stream_close(s);
         return NULL;
     }
@@ -340,6 +346,7 @@ int pn_asr_stream_dictate(pn_asr_stream *s, double start_s)
     s->mode = PN_ASR_STREAM_DICTATE;
     s->done = 0;
     s->chunk_id = 0;
+    pn_asr_cache_clear(s->cache);
     free(s->raw);
     s->raw = NULL;
     free(s->text);
@@ -365,5 +372,6 @@ void pn_asr_stream_close(pn_asr_stream *s)
     free(s->text);
     free(s->language);
     free(s->context);
+    pn_asr_cache_free(s->cache);
     free(s);
 }

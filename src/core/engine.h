@@ -171,6 +171,8 @@ struct pn_state {
                                  * last row's final-normed hidden state here (n_embd floats) */
     uint64_t host_admitted;    /* host bytes admitted for this state
                                  * (pn_host_admission.h); released on free */
+    uint64_t asr_tag;          /* nonzero: a Qwen3-ASR stream's rows are in the KV (qwen3_asr_cache.h);
+                                 * pn_state_reset clears it */
 };
 
 /* Attach a vision encoder (clip mmproj GGUF) to a loaded model, for pn_describe. */
