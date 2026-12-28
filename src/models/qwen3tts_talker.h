@@ -9,7 +9,7 @@
  *
  * The talker runs on the dense Qwen3 path through the decoder table (prefill rows with embedding overrides,
  * final-normed hidden out); the code predictor runs here on the op table with its own KV (16 positions, new each
- * frame). Prompt, per reference `generate()` with the x-vector-only voice and streaming text (spec §4h): role rows,
+ * frame). Prompt, per reference `generate()` with the x-vector-only voice and streaming text: role rows,
  * the codec prefix (think / language / x-vector / pad / bos) added to tts_pad / tts_bos text rows, the first text
  * token + codec bos; the rest of the text (+ tts_eos) is added to the frames' input rows one per frame.
  */
