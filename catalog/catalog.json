@@ -1098,6 +1098,46 @@
               "other": 3.6
             }
           }
+        },
+        {
+          "id": "k80-bf16",
+          "rank": 2,
+          "hardware": {
+            "unit_type": "k80-gpu",
+            "count": 1,
+            "same_card": false,
+            "min_mem_per_unit": 5981077504,
+            "min_host_ram": 2500000000
+          },
+          "load": {
+            "ctx_cap": 4096,
+            "max_sessions": 1,
+            "max_concurrent": 0,
+            "reasoning_budget": 0,
+            "mtp": false
+          },
+          "options": {
+            "kv_type": "fp32",
+            "ctx_min": 2048,
+            "ctx_max": 4096,
+            "sessions_max": 1,
+            "mem": {
+              "fixed": 5036310528,
+              "ctx_per_token": 0,
+              "per_session": 5242880,
+              "kv_per_token": 229376
+            }
+          },
+          "measured": {
+            "rtf": {
+              "p50": 0.4,
+              "p95": 0.5
+            },
+            "wer": {
+              "clean": 1.65,
+              "other": 3.6
+            }
+          }
         }
       ]
     }
