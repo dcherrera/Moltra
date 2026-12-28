@@ -613,7 +613,7 @@ static void test_catalog_vs_measured(void)
         }
         CHECK(r32 && f128, "qwen3.8 k80-two-boards: 32k x 1 recommended, 128k x 1 offered");
     }
-    CHECK(m->version == 14, "catalog version 14 (Qwen4 default 4 x 131,072 with decode graphs)");
+    CHECK(m->version == 15, "catalog version 15 (Qwen3-ASR 1.7B)");
     const pn_cat_profile *ok80 = o ? pn_cat_find_profile(o, "k80-one") : NULL;
     CHECK(ok80 && ok80->hardware.count == 1 && strcmp(ok80->hardware.unit_type, "k80-gpu") == 0 &&
               ok80->mtp && strcmp(ok80->options.kv_type, "q4") == 0,
