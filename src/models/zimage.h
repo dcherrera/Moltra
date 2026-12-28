@@ -142,6 +142,9 @@ typedef struct zim_model {
     /* weights moved into the backend (ops->weight_upload), freed at close */
     pn_dit_weight **dev_w;
     int n_dev_w, cap_dev_w;
+    /* block tap (zim_dit_set_tap), NULL when off */
+    int (*tap)(void *user, const char *name, const float *v, int rows, int cols);
+    void *tap_user;
 } zim_model;
 
 /** A tensor's bytes (a coded file: decoded in place first), or NULL; release gives a coded tensor's memory back. */
@@ -193,6 +196,16 @@ int zim_te_encode(zim_model *m, const char *prompt, float **feats, int *n);
  */
 int zim_dit_forward(zim_model *m, const float *x, int lh, int lw, float sigma, const float *cap, int n_cap,
                     float *out);
+
+/**
+ * Block tap for per-block compares: during each zim_dit_forward, fn gets a host copy of every block output,
+ * named as stable-diffusion.cpp's Z-Image graph cuts (GROUP.OUTPUT): prelude.t_emb [1][256], prelude.txt
+ * [n_cap][dim] and prelude.img [n_img][dim] (embedded, before padding), context_refiner.I.txt [capP][dim],
+ * noise_refiner.I.img [imgP][dim], prelude.txt_img and layers.I.txt_img [capP + imgP][dim]. Nonzero from fn
+ * stops the forward (it returns -1). fn NULL turns it off.
+ */
+void zim_dit_set_tap(zim_model *m, int (*fn)(void *user, const char *name, const float *v, int rows, int cols),
+                     void *user);
 
 /** Decode a latent [latent_ch][lh][lw] to planar RGB [3][8 lh][8 lw] in [-1, 1] (unclamped). 0 or -1. */
 int zim_vae_decode(zim_model *m, const float *latent, int lh, int lw, float *rgb);
