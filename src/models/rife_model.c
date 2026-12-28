@@ -3,7 +3,8 @@
 /**
  * @file   rife_model.c
  * @brief  A loaded RIFE model and pn_interp_frames: RGB8 keyframes in, RGB8 in-betweens out, through one
- *         network sized to the last request, on the C reference ops.
+ *         network sized to the last request, on the host backend (BLAS + NEON with USE_BLAS; PN_RIFE_OPS=cpu
+ *         or a build without BLAS: the C reference ops).
  *
  * Head cache: each slot keeps a copy of the frame it holds; a request whose keyframe has the same bytes
  * (wherever it lives) reuses its Head, and a gap starting where the last one ended shifts slot 1 into
@@ -63,6 +64,11 @@ pn_rife_model *pn_rife_model_open(const char *path, char *err, size_t err_cap)
     pthread_mutex_init(&m->lock, NULL);
     pthread_mutex_init(&m->stats_lock, NULL);
     m->ops = pn_rife_ops_cpu();
+#ifdef USE_BLAS
+    const char *ops = getenv("PN_RIFE_OPS");  /* "cpu": the C reference, for comparisons */
+    if (!ops || strcmp(ops, "cpu") != 0)
+        m->ops = pn_rife_ops_blas();
+#endif
     m->gguf = pn_gguf_open_any(path);
     if (!m->gguf) {
         snprintf(err, err_cap, "cannot open %s", path);
@@ -116,6 +122,11 @@ void pn_rife_model_stats(pn_rife_model *m, double *s_per_frame_last, uint64_t *f
     *frames_total = m->frames;
     *busy = m->busy;
     pthread_mutex_unlock(&m->stats_lock);
+}
+
+const pn_rife_ops *pn_rife_model_ops(const pn_rife_model *m)
+{
+    return m->ops;
 }
 
 uint64_t pn_rife_model_heads(pn_rife_model *m)

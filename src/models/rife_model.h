@@ -37,6 +37,9 @@ void pn_rife_model_close(pn_rife_model *m);
 /** Last request's seconds per frame (0 = none yet), frames made since the open, and whether a request runs. */
 void pn_rife_model_stats(pn_rife_model *m, double *s_per_frame_last, uint64_t *frames_total, int *busy);
 
+/** The op table the model runs on. */
+const struct pn_rife_ops *pn_rife_model_ops(const pn_rife_model *m);
+
 /** Head features computed since the open (each new keyframe content costs one). */
 uint64_t pn_rife_model_heads(pn_rife_model *m);
 

@@ -6,7 +6,8 @@
  * frames equal the network run directly (pn_rife_net on the C reference) at every time, rounded to RGB8;
  * a keyframe's Head is computed once while it stays in a slot (by content, wherever it lives); a cancel
  * stops at the frame that asked; every bad argument is refused before any frame; a kept .ingot of the
- * GGUF gives the same frames; the CLI writes the same frames as PNGs.
+ * GGUF gives the same frames; the CLI writes the same frames as PNGs. The reference runs on the op table
+ * the model chose (the host backend with USE_BLAS), so it checks the API, not the numerics (test_rife_ops*).
  */
 #include <math.h>
 #include <stdint.h>
@@ -41,6 +42,7 @@ static int failures;
 
 static const float times[NT] = { 0.25f, 0.5f, 0.75f };
 static uint8_t img[3][H * W * 3];  /* keyframes A, B, C */
+static const pn_rife_ops *g_ops;    /* the op table the loaded model runs on */
 
 static uint32_t rng = 12345u;
 static float frand(void)
@@ -91,7 +93,7 @@ static void expected_at(const uint8_t *a, const uint8_t *b, float scale, uint8_t
     char err[256];
     static float fa[3 * H * W], fb[3 * H * W], fo[3 * H * W];
     CHECK(g && pn_rife_bind(g, &w, err, sizeof(err)) == 0);
-    pn_rife_net *n = pn_rife_net_new(pn_rife_ops_cpu(), w.t, H, W, w.pad_to, scale, err, sizeof(err));
+    pn_rife_net *n = pn_rife_net_new(g_ops, w.t, H, W, w.pad_to, scale, err, sizeof(err));
     CHECK(n != NULL);
     for (int p = 0; p < H * W; p++)
         for (int c = 0; c < 3; c++) {
@@ -152,9 +154,23 @@ static int gap(pn_model *m, const uint8_t *a, const uint8_t *b, sink *s, char *e
     return gap_at(m, a, b, 1.0f, s, err);
 }
 
+/* n frames equal: exactly on the C reference; on BLAS (GEMM sums that depend on where the buffers sit) at most
+ * 16 bytes off by 1. A wrong Head or slot is off by far more. */
+static int frames_match(const uint8_t *got, const uint8_t *want, int n)
+{
+    const int exact = strcmp(g_ops->name, "cpu") == 0;
+    int off = 0, worst = 0;
+    for (size_t p = 0; p < (size_t)n * H * W * 3; p++) {
+        const int d = abs((int)got[p] - (int)want[p]);
+        off += d != 0;
+        worst = d > worst ? d : worst;
+    }
+    return exact ? off == 0 : off <= 16 && worst <= 1;
+}
+
 static int same_frames(const sink *s, uint8_t want[NT][H * W * 3])
 {
-    return s->calls == NT && !s->bad_order && !s->not_busy && memcmp(s->got, want, sizeof(s->got)) == 0;
+    return s->calls == NT && !s->bad_order && !s->not_busy && frames_match(s->got[0], want[0], NT);
 }
 
 static uint64_t heads(pn_model *m)
@@ -288,7 +304,7 @@ static int frame_is(const char *path, const uint8_t *want)
     const size_t n = fread(buf, 1, sizeof(buf), f);
     fclose(f);
     if (pn_png_decode(buf, n, &rgb, &w, &h, NULL) == 0)
-        same = w == W && h == H && memcmp(rgb, want, (size_t)W * H * 3) == 0;
+        same = w == W && h == H && frames_match(rgb, want, 1);
     free(rgb);
     unlink(path);
     return same;
@@ -345,6 +361,8 @@ int main(void)
         printf("FAIL pn_open: %s\n", err);
         return 1;
     }
+    g_ops = pn_rife_model_ops((pn_rife_model *)m->weights);
+    printf("ops: %s\n", g_ops->name);
     CHECK(pn_model_caps(m) == PN_CAP_INTERPOLATE);
     test_frames_and_heads(m);
     test_cancel(m);
