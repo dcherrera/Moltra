@@ -66,10 +66,11 @@ typedef struct {
     fc_graph *graph;
     int graph_tried;
     int pos_host;
-    int prof;   /* PN_Q3T_CP_PROF: 1 = time each phase, 2 = also each launch of the body (no graph); syncs added */
+    int prof;   /* PN_Q3T_CP_PROF: 1 = time each phase, 2 = + each body launch (no graph), 3 = + a launch bench */
     double t_in, t_body, t_head, t_out, t_gap, t_end;
     long n_steps, n_bodies;
     double t_op[CP_N_OPS], t_last;
+    int benched;
 } cp_cuda;
 
 static const char *const cp_op_name[CP_N_OPS] = { "proj", "bias add", "in norm", "q", "k", "v", "qk norm rope",
@@ -100,13 +101,14 @@ static void cp_cuda_free(void *vc)
                 c->n_bodies, 1e3 * c->t_gap / (double)c->n_steps, 1e3 * c->t_in / (double)c->n_steps,
                 1e3 * c->t_body / (double)c->n_steps, 1e3 * c->t_body / (double)c->n_bodies,
                 1e3 * c->t_head / (double)c->n_steps, 1e3 * c->t_out / (double)c->n_steps);
-    if (c->prof > 1 && c->n_bodies > 0) {
+    if (c->prof == 2 && c->n_bodies > 0) {
         const double sync = c->t_op[CP_N_OPS - 1] / (double)c->n_bodies;   /* one empty sync per body */
         for (int i = 0; i < CP_N_OPS; i++) {
             const int per = i == 0 || i == 1 || i >= CP_N_OPS - 2 ? 1 : c->layers;   /* launches per body */
             const double us = 1e6 * c->t_op[i] / (double)c->n_bodies;
+            const double less = i < CP_N_OPS - 1 ? 1e6 * sync * per : 0.0;
             fprintf(stderr, "qwen3tts: code predictor op %-15s %8.1f us per body (%d launches, %.1f us each "
-                    "less the sync)\n", cp_op_name[i], us, per, (us - (i < CP_N_OPS - 1 ? 1e6 * sync * per : 0.0)) / per);
+                    "less the sync)\n", cp_op_name[i], us, per, (us - less) / per);
         }
     }
     for (int i = 0; i < c->layers; i++) {
@@ -168,7 +170,7 @@ static void drop_host(pn_q3tts_model *m, pn_vbuf *b, pn_qweight *h)
 /* PN_Q3T_CP_PROF=2: the launch just made, synced and charged to slot `op`. */
 static void cp_tick(cp_cuda *c, int op)
 {
-    if (c->prof < 2)
+    if (c->prof != 2)
         return;
     fc_sync_ctx(c->ctx);
     double t = cp_now();
@@ -185,7 +187,7 @@ static void cp_tick(cp_cuda *c, int op)
 static void cp_body(cp_cuda *c)
 {
     fc_cuda_ctx *ctx = c->ctx;
-    if (c->prof > 1) {   /* the queue drained, then one empty sync timed */
+    if (c->prof == 2) {   /* the queue drained, then one empty sync timed */
         fc_sync_ctx(ctx);
         c->t_last = cp_now();
         cp_tick(c, CP_N_OPS - 1);
@@ -227,7 +229,7 @@ static void cp_body_graph(cp_cuda *c)
     if (c->graph) {   /* a replay that fails: run directly from now on */
         fc_graph_free(c->graph);
         c->graph = NULL;
-    } else if (!c->graph_tried && c->pos_host >= 1 && !getenv("PN_Q3T_CP_NO_GRAPH") && c->prof < 2) {
+    } else if (!c->graph_tried && c->pos_host >= 1 && !getenv("PN_Q3T_CP_NO_GRAPH") && c->prof != 2) {
         c->graph_tried = 1;
         if (fc_graph_begin_ctx(c->ctx) == 0) {
             cp_body(c);
@@ -245,11 +247,54 @@ static void cp_body_graph(cp_cuda *c)
     cp_body(c);
 }
 
+/* PN_Q3T_CP_PROF=3, once (the graph captured, the row at position 1 in place): CP_BENCH_REPS of one launch
+ * queued back to back, the host's enqueue time and the time to drain each. Every launch writes only buffers the
+ * next body recomputes (or the same KV slot with the same values), so the run's results do not change. */
+#define CP_BENCH_REPS 200
+static void cp_bench(cp_cuda *c)
+{
+    fc_cuda_ctx *ctx = c->ctx;
+    const cp_layer *L = &c->L[0];
+    for (int kind = 0; kind < 6; kind++) {
+        static const char *const what[] = { "graph (whole body)", "add 1024", "rms norm 1024", "matvec q 1024->2048",
+                                            "matvec gate 1024->3072", "flash decode" };
+        if (kind == 0 && !c->graph)
+            continue;
+        fc_sync_ctx(ctx);
+        double t0 = cp_now();
+        for (int r = 0; r < CP_BENCH_REPS; r++) {
+            if (kind == 0)
+                fc_graph_launch(c->graph);
+            else if (kind == 1)
+                fc_add_ctx(ctx, c->ao, c->ao, c->f, c->d);
+            else if (kind == 2)
+                fc_rms_norm_ctx(ctx, c->x, L->in_norm, c->ao, c->d, c->eps);
+            else if (kind == 3)
+                llama_gpu_matvec(ctx, &L->q, c->xn, c->q, c->host, c->host);
+            else if (kind == 4)
+                llama_gpu_matvec(ctx, &L->gate, c->xn, c->g, c->host, c->host);
+            else
+                fc_attn_flash_decode_dev_ctx(ctx, c->q, L->k_cache, L->v_cache, c->m_scr, c->l_scr, c->acc_scr,
+                                             c->a, c->heads, c->kv_heads, c->hd, CP_KV_CAP, c->pos, CP_KPS, 1, 0,
+                                             0, CP_SCALE(c->hd));
+        }
+        double t1 = cp_now();
+        fc_sync_ctx(ctx);
+        double t2 = cp_now();
+        fprintf(stderr, "qwen3tts: code predictor bench %-24s enqueue %8.1f us, done %8.1f us per launch\n",
+                what[kind], 1e6 * (t1 - t0) / CP_BENCH_REPS, 1e6 * (t2 - t0) / CP_BENCH_REPS);
+    }
+}
+
 static int cp_cuda_step(void *vc, int k, const float *rows, int n, float *logits)
 {
     cp_cuda *c = vc;
     if (!c || k < 0 || k >= Q3T_CODEBOOKS - 1 || n != (k == 0 ? 2 : 1) || !rows || !logits)
         return -1;
+    if (c->prof == 3 && c->graph && !c->benched) {
+        c->benched = 1;
+        cp_bench(c);
+    }
     double t = c->prof ? cp_now() : 0.0, t1;
     if (c->prof && k > 0)
         c->t_gap += t - c->t_end;
