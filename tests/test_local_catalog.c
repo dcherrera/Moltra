@@ -525,6 +525,44 @@ static void test_reasoning_reserve(void)
     free(m);
 }
 
+/* A transcription model's profiles ship with RTF p50 / p95 and WER clean / other in place of the chat
+ * numbers (decode tok/s, TTFT, context window): those alone are refused, RTF + WER parse and land on the
+ * profile, p95 below p50 or a missing WER is refused. Chat models keep their rule (the fixture). */
+static void test_transcription_measured(void)
+{
+    pn_catalog_manifest *m = calloc(1, sizeof(*m));
+    char err[256];
+    char *fx = slurp(FX "catalog_v1.json", NULL);
+    const char *chat = "\"capabilities\": [\n    \"chat\"\n   ]";
+    const char *meas = "\"measured\": {\n      \"decode_tok_s\": {\n       \"8k\": 10.0,\n       \"14k\": 9.0,\n"
+                       "       \"32k\": 0\n      },\n      \"ttft\": {\n       \"prompt_tokens\": 8000,\n"
+                       "       \"seconds\": 30.0\n      },\n      \"context_window\": 8192\n     }";
+    char *at = fx ? strstr(fx, chat) : NULL, *asr = NULL;
+
+    printf("transcription measured:\n");
+    if (at && (asr = malloc(strlen(fx) + 64)))
+        sprintf(asr, "%.*s\"capabilities\": [\"transcription\"]%s", (int)(at - fx), fx, at + strlen(chat));
+    CHECK(asr && strstr(asr, meas), "fixture: a chat model made a transcription one");
+    CHECK(asr && pn_cat_manifest_parse(asr, m, err, sizeof(err)) == -1 && strstr(err, "rtf.p50"),
+          "chat numbers alone refuse a transcription profile");
+    CHECK(asr && parse_swapped(asr, meas, "\"measured\": {\"rtf\": {\"p50\": 0.43, \"p95\": 0.68}, "
+                                          "\"wer\": {\"clean\": 1.6, \"other\": 3.6}}", m, err) == 0,
+          "RTF + WER parse");
+    const pn_cat_model *q = pn_cat_find_model(m, "big-two-gpu");
+    const pn_cat_profile *p = q ? pn_cat_find_profile(q, "k80-pair") : NULL;
+    CHECK(q && pn_cat_model_has_capability(q, "transcription") && p && p->measured.rtf_p50 == 0.43 &&
+          p->measured.rtf_p95 == 0.68 && p->measured.wer_clean == 1.6 && p->measured.wer_other == 3.6,
+          "RTF + WER land on the profile");
+    CHECK(asr && parse_swapped(asr, meas, "\"measured\": {\"rtf\": {\"p50\": 0.7, \"p95\": 0.5}, "
+                                          "\"wer\": {\"clean\": 1.6, \"other\": 3.6}}", m, err) == -1,
+          "p95 below p50 is refused");
+    CHECK(asr && parse_swapped(asr, meas, "\"measured\": {\"rtf\": {\"p50\": 0.4, \"p95\": 0.5}}", m, err) == -1,
+          "a missing WER is refused");
+    free(asr);
+    free(fx);
+    free(m);
+}
+
 /* Qwen4's caches on the K80 and options.mem.margin: optional, 0 .. 4 GiB, absent = the
  * default (256 MiB); a profile without it keeps the default. */
 static void test_qwen4_kv_and_margin(void)
@@ -592,5 +630,6 @@ int main(void)
     test_tt_profile_fields();
     test_ingot_fields();
     test_qwen4_kv_and_margin();
+    test_transcription_measured();
     return lt_report("test_local_catalog");
 }
