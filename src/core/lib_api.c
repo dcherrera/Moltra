@@ -114,6 +114,13 @@ static int cpu_profile(const char *profile)
                        strncmp(profile, "cpu-", 4) == 0);
 }
 
+/* "cpu-q8", "k80-q8": matrices to Q8_0 at load. A Mac q8 profile is not offered (refused in pn_open). */
+static int q8_profile(const char *profile)
+{
+    size_t n = profile ? strlen(profile) : 0;
+    return n >= 3 && strcmp(profile + n - 3, "-q8") == 0;
+}
+
 pn_model *pn_open(const char *path, const pn_open_opts *o, char *err, size_t err_cap)
 {
     struct stat st;
@@ -123,6 +130,11 @@ pn_model *pn_open(const char *path, const pn_open_opts *o, char *err, size_t err
     pn_log_clear();
     if (!path || stat(path, &st) != 0) {
         snprintf(err, err_cap, "cannot open %s: %s", path ? path : "(null)", path ? strerror(errno) : "no path");
+        return NULL;
+    }
+    if (o && o->profile && strncmp(o->profile, "mac-", 4) == 0 && q8_profile(o->profile)) {
+        snprintf(err, err_cap, "profile %s is not offered: Q8_0 is slower and larger than mac-bf16 on the Mac CPU",
+                 o->profile);
         return NULL;
     }
     if (cancel_requested(o)) {
@@ -135,8 +147,10 @@ pn_model *pn_open(const char *path, const pn_open_opts *o, char *err, size_t err
     pn_load_opts lo;
     memset(&lo, 0, sizeof(lo));
     lo.cpu_only = o && cpu_profile(o->profile);
+    lo.q8_weights = o && q8_profile(o->profile);
+    lo.ctx_cap = o && o->ctx_cap > 0 ? o->ctx_cap : 0;
     pn_load_progress_hook(layer_hook, &ctx);
-    pn_model *m = pn_load_ex(path, lo.cpu_only ? &lo : NULL);
+    pn_model *m = pn_load_ex(path, lo.cpu_only || lo.q8_weights || lo.ctx_cap ? &lo : NULL);
     pn_load_progress_hook(NULL, NULL);
     if (m && cancel_requested(o)) {
         pn_model_free(m);

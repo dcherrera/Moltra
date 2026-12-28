@@ -818,11 +818,14 @@ typedef void (*pn_load_progress_fn)(double fraction, const char *stage, void *us
 
 typedef struct {
     const char *profile;          /* "mac-bf16", "cpu", ...: a "mac-" / "cpu" profile loads on the CPU only;
+                                   * "cpu-q8" makes the decoder's matrices Q8_0 at load (a "mac-" q8 one is refused);
                                    * NULL = the model's default placement */
     int threads;                  /* CPU threads for the shared pool if this load creates it; 0 = default */
     pn_load_progress_fn progress; /* may be NULL */
     void *user;
     const volatile int *cancel;   /* nonzero = stop: the load frees everything and returns NULL */
+    int ctx_cap;                  /* context (KV ring) cap in tokens, 0 = the model's default; a speech model
+                                   * cuts audio into passes that fit it */
 } pn_open_opts;
 
 /**

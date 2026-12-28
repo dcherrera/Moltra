@@ -37,13 +37,30 @@
 #define SPLIT_SLACK_SECONDS 10.0   /* each cut moves up to 5 s, so a piece is at most MAX_SECONDS + 10 s */
 #define PROMPT_ROWS 256            /* the prompt around the audio rows, a short context text included */
 
+/* Ring rows a piece cut near `seconds` needs: its audio rows (the cut may move it up to the slack), the prompt, the
+ * default new tokens. */
+static int ring_need(double seconds, const pn_asr_hparams *hp)
+{
+    int frames = (int)((seconds + SPLIT_SLACK_SECONDS) * hp->sample_rate / hp->hop) + 1;
+    return pn_asr_encoder_tokens(frames) + PROMPT_ROWS + DEFAULT_MAX_NEW;
+}
+
 int pn_asr_ring_cap(int ctx_cap, const pn_asr_hparams *hp)
 {
     if (!hp || hp->sample_rate <= 0 || hp->hop <= 0)
         return ctx_cap;
-    int frames = (int)((MAX_SECONDS + SPLIT_SLACK_SECONDS) * hp->sample_rate / hp->hop) + 1;
-    int need = pn_asr_encoder_tokens(frames) + PROMPT_ROWS + DEFAULT_MAX_NEW;
+    int need = ring_need(MAX_SECONDS, hp);
     return ctx_cap > 0 && ctx_cap < need ? ctx_cap : need;
+}
+
+double pn_asr_pass_seconds(int ring, const pn_asr_hparams *hp)
+{
+    if (!hp || hp->sample_rate <= 0 || hp->hop <= 0)
+        return MAX_SECONDS;
+    double s = MAX_SECONDS;   /* whole seconds down from the reference limit (at most 1200 steps) */
+    while (s > 0 && ring_need(s, hp) > ring)
+        s -= 1.0;
+    return s;
 }
 
 static double now_s(void)
@@ -278,7 +295,7 @@ static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr
     mel = malloc((size_t)hp->n_mels * (size_t)frames * sizeof(float));
     emb = malloc((size_t)chunks * PN_ASR_CHUNK_TOKENS * (size_t)hp->out_dim * sizeof(float));
     if (!raw.raw || !mel || !emb || pn_log_mel(x, m, hp->sample_rate, hp->n_fft, hp->hop, hp->n_mels, mel) != 0 ||
-        pn_asr_encode(a->ops ? a->ops : pn_asr_ops_cpu(), hp, &a->enc, mel, frames, emb, &n_audio) != 0 ||
+        pn_asr_encode(a->ops ? a->ops : pn_asr_ops_host(), hp, &a->enc, mel, frames, emb, &n_audio) != 0 ||
         model->config.n_embd != hp->out_dim)
         goto out;
     dump_stage("mel.f32", mel, (size_t)hp->n_mels * (size_t)frames);
@@ -348,10 +365,15 @@ int pn_asr_transcribe(pn_model *model, pn_state *state, const float *pcm, size_t
         pn_logf("pn_asr_transcribe: %s", a ? "no audio" : "not a speech-recognition model");
         return -1;
     }
+    double pass = pn_asr_pass_seconds(pn_dense_session_max_seq(&model->config), &a->hp);
+    if (pass < 1.0) {
+        pn_logf("pn_asr_transcribe: the context (%d rows) holds no audio", pn_dense_session_max_seq(&model->config));
+        return -1;
+    }
     size_t m = 0, starts[256], min_n = (size_t)(MIN_SECONDS * a->hp.sample_rate);
     float *x = prepare_pcm(pcm, n, sample_rate, a->hp.sample_rate, &m), *piece = NULL;
     out->audio_s = (double)n / sample_rate;
-    size_t k = x ? pn_asr_split_points(x, m, a->hp.sample_rate, MAX_SECONDS, starts, 256) : 0;
+    size_t k = x ? pn_asr_split_points(x, m, a->hp.sample_rate, pass, starts, 256) : 0;
     int rc = x && k > 0 ? 0 : -1;
     out->text = rc == 0 ? calloc(1, 1) : NULL;
     for (size_t i = 0; rc == 0 && i < k; i++) {

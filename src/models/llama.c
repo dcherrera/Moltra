@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <sys/mman.h>
 
 #ifdef USE_BLAS
   #if defined(__APPLE__)
@@ -1320,6 +1321,9 @@ void pn_llama_qweights_free(pn_llama_qweights *qw) {
         }
         free(qw->layers);
     }
+    for (int i = 0; i < qw->n_owned; i++)
+        free(qw->owned[i]);
+    free(qw->owned);
     free(qw);
 }
 
@@ -1369,6 +1373,8 @@ void pn_llama_kv_cache_free(pn_llama_kv_cache *cache) {
         }
         free(cache->v_cache);
     }
+    if (cache->lazy_map)
+        munmap(cache->lazy_map, cache->lazy_bytes);   /* the tensors above only borrowed it */
     free(cache);
 }
 

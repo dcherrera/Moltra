@@ -5,7 +5,7 @@
  * @brief  The C reference backend of the Qwen3-ASR encoder op table: host buffers, f32 math in a fixed order
  *         (sums run over the input index ascending), weights read in their storage type (F32 / BF16 / F16 / Q8_0).
  *
- * @status Done (reference order; the fast CPU path is a later profile).
+ * @status Done (reference order; the fast CPU path is qwen3_asr_ops_blas.c).
  * @issues None
  * @todo   None
  */
@@ -48,6 +48,30 @@ static float f16_f32(uint16_t h)
 }
 
 /* Row `o` of a weight as f32 into dst[cols]. Q8_0: blocks of 32 = f16 scale + 32 int8. */
+/* PN_ASR_BF16_ACT=1, parity runs only: gemm and conv inputs rounded to bf16 first (nearest even, as ggml's fp32_to_bf16),
+ * as llama.cpp's BF16 matmuls take them, to measure that rounding's share of the gap to the llama.cpp reference. */
+static int bf16_act(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PN_ASR_BF16_ACT");
+        on = e && e[0] == '1';
+    }
+    return on;
+}
+
+static float *bf16_round_copy(const float *x, size_t n)
+{
+    float *c = malloc(n * sizeof(float));
+    for (size_t i = 0; c && i < n; i++) {
+        uint32_t u;
+        memcpy(&u, &x[i], 4);
+        u = (u & 0x7fffffffu) > 0x7f800000u ? u | 0x00400000u : (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+        memcpy(&c[i], &u, 4);
+    }
+    return c;
+}
+
 static void weight_row(const pn_asr_weight *w, int o, float *dst)
 {
     size_t c = (size_t)w->cols;
@@ -77,6 +101,12 @@ static void weight_row(const pn_asr_weight *w, int o, float *dst)
         break;
     }
     }
+}
+
+void pn_asr_cpu_weight_rows(const pn_asr_weight *w, int r0, int n, float *dst)
+{
+    for (int i = 0; i < n; i++)
+        weight_row(w, r0 + i, dst + (size_t)i * (size_t)w->cols);
 }
 
 static int cpu_alloc(void *ctx, pn_asr_buf *b, size_t n)
@@ -127,10 +157,13 @@ static int cpu_gemm_bias(void *ctx, pn_asr_buf *y, const pn_asr_buf *x, const pn
     size_t in = (size_t)w->cols, out = (size_t)w->rows;
     if (x->n < (size_t)rows * in || y->n < (size_t)rows * out)
         return -1;
-    float *wr = malloc(in * sizeof(float));
-    if (!wr)
+    float *wr = malloc(in * sizeof(float)), *xc = bf16_act() ? bf16_round_copy(x->p, (size_t)rows * in) : NULL;
+    if (!wr || (bf16_act() && !xc)) {
+        free(wr);
+        free(xc);
         return -1;
-    const float *xs = x->p, *bias = b ? b->p : NULL;
+    }
+    const float *xs = xc ? xc : x->p, *bias = b ? b->p : NULL;
     float *ys = y->p;
     for (size_t o = 0; o < out; o++) {
         weight_row(w, (int)o, wr);
@@ -143,6 +176,7 @@ static int cpu_gemm_bias(void *ctx, pn_asr_buf *y, const pn_asr_buf *x, const pn
         }
     }
     free(wr);
+    free(xc);
     return 0;
 }
 
@@ -189,12 +223,15 @@ int pn_asr_cpu_conv3x3s2_gelu(pn_asr_buf *y, const pn_asr_buf *x, const pn_asr_w
                               int c_in, int h, int w_in)
 {
     int c_out = w->rows, ho = (h + 1) / 2, wo = (w_in + 1) / 2;
-    float *wr = malloc((size_t)w->cols * sizeof(float));
-    if (!wr || w->cols != c_in * 9 || y->n < (size_t)n * (size_t)c_out * (size_t)ho * (size_t)wo) {
+    size_t nx = (size_t)n * (size_t)c_in * (size_t)h * (size_t)w_in;
+    float *wr = malloc((size_t)w->cols * sizeof(float)), *xc = bf16_act() ? bf16_round_copy(x->p, nx) : NULL;
+    if (!wr || (bf16_act() && !xc) || w->cols != c_in * 9 ||
+        y->n < (size_t)n * (size_t)c_out * (size_t)ho * (size_t)wo) {
         free(wr);
+        free(xc);
         return -1;
     }
-    const float *xs = x->p, *bias = b->p;
+    const float *xs = xc ? xc : x->p, *bias = b->p;
     float *ys = y->p;
     for (int oc = 0; oc < c_out; oc++) {
         weight_row(w, oc, wr);
@@ -221,6 +258,7 @@ int pn_asr_cpu_conv3x3s2_gelu(pn_asr_buf *y, const pn_asr_buf *x, const pn_asr_w
         }
     }
     free(wr);
+    free(xc);
     return 0;
 }
 

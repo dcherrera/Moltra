@@ -32,7 +32,8 @@ for n in $names; do
     d=$OUTV/$n
     rm -rf "$d" && mkdir -p "$d/src"
     cp -R ../foundry/cuda_kernels "$d/src/cuda_kernels"
-    [ -d ../foundry/ingot/cuda ] && mkdir -p "$d/src/ingot" && cp -R ../foundry/ingot/cuda "$d/src/ingot/cuda"
+    # ingot_decode.cu and ple_engram.cu include ../third_party/ingot/ingot/cuda/ (Moltra's Ingot submodule).
+    mkdir -p "$d/src/third_party/ingot/ingot" && cp -R third_party/ingot/ingot/cuda "$d/src/third_party/ingot/ingot/cuda"
     if ! (cd "$d/src" && patch -p1 -s < "$OLDPWD/$p") > "$d/patch.log" 2>&1; then
         echo "VAR $n PATCH_FAIL"; continue
     fi
