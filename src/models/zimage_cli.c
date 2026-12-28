@@ -6,6 +6,8 @@
  *         dump (caption features, init latent, latent mask, latent per step, image) as .npy for
  *         comparing against a reference, plus decode.png (the VAE's image before an inpaint paste-back);
  *         caption features and noise can be read from .npy instead.
+ *         --dump-blocks DIR writes the first DiT forward's block outputs (zim_dit_set_tap) as DIR/NAME.npy
+ *         [1][rows][cols], named as stable-diffusion.cpp's graph cuts, and stops after the last layer.
  *         Step latents are named by schedule index: lat_K is the latent after step K of 8, so image-to-image
  *         from start index S writes lat_{S+1}..lat_8, as the reference does.
  *
@@ -120,6 +122,24 @@ static int dump_step(int done, int total, const float *latent, size_t n, void *u
     return npy_save(p, latent, sh, 4) == 0 ? 0 : 1;
 }
 
+typedef struct {
+    const char *dir;
+    char last[48];               /* the last layer's name: written, then the forward stops */
+    int n, stopped;
+} blocks_ctx;
+
+static int dump_block(void *user, const char *name, const float *v, int rows, int cols) {
+    blocks_ctx *b = user;
+    char p[1200];
+    const long sh[3] = { 1, rows, cols };
+    snprintf(p, sizeof(p), "%s/%s.npy", b->dir, name);
+    if (npy_save(p, v, sh, 3) != 0)
+        return 1;
+    b->n++;
+    b->stopped = strcmp(name, b->last) == 0;
+    return b->stopped;
+}
+
 static int write_png(const char *path, const uint8_t *rgb, int w, int h) {
     unsigned char *png = NULL;
     size_t n = 0;
@@ -178,14 +198,16 @@ static uint8_t *load_png(const char *path, int *w, int *h, int mask) {
 static void usage(void) {
     fprintf(stderr, "usage: moltra image --model Z.gguf --prompt TEXT [--size WxH] [--seed N] [-o out.png]\n"
                     "                    [--profile oracle|q8] [--te f32|q8] [--threads N] [--dump DIR] [--cap te.npy] [--noise noise.npy]\n"
+                    "                    [--dump-blocks DIR]\n"
                     "                    [--backend cpu|cuda] [--device N]\n"
                     "                    [--init base.png [--strength S] [--mask repaint.png]]\n"
                     "  --init / --mask are resized to --size (Lanczos); without --size, the init image's size floored to 16\n"
-                    "  --backend cuda: the DiT and VAE on one CUDA die (the q8 profile); the text encoder stays on the CPU\n");
+                    "  --backend cuda: the DiT and VAE on one CUDA die (the q8 profile); the text encoder stays on the CPU\n"
+                    "  --dump-blocks: the first DiT forward's block outputs as .npy, then stop (per-block compares)\n");
 }
 
 int pn_zimage_cli_main(int argc, char **argv) {
-    const char *model = NULL, *prompt = NULL, *out = "out.png", *dump = NULL, *cap_in = NULL, *noise_in = NULL;
+    const char *model = NULL, *prompt = NULL, *out = "out.png", *dump = NULL, *cap_in = NULL, *noise_in = NULL, *blocks = NULL;
     const char *init_in = NULL, *mask_in = NULL;
     int q8 = 0, cuda = 0, device = 0;
     double strength = -1.0;
@@ -206,6 +228,7 @@ int pn_zimage_cli_main(int argc, char **argv) {
         else if (strcmp(a, "--profile") == 0 && v && (strcmp(v, "oracle") == 0 || strcmp(v, "q8") == 0))
             q8 = strcmp(v, "q8") == 0;
         else if (strcmp(a, "--dump") == 0 && v) dump = v;
+        else if (strcmp(a, "--dump-blocks") == 0 && v) blocks = v;
         else if (strcmp(a, "--cap") == 0 && v) cap_in = v;
         else if (strcmp(a, "--noise") == 0 && v) noise_in = v;
         else if (strcmp(a, "--init") == 0 && v) init_in = v;
@@ -239,6 +262,8 @@ int pn_zimage_cli_main(int argc, char **argv) {
     }
     if (dump)
         mkdir(dump, 0755);
+    if (blocks)
+        mkdir(blocks, 0755);
     double t0 = now_s();
 #ifdef __APPLE__
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);   /* threads started from here inherit it */
@@ -352,9 +377,19 @@ int pn_zimage_cli_main(int argc, char **argv) {
         if (!ok || (mask_lat && npy_save(p, mask_lat, shm, 4) != 0))
             goto done;
     }
+    blocks_ctx bc = { blocks, "", 0, 0 };
+    if (blocks) {
+        snprintf(bc.last, sizeof(bc.last), "layers.%d.txt_img", m->n_layers - 1);
+        zim_dit_set_tap(m, dump_block, &bc);
+    }
     t0 = now_s();
-    if (!lat || !rgb || zim_sample(m, &req, lat, NULL) != 0)
+    if (!lat || !rgb || zim_sample(m, &req, lat, NULL) != 0) {
+        if (bc.stopped) {
+            fprintf(stderr, "zimage: %d block dumps written to %s\n", bc.n, blocks);
+            rc = 0;
+        }
         goto done;
+    }
     const double dit_s = now_s() - t0;
     float *img = malloc((size_t)3 * w * h * sizeof(float));
     t0 = now_s();
