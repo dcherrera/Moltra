@@ -1,0 +1,369 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   qwen3_asr_stream.c
+ * @brief  Live Qwen3-ASR (moltra.h pn_asr_stream_*): the reference streaming re-feed (qwen_asr streaming_transcribe)
+ *         and a wake mode for an armed microphone.
+ * @status Done.
+ * @issues None
+ * @todo   None
+ *
+ * The stream keeps the audio at the rate it was opened with and resamples what it decodes, the whole range each
+ * time, so a push's size never changes the samples. Dictation, as the reference: audio is consumed in whole chunks
+ * of interval_s; each chunk appends to the decoded audio and re-feeds ALL of it, with the prompt plus a prefix:
+ * nothing for the first 2 chunks, then the previous raw output's tokens minus the last 5 (more while the decoded
+ * prefix is not whole UTF-8). The raw output is prefix + generated text; the transcript is its parse. A tail
+ * shorter than a chunk waits; finish decodes everything offline (pn_asr_transcribe: peak normalised, split past the
+ * longest pass). The reference feeds streaming audio as given, so the re-decodes do not normalise.
+ * Wake: every interval_s of new audio one re-decode of the last window_s seconds, no prefix; older audio is dropped.
+ */
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "../../include/moltra.h"
+#include "../audio/resample.h"
+#include "../core/bpe_specials.h"
+#include "../core/engine.h"
+#include "llama.h"
+#include "qwen3_asr_load.h"
+#include "qwen3_asr_parse.h"
+#include "qwen3_asr_pass.h"
+
+#define UNFIXED_CHUNKS 2   /* the reference unfixed_chunk_num */
+#define UNFIXED_TOKENS 5   /* the reference unfixed_token_num */
+#define ASR_RATE 16000
+
+struct pn_asr_stream {
+    pn_model *model;
+    pn_state *state;
+    pn_asr_opts opts;
+    char *language, *context;
+    int rate, mode;
+    size_t chunk, window;     /* in samples at rate */
+    size_t max_keep;          /* dictation samples the longest pass holds */
+    float *aud;               /* kept audio: from the dictation start, or the wake window */
+    size_t n, cap;
+    size_t base;              /* absolute sample index of aud[0] */
+    size_t done;              /* dictation: samples already consumed into whole chunks; wake: since the update */
+    int chunk_id;
+    char *raw, *text;
+    size_t stable;
+    int updates;
+    double decode_ms;
+};
+
+static double now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return 1e3 * (double)ts.tv_sec + 1e-6 * (double)ts.tv_nsec;
+}
+
+static char *dup_or_null(const char *s)
+{
+    return s && s[0] ? strdup(s) : NULL;
+}
+
+/* Bytes are whole UTF-8 (the reference keeps backing off while its decode shows U+FFFD). */
+static int utf8_whole(const unsigned char *s, size_t n)
+{
+    for (size_t i = 0; i < n;) {
+        unsigned c = s[i];
+        size_t k = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+        if (k == 0 || i + k > n)
+            return 0;
+        for (size_t j = 1; j < k; j++)
+            if ((s[i + j] & 0xc0) != 0x80)
+                return 0;
+        i += k;
+    }
+    return 1;
+}
+
+/* The decode of ids[0, end). New string, or NULL. */
+static char *decode_ids(pn_model *m, const int *ids, int end)
+{
+    size_t len = 0, cap = 64;
+    char *s = malloc(cap);
+    for (int i = 0; s && i < end; i++) {
+        char *p = pn_asr_token_bytes(m->tokenizer, ids[i]);
+        size_t k = p ? strlen(p) : 0;
+        if (len + k + 1 > cap) {
+            char *g = realloc(s, (cap = (len + k + 1) * 2));
+            if (!g) {
+                free(p);
+                free(s);
+                return NULL;
+            }
+            s = g;
+        }
+        memcpy(s + len, p ? p : "", k);
+        len += k;
+        free(p);
+    }
+    if (s)
+        s[len] = 0;
+    return s;
+}
+
+/* "" for the first UNFIXED_CHUNKS, else raw's tokens minus the last UNFIXED_TOKENS, backing off one more while the
+ * decode is not whole UTF-8 (qwen3_asr_pass.h). */
+char *pn_asr_rollback_prefix(pn_model *model, const char *raw, int chunk_id)
+{
+    if (chunk_id < UNFIXED_CHUNKS || !raw || !raw[0])
+        return strdup("");
+    int n = 0;
+    int *ids = pn_bpe_encode_specials(model->tokenizer, raw, &n);
+    if (!ids)
+        return n == 0 ? strdup("") : NULL;
+    char *p = NULL;
+    for (int k = UNFIXED_TOKENS;; k++) {
+        int end = n - k > 0 ? n - k : 0;
+        free(p);
+        p = end > 0 ? decode_ids(model, ids, end) : strdup("");
+        if (!p || end == 0 || utf8_whole((const unsigned char *)p, strlen(p)))
+            break;
+    }
+    free(ids);
+    return p;
+}
+
+/* The prefix the next chunk is fed. New string, or NULL. */
+static char *next_prefix(pn_asr_stream *s)
+{
+    return pn_asr_rollback_prefix(s->model, s->raw, s->chunk_id);
+}
+
+/* stable: the visible part of the next prefix (as the transcript shows it: parsed, or raw with no_repetition_fix),
+ * when the transcript starts with it. */
+static void set_stable(pn_asr_stream *s)
+{
+    s->stable = 0;
+    char *p = next_prefix(s);
+    if (p && p[0] && s->text) {
+        char lang[32];
+        int no_speech = 0;
+        char *v = s->opts.no_repetition_fix ? strdup(p)
+                                            : pn_asr_parse_output(p, s->language, lang, sizeof lang, &no_speech);
+        size_t k = v ? strlen(v) : 0;
+        if (v && k <= strlen(s->text) && memcmp(v, s->text, k) == 0)
+            s->stable = k;
+        free(v);
+    }
+    free(p);
+}
+
+/* One re-decode of aud[from, from + len) with `prefix`; the raw output and the transcript replace the old. */
+static int redecode(pn_asr_stream *s, size_t from, size_t len, const char *prefix)
+{
+    float *x = NULL;
+    size_t m = 0;
+    if (pn_resample(s->aud + from, len, s->rate, ASR_RATE, &x, &m) != 0)
+        return -1;
+    pn_asr_result r;
+    char *raw = NULL;
+    int rc = pn_asr_pass(s->model, s->state, x, m, &s->opts, prefix, &r, &raw);
+    free(x);
+    if (rc != 0)
+        return -1;
+    free(s->raw);
+    free(s->text);
+    s->raw = raw;
+    s->text = r.text;
+    s->updates++;
+    return 0;
+}
+
+pn_asr_stream *pn_asr_stream_open(pn_model *model, pn_state *state, int sample_rate, const pn_asr_opts *opts,
+                                  const pn_asr_stream_opts *so, char *err, size_t err_cap)
+{
+    const pn_qwen3_asr_model *a = model ? model->asr : NULL;
+    double interval = so && so->interval_s > 0 ? so->interval_s : 2.0;
+    double window = so && so->window_s > 0 ? so->window_s : 3.0;
+    int mode = so ? so->mode : PN_ASR_STREAM_DICTATE;
+    const char *why = !a ? "not a speech-recognition model" : !state ? "no state"
+                    : sample_rate < 8000 || sample_rate > 192000 ? "sample_rate must be 8000-192000"
+                    : interval < 0.5 || interval > 30 ? "interval_s must be 0.5-30"
+                    : window < 1 || window > 30 ? "window_s must be 1-30"
+                    : mode != PN_ASR_STREAM_DICTATE && mode != PN_ASR_STREAM_WAKE ? "unknown mode" : NULL;
+    double pass = a ? pn_asr_pass_seconds(pn_dense_session_max_seq(&model->config), &a->hp) : 0;
+    if (!why && pass < interval)
+        why = "the context holds no chunk of audio";
+    pn_asr_stream *s = why ? NULL : calloc(1, sizeof(*s));
+    if (!why && !s)
+        why = "out of memory";
+    if (why) {
+        if (err && err_cap)
+            snprintf(err, err_cap, "%s", why);
+        return NULL;
+    }
+    s->model = model;
+    s->state = state;
+    if (opts)
+        s->opts = *opts;
+    s->language = dup_or_null(opts ? opts->language : NULL);
+    s->context = dup_or_null(opts ? opts->context : NULL);
+    s->opts.language = s->language;
+    s->opts.context = s->context;
+    s->rate = sample_rate;
+    s->mode = mode;
+    s->chunk = (size_t)llround(interval * sample_rate);
+    s->window = (size_t)llround(window * sample_rate);
+    s->max_keep = (size_t)(pass * sample_rate);
+    s->text = strdup("");
+    if (!s->text) {
+        pn_asr_stream_close(s);
+        return NULL;
+    }
+    return s;
+}
+
+static int append(pn_asr_stream *s, const float *pcm, size_t n)
+{
+    if (s->n + n > s->cap) {
+        size_t cap = (s->n + n) * 2;
+        float *g = realloc(s->aud, cap * sizeof(float));
+        if (!g)
+            return -1;
+        s->aud = g;
+        s->cap = cap;
+    }
+    memcpy(s->aud + s->n, pcm, n * sizeof(float));
+    s->n += n;
+    return 0;
+}
+
+/* Wake: keep only the last window. */
+static void trim_window(pn_asr_stream *s)
+{
+    if (s->n <= s->window)
+        return;
+    size_t drop = s->n - s->window;
+    memmove(s->aud, s->aud + drop, s->window * sizeof(float));
+    s->n = s->window;
+    s->base += drop;
+}
+
+int pn_asr_stream_push(pn_asr_stream *s, const float *pcm, size_t n)
+{
+    if (!s || (!pcm && n))
+        return -1;
+    s->updates = 0;
+    s->decode_ms = 0;
+    if (s->mode == PN_ASR_STREAM_DICTATE && s->n + n > s->max_keep)
+        return -2;
+    if (n && append(s, pcm, n) != 0)
+        return -1;
+    double t0 = now_ms();
+    int rc = 0;
+    if (s->mode == PN_ASR_STREAM_WAKE) {
+        s->done += n;
+        if (s->done >= s->chunk) {
+            s->done = 0;
+            size_t len = s->n < s->window ? s->n : s->window;
+            rc = redecode(s, s->n - len, len, "");
+            s->stable = 0;
+        }
+        trim_window(s);
+    } else {
+        while (rc == 0 && s->n - s->done >= s->chunk) {
+            char *prefix = next_prefix(s);
+            s->done += s->chunk;
+            rc = prefix ? redecode(s, 0, s->done, prefix) : -1;
+            free(prefix);
+            if (rc == 0) {
+                s->chunk_id++;
+                set_stable(s);
+            }
+        }
+    }
+    s->decode_ms = s->updates ? now_ms() - t0 : 0;
+    return rc == 0 ? s->updates : -1;
+}
+
+/* Trailing 100 ms windows whose mean |x| is under 10 % of the loudest kept window (and 1e-3), the split's measure. */
+static double trailing_silence(const pn_asr_stream *s)
+{
+    size_t win = (size_t)(s->rate / 10), nw = win ? s->n / win : 0;
+    if (nw == 0)
+        return 0;
+    double loudest = 0;
+    for (size_t w = 0; w < nw; w++) {
+        double sum = 0;
+        for (size_t i = 0; i < win; i++)
+            sum += fabsf(s->aud[s->n - (w + 1) * win + i]);
+        loudest = sum / win > loudest ? sum / win : loudest;
+    }
+    double floor = loudest * 0.1 > 1e-3 ? loudest * 0.1 : 1e-3;
+    size_t quiet = 0;
+    for (size_t w = 0; w < nw; w++) {
+        double sum = 0;
+        for (size_t i = 0; i < win; i++)
+            sum += fabsf(s->aud[s->n - (w + 1) * win + i]);
+        if (sum / win >= floor)
+            break;
+        quiet++;
+    }
+    return quiet * 0.1;
+}
+
+void pn_asr_stream_get(const pn_asr_stream *s, pn_asr_stream_info *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!s)
+        return;
+    out->text = s->text;
+    out->stable_bytes = s->stable;
+    out->mode = s->mode;
+    out->updates = s->updates;
+    out->audio_s = (double)(s->base + s->n) / s->rate;
+    out->decode_ms = s->decode_ms;
+    out->silence_s = trailing_silence(s);
+}
+
+int pn_asr_stream_dictate(pn_asr_stream *s, double start_s)
+{
+    if (!s || s->mode != PN_ASR_STREAM_WAKE || start_s < 0)
+        return -1;
+    double at = start_s * s->rate;
+    if (at < (double)s->base || at > (double)(s->base + s->n))
+        return -1;
+    size_t from = (size_t)llround(at) - s->base;
+    from = from > s->n ? s->n : from;
+    memmove(s->aud, s->aud + from, (s->n - from) * sizeof(float));
+    s->n -= from;
+    s->base += from;
+    s->mode = PN_ASR_STREAM_DICTATE;
+    s->done = 0;
+    s->chunk_id = 0;
+    free(s->raw);
+    s->raw = NULL;
+    free(s->text);
+    s->text = strdup("");
+    s->stable = 0;
+    return s->text ? 0 : -1;
+}
+
+int pn_asr_stream_finish(pn_asr_stream *s, pn_asr_result *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!s || s->n == 0)
+        return -1;
+    return pn_asr_transcribe(s->model, s->state, s->aud, s->n, s->rate, &s->opts, NULL, NULL, out);
+}
+
+void pn_asr_stream_close(pn_asr_stream *s)
+{
+    if (!s)
+        return;
+    free(s->aud);
+    free(s->raw);
+    free(s->text);
+    free(s->language);
+    free(s->context);
+    free(s);
+}

@@ -14,7 +14,8 @@ hand with `moltra serve --model …`.
 3. Check the model's licence allows us to redistribute it (David decides, per model).
 4. Add the model and its profiles to `catalog.json` ([schema](catalog_schema.md))
    and **bump `version`**.
-5. `make moltra && ./moltra local check-catalog catalog.json`.
+5. `make catalog-check && build/tools/catalog_check catalog/catalog.json` (the box's parser, built in
+   seconds; `moltra local check-catalog` does the same).
 
 ## The real catalog
 
@@ -26,13 +27,28 @@ lists it.
 
 ## Sign and publish
 
+In a clean Moltra checkout at the commit to publish:
+
 ```sh
-tools/local/sign_catalog.sh catalog.json          # current key
-tools/local/sign_catalog.sh catalog.json --backup # only if the current key is lost
+tools/local/publish_catalog.sh           # sign, upload to both catalog repos, check what they serve
+tools/local/publish_catalog.sh --check   # only check what the repos serve now
+```
+
+It prints one line per step: the manifest check, the signature, one upload per repo
+(`hf upload`, its own login), then each repo's copy downloaded back and checked with the
+box's parser and the keys the boxes trust. It exits 0 only when every repo serves what
+was signed. `tests/local/test_publish_catalog.sh` runs it against file:// repos with the
+TEST ONLY key.
+
+Signing alone, for another mirror:
+
+```sh
+tools/local/sign_catalog.sh catalog/catalog.json          # current key
+tools/local/sign_catalog.sh catalog/catalog.json --backup # only if the current key is lost
 ```
 
 This writes `catalog.json.minisig` (minisign, Ed25519). Publish both files side by
-side on the HF org and the teamide.dev mirror. Boxes fetch them at start (and on
+side. Boxes fetch them at start (and on
 `POST /local/catalog/refresh`), verify the signature, refuse an older `version`,
 and keep the last accepted copy for offline boots.
 

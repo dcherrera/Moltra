@@ -256,37 +256,11 @@ int pn_local_parse_args(pn_local_ctx *c, int argc, char **argv, int first)
  * box's own parser, and verify its signature with this build's keys. */
 static int run_check_catalog(int argc, char **argv)
 {
-    char *text = NULL, *sig = NULL, err[256];
-    size_t len = 0;
-    pn_catalog_manifest *m = calloc(1, sizeof(*m));
-    int rc = 1;
-
-    if (argc < 3 || !m || pn_local_read_file(argv[2], 4u << 20, &text, &len) != 0) {
+    if (argc < 3) {
         fprintf(stderr, "local: usage: moltra local check-catalog <catalog.json> [<sig>]\n");
-        goto done;
+        return 1;
     }
-    if (pn_cat_manifest_parse(text, m, err, sizeof(err)) != 0) {
-        fprintf(stderr, "local: manifest refused: %s\n", err);
-        goto done;
-    }
-    printf("manifest ok: version %lld, %d model(s)\n", m->version, m->n_models);
-    if (argc >= 4) {
-        pn_minisign_pubkey keys[4];
-        int n = pn_catalog_trusted_keys(keys, 4);
-        if (pn_local_read_file(argv[3], 4096, &sig, NULL) != 0 ||
-            pn_minisign_verify((const uint8_t *)text, len, sig, keys, n, NULL, NULL, err,
-                               sizeof(err)) != 0) {
-            fprintf(stderr, "local: signature refused: %s\n", sig ? err : "unreadable");
-            goto done;
-        }
-        printf("signature ok (trusted by this build)\n");
-    }
-    rc = 0;
-done:
-    free(text);
-    free(sig);
-    free(m);
-    return rc;
+    return pn_catalog_check_files(argv[2], argc >= 4 ? argv[3] : NULL, NULL, 0, stdout, stderr);
 }
 
 /* Only with PN_LOCAL_KV_FP32_ONLY (local_kv_policy.h): pin fp32 KV for this

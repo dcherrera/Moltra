@@ -279,7 +279,7 @@ TILED_SRC = src/formats/gguf_tiled.c $(FOUNDRY)/tt/convert/ft_bfp.c
 # Qwen3-ASR shared core (CPU reference + the BLAS fast path; the CUDA op table is QWEN3_ASR_CUDA_SRC).
 QWEN3_ASR_SRC = src/models/qwen3_asr_ops_cpu.c src/models/qwen3_asr_ops_blas.c src/models/qwen3_asr_encoder.c \
 	src/models/qwen3_asr_load.c src/models/qwen3_asr.c src/models/qwen3_asr_decoder.c src/models/qwen3_asr_parse.c \
-	src/models/qwen3_asr_split.c src/models/llama_q8_load.c
+	src/models/qwen3_asr_split.c src/models/qwen3_asr_stream.c src/models/llama_q8_load.c
 # The CUDA op table (Lane K; compiled in every build, empty without USE_CUDA).
 QWEN3_ASR_CUDA_SRC = src/models/qwen3_asr_ops_cuda.c
 # engine.c calls pn_qwen3_asr_cuda_attach only when the CUDA op table is in the build.
@@ -681,7 +681,7 @@ LOCAL_SRC = $(wildcard src/local/*.c)
 MONOCYPHER_SRC = lib/monocypher/monocypher.c lib/monocypher/monocypher-ed25519.c
 # POST /v1/audio/transcriptions: multipart parser, request / response bodies, the route.
 QWEN3_ASR_SERVE_SRC = src/serve/multipart.c src/serve/transcription_request.c src/serve/openai_audio.c \
-                      src/serve/asr_backend.c
+                      src/serve/openai_audio_stream.c src/serve/asr_backend.c
 SERVE_SRC += $(QWEN3_ASR_SERVE_SRC)
 # POST /v1/audio/generations (songs): request / response bodies, the route.
 ACESTEP_SERVE_SRC = src/serve/music_backend.c src/serve/music_request.c src/serve/openai_music.c
@@ -2625,6 +2625,11 @@ tests/test_openai_audio: tests/test_openai_audio.c $(PN_SRC) $(SERVE_SRC) $(FOUN
 	$(CC) $(CFLAGS) -o $@ tests/test_openai_audio.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# /v1/audio/transcriptions/sessions through the real handler with a fake stream backend (no model).
+tests/test_openai_audio_stream: tests/test_openai_audio_stream.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_openai_audio_stream.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # POST /v1/audio/generations through the real handler with a fake music backend (no model).
 tests/test_openai_speech: tests/test_openai_speech.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_openai_speech.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
@@ -3240,6 +3245,16 @@ LOCAL_CATALOG_TEST_SRC = src/local/catalog.c src/local/catalog_manifest.c src/lo
 	src/serve/json_reader.c src/serve/json_writer.c $(MONOCYPHER_SRC)
 tests/test_local_catalog: tests/test_local_catalog.c $(LOCAL_CATALOG_TEST_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_catalog.c $(LOCAL_CATALOG_TEST_SRC) -lm $(LDFLAGS)
+# `moltra local check-catalog` without the engine, for tools/local/sign_catalog.sh and publish_catalog.sh.
+.PHONY: catalog-check
+catalog-check: build/tools/catalog_check
+build/tools/catalog_check: tools/local/catalog_check.c $(LOCAL_CATALOG_TEST_SRC) $(ALL_HDR)
+	@mkdir -p build/tools
+	$(CC) $(CFLAGS) -o $@ tools/local/catalog_check.c $(LOCAL_CATALOG_TEST_SRC) -lm $(LDFLAGS)
+# The same, also trusting the TEST ONLY key, for tests/local/test_publish_catalog.sh.
+build/tests/catalog_check_test: tools/local/catalog_check.c $(LOCAL_CATALOG_TEST_SRC) $(ALL_HDR)
+	@mkdir -p build/tests
+	$(CC) $(CFLAGS) -DPN_LOCAL_TEST_CATALOG_KEY -o $@ tools/local/catalog_check.c $(LOCAL_CATALOG_TEST_SRC) -lm $(LDFLAGS)
 
 LOCAL_DOWNLOAD_TEST_SRC = src/local/downloader.c src/local/install_worker.c src/local/model_store.c \
 	src/local/curl_runner.c src/local/sha256.c src/local/catalog_manifest.c src/local/unit_place.c \
@@ -3416,10 +3431,22 @@ tests/bench_qwen3_asr_encoder_cuda: tests/bench_qwen3_asr_encoder_cuda.c $(PN_SR
 tests/asr_g1c: tests/asr_g1c.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/asr_g1c.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# What a live dictation costs on a real model (pn_asr_stream_*; not in the suite).
+tests/asr_stream_bench: tests/asr_stream_bench.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/asr_stream_bench.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # A .ingot Qwen3-ASR model vs its plain GGUF (tiny model; CPU, or ONE die a layer at a time).
 QWEN3_ASR_TINY_SRC = tests/qwen3_asr_tiny.c tests/qwen4exp_tiny_meta.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
 tests/test_qwen3_asr_ingot: tests/test_qwen3_asr_ingot.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_ingot.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# Live speech recognition (pn_asr_stream_*): the reference re-feed, wake mode, limits (tiny model, CPU).
+tests/test_qwen3_asr_stream: tests/test_qwen3_asr_stream.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_stream.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# /v1/audio/transcriptions/sessions end to end on the CPU core with the tiny Qwen3-ASR model.
+tests/test_asr_stream_route_e2e: tests/test_asr_stream_route_e2e.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_asr_stream_route_e2e.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # The zero-on-demand KV ring (a die-resident speech model's host ring): residency, zeroing, admission,
 # and the tiny Qwen3-ASR model transcribing the same with it.

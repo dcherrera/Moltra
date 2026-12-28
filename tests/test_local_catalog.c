@@ -525,6 +525,61 @@ static void test_reasoning_reserve(void)
     free(m);
 }
 
+/* A transcription model's profiles ship with RTF p50 / p95 and WER clean / other in place of the chat
+ * numbers (decode tok/s, TTFT, context window): those alone are refused, RTF + WER parse and land on the
+ * profile, p95 below p50 or a missing WER is refused. Chat models keep their rule (the fixture). */
+static void test_transcription_measured(void)
+{
+    pn_catalog_manifest *m = calloc(1, sizeof(*m));
+    char err[256];
+    char *fx = slurp(FX "catalog_v1.json", NULL);
+    const char *chat = "\"capabilities\": [\n    \"chat\"\n   ]";
+    const char *meas = "\"measured\": {\n      \"decode_tok_s\": {\n       \"8k\": 10.0,\n       \"14k\": 9.0,\n"
+                       "       \"32k\": 0\n      },\n      \"ttft\": {\n       \"prompt_tokens\": 8000,\n"
+                       "       \"seconds\": 30.0\n      },\n      \"context_window\": 8192\n     }";
+    char *at = fx ? strstr(fx, chat) : NULL, *asr = NULL;
+
+    printf("transcription measured:\n");
+    if (at && (asr = malloc(strlen(fx) + 64)))
+        sprintf(asr, "%.*s\"capabilities\": [\"transcription\"]%s", (int)(at - fx), fx, at + strlen(chat));
+    CHECK(asr && strstr(asr, meas), "fixture: a chat model made a transcription one");
+    CHECK(asr && pn_cat_manifest_parse(asr, m, err, sizeof(err)) == -1 && strstr(err, "rtf.p50"),
+          "chat numbers alone refuse a transcription profile");
+    CHECK(asr && parse_swapped(asr, meas, "\"measured\": {\"rtf\": {\"p50\": 0.43, \"p95\": 0.68}, "
+                                          "\"wer\": {\"clean\": 1.6, \"other\": 3.6}}", m, err) == 0,
+          "RTF + WER parse");
+    const pn_cat_model *q = pn_cat_find_model(m, "big-two-gpu");
+    const pn_cat_profile *p = q ? pn_cat_find_profile(q, "k80-pair") : NULL;
+    CHECK(q && pn_cat_model_has_capability(q, "transcription") && p && p->measured.rtf_p50 == 0.43 &&
+          p->measured.rtf_p95 == 0.68 && p->measured.wer_clean == 1.6 && p->measured.wer_other == 3.6,
+          "RTF + WER land on the profile");
+    CHECK(asr && parse_swapped(asr, meas, "\"measured\": {\"rtf\": {\"p50\": 0.7, \"p95\": 0.5}, "
+                                          "\"wer\": {\"clean\": 1.6, \"other\": 3.6}}", m, err) == -1,
+          "p95 below p50 is refused");
+    CHECK(asr && parse_swapped(asr, meas, "\"measured\": {\"rtf\": {\"p50\": 0.4, \"p95\": 0.5}}", m, err) == -1,
+          "a missing WER is refused");
+    {   /* the shipped entry */
+        char *real = slurp("catalog/catalog.json", NULL);
+        const pn_cat_model *a = real && pn_cat_manifest_parse(real, m, err, sizeof(err)) == 0
+                                    ? pn_cat_find_model(m, "qwen3-asr-1.7b") : NULL;
+        const pn_cat_profile *mp = a ? pn_cat_find_profile(a, "mac-cpu-bf16") : NULL;
+        CHECK(a && pn_cat_model_has_capability(a, "transcription") && a->n_files == 1 && a->files[0].ingot.present &&
+                  a->files[0].ingot.keep && mp && mp->measured.rtf_p95 > 0 && mp->measured.wer_other > 0 &&
+                  pn_load_option_need(&mp->options, mp->ctx_cap, 1) > 7000000000ull,
+              "catalog.json: qwen3-asr-1.7b, a kept .ingot, mac-cpu-bf16 with RTF, WER and its memory need");
+        const pn_cat_profile *kp = a ? pn_cat_find_profile(a, "k80-bf16") : NULL;
+        uint64_t kneed = kp ? pn_load_option_need(&kp->options, kp->ctx_cap, 1) : 0;
+        CHECK(kp && strcmp(kp->hardware.unit_type, "k80-gpu") == 0 && kp->hardware.count == 1 &&
+                  kp->measured.rtf_p95 > 0 && kp->measured.wer_other > 0 && kneed > 5900000000ull &&
+                  kneed <= kp->hardware.min_mem_per_unit && kneed < 12000000000ull,
+              "catalog.json: k80-bf16 on one die, its need at ctx_cap measured and under a die");
+        free(real);
+    }
+    free(asr);
+    free(fx);
+    free(m);
+}
+
 /* Qwen4's caches on the K80 and options.mem.margin: optional, 0 .. 4 GiB, absent = the
  * default (256 MiB); a profile without it keeps the default. */
 static void test_qwen4_kv_and_margin(void)
@@ -580,6 +635,57 @@ static void test_qwen4_kv_and_margin(void)
     free(m);
 }
 
+/* pn_catalog_check_files (check-catalog, build/tools/catalog_check) on `json` + `sig`
+ * with `n` keys; what it printed goes to out / err. */
+static int check_files(const char *json, const char *sig, const pn_minisign_pubkey *k, int n,
+                       char **out, char **err)
+{
+    size_t no = 0, ne = 0;
+    FILE *fo = open_memstream(out, &no), *fe = open_memstream(err, &ne);
+    int rc = pn_catalog_check_files(json, sig, k, n, fo, fe);
+    fclose(fo);
+    fclose(fe);
+    return rc;
+}
+
+static void test_check_files(void)
+{
+    pn_minisign_pubkey k;
+    char *out = NULL, *err = NULL;
+
+    printf("check_files:\n");
+    lt_make_dir(STATE);
+    int nk = test_keys(&k);
+    CHECK(check_files(FX "catalog_v2.json", FX "catalog_v2.json.minisig", &k, nk, &out, &err) == 0 &&
+          strstr(out, "manifest ok: version 2,") && strstr(out, "signature ok") && !err[0],
+          "a signed catalog checks: version and signature");
+    free(out), free(err);
+    CHECK(check_files(FX "catalog_v2.json", NULL, &k, nk, &out, &err) == 0 && !strstr(out, "signature"),
+          "no signature given: the manifest alone");
+    free(out), free(err);
+    CHECK(check_files(FX "catalog_v2_tampered.json", FX "catalog_v2_tampered.json.minisig", &k, nk, &out,
+                      &err) == 1 && strstr(err, "signature refused"),
+          "a tampered catalog is refused");
+    free(out), free(err);
+    CHECK(check_files(FX "catalog_v2.json", FX "catalog_v2.json.minisig", &k, 0, &out, &err) == 1 &&
+          strstr(err, "signature refused"),
+          "no trusted key: refused");
+    free(out), free(err);
+    CHECK(check_files(FX "catalog_v2.json", FX "no_such.minisig", &k, nk, &out, &err) == 1 &&
+          strstr(err, "cannot read"),
+          "a missing signature is refused");
+    free(out), free(err);
+    FILE *f = fopen(STATE "/bad_catalog.json", "w");
+    if (f) {
+        fputs("{\"version\": \"x\"}\n", f);
+        fclose(f);
+    }
+    CHECK(check_files(STATE "/bad_catalog.json", NULL, &k, nk, &out, &err) == 1 &&
+          strstr(err, "manifest refused") && !out[0],
+          "a manifest the box's parser refuses is refused");
+    free(out), free(err);
+}
+
 int main(void)
 {
     test_accept_and_rollback();
@@ -592,5 +698,7 @@ int main(void)
     test_tt_profile_fields();
     test_ingot_fields();
     test_qwen4_kv_and_margin();
+    test_transcription_measured();
+    test_check_files();
     return lt_report("test_local_catalog");
 }
