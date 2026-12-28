@@ -53,7 +53,9 @@ int llama_cuda_on_die_eligible(const pn_model *model, const pn_llama_gpu *g)
     const pn_llama_qweights *qw = (const pn_llama_qweights *)model->weights;
     const char *host = getenv("PN_LLAMA_CUDA_HOST_ATTN");
     int hd = pn_head_dim(cfg);
-    if ((host && host[0] == '1') || cfg->arch != PN_ARCH_QWEN3 || hd % 16 != 0 ||
+    /* A Qwen3-ASR decoder is still PN_ARCH_QWEN3_ASR at upload (the engine remaps it after). */
+    int qwen3 = cfg->arch == PN_ARCH_QWEN3 || cfg->arch == PN_ARCH_QWEN3_ASR;
+    if ((host && host[0] == '1') || !qwen3 || hd % 16 != 0 ||
         cfg->n_kv_head <= 0 || cfg->n_head % cfg->n_kv_head != 0 ||
         cfg->n_head / cfg->n_kv_head > LLAMA_CUDA_MAX_GROUPS)
         return 0;

@@ -37,6 +37,10 @@ char *pn_asr_fix_repetitions(const char *utf8, int threshold);
 char *pn_asr_parse_output(const char *raw, const char *forced_language, char *language, size_t language_cap,
                           int *no_speech);
 
+/** The length of the longest prefix of s[0..n) that ends on a whole UTF-8 character (a streamed delta stops there
+ * while a character is still split across tokens). */
+size_t pn_asr_utf8_whole(const char *s, size_t n);
+
 #ifdef __cplusplus
 }
 #endif

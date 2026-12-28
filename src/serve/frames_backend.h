@@ -58,4 +58,7 @@ const pn_frames_backend *oai_frames_backend(void);
 /** 1 when the installed backend interpolates with this model (for capabilities lists). */
 int oai_frames_model_interpolates(const pn_model *model);
 
+/** The engine's backend (frames_engine.c): pn_interp_frames on any model reporting PN_CAP_INTERPOLATE. */
+const pn_frames_backend *oai_frames_engine_backend(void);
+
 #endif /* PN_SERVE_FRAMES_BACKEND_H */

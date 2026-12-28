@@ -5,7 +5,8 @@
  * pickle, `module.` names): the GGUF holds every tensor in rife_arch.h order with reversed dims, the
  * bytes as stored and the rife.* metadata, twice byte-identical; wrong shapes, a missing tensor, f16
  * storage and pickle content that is not a state_dict are refused; training-only modules (teacher, caltime)
- * are left out and any other extra tensor is refused.
+ * are left out and any other extra tensor is refused. pn_rife_bind on the result points at every tensor and
+ * refuses a table with a wrong name, type, shape or count.
  */
 
 #include <stdint.h>
@@ -18,6 +19,7 @@
 #include "src/convert/rife_convert.h"
 #include "src/formats/gguf.h"
 #include "src/models/rife_arch.h"
+#include "src/models/rife_load.h"
 
 #define DIR "build/scratch"
 #define PKL DIR "/rife_test_flownet.pkl"
@@ -190,6 +192,49 @@ static int file_equal(const char *a, const char *b)
     return eq;
 }
 
+/* pn_rife_bind on the converted file, then on copies of its tensor table with one thing wrong */
+static void bind_refused(pn_gguf_file *g, const char *want)
+{
+    pn_rife_weights w;
+    char err[256] = "";
+    CHECK(pn_rife_bind(g, &w, err, sizeof(err)) == -1);
+    if (!strstr(err, want)) printf("  bind err \"%s\" lacks \"%s\"\n", err, want);
+    CHECK(strstr(err, want) != NULL);
+}
+
+static void test_bind(pn_gguf_file *g)
+{
+    pn_rife_weights w;
+    char err[256] = "";
+    int rc = pn_rife_bind(g, &w, err, sizeof(err));
+    if (rc) printf("  bind: %s\n", err);
+    CHECK(rc == 0 && w.pad_to == 64);
+    pn_rife_tensor_spec spec[PN_RIFE_TENSORS];
+    pn_rife_expected(spec);
+    int ok = rc == 0;
+    for (int t = 0; ok && t < PN_RIFE_TENSORS; t++)
+        ok = w.t[t] == pn_gguf_tensor_data(g, spec[t].name) && w.t[t][0] == value_of(t, 0) &&
+             w.t[t][pn_rife_numel(&spec[t]) - 1] == value_of(t, pn_rife_numel(&spec[t]) - 1);
+    CHECK(ok);
+    pn_gguf_tensor_info *ti = &g->tensors[57], keep = *ti;
+    ti->dims[0]++;
+    bind_refused(g, "block1.convblock.5.conv.weight has the wrong shape");
+    *ti = keep;
+    ti->type = GGUF_QUANT_F16;
+    bind_refused(g, "is not f32");
+    *ti = keep;
+    ti->name = g->tensors[42].name;  /* same length, other block */
+    bind_refused(g, "tensor 57 is block1.convblock.0.conv.weight");
+    *ti = keep;
+    ti->offset = g->data_size;
+    bind_refused(g, "outside the data section");
+    *ti = keep;
+    g->n_tensors--;
+    bind_refused(g, "157 tensors");
+    g->n_tensors++;
+    CHECK(pn_rife_bind(g, &w, err, sizeof(err)) == 0);
+}
+
 static void test_good(void)
 {
     opts o = { 0 };
@@ -228,6 +273,7 @@ static void test_good(void)
     CHECK(bc && bc->n == 5 && ((int32_t *)bc->data)[0] == 192 && ((int32_t *)bc->data)[4] == 32);
     const char *sha = pn_gguf_get_str(g, "rife.source.sha256");
     CHECK(sha && strlen(sha) == 64);
+    test_bind(g);
     pn_gguf_close(g);
 }
 

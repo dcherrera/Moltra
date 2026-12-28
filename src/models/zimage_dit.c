@@ -12,6 +12,7 @@
  */
 #include "zimage.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -140,6 +141,24 @@ static int timestep(const zim_model *m, float sigma, pn_dit_buf **adaln, pn_dit_
 
 static int pad_to(int n, int k) { return (n + k - 1) / k * k; }
 
+void zim_dit_set_tap(zim_model *m, int (*fn)(void *user, const char *name, const float *v, int rows, int cols),
+                     void *user) {
+    if (m)
+        m->tap = fn, m->tap_user = user;
+}
+
+/* The block tap (zim_dit_set_tap): rows [0, rows) of b to the host, then the tap. 0, or -1 (stopped or failed). */
+static int tap(const zim_model *m, const char *name, const pn_dit_buf *b, int rows, int cols) {
+    if (!m->tap)
+        return 0;
+    const size_t n = (size_t)rows * (size_t)cols;
+    float *h = malloc(n * sizeof(float));
+    int rc = h && m->ops->download(m->ops->backend, h, b, 0, n) == 0 ? 0 : -1;
+    rc = rc ? rc : m->tap(m->tap_user, name, h, rows, cols) ? -1 : 0;
+    free(h);
+    return rc;
+}
+
 int zim_dit_forward(zim_model *m, const float *x, int lh, int lw, float sigma, const float *cap, int n_cap,
                     float *out) {
     if (!m)
@@ -184,6 +203,9 @@ int zim_dit_forward(zim_model *m, const float *x, int lh, int lw, float sigma, c
         fin = o->alloc(o->backend, (size_t)n_img * pin);
         rc = txt && img && seq && fin ? 0 : -1;
     }
+    rc = rc ? rc : tap(m, "prelude.t_emb", adaln, 1, 256);
+    rc = rc ? rc : tap(m, "prelude.txt", txt, n_cap, d);
+    rc = rc ? rc : tap(m, "prelude.img", img, n_img, d);
     /* RoPE rows: the caption's are rows [0, capP) of the table, the image's follow */
     pn_dit_buf *icos = NULL, *isin = NULL;
     if (rc == 0) {
@@ -194,15 +216,26 @@ int zim_dit_forward(zim_model *m, const float *x, int lh, int lw, float sigma, c
                  ? 0
                  : -1;
     }
-    for (int i = 0; rc == 0 && i < m->n_refiners; i++)
+    char nm[48];
+    for (int i = 0; rc == 0 && i < m->n_refiners; i++) {
         rc = run_block(m, &m->ctx_ref[i], txt, capP, cos_t, sin_t, NULL, &s);
-    for (int i = 0; rc == 0 && i < m->n_refiners; i++)
+        snprintf(nm, sizeof(nm), "context_refiner.%d.txt", i);
+        rc = rc ? rc : tap(m, nm, txt, capP, d);
+    }
+    for (int i = 0; rc == 0 && i < m->n_refiners; i++) {
         rc = run_block(m, &m->noise_ref[i], img, imgP, icos, isin, adaln, &s);
+        snprintf(nm, sizeof(nm), "noise_refiner.%d.img", i);
+        rc = rc ? rc : tap(m, nm, img, imgP, d);
+    }
     if (rc == 0)
         rc = o->copy(o->backend, seq, 0, txt, 0, (size_t)capP * d) |
              o->copy(o->backend, seq, (size_t)capP * d, img, 0, (size_t)imgP * d);
-    for (int i = 0; rc == 0 && i < m->n_layers; i++)
+    rc = rc ? rc : tap(m, "prelude.txt_img", seq, rows, d);
+    for (int i = 0; rc == 0 && i < m->n_layers; i++) {
         rc = run_block(m, &m->layers[i], seq, rows, cos_t, sin_t, adaln, &s);
+        snprintf(nm, sizeof(nm), "layers.%d.txt_img", i);
+        rc = rc ? rc : tap(m, nm, seq, rows, d);
+    }
     /* final layer on the real image rows only (row-wise, so the same values) */
     if (rc == 0) {
         rc = o->copy(o->backend, s.h, 0, seq, (size_t)capP * d, (size_t)n_img * d);
