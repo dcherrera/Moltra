@@ -171,7 +171,7 @@ unsigned pn_model_caps(const pn_model *model)
 {
     if (!model)
         return 0;
-    if (model->config.arch == PN_ARCH_KOKORO)
+    if (model->config.arch == PN_ARCH_KOKORO || model->tts)
         return PN_CAP_SPEECH;
     if (model->config.arch == PN_ARCH_RIFE)
         return PN_CAP_INTERPOLATE;
@@ -188,6 +188,7 @@ static const char *arch_name(pn_arch arch)
         [PN_ARCH_QWEN35MOE] = "qwen35moe", [PN_ARCH_QWEN3] = "qwen3",       [PN_ARCH_BONSAI] = "bonsai",
         [PN_ARCH_QWEN4EXP] = "qwen4exp",   [PN_ARCH_INKLING2] = "inkling2", [PN_ARCH_QWEN3_ASR] = "qwen3asr",
         [PN_ARCH_KOKORO] = "kokoro",       [PN_ARCH_ZIMAGE] = "zimage",     [PN_ARCH_RIFE] = "rife",
+        [PN_ARCH_QWEN3_TTS] = "qwen3tts",
     };
     /* One name per architecture: a pn_arch appended without its name here fails the build. */
     _Static_assert(sizeof(names) / sizeof(names[0]) == PN_ARCH_UNKNOWN, "arch_name: a pn_arch has no name");
@@ -200,7 +201,8 @@ int pn_model_status_get(const pn_model *model, pn_model_status *out)
         return -1;
     memset(out, 0, sizeof(*out));
     struct stat st;
-    out->arch = model->asr ? "qwen3asr" : arch_name(model->config.arch);   /* ASR runs its decoder as qwen3 */
+    /* ASR and Qwen3-TTS run their decoders as qwen3 */
+    out->arch = model->asr ? "qwen3asr" : model->tts ? "qwen3tts" : arch_name(model->config.arch);
     out->profile = model->profile[0] ? model->profile : "default";
     out->backend = pn_model_on_accelerator(model) ? "accelerator" : "cpu";
     out->weights_bytes = model->path && stat(model->path, &st) == 0 ? (uint64_t)st.st_size : 0;

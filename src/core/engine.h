@@ -39,6 +39,7 @@ typedef enum {
     PN_ARCH_KOKORO,       /* Kokoro-82M (GGUF arch "kokoro"): text-to-speech (tts.h); no token forward */
     PN_ARCH_ZIMAGE,       /* Z-Image (GGUF arch "zimage"): text-to-image DiT + text encoder + VAE; no token forward */
     PN_ARCH_RIFE,         /* RIFE 4.25 (GGUF arch "rife"): frame interpolation (pn_interp_frames); no token forward */
+    PN_ARCH_QWEN3_TTS,    /* Qwen3-TTS (GGUF arch "qwen3tts"): talker = a Qwen3 LM over codec ids (loaded as qwen3) */
     PN_ARCH_UNKNOWN,
 } pn_arch;
 
@@ -135,6 +136,7 @@ struct pn_model {
     int chat_trim_content;      /* template |trims message content (Qwen3.5+) */
     void *vision;               /* pn_vision_model* for VLMs (NULL otherwise) */
     void *asr;                  /* pn_qwen3_asr_model* for a speech-recognition model (NULL otherwise) */
+    void *tts;                  /* pn_q3tts_model* for a Qwen3-TTS model (NULL otherwise) */
     uint64_t host_admitted;     /* host bytes admitted while loading (anonymous
                                  * weight copies; pn_host_admission.h), released
                                  * by pn_model_free */
