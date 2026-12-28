@@ -12,9 +12,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "../core/engine.h"
 #include "tts.h"
+
+static double now_s(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
 
 static pn_tts *speech_of(const pn_model *m)
 {
@@ -36,7 +45,13 @@ int pn_tts_synthesize(pn_model *m, const char *text, const pn_tts_opts *o, pn_tt
         snprintf(err, err_cap, "no text");
         return -1;
     }
-    return pn_tts_run(t, text, o ? o : &defaults, on_chunk, user, out, err, err_cap);
+    double t0 = now_s();
+    int rc = pn_tts_run(t, text, o ? o : &defaults, on_chunk, user, out, err, err_cap);
+
+    /* the loaded row's speed (model_stats.h): wall seconds per second of audio, noted for a whole request only */
+    if (rc == 0 && out->rate > 0)
+        pn_model_note_audio(m, now_s() - t0, (double)out->n / out->rate);
+    return rc;
 }
 
 int pn_tts_voices(const pn_model *m, char ***ids, size_t *n)
