@@ -558,6 +558,17 @@ static void test_transcription_measured(void)
           "p95 below p50 is refused");
     CHECK(asr && parse_swapped(asr, meas, "\"measured\": {\"rtf\": {\"p50\": 0.4, \"p95\": 0.5}}", m, err) == -1,
           "a missing WER is refused");
+    {   /* the shipped entry */
+        char *real = slurp("catalog/catalog.json", NULL);
+        const pn_cat_model *a = real && pn_cat_manifest_parse(real, m, err, sizeof(err)) == 0
+                                    ? pn_cat_find_model(m, "qwen3-asr-1.7b") : NULL;
+        const pn_cat_profile *mp = a ? pn_cat_find_profile(a, "mac-cpu-bf16") : NULL;
+        CHECK(a && pn_cat_model_has_capability(a, "transcription") && a->n_files == 1 && a->files[0].ingot.present &&
+                  a->files[0].ingot.keep && mp && mp->measured.rtf_p95 > 0 && mp->measured.wer_other > 0 &&
+                  pn_load_option_need(&mp->options, mp->ctx_cap, 1) > 7000000000ull,
+              "catalog.json: qwen3-asr-1.7b, a kept .ingot, mac-cpu-bf16 with RTF, WER and its memory need");
+        free(real);
+    }
     free(asr);
     free(fx);
     free(m);
