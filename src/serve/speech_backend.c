@@ -26,3 +26,8 @@ int oai_speech_model_speaks(const pn_model *model)
 {
     return g_backend && g_backend->is_speech && model && g_backend->is_speech(model);
 }
+
+int oai_speech_model_clones(const pn_model *model)
+{
+    return oai_speech_model_speaks(model) && g_backend->encode && g_backend->clones && g_backend->clones(model);
+}

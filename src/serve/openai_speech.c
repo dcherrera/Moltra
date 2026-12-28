@@ -266,9 +266,7 @@ const char *oai_speech_answer(int client_fd, const oai_speech_target *target, co
     return finish;
 }
 
-/* The named model; one loaded model also answers for any name outside gateway mode (the chat and
- * embeddings rule). Sends the error and returns NULL. */
-static mr_entry *sp_route(int client_fd, mr_registry *reg, const char *name)
+mr_entry *oai_speech_route(int client_fd, mr_registry *reg, const char *name)
 {
     mr_entry *entry = name && name[0] ? mr_acquire(reg, name) : mr_acquire(reg, NULL);
 
@@ -301,7 +299,7 @@ void oai_handle_speech(int client_fd, mr_registry *reg, const hs_request *req)
         pn_usage_line_log(id, tenant, NULL, &usage, "error");
         return;
     }
-    if (!(entry = sp_route(client_fd, reg, sreq.model))) {
+    if (!(entry = oai_speech_route(client_fd, reg, sreq.model))) {
         pn_usage_line_log(id, tenant, sreq.model, &usage, "error");
         pn_sp_request_free(&sreq);
         return;
@@ -348,7 +346,7 @@ void oai_handle_voices(int client_fd, mr_registry *reg, const hs_request *req)
     mr_entry *entry;
 
     query_param(req->path, "model", name, sizeof(name));
-    if (!(entry = sp_route(client_fd, reg, name)))
+    if (!(entry = oai_speech_route(client_fd, reg, name)))
         return;
     if (!oai_speech_model_speaks(entry->model) || !be->voices) {
         hs_send_openai_error(client_fd, 400, "invalid_request_error", "model_not_supported", "model",

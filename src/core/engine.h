@@ -38,6 +38,7 @@ typedef enum {
     PN_ARCH_QWEN3_ASR,    /* Qwen3-ASR (GGUF arch "qwen3asr"): audio encoder + a Qwen3 dense decoder (loaded as qwen3) */
     PN_ARCH_KOKORO,       /* Kokoro-82M (GGUF arch "kokoro"): text-to-speech (tts.h); no token forward */
     PN_ARCH_ZIMAGE,       /* Z-Image (GGUF arch "zimage"): text-to-image DiT + text encoder + VAE; no token forward */
+    PN_ARCH_RIFE,         /* RIFE 4.25 (GGUF arch "rife"): frame interpolation (pn_interp_frames); no token forward */
     PN_ARCH_QWEN3_TTS,    /* Qwen3-TTS (GGUF arch "qwen3tts"): talker = a Qwen3 LM over codec ids (loaded as qwen3) */
     PN_ARCH_UNKNOWN,
 } pn_arch;
@@ -77,6 +78,10 @@ typedef struct {
                                  * saber's (they share the global env otherwise). */
     int pooling_type;           /* pn_pooling_type from GGUF <arch>.pooling_type;
                                  * PN_POOLING_NONE for a generative model */
+    int host_kv_lazy;           /* 1: each state's host KV ring is zero-on-demand pages
+                                 * (pn_llama_kv_cache_new_lazy) and host admission does not
+                                 * count it: set at load for a die-resident speech model,
+                                 * whose host ring is only a hand-back target */
 } pn_config;
 
 /* GGUF <arch>.pooling_type values (the llama.cpp numbering). Pantheon embeds
@@ -268,6 +273,8 @@ typedef struct {
                                * in the model file. */
     const char *mtp_path;     /* qwen4exp: the MTP block's GGUF or .ingot (serve --mtp-file):
                                * the K80 forward drafts with it. NULL = no head. */
+    bool q8_weights;          /* dense llama-family GGUF: matrices to Q8_0 at load (the *-q8
+                               * profiles, llama_q8_load.h) */
 } pn_load_opts;
 
 /* Extended model loading with options (safetensors + GGUF) */

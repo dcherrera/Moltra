@@ -128,7 +128,16 @@ int pn_unit_place(const pn_hw_report *hw, const pn_unit_request *req, int *units
     }
     if (pn_unit_type_is_cpu(t)) {
         if (have < 1) {
-            snprintf(reason, reason_cap, "needs the %s unit free, it is in use", t);
+            const pn_hw_unit *open = NULL;
+            for (int i = 0; i < hw->n_units && !open; i++)
+                if (strcmp(hw->units[i].type, t) == 0 && pn_hw_unit_available(&hw->units[i]))
+                    open = &hw->units[i];
+            if (open)   /* there and open: its memory is short */
+                snprintf(reason, reason_cap, "needs %.1f GB, %s has %.1f GB free",
+                         (double)req->min_mem_per_unit / 1e9, strcmp(t, "mac-cpu") == 0 ? "the Mac" : "this machine",
+                         (double)open->mem_free / 1e9);
+            else
+                snprintf(reason, reason_cap, "needs the %s unit free, it is in use", t);
             return -1;
         }
         return 0;   /* CPU-resident: no dies */

@@ -96,6 +96,15 @@ static int flips(int v, int k, int layer, int pos_lo, int pos_hi, int visit0) {
     return f;
 }
 
+/* records where variant v's set differs from variant ref's */
+static int flips_vs(int v, int ref, int k) {
+    int f = 0;
+
+    for (int i = 0; i < g_n; i++)
+        f += !same_set(g_rec[i].ids[v], g_rec[i].ids[ref], k);
+    return f;
+}
+
 static int count(int layer, int pos_lo, int pos_hi, int visit0) {
     int c = 0;
 
@@ -111,13 +120,14 @@ int main(int argc, char **argv) {
     static const char *const mname[NM] = {"score RMS", "weight L1", "out err", "contrib err", "key RMS"};
     static const char *const pts[4] = {"KV", "IN", "S", "P"};
     int k = 8, bad = 0, nlayers = 0, maxpos = 0, a = 1;
-    int ord[9], card, base, nodense;
+    int ord[9], card, base, nodense, vbase;
 
     if (argc > 2 && strcmp(argv[1], "--k") == 0)
         k = atoi(argv[2]), a = 3;
     if (a >= argc || k < 1 || k > 16)
         return fprintf(stderr, "usage: %s [--k 8] SHADOW:ROUTING ...\n", argv[0]), 2;
     g_rec = calloc(MAX_REC, sizeof(record));
+    vbase = vindex("base");
     for (; a < argc; a++) {
         char *colon = strchr(argv[a], ':');
         FILE *fs, *fr;
@@ -150,7 +160,7 @@ int main(int argc, char **argv) {
 
                 for (int t = 0; t < k; t++)
                     r16[t] = (int16_t)rid[t];
-                bad += !same_set(R->ids[NV - 1], r16, k);
+                bad += !same_set(R->ids[vbase], r16, k);
             }
             if (R->layer + 1 > nlayers)
                 nlayers = R->layer + 1;
@@ -249,6 +259,48 @@ int main(int argc, char **argv) {
         }
         printf("  fix-CY %d, fix3 %d (fix %d, orders %d..%d)\n", flips(vindex("fix-CY"), k, -1, 0, MAX_POS, 0),
                flips(vindex("fix3"), k, -1, 0, MAX_POS, 0), flips(vindex("fix"), k, -1, 0, MAX_POS, 0), fmin, fmax);
+    }
+
+    /* what is left in fix3 (three bf16 at every point): one point exact, the carry fp32, the card's lo x lo dropped */
+    printf("\nwhat is left in fix3: fix3 %d; fix3-KV %d, fix3-IN %d, fix3-S %d, fix3-P %d, fix3-CY %d; fix3card %d\n",
+           flips(vindex("fix3"), k, -1, 0, MAX_POS, 0), flips(vindex("fix3-KV"), k, -1, 0, MAX_POS, 0),
+           flips(vindex("fix3-IN"), k, -1, 0, MAX_POS, 0), flips(vindex("fix3-S"), k, -1, 0, MAX_POS, 0),
+           flips(vindex("fix3-P"), k, -1, 0, MAX_POS, 0), flips(vindex("fix3-CY"), k, -1, 0, MAX_POS, 0),
+           flips(vindex("fix3card"), k, -1, 0, MAX_POS, 0));
+    /* the three-piece card form (build 17): exact 16-term matmul sums, then the FPU's sums at B bits */
+    printf("three-piece card form: c3 %d; FPU sums at 24 bits %d, 20 %d, 16 %d, 12 %d; spread sums (c3s) %d\n",
+           flips(vindex("c3"), k, -1, 0, MAX_POS, 0), flips(vindex("c3b24"), k, -1, 0, MAX_POS, 0),
+           flips(vindex("c3b20"), k, -1, 0, MAX_POS, 0), flips(vindex("c3b16"), k, -1, 0, MAX_POS, 0),
+           flips(vindex("c3b12"), k, -1, 0, MAX_POS, 0), flips(vindex("c3s"), k, -1, 0, MAX_POS, 0));
+
+    /* the FFN depth mix (+ norm) perturbed alone, on ref64's attention; then the card stream (card attention + mix) */
+    {
+        static const char *const mixes[] = {"mixself", "mix64", "mixrev", "mixtree", "mixblk32", "mixcard"};
+        const int m64 = vindex("mix64"), self = vindex("mixself"), fc = vindex("fixcard"), ac = vindex("attncard");
+        int omin = g_n, omax = 0;
+
+        printf("\nthe FFN mix alone (ref64's attention): flips vs ref64 (its mix fp32 in pn_ik_mix's order) and vs mix64\n");
+        for (int i = 0; i < 6; i++) {
+            const int v = vindex(mixes[i]);
+
+            printf("  %-9s vs ref64 %5d  vs mix64 %5d  router-input err p50 %9.3g p90 %9.3g\n", mixes[i],
+                   flips(v, k, -1, 0, MAX_POS, 0), flips_vs(v, m64, k), quant(v, 3, 0.5), quant(v, 3, 0.9));
+            if (i >= 2 && i <= 4) {
+                const int f = flips_vs(v, m64, k);
+
+                omin = f < omin ? f : omin, omax = f > omax ? f : omax;
+            }
+        }
+        printf("  ref64's own fp32 mix vs mix64: %d flips; the fp32 mix orders %d..%d; card mix %d: %s\n",
+               flips_vs(0, m64, k), omin, omax, flips_vs(vindex("mixcard"), m64, k),
+               flips_vs(vindex("mixcard"), m64, k) > omax ? "LEAVES the orders" : "inside the orders");
+        printf("  self-checks: mixself == ref64 on %d of %d records (%s); attncard == fixcard on %d (%s)\n",
+               g_n - flips_vs(self, 0, k), g_n, flips_vs(self, 0, k) ? "FAIL" : "ok", g_n - flips_vs(ac, fc, k),
+               flips_vs(ac, fc, k) ? "FAIL" : "ok");
+        printf("the card stream at the router: attention (fixcard) %d, mix (mixcard) %d, both (stream) %d flips vs ref64\n",
+               flips(fc, k, -1, 0, MAX_POS, 0), flips(vindex("mixcard"), k, -1, 0, MAX_POS, 0),
+               flips(vindex("stream"), k, -1, 0, MAX_POS, 0));
+        bad += flips_vs(self, 0, k) + flips_vs(ac, fc, k);
     }
 
     printf("\nflips by stored layer (records, ensemble max, nodense, card, fix):\n");

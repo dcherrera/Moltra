@@ -127,7 +127,8 @@ static void fake_free(pn_tts_result *r)
     r->pcm = NULL;
 }
 
-static const pn_speech_backend k_fake = { fake_is_speech, fake_clones, fake_voices, fake_synthesize, fake_free };
+static const pn_speech_backend k_fake = { fake_is_speech, fake_clones, fake_voices, fake_synthesize, fake_free,
+                                          NULL };
 
 /* ---- request plumbing ---- */
 

@@ -115,6 +115,15 @@ typedef struct pn_asr_ops {
 /** The C reference backend (host buffers). */
 const pn_asr_ops *pn_asr_ops_cpu(void);
 
+/** The fast CPU backend (USE_BLAS: cblas GEMMs and stem; else the reference), qwen3_asr_ops_blas.c. */
+const pn_asr_ops *pn_asr_ops_cpu_fast(void);
+
+/** The host backend a CPU load uses: the fast one, or the reference when PN_ASR_REF=1 (the oracle for parity runs). */
+const pn_asr_ops *pn_asr_ops_host(void);
+
+/** Rows r0 .. r0 + n - 1 of a weight as f32 into dst[n][cols] (any stored type). */
+void pn_asr_cpu_weight_rows(const pn_asr_weight *w, int r0, int n, float *dst);
+
 /** The reference stem layer (tests): x [n][c_in][h][w] -> y [n][c_out][(h + 1) / 2][(w + 1) / 2] + bias + GELU. */
 int pn_asr_cpu_conv3x3s2_gelu(pn_asr_buf *y, const pn_asr_buf *x, const pn_asr_weight *w, const pn_asr_buf *b, int n,
                               int c_in, int h, int w_in);

@@ -27,7 +27,8 @@ else
   ARCH_FLAGS = -march=native
 endif
 CFLAGS = -Wall -Wextra -std=c11 -O3 $(ARCH_FLAGS) -ffast-math
-CFLAGS += -I$(FOUNDRY) -I.
+# -I$(INGOT_ROOT) before -I$(FOUNDRY): "ingot/..." is the Ingot submodule, never Foundry's frozen ingot/.
+CFLAGS += -I$(INGOT_ROOT) -I$(FOUNDRY) -I.
 ifneq ($(shell uname -s),Darwin)
   CFLAGS += -D_GNU_SOURCE
 endif
@@ -45,10 +46,18 @@ ifeq ($(wildcard $(FOUNDRY)/tensor/tensor.h),)
 symlink a checkout to ./foundry, clone it as ../foundry, or pass FOUNDRY=/path/to/foundry)
 endif
 
+# Ingot (github.com/dcherrera/Ingot): the submodule third_party/ingot, pinned to the commit
+# Foundry's own third_party/ingot pins (tools/ingot_pin_check.sh). Foundry's ingot/ is frozen.
+INGOT_ROOT ?= third_party/ingot
+INGOT_DIR   = $(INGOT_ROOT)/ingot
+ifeq ($(wildcard $(INGOT_DIR)/core/ingot_version.h),)
+  $(error third_party/ingot is empty: run git submodule update --init)
+endif
+
 # Debug build
 ifdef DEBUG
 CFLAGS = -Wall -Wextra -std=c11 -O0 -g -DDEBUG
-CFLAGS += -I$(FOUNDRY) -I.
+CFLAGS += -I$(INGOT_ROOT) -I$(FOUNDRY) -I.
 endif
 
 # ============================================================
@@ -131,6 +140,9 @@ ifdef USE_CUDA
     PN_PTX_DIR    := build/ptx
     PN_PTX_HEADER := $(PN_PTX_DIR)/cuda/fc_cuda_ptx.h
     CFLAGS += -iquote $(PN_PTX_DIR)
+    # Entry points the regenerated header and libmoltra.a must carry.
+    PN_PTX_KERNELS ?= fc_hc_down_q80 fc_hc_down_nx_q80 fc_hc_up_mix_q80 fc_moe_gateup_q80 ingot_cuda_q8 \
+                      ingot_cuda_match_walk ingot_cuda_gather_rows
   endif
 else
   LDFLAGS_CUDA =
@@ -264,13 +276,19 @@ HOST_ADMIT_SRC = src/core/mem/pn_host_admission.c src/core/mem/pn_host_signals.c
 # gguf_dequant.c links these too. foundry's ft_bfp.c is the one block-float codec.
 TILED_SRC = src/formats/gguf_tiled.c $(FOUNDRY)/tt/convert/ft_bfp.c
 
-# Qwen3-ASR shared core (CPU reference; the CUDA op table is QWEN3_ASR_CUDA_SRC).
-QWEN3_ASR_SRC = src/models/qwen3_asr_ops_cpu.c src/models/qwen3_asr_encoder.c src/models/qwen3_asr_load.c \
-	src/models/qwen3_asr.c src/models/qwen3_asr_decoder.c src/models/qwen3_asr_parse.c src/models/qwen3_asr_split.c
+# Qwen3-ASR shared core (CPU reference + the BLAS fast path; the CUDA op table is QWEN3_ASR_CUDA_SRC).
+QWEN3_ASR_SRC = src/models/qwen3_asr_ops_cpu.c src/models/qwen3_asr_ops_blas.c src/models/qwen3_asr_encoder.c \
+	src/models/qwen3_asr_load.c src/models/qwen3_asr.c src/models/qwen3_asr_decoder.c src/models/qwen3_asr_parse.c \
+	src/models/qwen3_asr_split.c src/models/llama_q8_load.c
+# The CUDA op table (Lane K; compiled in every build, empty without USE_CUDA).
+QWEN3_ASR_CUDA_SRC = src/models/qwen3_asr_ops_cuda.c
+# engine.c calls pn_qwen3_asr_cuda_attach only when the CUDA op table is in the build.
+CFLAGS += -DPN_HAVE_ASR_CUDA
 
 PN_SRC = \
 	src/core/engine.c \
 	$(QWEN3_ASR_SRC) \
+	$(QWEN3_ASR_CUDA_SRC) \
 	src/core/lib_api.c \
 	src/core/pn_log.c \
 	src/core/embed.c \
@@ -408,10 +426,14 @@ PN_SRC = \
 	src/formats/gguf_encode.c \
 	src/models/llama.c \
 	src/models/llama_view.c \
+	src/models/llama_kv_lazy.c \
 	src/models/llama_state_snapshot.c \
 	src/models/llama_attention_trace.c \
 	src/models/llama_residual_trace.c \
 	src/models/llama_forward_cuda.c \
+	src/models/llama_cuda_weights.c \
+	src/models/llama_cuda_attn.c \
+	src/models/llama_cuda_prefill.c \
 	src/models/llama_forward_tt.c \
 	src/models/pixtral_vision.c \
 	src/models/phi3.c \
@@ -512,7 +534,10 @@ QWEN3TTS_TEST_SRC = $(QWEN3TTS_SRC) src/core/sampling_modifiers.c
 # The Qwen3-TTS attachment (GGUF -> weights); part of libmoltra only.
 QWEN3TTS_MODEL_SRC = src/models/qwen3tts_load.c src/models/qwen3tts_talker.c
 TTS_HDR = $(wildcard src/audio/*.h src/text/*.h) src/models/vocoder_ops.h tests/audio_check.h
+# The vocoder table on a CUDA die (stubs without USE_CUDA); links fc_cuda through FOUNDRY_SRC.
+VOC_CUDA_SRC = src/models/vocoder_ops_cuda.c src/models/vocoder_ops_cuda_dsp.c src/models/vocoder_ops_cuda_conv.c
 PN_SRC += $(TTS_SRC) $(KOKORO_SRC) $(QWEN3TTS_SRC) $(QWEN3TTS_MODEL_SRC) $(G2P_SRC)
+PN_SRC += $(VOC_CUDA_SRC)
 
 # Oracle numerics (src/oracle/, the qwen4exp oracle blocks): llama.cpp's CPU rounding, bit for
 # bit. An archive with its own flags — never -ffast-math, no FP contraction (a fused multiply-add
@@ -530,7 +555,7 @@ PN_SRC += $(ORACLE_LIB)
 # archive listed last in PN_SRC.
 DIFFUSION_OBJDIR = build/diffusion
 DIFFUSION_LIB    = $(DIFFUSION_OBJDIR)/libpn_diffusion.a
-DIFFUSION_SRC    = $(wildcard src/diffusion/*.c) $(wildcard src/image/*.c)
+DIFFUSION_SRC    = $(filter-out %_cuda.c,$(wildcard src/diffusion/*.c)) $(wildcard src/image/*.c)
 DIFFUSION_OBJS   = $(addprefix $(DIFFUSION_OBJDIR)/,$(notdir $(DIFFUSION_SRC:.c=.o)))
 DIFFUSION_CFLAGS = $(ORACLE_CFLAGS) $(ARCH_FLAGS) $(filter -DUSE_BLAS -DACCELERATE_NEW_LAPACK -DUSE_OPENBLAS,$(CFLAGS))
 # Z-Image (src/models/zimage*.c, CPU parts): the image model's orchestration and CPU VAE ops, with the
@@ -542,7 +567,18 @@ ZIMAGE_LIB    = $(ZIMAGE_OBJDIR)/libpn_zimage.a
 ZIMAGE_SRC    = $(filter-out %_cuda.c %_metal.c,$(wildcard src/models/zimage*.c))
 ZIMAGE_OBJS   = $(addprefix $(ZIMAGE_OBJDIR)/,$(notdir $(ZIMAGE_SRC:.c=.o)))
 ZIMAGE_CFLAGS = $(filter-out -ffast-math -Ofast -O3,$(CFLAGS)) -O2 -fno-fast-math -ffp-contract=off
+# The DiT op table and Z-Image's VAE ops on a CUDA die (stubs without USE_CUDA); fc_cuda through FOUNDRY_SRC.
+ZIMAGE_CUDA_SRC = src/diffusion/pn_dit_ops_cuda.c src/models/zimage_ops_cuda.c
+PN_SRC += $(ZIMAGE_CUDA_SRC)
 PN_SRC += $(ZIMAGE_LIB)
+# RIFE (src/models/rife*.c, CPU parts): frame interpolation, with the strict FP flags of its C reference
+# (RIFE_CFLAGS below: products rounded before their adds) and the build's feature flags (rife_model.c
+# reads the engine's pn_model). Ahead of DIFFUSION_LIB, whose PNG codec the CLI uses.
+RIFE_OBJDIR = build/rife
+RIFE_LIB    = $(RIFE_OBJDIR)/libpn_rife.a
+RIFE_SRC    = $(filter-out %_cuda.c %_metal.c,$(wildcard src/models/rife*.c))
+RIFE_OBJS   = $(addprefix $(RIFE_OBJDIR)/,$(notdir $(RIFE_SRC:.c=.o)))
+PN_SRC += $(RIFE_LIB)
 PN_SRC += $(DIFFUSION_LIB)
 # The qwen4exp engram may be an .ingot (row access rows decoded at use): the Ingot archive
 # (INGOT_LIB, below) last in PN_SRC too; safetensors.c comes from FOUNDRY_SRC.
@@ -558,7 +594,7 @@ SERVE_SRC = \
 	src/serve/json_writer.c \
 	src/serve/attn_residency_json.c \
 	src/serve/graph_residency_json.c \
-	src/serve/http_server.c \
+	src/serve/http_server.c src/serve/http_body.c \
 	src/serve/json_value_grammar.c \
 	src/serve/tool_calling.c src/serve/request_id.c \
 	src/serve/tool_grammar.c \
@@ -615,27 +651,25 @@ SERVE_SRC = \
 	src/serve/router.c \
 	src/serve/router_command.c
 
-# Foundry's Ingot codec (foundry ingot/): Pantheon Local decodes catalog .ingot downloads
+# The Ingot codec (the submodule, INGOT_DIR): Pantheon Local decodes catalog .ingot downloads
 # (src/local/ingot_fetch.c). An archive compiled with the codec's own flags — never
 # -ffast-math — and listed last in SERVE_SRC so every link of the serve resolves against it.
-# The codec calls foundry's safetensors.c, which is NOT in the archive: GNU ld pulls archive members
-# in command-line order, so a copy here clashed with FOUNDRY_SRC's (multiple definition of
-# fs_writer_save). Links that use the archive without FOUNDRY_SRC add safetensors.c themselves.
+# Ingot's safetensors and SHA-256 copies are ingot_fs_* / ingot_sha256_*, so they sit in the
+# archive without clashing with FOUNDRY_SRC's safetensors.c (fs_*) or ft_sha256.c.
 # Switching build configs needs `rm -rf build`, as for libmoltra.a.
 INGOT_OBJDIR = build/ingot
 INGOT_LIB    = $(INGOT_OBJDIR)/libpn_ingot.a
-# Every codec source foundry's ingot/ has (a new foundry file links without a Makefile change).
-INGOT_SRC = $(wildcard $(FOUNDRY)/ingot/core/*.c $(FOUNDRY)/ingot/codec/*.c \
-	$(FOUNDRY)/ingot/container/*.c) $(FOUNDRY)/tt/convert/ft_sha256.c
+# Every codec source Ingot has (a new Ingot file links without a Makefile change).
+INGOT_SRC = $(wildcard $(INGOT_DIR)/core/*.c $(INGOT_DIR)/codec/*.c $(INGOT_DIR)/container/*.c)
 # CUDA: a coded Qwen4 trunk decodes on the dies at load (ingot_fc_decode through fc_cuda; the
-# kernels are embedded in the regenerated PTX header).
+# kernels are embedded in the regenerated PTX header). The fc_cuda adapter is Foundry's.
 ifdef USE_CUDA
-  INGOT_SRC += $(FOUNDRY)/ingot/cuda/ingot_cuda_image.c $(FOUNDRY)/ingot/cuda/ingot_cuda_fc.c
+  INGOT_SRC += $(INGOT_DIR)/cuda/ingot_cuda_image.c $(INGOT_DIR)/cuda/ingot_cuda_walk_host.c \
+	$(FOUNDRY)/cuda/ingot_cuda_fc.c
 endif
 INGOT_OBJS = $(addprefix $(INGOT_OBJDIR)/,$(notdir $(INGOT_SRC:.c=.o)))
-INGOT_HDR  = $(wildcard $(FOUNDRY)/ingot/*/*.h) $(FOUNDRY)/tt/convert/ft_sha256.h \
-	$(FOUNDRY)/safetensors/safetensors.h
-INGOT_CFLAGS = -std=c11 -O2 $(ARCH_FLAGS) -Wall -Wextra -pedantic -pthread -I$(FOUNDRY) \
+INGOT_HDR  = $(wildcard $(INGOT_DIR)/*/*.h) $(FOUNDRY)/cuda/ingot_cuda_fc.h
+INGOT_CFLAGS = -std=c11 -O2 $(ARCH_FLAGS) -Wall -Wextra -pedantic -pthread -I$(INGOT_ROOT) -I$(FOUNDRY) \
 	-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE
 
 # Pantheon Local (appliance mode, `pantheon local`). Its own folder; linked into
@@ -645,19 +679,36 @@ LOCAL_SRC = $(wildcard src/local/*.c)
 # signature. Vendored, CC0-1.0 OR BSD-2-Clause.
 MONOCYPHER_SRC = lib/monocypher/monocypher.c lib/monocypher/monocypher-ed25519.c
 # POST /v1/audio/transcriptions: multipart parser, request / response bodies, the route.
-QWEN3_ASR_SERVE_SRC = src/serve/multipart.c src/serve/transcription_request.c src/serve/openai_audio.c
+QWEN3_ASR_SERVE_SRC = src/serve/multipart.c src/serve/transcription_request.c src/serve/openai_audio.c \
+                      src/serve/asr_backend.c
 SERVE_SRC += $(QWEN3_ASR_SERVE_SRC)
 # POST /v1/audio/generations (songs): request / response bodies, the route.
 ACESTEP_SERVE_SRC = src/serve/music_backend.c src/serve/music_request.c src/serve/openai_music.c
-# Narration: POST /v1/audio/speech, GET /v1/audio/voices (the engine backend calls pn_tts_*).
-TTS_SERVE_SRC = src/serve/speech_backend.c src/serve/speech_engine.c src/serve/speech_request.c src/serve/openai_speech.c
+# Narration: POST /v1/audio/speech, GET /v1/audio/voices, POST /v1/audio/voices/encode (the engine
+# backend calls pn_tts_*).
+TTS_SERVE_SRC = src/serve/speech_backend.c src/serve/speech_engine.c src/serve/speech_request.c src/serve/openai_speech.c \
+                src/serve/openai_voice_encode.c
 SERVE_SRC += $(TTS_SERVE_SRC)
+# POST /v1/frames/interpolations (in-betweens of two keyframes): request / reply pieces, the route.
+# FRAMES_*_SRC: a mutated copy in their place (tests/frames_route_mutants.sh, the red proof).
+FRAMES_REQUEST_SRC ?= src/serve/frames_request.c
+FRAMES_ROUTE_SRC ?= src/serve/openai_frames.c
+FRAMES_ENGINE_SRC ?= src/serve/frames_engine.c
+VIDEO_SERVE_SRC = src/serve/frames_backend.c $(FRAMES_ENGINE_SRC) $(FRAMES_REQUEST_SRC) $(FRAMES_ROUTE_SRC)
+SERVE_SRC += $(VIDEO_SERVE_SRC)
 SERVE_SRC += $(ACESTEP_SERVE_SRC)
 SERVE_SRC += $(LOCAL_SRC) $(MONOCYPHER_SRC) $(INGOT_LIB)
+# The frames route calls pn_png_* (src/image/, in DIFFUSION_LIB): listed again after the serve sources for GNU ld.
+SERVE_SRC += $(DIFFUSION_LIB)
 # make LOCAL_TEST_CATALOG_KEY=1: also trust tests/local/fixtures/test_catalog.pub.
 # TEST ONLY — for the on-hardware e2e scripts; never for a shipped build.
 ifdef LOCAL_TEST_CATALOG_KEY
   CFLAGS += -DPN_LOCAL_TEST_CATALOG_KEY
+endif
+# make LOCAL_TEST_LOAD_HOLD=1: a load waits while <state>/load_hold exists, so a test can stop it midway.
+# TEST ONLY, like the key above.
+ifdef LOCAL_TEST_LOAD_HOLD
+  CFLAGS += -DPN_LOCAL_TEST_LOAD_HOLD
 endif
 
 # ============================================================
@@ -685,24 +736,28 @@ endif
 # cannot see) from silently reusing a binary built with different flags.
 # ============================================================
 PN_HDR      := $(shell find -L src include cli tests -name '*.h' 2>/dev/null)
-FOUNDRY_HDR := $(shell find -L $(FOUNDRY) -name '.git' -prune -o -name '*.h' -print 2>/dev/null)
-ALL_HDR     := $(PN_HDR) $(FOUNDRY_HDR) $(PN_PTX_HEADER)
+# Foundry's frozen ingot/ and its own third_party/ (an Ingot checkout Moltra does not build) are pruned.
+FOUNDRY_HDR := $(shell find -L $(FOUNDRY) \( -name '.git' -o -path '$(FOUNDRY)/ingot' -o -path '$(FOUNDRY)/third_party' \) \
+	-prune -o -name '*.h' -print 2>/dev/null)
+INGOT_ALL_HDR := $(shell find -L $(INGOT_DIR) -name '*.h' -print 2>/dev/null)
+ALL_HDR     := $(PN_HDR) $(FOUNDRY_HDR) $(INGOT_ALL_HDR) $(PN_PTX_HEADER)
 
 # The regenerated PTX header (USE_CUDA=1, PN_PTX_REGEN on; see the CUDA block). A copy of
 # foundry's cuda_kernels is built with foundry's own Makefile, which writes ../cuda/fc_cuda_ptx.h,
-# i.e. $(PN_PTX_HEADER). Fails the build when nvcc is missing or the Qwen4 kernels are absent.
+# i.e. $(PN_PTX_HEADER). Ingot's kernels are copied to the path ingot_decode.cu and ple_engram.cu
+# include them from (../third_party/ingot/ingot/cuda). Fails the build when nvcc is missing or the Qwen4 kernels are absent.
 ifneq ($(PN_PTX_HEADER),)
 $(PN_PTX_HEADER): $(wildcard $(FOUNDRY)/cuda_kernels/*.cu $(FOUNDRY)/cuda_kernels/*.cuh) \
-		$(wildcard $(FOUNDRY)/ingot/cuda/*.cu $(FOUNDRY)/ingot/cuda/*.h) \
+		$(wildcard $(INGOT_DIR)/cuda/*.cu $(INGOT_DIR)/cuda/*.cuh $(INGOT_DIR)/cuda/*.h) \
 		$(FOUNDRY)/cuda_kernels/Makefile
 	rm -rf $(PN_PTX_DIR)
-	mkdir -p $(PN_PTX_DIR)/cuda $(PN_PTX_DIR)/ingot
+	mkdir -p $(PN_PTX_DIR)/cuda $(PN_PTX_DIR)/third_party/ingot/ingot
 	cp -R $(FOUNDRY)/cuda_kernels $(PN_PTX_DIR)/cuda_kernels
-	cp -R $(FOUNDRY)/ingot/cuda $(PN_PTX_DIR)/ingot/cuda
+	cp -R $(INGOT_DIR)/cuda $(PN_PTX_DIR)/third_party/ingot/ingot/cuda
 	rm -f $(PN_PTX_DIR)/cuda_kernels/*.ptx
 	$(MAKE) -C $(PN_PTX_DIR)/cuda_kernels > $(PN_PTX_DIR)/regen.log 2>&1 || \
 		{ tail -20 $(PN_PTX_DIR)/regen.log; rm -f $@; exit 1; }
-	@for k in fc_hc_down_q80 fc_hc_down_nx_q80 fc_hc_up_mix_q80 fc_moe_gateup_q80 ingot_cuda_q8; do \
+	@for k in $(PN_PTX_KERNELS); do \
 		grep -q "entry $$k" $@ || { echo "regenerated PTX lacks $$k" >&2; rm -f $@; exit 1; }; \
 	done
 	@echo "regenerated $@ from $(FOUNDRY)/cuda_kernels"
@@ -766,14 +821,41 @@ PN_ALL_BINS := $(foreach b,$(PN_BACKENDS),moltra-$(b) pantheon-$(b))
 # Targets
 # ============================================================
 
-.PHONY: all clean test moltra pantheon moltra-convert pantheon-convert $(PN_BIN) $(PN_OLD_BIN)
+.PHONY: all clean test moltra pantheon moltra-convert pantheon-convert $(PN_BIN) $(PN_OLD_BIN) \
+	ingot-pin-check ingot-shadow-check
 
 all: moltra
+
+# Moltra's third_party/ingot and Foundry's must pin one Ingot commit (tools/ingot_pin_check.sh).
+# Order-only before every Ingot object, the binary, libmoltra.a and test; its own CI step too.
+ingot-pin-check:
+	@FOUNDRY=$(FOUNDRY) sh tools/ingot_pin_check.sh
+
+# Every TU that includes an Ingot header reads it from $(INGOT_ROOT), never Foundry's frozen
+# $(FOUNDRY)/ingot/ (an -I order slip would compile the frozen copy silently). Part of `make test`.
+INGOT_SHADOW_TU := $(shell grep -l -E '^[[:space:]]*\#[[:space:]]*include "(ingot/|cuda/ingot_cuda_fc\.h)' \
+	src/*.c src/*/*.c src/*/*/*.c tests/*.c 2>/dev/null)
+INGOT_SHADOW_FROZEN := $(patsubst ./%,%,$(FOUNDRY))/ingot/
+ingot-shadow-check:
+	@mkdir -p build
+	@d=build/ingot_shadow.deps; : > $$d; \
+	for f in $(INGOT_SHADOW_TU); do \
+	    $(CC) $(CFLAGS) -MM -MG $$f >> $$d || { echo "ingot-shadow-check: -MM failed: $$f" >&2; exit 1; }; \
+	done; \
+	for f in $(INGOT_SRC); do \
+	    $(CC) $(INGOT_CFLAGS) -MM -MG $$f >> $$d || { echo "ingot-shadow-check: -MM failed: $$f" >&2; exit 1; }; \
+	done; \
+	bad=$$(tr ' \\' '\n\n' < $$d | sed 's|^\./||' | grep -F '$(INGOT_SHADOW_FROZEN)' | sort -u); \
+	if [ -n "$$bad" ]; then \
+	    echo "ingot-shadow-check: FAIL, these resolve to Foundry's frozen ingot/ (put -I$(INGOT_ROOT) before -I$(FOUNDRY)):" >&2; \
+	    echo "$$bad" >&2; exit 1; \
+	fi; \
+	echo "ingot-shadow-check: ok ($(words $(INGOT_SHADOW_TU) $(INGOT_SRC)) TUs, every Ingot header from $(INGOT_ROOT))"
 
 # CLI binary, named for its backend.  PHONY (as `pantheon` always was): make
 # cannot see a flag change, so a rebuild is the only thing that keeps
 # USE_CUDA=1 from silently reusing a CPU object graph.
-$(PN_BIN): cli/main.c cli/transcribe.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(PN_PTX_HEADER)
+$(PN_BIN): cli/main.c cli/transcribe.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(PN_PTX_HEADER) | ingot-pin-check
 	$(CC) $(CFLAGS) -o $@ cli/main.c cli/transcribe.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 	@echo "built $@ (backend $(PN_BACKEND_SUFFIX:-%=%), commit $(PN_BUILD_COMMIT)$(PN_BUILD_DIRTY))"
@@ -820,7 +902,7 @@ ifdef USE_METAL
 LIB_OBJS  += $(patsubst %,$(LIB_OBJDIR)/%.o,$(METAL_SRC))
 endif
 # The Ingot objects (safetensors comes from FOUNDRY_SRC), and the oracle objects.
-LIB_OBJS  += $(INGOT_OBJS) $(ORACLE_OBJS) $(DIFFUSION_OBJS) $(ZIMAGE_OBJS)
+LIB_OBJS  += $(INGOT_OBJS) $(ORACLE_OBJS) $(DIFFUSION_OBJS) $(ZIMAGE_OBJS) $(RIFE_OBJS)
 LIB_DEPS   = $(LIB_OBJS:.o=.d)
 
 # Real depfiles: these are the only separately-compiled objects in the build,
@@ -839,8 +921,20 @@ $(LIB_OBJDIR)/%.m.o: %.m
 
 -include $(LIB_DEPS)
 
-libmoltra.a: $(LIB_OBJS)
+# The regenerated PTX header exists before any object compiles: fc_cuda.c includes it through
+# -iquote, and without it there the include falls back to foundry's checked-in copy (which can
+# lack kernels). The depfiles then rebuild what includes it when it is regenerated.
+ifneq ($(PN_PTX_HEADER),)
+$(LIB_OBJS): | $(PN_PTX_HEADER)
+endif
+
+libmoltra.a: $(LIB_OBJS) | ingot-pin-check
 	ar rcs $@ $(LIB_OBJS)
+ifneq ($(PN_PTX_HEADER),)
+	@for k in $(PN_PTX_KERNELS); do \
+		grep -q "entry $$k" $@ || { echo "$@ lacks $$k: built against a stale PTX header" >&2; rm -f $@; exit 1; }; \
+	done
+endif
 	@rm -f libpantheon.a
 	@ln -s libmoltra.a libpantheon.a
 	@echo "built $@ (public header: include/moltra.h)"
@@ -857,7 +951,7 @@ libpantheon.a: libmoltra.a
 
 # The Ingot archive (INGOT_SRC above), with the codec's own flags.
 define INGOT_OBJ_RULE
-$(INGOT_OBJDIR)/$(notdir $(1:.c=.o)): $(1) $(INGOT_HDR)
+$(INGOT_OBJDIR)/$(notdir $(1:.c=.o)): $(1) $(INGOT_HDR) | ingot-pin-check
 	@mkdir -p $(INGOT_OBJDIR)
 	$$(CC) $$(INGOT_CFLAGS) -c $(1) -o $$@
 endef
@@ -904,6 +998,19 @@ $(ZIMAGE_LIB): $(ZIMAGE_OBJS)
 	@rm -f $@
 	ar rcs $@ $(ZIMAGE_OBJS)
 
+# The RIFE archive (RIFE_SRC above).
+define RIFE_OBJ_RULE
+$(RIFE_OBJDIR)/$(notdir $(1:.c=.o)): $(1) $(ALL_HDR)
+	@mkdir -p $(RIFE_OBJDIR)
+	$$(CC) $$(RIFE_CFLAGS) -c $(1) -o $$@
+endef
+$(foreach s,$(RIFE_SRC),$(eval $(call RIFE_OBJ_RULE,$(s))))
+
+$(RIFE_LIB): $(RIFE_OBJS)
+	@mkdir -p $(RIFE_OBJDIR)
+	@rm -f $@
+	ar rcs $@ $(RIFE_OBJS)
+
 # Pantheon Local tests that link the whole serve (their link rule is below); the suite finds them by
 # pattern like every other test.
 LOCAL_TESTS_FULL = tests/test_local_empty_start tests/test_local_hw_report tests/test_local_keys \
@@ -928,6 +1035,8 @@ LOCAL_TESTS_FULL += tests/test_local_desktop_fit
 # test needs only its build rule. A test run with flags or env (selftests, red runs) lists its
 # commands in TEST_RUNS_<name>, in order, joined with &&.
 TESTS_NOT_IN_SUITE = \
+	test_qwen3_asr_ops_cuda \
+	test_llama_cuda_dense \
 	test_2die_swap \
 	test_batch_decode_correct \
 	test_batch_decoder \
@@ -1022,7 +1131,7 @@ define newline
 
 endef
 
-test: $(HOST_TESTS)
+test: ingot-pin-check ingot-shadow-check $(HOST_TESTS)
 	$(foreach t,$(HOST_TEST_RUNS),$(call test_runs,$(t))$(newline))
 
 tests/test_build: tests/test_build.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
@@ -1049,6 +1158,9 @@ tests/test_zimage_model: tests/test_zimage_model.c tests/zimage_tiny.h $(PN_SRC)
 tests/test_llama_hidden_rows: tests/test_llama_hidden_rows.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_llama_hidden_rows.c $(PN_SRC) $(FOUNDRY_SRC) $(FOUNDRY)/tt/convert/ft_gguf_write.c \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+tests/test_zimage_convert: tests/test_zimage_convert.c $(ZIMAGE_CONVERT_SRC) $(FOUNDRY)/safetensors/safetensors.c $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_zimage_convert.c $(ZIMAGE_CONVERT_SRC) $(FOUNDRY)/safetensors/safetensors.c -lm
 
 tests/test_gguf: tests/test_gguf.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_gguf.c $(PN_SRC) $(FOUNDRY_SRC) \
@@ -1318,7 +1430,7 @@ tests/test_registry: tests/test_registry.c src/serve/registry.c src/serve/json_r
 # Gateway mode's pure pieces (route allow-list, key, tenant session keys, ids,
 # the [usage] line). libc only.
 GATEWAY_TEST_SRC = src/serve/gateway_mode.c src/serve/gateway_auth.c src/serve/request_id.c \
-	src/serve/gateway_request_gate.c src/serve/http_server.c \
+	src/serve/gateway_request_gate.c src/serve/http_server.c src/serve/http_body.c \
 	src/serve/usage_record.c src/serve/usage_timings.c src/serve/tool_calling.c src/serve/json_value_grammar.c \
 	src/serve/json_reader.c src/serve/json_writer.c
 tests/test_gateway_mode: tests/test_gateway_mode.c $(GATEWAY_TEST_SRC) $(ALL_HDR)
@@ -1337,6 +1449,11 @@ tests/test_music_request: tests/test_music_request.c src/serve/music_request.c \
 		src/serve/json_reader.c src/serve/json_writer.c src/serve/base64.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_music_request.c src/serve/music_request.c \
 		src/serve/json_reader.c src/serve/json_writer.c src/serve/base64.c -lm $(LDFLAGS)
+
+tests/test_frames_request: tests/test_frames_request.c tests/frames_test_form.h $(FRAMES_REQUEST_SRC) \
+		src/serve/multipart.c src/serve/json_reader.c src/serve/json_writer.c src/serve/base64.c $(DIFFUSION_LIB) $(ALL_HDR)
+	$(CC) $(CFLAGS) -iquote src/serve -o $@ tests/test_frames_request.c $(FRAMES_REQUEST_SRC) src/serve/multipart.c \
+		src/serve/json_reader.c src/serve/json_writer.c src/serve/base64.c $(DIFFUSION_LIB) -lm $(LDFLAGS)
 
 tests/test_base64: tests/test_base64.c src/serve/base64.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_base64.c src/serve/base64.c \
@@ -1423,11 +1540,11 @@ tests/test_think_history_drop_last: tests/test_think_history_drop_last.c \
 # + snapshot machinery + http_server (hs_client_alive); mr_acquire/mr_release +
 # pn_state_* are test stubs. Host-side, deterministic (manual manager + sweep
 # hooks), no engine/model/CUDA.
-tests/test_session_watch: tests/test_session_watch.c tests/tt_prefix_cache_link_stubs.c src/models/qwen4exp_snapshot.c tests/qwen4exp_snapshot_link_stubs.c src/serve/session_watch.c src/core/prefix_cache.c src/core/session_snapshot.c src/models/qwen35moe_state_snapshot.c src/models/llama_state_snapshot.c src/serve/http_server.c src/serve/model_session.c src/serve/replica_affinity.c $(ALL_HDR)
+tests/test_session_watch: tests/test_session_watch.c tests/tt_prefix_cache_link_stubs.c src/models/qwen4exp_snapshot.c tests/qwen4exp_snapshot_link_stubs.c src/serve/session_watch.c src/core/prefix_cache.c src/core/session_snapshot.c src/models/qwen35moe_state_snapshot.c src/models/llama_state_snapshot.c src/serve/http_server.c src/serve/http_body.c src/serve/model_session.c src/serve/replica_affinity.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_session_watch.c tests/tt_prefix_cache_link_stubs.c src/models/qwen4exp_snapshot.c tests/qwen4exp_snapshot_link_stubs.c src/serve/replica_affinity.c \
 		src/serve/session_watch.c src/core/prefix_cache.c src/core/session_snapshot.c \
 		src/models/qwen35moe_state_snapshot.c src/models/llama_state_snapshot.c \
-		src/serve/http_server.c \
+		src/serve/http_server.c src/serve/http_body.c \
 		src/serve/model_session.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/request_profile.c \
 		$(HOST_ADMIT_SRC) -lm $(LDFLAGS)
 
@@ -1846,12 +1963,28 @@ tests/test_cuda_spec_step: tests/test_cuda_spec_step.c $(PN_SRC) $(FOUNDRY_SRC) 
 	$(CC) $(CFLAGS) -o $@ tests/test_cuda_spec_step.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# Dense-FFN qwen35 (Ornith/Bonsai): batched prefill + decode-slots vs single-token, greedy.
 # A BF16 dense Qwen3 GGUF on the quantized llama path (tiny synthetic model, CPU).
 tests/test_llama_bf16_load: tests/test_llama_bf16_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_llama_bf16_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
-# Dense-FFN qwen35 (Ornith/Bonsai): batched prefill + decode-slots vs single-token, greedy.
+# Q8_0 at load (llama_q8_load.c) on a synthetic Qwen3: every row the reference quantizer, qmv within the bound.
+tests/test_llama_q8_load: tests/test_llama_q8_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_llama_q8_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# BF16 matvec GB/s vs F32 of the same bytes, 1..N threads (not in the suite: a timing).
+tests/bench_qmv_bf16: tests/bench_qmv_bf16.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/bench_qmv_bf16.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The single-die CUDA dense forward vs the CPU forward (ONE die, a model file): tokens, the
+# on-die prefill, override rows, snapshot through the die. Not in the suite (GPU + model).
+tests/test_llama_cuda_dense: tests/test_llama_cuda_dense.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_llama_cuda_dense.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 tests/test_cuda_dense_slots: tests/test_cuda_dense_slots.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_cuda_dense_slots.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
@@ -2441,8 +2574,8 @@ tests/test_die_manager: tests/test_die_manager.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_
 # run everywhere; the model-backed part (two names resident, generation,
 # unload-drain) uses models/qwen3-0.6b-Q8_0.gguf and skips if it is absent
 # (override with PN_TEST_MODEL).
-tests/test_model_registry: tests/test_model_registry.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_model_registry.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
+tests/test_model_registry: tests/test_model_registry.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_model_registry.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
 		$(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
@@ -2451,8 +2584,8 @@ tests/test_model_registry: tests/test_model_registry.c src/serve/model_registry.
 # process, on a die sized to fit exactly one — and that an unload which cannot
 # drain REFUSES instead of reporting success and stranding the dies. Same link
 # set as test_model_registry; logical dies only, so it runs on the Mac.
-tests/test_model_unload_reclaim: tests/test_model_unload_reclaim.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_model_unload_reclaim.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
+tests/test_model_unload_reclaim: tests/test_model_unload_reclaim.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_model_unload_reclaim.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
 		$(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
@@ -2460,8 +2593,8 @@ tests/test_model_unload_reclaim: tests/test_model_unload_reclaim.c src/serve/mod
 # open). Real registry + real watch manager + poll thread over a socketpair: an
 # idle or in-grace watch never blocks an unload and gets `model_unloaded`; a
 # live turn is waited for, then cancelled; a turn that will not stop refuses.
-tests/test_unload_closes_watch: tests/test_unload_closes_watch.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/session_watch.c src/serve/model_session.c src/serve/http_server.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_unload_closes_watch.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/session_watch.c src/serve/model_session.c src/serve/http_server.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
+tests/test_unload_closes_watch: tests/test_unload_closes_watch.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/session_watch.c src/serve/model_session.c src/serve/http_server.c src/serve/http_body.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_unload_closes_watch.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/session_watch.c src/serve/model_session.c src/serve/http_server.c src/serve/http_body.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
 		$(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
@@ -2475,6 +2608,16 @@ tests/test_serve_nonstream_disconnect: tests/test_serve_nonstream_disconnect.c $
 	$(CC) $(CFLAGS) -o $@ tests/test_serve_nonstream_disconnect.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# The engine's transcription backend without a model (bad inputs, which models transcribe).
+tests/test_asr_backend: tests/test_asr_backend.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_asr_backend.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# POST /v1/audio/transcriptions end to end on the CPU core with the tiny Qwen3-ASR model.
+QWEN3_ASR_TINY_SRC = tests/qwen3_asr_tiny.c tests/qwen4exp_tiny_meta.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
+tests/test_asr_route_e2e: tests/test_asr_route_e2e.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_asr_route_e2e.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # POST /v1/audio/transcriptions through the real handler with a fake backend (no model).
 tests/test_openai_audio: tests/test_openai_audio.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_openai_audio.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
@@ -2484,6 +2627,22 @@ tests/test_openai_audio: tests/test_openai_audio.c $(PN_SRC) $(SERVE_SRC) $(FOUN
 tests/test_openai_speech: tests/test_openai_speech.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_openai_speech.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# POST /v1/frames/interpolations through the real handler with a fake frames backend (no model).
+tests/test_openai_frames: tests/test_openai_frames.c tests/frames_test_form.h $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -iquote src/serve -o $@ tests/test_openai_frames.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# POST /v1/audio/voices/encode on a fake speech backend (no model).
+tests/test_openai_voice_encode: tests/test_openai_voice_encode.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_openai_voice_encode.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# POST /v1/frames/interpolations end to end on the CPU core: a synthetic RIFE GGUF through the registry.
+tests/test_frames_serve_rife: tests/test_frames_serve_rife.c tests/frames_test_form.h $(PN_SRC) $(SERVE_SRC) \
+		$(FOUNDRY)/tt/convert/ft_gguf_write.c $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -iquote src/serve -o $@ tests/test_frames_serve_rife.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY)/tt/convert/ft_gguf_write.c \
+		$(FOUNDRY_SRC) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 tests/test_openai_music: tests/test_openai_music.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_openai_music.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
@@ -2542,13 +2701,13 @@ tests/test_bs_prefill_share: tests/test_bs_prefill_share.c src/serve/batch_sched
 tests/test_bs_pd_budget: tests/test_bs_pd_budget.c src/serve/batch_sched_pd_budget.h
 	$(CC) $(CFLAGS) -o $@ tests/test_bs_pd_budget.c -lm
 
-tests/test_decode_watchdog: tests/test_decode_watchdog.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/http_server.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_decode_watchdog.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/http_server.c \
+tests/test_decode_watchdog: tests/test_decode_watchdog.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/http_server.c src/serve/http_body.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_decode_watchdog.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/http_server.c src/serve/http_body.c \
 		$(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
-tests/test_think_flip_backlog: tests/test_think_flip_backlog.c src/serve/serve_emitter.c $(TEST_GRP_SRC) src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/http_server.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_think_flip_backlog.c src/serve/serve_emitter.c $(TEST_GRP_SRC) src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/http_server.c \
+tests/test_think_flip_backlog: tests/test_think_flip_backlog.c src/serve/serve_emitter.c $(TEST_GRP_SRC) src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/http_server.c src/serve/http_body.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_think_flip_backlog.c src/serve/serve_emitter.c $(TEST_GRP_SRC) src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/http_server.c src/serve/http_body.c \
 		$(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
@@ -2930,18 +3089,30 @@ golden: tests/gen_golden_qwen35
 	./tests/gen_golden_qwen35
 
 # Converter CLI (pantheon-convert: the old name, a symlink). `moltra-convert qwen3-asr` is the
-# Qwen3-ASR HF -> GGUF converter (src/convert/qwen3asr_*.c).
+# Qwen3-ASR HF -> GGUF converter (src/convert/qwen3asr_*.c); `moltra-convert rife` the RIFE 4.25
+# torch checkpoint -> GGUF converter (src/convert/rife_convert.c).
 # Narration converters: torch .pt reader, GGUF writer, JSON reader, sha256.
 TTS_CONVERT_SRC = cli/convert_tts.c src/convert/kokoro_convert.c src/convert/torch_zip.c \
 	src/convert/torch_pickle.c src/formats/gguf_kv_write.c src/serve/json_reader.c \
 	src/serve/json_writer.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(FOUNDRY)/tt/convert/ft_sha256.c
+RIFE_CONVERT_OWN = src/convert/rife_convert.c src/models/rife_arch.c src/formats/gguf_stream_write.c \
+	src/formats/gguf.c src/formats/gguf_dequant.c $(TILED_SRC) $(HOST_ADMIT_SRC) src/core/pn_log.c
+RIFE_CONVERT_SRC = $(RIFE_CONVERT_OWN) src/formats/gguf_kv_write.c $(FOUNDRY)/pth/pth.c \
+	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
 QWEN3ASR_CONVERT_SRC = $(wildcard src/convert/qwen3asr_*.c) src/convert/hf_bpe_tokenizer.c src/formats/gguf_stream_write.c \
 	src/formats/gguf_kv_write.c src/formats/gguf.c src/formats/gguf_dequant.c src/core/pn_log.c $(TILED_SRC) \
 	$(HOST_ADMIT_SRC) src/serve/json_reader.c src/serve/json_writer.c \
 	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
 # Qwen3-TTS HF -> GGUF converter (src/convert/qwen3tts_*.c): reuses the ASR converter's name map, sha256 and BPE writer.
 QWEN3TTS_CONVERT_SRC = $(wildcard src/convert/qwen3tts_*.c) $(QWEN3ASR_CONVERT_SRC)
-CONVERT_CLI_SRC = $(sort $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c $(TTS_CONVERT_SRC) $(QWEN3ASR_CONVERT_SRC) $(wildcard src/convert/qwen3tts_*.c))
+# Z-Image HF checkpoint -> BF16 GGUF (moltra-convert z-image)
+ZIMAGE_CONVERT_SRC = $(wildcard src/convert/zimage_convert*.c) src/formats/gguf_stream_write.c \
+	src/formats/gguf_kv_write.c src/formats/gguf_encode.c src/formats/gguf.c src/formats/gguf_dequant.c src/core/pn_log.c \
+	$(TILED_SRC) $(HOST_ADMIT_SRC) src/serve/json_reader.c src/serve/json_writer.c \
+	$(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
+CONVERT_CLI_SRC = $(sort $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c $(TTS_CONVERT_SRC) $(QWEN3ASR_CONVERT_SRC) $(wildcard src/convert/qwen3tts_*.c) \
+	$(RIFE_CONVERT_OWN) \
+	$(ZIMAGE_CONVERT_SRC))
 moltra-convert: cli/convert.c $(CONVERT_CLI_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ cli/convert.c $(CONVERT_CLI_SRC) -lm
 	@rm -f pantheon-convert
@@ -2963,7 +3134,29 @@ tests/test_qwen3tts_convert: tests/test_qwen3tts_convert.c $(QWEN3TTS_CONVERT_SR
 tests/test_qwen3asr_convert: tests/test_qwen3asr_convert.c $(QWEN3ASR_CONVERT_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3asr_convert.c $(QWEN3ASR_CONVERT_SRC) -lm
 
+# pn_interp_frames and `moltra interpolate` through libmoltra on a synthetic RIFE GGUF. Red-proof:
+# tests/rife_interp_mutants.sh (RIFE_INTERP_MUT = a mutated copy of one rife_*.c, linked ahead of libmoltra.a).
+RIFE_INTERP_MUT ?=
+RIFE_INTERP_MUT_O = $(if $(RIFE_INTERP_MUT),build/scratch/rife_interp_mut.o)
+tests/test_rife_interp: tests/test_rife_interp.c libmoltra.a $(FOUNDRY)/tt/convert/ft_gguf_write.c $(RIFE_INTERP_MUT)
+	$(if $(RIFE_INTERP_MUT),$(CC) $(RIFE_CFLAGS) -c $(RIFE_INTERP_MUT) -o $(RIFE_INTERP_MUT_O))
+	$(CC) $(CFLAGS) -o $@ tests/test_rife_interp.c $(RIFE_INTERP_MUT_O) $(FOUNDRY)/tt/convert/ft_gguf_write.c libmoltra.a \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The RIFE converter on synthetic torch checkpoints the test writes under build/scratch/
+tests/test_rife_convert: tests/test_rife_convert.c $(RIFE_CONVERT_SRC) src/models/rife_load.c $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_rife_convert.c $(RIFE_CONVERT_SRC) src/models/rife_load.c -lm
+
 pantheon-convert: moltra-convert
+
+# RIFE ops: the C reference is built without fast-math or FMA contraction (products rounded before
+# their adds), so GPU kernels can be checked against it bit for bit. Red-proof: tests/rife_ops_mutants.sh.
+RIFE_CFLAGS = $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -ffp-contract=off
+RIFE_OPS_SRC = src/models/rife_ops_cpu.c src/models/rife.c src/models/rife_arch.c
+tests/test_rife_ops: tests/test_rife_ops.c $(RIFE_OPS_SRC) src/models/rife.h src/models/rife_ops_cpu_internal.h
+	$(CC) $(RIFE_CFLAGS) -o $@ tests/test_rife_ops.c $(RIFE_OPS_SRC) -lm
+tests/test_rife_net: tests/test_rife_net.c $(RIFE_OPS_SRC) src/models/rife.h src/models/rife_arch.h
+	$(CC) $(RIFE_CFLAGS) -o $@ tests/test_rife_net.c $(RIFE_OPS_SRC) -lm
 
 # Clean. Test/bench/debug binaries go by pattern (sources are .c/.h), the same rule as
 # .gitignore, so a new test cannot be missed.
@@ -3046,10 +3239,14 @@ LOCAL_OPTIONS_TEST_SRC = src/local/load_options.c src/local/unit_place.c src/loc
 tests/test_local_load_options: tests/test_local_load_options.c $(LOCAL_OPTIONS_TEST_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_load_options.c $(LOCAL_OPTIONS_TEST_SRC) -lm $(LDFLAGS)
 
+# Request bodies: chunked decoding, the body cap, read timeouts (socketpair, threads only).
+tests/test_http_chunked: tests/test_http_chunked.c src/serve/http_server.c src/serve/http_body.c $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_http_chunked.c src/serve/http_server.c src/serve/http_body.c $(LDFLAGS)
+
 # L4: one served name on several replicas (session routing; hand-built registry).
-tests/test_replica_route: tests/test_replica_route.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/replica_pin.c src/serve/http_server.c src/serve/json_reader.c src/serve/json_writer.c $(ALL_HDR)
+tests/test_replica_route: tests/test_replica_route.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/replica_pin.c src/serve/http_server.c src/serve/http_body.c src/serve/json_reader.c src/serve/json_writer.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_replica_route.c src/serve/model_replica_route.c \
-		src/serve/replica_affinity.c src/serve/replica_pin.c src/serve/http_server.c \
+		src/serve/replica_affinity.c src/serve/replica_pin.c src/serve/http_server.c src/serve/http_body.c \
 		src/serve/json_reader.c src/serve/json_writer.c -lm $(LDFLAGS)
 
 tests/test_local_loaded_set: tests/test_local_loaded_set.c src/local/loaded_set.c src/local/local_file_io.c src/serve/json_reader.c src/serve/json_writer.c $(ALL_HDR)
@@ -3069,7 +3266,7 @@ tests/test_local_key_migration: tests/test_local_key_migration.c $(LOCAL_KEYS_TE
 
 # People registry: route classes x callers through the real auth hook.
 LOCAL_AUTH_TEST_SRC = $(LOCAL_KEYS_TEST_SRC) src/local/local_auth.c src/local/local_caller.c \
-	src/local/rate_limit.c src/serve/http_server.c
+	src/local/rate_limit.c src/serve/http_server.c src/serve/http_body.c
 tests/test_local_route_classes: tests/test_local_route_classes.c $(LOCAL_AUTH_TEST_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_route_classes.c $(LOCAL_AUTH_TEST_SRC) -lm $(LDFLAGS)
 
@@ -3081,7 +3278,7 @@ tests/test_local_session_registry: tests/test_local_session_registry.c $(LOCAL_R
 
 # People registry: the hub's held waits over socketpairs.
 LOCAL_HUB_TEST_SRC = $(LOCAL_REGISTRY_TEST_SRC) src/local/hosts_hub.c src/local/hub_relays.c \
-	src/local/used_nonces.c src/local/local_random.c src/local/sha256.c src/serve/http_server.c
+	src/local/used_nonces.c src/local/local_random.c src/local/sha256.c src/serve/http_server.c src/serve/http_body.c
 tests/test_local_hosts_hub: tests/test_local_hosts_hub.c $(LOCAL_HUB_TEST_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_hosts_hub.c $(LOCAL_HUB_TEST_SRC) -lm $(LDFLAGS)
 
@@ -3169,8 +3366,37 @@ tests/test_audio_resample: tests/test_audio_resample.c src/audio/resample.c src/
 	$(CC) $(CFLAGS) -o $@ tests/test_audio_resample.c src/audio/resample.c -lm
 tests/test_qwen3_asr_ops: tests/test_qwen3_asr_ops.c $(QWEN3_ASR_SRC) src/models/qwen3_asr.h
 	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tests/test_qwen3_asr_ops.c src/models/qwen3_asr_ops_cpu.c src/models/qwen3_asr_encoder.c -lm
+# The CUDA op table against the CPU table at the model's shapes (ONE die; not in the suite).
+tests/test_qwen3_asr_ops_cuda: tests/test_qwen3_asr_ops_cuda.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_ops_cuda.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# The encoder at full shapes on ONE die: ms per audio second per GEMM arm (not in the suite).
+tests/bench_qwen3_asr_encoder_cuda: tests/bench_qwen3_asr_encoder_cuda.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/bench_qwen3_asr_encoder_cuda.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# The K80 parity gate G1c: a clip list on the CPU oracle or ONE die, and the compare (not in the suite).
+tests/asr_g1c: tests/asr_g1c.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/asr_g1c.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# A .ingot Qwen3-ASR model vs its plain GGUF (tiny model; CPU, or ONE die a layer at a time).
+QWEN3_ASR_TINY_SRC = tests/qwen3_asr_tiny.c tests/qwen4exp_tiny_meta.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
+tests/test_qwen3_asr_ingot: tests/test_qwen3_asr_ingot.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_ingot.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# The zero-on-demand KV ring (a die-resident speech model's host ring): residency, zeroing, admission,
+# and the tiny Qwen3-ASR model transcribing the same with it.
+tests/test_llama_kv_lazy: tests/test_llama_kv_lazy.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_llama_kv_lazy.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # The reference op table keeps its sum order: no fast-math reassociation, no fused multiply-add.
 $(LIB_OBJDIR)/src/models/qwen3_asr_ops_cpu.c.o $(LIB_OBJDIR)/src/models/qwen3_asr_encoder.c.o: CFLAGS += -fno-fast-math -ffp-contract=off
+# The fast CPU op table against the reference: with BLAS on macOS (Accelerate is always there), else as built.
+ASR_BLAS_TEST_FLAGS = $(if $(filter Darwin,$(shell uname -s)),-DUSE_BLAS -DACCELERATE_NEW_LAPACK,)
+ASR_BLAS_TEST_LIBS = $(if $(filter Darwin,$(shell uname -s)),-framework Accelerate,$(LDFLAGS_BLAS))
+tests/test_qwen3_asr_ops_blas: tests/test_qwen3_asr_ops_blas.c src/models/qwen3_asr_ops_blas.c src/models/qwen3_asr_ops_cpu.c \
+		src/models/qwen3_asr.h
+	$(CC) $(CFLAGS) $(ASR_BLAS_TEST_FLAGS) -fno-fast-math -ffp-contract=off -o $@ tests/test_qwen3_asr_ops_blas.c \
+		src/models/qwen3_asr_ops_blas.c src/models/qwen3_asr_ops_cpu.c -lm -lpthread $(ASR_BLAS_TEST_LIBS)
 tests/test_qwen3_asr_split: tests/test_qwen3_asr_split.c src/models/qwen3_asr_split.c src/models/qwen3_asr.h
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_split.c src/models/qwen3_asr_split.c -lm
 # The CPU pn_asr_decoder (prefill / step / reset, hidden_out) on a tiny model the test writes.
@@ -3185,6 +3411,8 @@ tests/test_arch_names: tests/test_arch_names.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HD
 tests/test_qwen3_asr_detok: tests/test_qwen3_asr_detok.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_detok.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+tests/test_audio_resample_any: tests/test_audio_resample_any.c src/audio/resample.c include/moltra.h
+	$(CC) $(CFLAGS) -o $@ tests/test_audio_resample_any.c src/audio/resample.c -lm
 
 # PyTorch .pt reader (zip + whitelisted pickle) on archives the test builds.
 tests/test_torch_zip: tests/test_torch_zip.c src/convert/torch_zip.c src/convert/torch_pickle.c \
@@ -3219,11 +3447,35 @@ tests/kokoro_text_ids: tests/kokoro_text_ids.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HD
 	$(CC) $(CFLAGS) -o $@ tests/kokoro_text_ids.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# Desktop mode with a real model over the socket: refusal, cancel (held open by the test-only hook), serving.
+tests/test_local_desktop_load: CFLAGS += -DPN_LOCAL_TEST_CATALOG_KEY -DPN_LOCAL_TEST_LOAD_HOLD
+tests/test_local_desktop_load: tests/test_local_desktop_load.c tests/local_test_support.h $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_local_desktop_load.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # The serve's sockets are close-on-exec (children never hold them).
 tests/test_http_cloexec: tests/test_http_cloexec.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_http_cloexec.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# Z-Image on one CUDA die vs the CPU, op by op and stage by stage on a tiny model (needs one die and
+# USE_CUDA=1; SKIP without CUDA; not in `test`). Links libmoltra.a, so a red build (ZC_RED=N) recompiles only
+# the two CUDA files.
+tests/test_zimage_cuda: tests/test_zimage_cuda.c tests/zimage_tiny.h libmoltra.a $(ZIMAGE_CUDA_SRC) $(ALL_HDR)
+	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off $(if $(ZC_RED),-DZC_RED=$(ZC_RED)) -o $@ $< \
+		$(ZIMAGE_CUDA_SRC) $(FOUNDRY)/tt/convert/ft_gguf_write.c libmoltra.a -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # Moltra Local desktop mode over a unix socket (curl --unix-socket).
 tests/test_local_desktop: tests/test_local_desktop.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_desktop.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The CUDA vocoder table vs the CPU table, op by op at Kokoro shapes (needs one die; USE_CUDA=1).
+# VC_RED=N builds a red mutation of the table (the test must then fail).
+tests/test_vocoder_ops_cuda: tests/test_vocoder_ops_cuda.c $(TTS_SRC) $(VOC_CUDA_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) $(if $(VC_RED),-DVC_RED=$(VC_RED)) -o $@ $< $(TTS_SRC) $(VOC_CUDA_SRC) \
+		$(if $(USE_CUDA),$(FOUNDRY)/cuda/fc_cuda.c) -lm $(LDFLAGS_BLAS) $(LDFLAGS_CUDA)
+
+# Kokoro on one die vs the CPU oracle (by hand or as a job: needs the model and a die).
+tests/kokoro_cuda_check: tests/kokoro_cuda_check.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/kokoro_cuda_check.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)

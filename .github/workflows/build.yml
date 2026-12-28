@@ -31,6 +31,9 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Ingot pin check (third_party/ingot == foundry's third_party/ingot)
+        run: sh tools/ingot_pin_check.sh
+
       - name: Tools (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libopenblas-dev

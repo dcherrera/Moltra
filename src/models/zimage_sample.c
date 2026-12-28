@@ -22,10 +22,10 @@ int zim_sigmas(const zim_model *m, pn_diff_sigmas *out) {
     return m && out ? pn_diff_sched_flow(m->steps, (double)m->sched_shift, out) : -1;
 }
 
-int zim_img2img_start(const zim_model *m, float strength) {
-    if (!m || !(strength > 0.0f))
+int zim_img2img_start(const zim_model *m, double strength) {
+    if (!m || !(strength > 0.0))
         return -1;
-    const double t = (double)(m->steps + 1), v = t - t * (double)(strength < 1.0f ? strength : 1.0f);
+    const double t = (double)(m->steps + 1), v = t - t * (strength < 1.0 ? strength : 1.0);
     const int start = v > 0 ? (int)v : 0;
     return start < m->steps ? start : m->steps;
 }

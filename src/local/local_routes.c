@@ -53,6 +53,22 @@ void pn_local_desktop_units(const pn_local_ctx *ctx, const pn_host_info *host, p
     }
 }
 
+/* Desktop mode: the CPU unit's free memory is its total less what the CPU-resident models hold (their rows'
+ * mem_bytes), so the budget left counts them (the plain CPU report leaves it at the RAM). */
+static void desktop_charge_cpu(pn_local_ctx *ctx, const mr_info *models, int n, pn_hw_report *hw)
+{
+    uint64_t held = 0;
+
+    for (int i = 0; i < n; i++)
+        if (models[i].n_dies == 0)
+            held += pn_local_model_mem_bytes(ctx, models[i].name);
+    for (int i = 0; i < hw->n_units; i++) {
+        pn_hw_unit *u = &hw->units[i];
+        if (strcmp(u->type, "cpu") == 0)
+            u->mem_free = u->mem_total > held ? u->mem_total - held : 0;
+    }
+}
+
 void pn_local_snapshot_hardware(pn_local_ctx *ctx, pn_host_info *host, pn_hw_report *hw)
 {
     mr_info models[MR_MAX_MODELS];
@@ -60,8 +76,10 @@ void pn_local_snapshot_hardware(pn_local_ctx *ctx, pn_host_info *host, pn_hw_rep
 
     pn_host_info_collect(ctx->store_dir, ctx->started, host);
     pn_hw_report_build(pn_hw_family_detect(), models, n, host->ram_total, hw);
-    if (ctx->desktop)
+    if (ctx->desktop) {
+        desktop_charge_cpu(ctx, models, n, hw);
         pn_local_desktop_units(ctx, host, hw);
+    }
 }
 
 void pn_local_snapshot_hardware_fresh(pn_local_ctx *ctx, pn_host_info *host, pn_hw_report *hw)

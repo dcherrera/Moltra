@@ -43,6 +43,7 @@ typedef struct {
 
 /* Llama model weights (F32) */
 typedef struct {
+    int is_quantized;           /* Always 0: pn_model_free tells the two structs apart here */
     tm_tensor *tok_embd;        /* Token embeddings [n_vocab, n_embd] */
     tm_tensor *output_norm;     /* Final RMSNorm [n_embd] */
     tm_tensor *output;          /* LM head [n_vocab, n_embd] (may share with tok_embd) */
@@ -93,6 +94,8 @@ typedef struct {
     int n_embd;
     int n_vocab;
     pn_gguf_file *gguf;         /* Kept open (mmap backing) */
+    void **owned;               /* buffers made at load (Q8_0 copies, llama_q8_load.c), freed with the weights */
+    int n_owned, cap_owned;
 } pn_llama_qweights;
 
 /* ============================================================
@@ -127,6 +130,13 @@ typedef struct {
      * which the caller must NOT absorb. */
     int (*kv_move)(void *device, int layer, int values, int position_count, float *rows,
                    int capture);
+    /* Called by pn_llama_kv_cache_free while kv_device is set: the forward that owns the
+     * device copy forgets this cache (it must not write to it again). NULL = nothing to do. */
+    void (*kv_forget)(void *device, void *cache);
+    /* Non-NULL for a lazy ring (pn_llama_kv_cache_new_lazy): every tensor's data is a slice of
+     * this one anonymous mapping, whose pages cost host RAM only once written. */
+    void *lazy_map;
+    size_t lazy_bytes;
 } pn_llama_kv_cache;
 
 /* ============================================================
@@ -143,12 +153,12 @@ tm_tensor* pn_llama_forward_f32(pn_model *model, uint32_t token, pn_state *state
 /* ============================================================
  * Single-die GPU forward (plain-Llama arch: MiniCPM5, Llama-3, etc.)
  *
- * Mirrors pn_llama_forward but runs the compute-heavy projections, norms,
- * SwiGLU FFN and LM head on the GPU via Foundry's fc_* kernels with
- * GPU-resident (repacked) weights, keeping RoPE + GQA-softmax attention on the
- * host (bit-parity with the CPU oracle; the KV cache stays fp32 host-side).
- * Reuses the SAME quant matvec / RMSNorm / SwiGLU kernels the Qwen3.5 CUDA
- * forward uses — no new attention/FFN math. Non-MoE softmax layers only.
+ * Mirrors pn_llama_forward with the projections, norms, SwiGLU FFN and LM head on
+ * the GPU (Foundry fc_* kernels, GPU-resident weights). Attention: for Qwen3 (NEOX
+ * RoPE, q/k RMSNorm) it runs on the die too, with an fp32 device KV cache, batched
+ * flash prefill (pn_llama_prefill) and a CUDA graph per decode step; other models
+ * (interleaved RoPE) and PN_LLAMA_CUDA_HOST_ATTN=1 keep RoPE + GQA softmax on the
+ * host, bit-identical to the CPU oracle. Non-MoE softmax layers only.
  * ============================================================ */
 
 /**
@@ -165,8 +175,30 @@ tm_tensor* pn_llama_forward_f32(pn_model *model, uint32_t token, pn_state *state
  */
 int pn_llama_gpu_upload(pn_model *model);
 
+/* How the upload stores dense weights on the die. NATIVE keeps each tensor's GGUF type
+ * (BF16 and F16 run their own kernels, quantized types are repacked); F16 converts
+ * BF16 / F32 to binary16, keeping in fp32 any tensor binary16 cannot hold exactly; F32
+ * widens everything dense to fp32 (exact); Q8_0 quantizes dense tensors to Q8_0. */
+typedef enum {
+    PN_LLAMA_GPU_NATIVE = 0,
+    PN_LLAMA_GPU_F16,
+    PN_LLAMA_GPU_F32,
+    PN_LLAMA_GPU_Q8_0,
+} pn_llama_gpu_format;
+
+/** pn_llama_gpu_upload with an explicit weight format (pn_llama_gpu_upload reads
+ *  PN_LLAMA_GPU_WEIGHTS: native | f16 | f32 | q8_0; default native). */
+int pn_llama_gpu_upload_fmt(pn_model *model, pn_llama_gpu_format fmt);
+
 /* 1 if the model has a live GPU-resident weight handle attached. */
 int pn_llama_model_gpu_loaded(const pn_model *model);
+
+/* 1 if the model's attention runs on the die (the on-die arm), 0 on the host arm. */
+int pn_llama_cuda_attention_on_die(const pn_model *model);
+
+/* The decoder's CUDA context (an fc_cuda_ctx *), NULL when not loaded: other parts of the model
+ * (the Qwen3-ASR encoder) run on the same die and stream. */
+void *pn_llama_cuda_ctx(const pn_model *model);
 
 /* Free the GPU handle + all its device buffers (detaches from the model). */
 void pn_llama_gpu_free(pn_model *model);
@@ -180,6 +212,18 @@ void pn_llama_gpu_free(pn_model *model);
  */
 tm_tensor* pn_llama_forward_cuda(pn_model *model, uint32_t token,
                                  pn_state *state);
+
+/**
+ * Batched prompt prefill on the die (the on-die attention arm): rows as pn_llama_prefill
+ * (embd_rows[i] non-NULL overrides tokens[i]). Advances state->pos by n_tokens and returns
+ * the last position's logits, or NULL with the state unchanged when this model does not
+ * run attention on the die (the caller runs the per-token loop). pn_llama_prefill routes
+ * here for a model on this forward.
+ *
+ * Thread-safe: no  Reentrant: no  Signal-safe: no
+ */
+tm_tensor *pn_llama_prefill_cuda(pn_model *model, const uint32_t *tokens,
+                                 const float *const *embd_rows, int n_tokens, pn_state *state);
 #endif /* USE_CUDA */
 
 #ifdef USE_TT
@@ -430,6 +474,12 @@ void pn_llama_qweights_free(pn_llama_qweights *qw);
 /* KV cache */
 pn_llama_kv_cache* pn_llama_kv_cache_new(int n_layers, int n_kv_head, int max_seq, int head_dim);
 void pn_llama_kv_cache_free(pn_llama_kv_cache *cache);
+/* The same ring as zero-on-demand pages (llama_kv_lazy.c): for a state whose attention runs on
+ * a die, where the host ring is only a hand-back target. */
+pn_llama_kv_cache* pn_llama_kv_cache_new_lazy(int n_layers, int n_kv_head, int max_seq, int head_dim);
+/* Zero every row: a lazy ring gives its written pages back (zero again on the next read), an
+ * eager one is memset. 0, or -1 when the remap fails (the ring is then memset). */
+int pn_llama_kv_cache_zero(pn_llama_kv_cache *cache);
 
 /* ============================================================
  * Session snapshot — llama-family KV cache at a token position

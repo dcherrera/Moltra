@@ -437,6 +437,9 @@ static void test_img2img(void) {
     ASSERT_INT_EQ(3, zim_img2img_start(m, 0.6f));
     ASSERT_INT_EQ(0, zim_img2img_start(m, 1.0f));
     ASSERT_INT_EQ(-1, zim_img2img_start(m, 0.0f));
+    /* diffusers parses strength as a double: 1/3 gives 6; a float 1/3 (0.33333334) would give 5 */
+    ASSERT_INT_EQ(6, zim_img2img_start(m, 0.3333333333));
+    ASSERT_INT_EQ(6, zim_img2img_start(m, 1.0 / 3.0));
     enum { W = 32, H = 32, N = TZ_IN * (H / 8) * (W / 8), NC = 5 };
     float cap[NC * TZ_CAP], noise[N], init[N], t2i[N], got[N], x[N], v[N];
     fill(cap, sizeof(cap) / 4, 51), fill(noise, N, 52), fill(init, N, 53);
@@ -769,6 +772,81 @@ static void test_cli_init_resize(void) {
     free(got);
 }
 
+/* Body of a '<f4' .npy written by `moltra image --dump` (header skipped): malloc'd values, count in *n. */
+static float *get_npy(const char *path, size_t *n) {
+    unsigned char pre[10];
+    FILE *f = fopen(path, "rb");
+    float *v = NULL;
+    *n = 0;
+    if (f && fread(pre, 1, 10, f) == 10 && fseek(f, 0, SEEK_END) == 0) {
+        const long hlen = 10 + (long)(pre[8] | pre[9] << 8), end = ftell(f);
+        *n = end > hlen ? (size_t)(end - hlen) / 4 : 0;
+        v = *n && fseek(f, hlen, SEEK_SET) == 0 ? malloc(*n * 4) : NULL;
+        if (v && fread(v, 4, *n, f) != *n)
+            free(v), v = NULL, *n = 0;
+    }
+    if (f)
+        fclose(f);
+    return v;
+}
+
+static int file_exists(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+/* --dump of an inpaint run: init_lat.npy == the encoder's output and mask_lat.npy == the latent mask, byte for
+ * byte; step latents are named by schedule index (strength 0.6 starts at 3: lat_4..lat_8, no lat_1..lat_3);
+ * decode.png is written before the paste-back. */
+static void test_cli_modes_dump(void) {
+    enum { W = 32, H = 32, LH = H / 8, LW = W / 8 };
+    static uint8_t init[W * H * 3], mask[W * H * 3], m1[W * H];
+    static float planar[3 * W * H], enc[TZ_IN * LH * LW], mlat[LH * LW];
+    for (int i = 0; i < W * H; i++)
+        for (int c = 0; c < 3; c++) {
+            init[3 * i + c] = (uint8_t)((i * 53 + c * 29) ^ (i >> 2));
+            mask[3 * i + c] = m1[i] = (i / W) < H / 2 ? 255 : 0;
+        }
+    ASSERT_INT_EQ(0, put_png(DIR "/minit.png", init, W, H));
+    ASSERT_INT_EQ(0, put_png(DIR "/mmask.png", mask, W, H));
+    char p[256];
+    /* a file left by an earlier run proves nothing */
+    const char *stale[] = { "init_lat", "mask_lat", "lat_1", "lat_2", "lat_3",
+                            "lat_4", "lat_5", "lat_6", "lat_7", "lat_8" };
+    for (size_t i = 0; i < sizeof(stale) / sizeof(stale[0]); i++) {
+        snprintf(p, sizeof(p), DIR "/mdump/%s.npy", stale[i]);
+        remove(p);
+    }
+    remove(DIR "/mdump/decode.png");
+    char *argv[] = { "image", "--model", ZPATH, "--prompt", "a red fox", "--seed", "9", "--init", DIR "/minit.png",
+                     "--mask", DIR "/mmask.png", "--strength", "0.6", "--dump", DIR "/mdump", "-o", DIR "/mcli.png" };
+    ASSERT_INT_EQ(0, pn_zimage_cli_main((int)(sizeof(argv) / sizeof(argv[0])), argv));
+    zim_model *m = zim_open(ZPATH, ZIM_TE_F32);
+    ASSERT_NOT_NULL(m);
+    pn_rgb_to_planar(init, W, H, planar);
+    ASSERT_INT_EQ(0, zim_vae_encode(m, planar, H, W, enc));
+    zim_mask_to_latent(m1, W, H, mlat);
+    zim_close(m);
+    size_t n = 0;
+    float *got = get_npy(DIR "/mdump/init_lat.npy", &n);
+    ASSERT_TRUE(got && n == sizeof(enc) / 4 && memcmp(got, enc, sizeof(enc)) == 0);
+    free(got);
+    got = get_npy(DIR "/mdump/mask_lat.npy", &n);
+    ASSERT_TRUE(got && n == sizeof(mlat) / 4 && memcmp(got, mlat, sizeof(mlat)) == 0);
+    free(got);
+    for (int k = 1; k <= 8; k++) {
+        snprintf(p, sizeof(p), DIR "/mdump/lat_%d.npy", k);
+        ASSERT_INT_EQ(k > 3, file_exists(p));
+    }
+    /* decode.png is the VAE's image before the paste-back: the output differs from it where the init came back */
+    int w = 0, h = 0, w2 = 0, h2 = 0;
+    uint8_t *dec = get_png(DIR "/mdump/decode.png", &w, &h), *out = get_png(DIR "/mcli.png", &w2, &h2);
+    ASSERT_TRUE(dec && out && w == W && h == H && w2 == W && h2 == H);
+    ASSERT_TRUE(dec && out && memcmp(dec, out, sizeof(init)) != 0);
+    ASSERT_TRUE(out && memcmp(out + 3 * W * (H - 2), init + 3 * W * (H - 2), 3 * W * 2) == 0);   /* kept rows */
+    free(dec), free(out);
+}
+
 int main(void) {
     printf("Z-Image model tests (tiny synthetic GGUF)\n");
     mkdir("build", 0755);
@@ -792,6 +870,7 @@ int main(void) {
     RUN_TEST(missing_tensor_refused);
     RUN_TEST(engine_arch_hook);
     RUN_TEST(cli_init_resize);
+    RUN_TEST(cli_modes_dump);
     tz_free(&TZ);
     TEST_REPORT();
     return __ft_failed > 0 ? 1 : 0;

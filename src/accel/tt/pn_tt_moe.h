@@ -75,7 +75,7 @@
 #include "pn_tt_device.h"
 
 /** Most expert residencies one block may arm. */
-#define PN_TT_MOE_MAX_MEMBERS 64u
+#define PN_TT_MOE_MAX_MEMBERS 96u
 /** Most experts a token routes to (the slot and the writer's ceiling). */
 #define PN_TT_MOE_MAX_K 8u
 

@@ -3,6 +3,7 @@
 #include "engine.h"
 #include "../models/qwen3_asr_load.h"
 #include "../models/qwen3tts_model.h"
+#include "../models/llama_q8_load.h"
 #include "engine_pool.h"
 #include "pn_log.h"
 #include "grammar_mask_shortlist.h"
@@ -27,6 +28,7 @@
 #include "../models/bonsai.h"
 #include "../models/tts.h"
 #include "../models/zimage.h"
+#include "../models/rife_model.h"
 #include "../models/qwen4exp.h"
 #include "../models/qwen4exp_serve.h"
 #include "../models/inkling2_engine.h"
@@ -273,6 +275,13 @@ static tm_tensor *zimage_no_token_forward(pn_model *model, uint32_t token, pn_st
     return NULL;
 }
 
+/* A frame interpolation model has no token forward. */
+static tm_tensor *rife_no_token_forward(pn_model *model, uint32_t token, pn_state *state) {
+    (void)model, (void)token, (void)state;
+    pn_logf("engine: a RIFE model interpolates frames (pn_interp_frames, moltra interpolate), not tokens");
+    return NULL;
+}
+
 static pn_arch detect_arch_from_gguf(pn_gguf_file *gguf) {
     const char *arch = pn_gguf_get_str(gguf, "general.architecture");
     if (!arch) return PN_ARCH_UNKNOWN;
@@ -288,6 +297,7 @@ static pn_arch detect_arch_from_gguf(pn_gguf_file *gguf) {
     if (strcmp(arch, "qwen3asr") == 0) return PN_ARCH_QWEN3_ASR;
     if (strcmp(arch, "qwen3tts") == 0) return PN_ARCH_QWEN3_TTS;
     if (strcmp(arch, "zimage") == 0) return PN_ARCH_ZIMAGE;
+    if (strcmp(arch, "rife") == 0) return PN_ARCH_RIFE;
     if (strcmp(arch, "phi") == 0)   return PN_ARCH_PHI;
     if (strcmp(arch, "phi3") == 0)  return PN_ARCH_PHI;
     if (strcmp(arch, "mistral") == 0) return PN_ARCH_MISTRAL;
@@ -1287,12 +1297,39 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         model->forward = kokoro_no_token_forward;
         return model;
     }
+    /* RIFE: its own loader reads the file (plain GGUF or a kept .ingot) on the CPU (rife_model.h). */
+    if (arch == PN_ARCH_RIFE) {
+        char why[256] = "out of memory";
+        pn_model *model = calloc(1, sizeof(pn_model));
+        pn_rife_model *r = NULL;
+
+        pn_gguf_close(gguf);
+        if (!model || !(model->path = strdup(path)) || !(r = pn_rife_model_open(path, why, sizeof(why)))) {
+            pn_logf("pn_load: %s", why);
+            pn_load_guard_refuse(path, why);
+            if (model) free(model->path);
+            free(model);
+            return NULL;
+        }
+        model->config.arch = arch;
+        model->weights = r;
+        model->forward = rife_no_token_forward;
+        return model;
+    }
 
     /* Only the Qwen4 loader decodes a coded GGUF's tensors (layer by layer at upload); every other
      * loader reads the mapping directly, whose coded bytes fault. */
-    /* Qwen3-ASR decodes every tensor once here (it computes from the decoded weights on the CPU). */
+    /* Qwen3-ASR and Qwen3-TTS decode every tensor once here (they compute from the decoded weights on the CPU).
+     * A CUDA build that may upload decodes only what loading reads on the host: the GPU uploads
+     * decode, upload and release the rest a layer at a time, and the ASR block below decodes
+     * the rest if the model stays on the CPU. */
+    pn_gguf_tensor_pick asr_pick = NULL;
+#if defined(USE_CUDA) && defined(PN_HAVE_ASR_CUDA)
+    if (!(opts && opts->cpu_only) && arch == PN_ARCH_QWEN3_ASR)
+        asr_pick = pn_qwen3_asr_host_pick;
+#endif
     if (pn_gguf_is_coded(gguf) && (arch == PN_ARCH_QWEN3_ASR || arch == PN_ARCH_QWEN3_TTS) &&
-        pn_gguf_acquire(gguf, NULL, NULL, 4) != 0) {
+        pn_gguf_acquire(gguf, asr_pick, gguf, 4) != 0) {
         pn_load_guard_refuse(path, "the .ingot weights did not decode");
         pn_gguf_close(gguf);
         return NULL;
@@ -1522,6 +1559,18 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
             model->weights = qw;
             model->forward = pn_llama_forward;
             pn_logf("engine: using quantized weights (zero-copy mmap)\n");
+            if (opts && opts->q8_weights) {
+                int n_q8 = pn_llama_qweights_to_q8(qw);
+                if (n_q8 < 0) {
+                    pn_logf("engine: out of memory making the Q8_0 weights\n");
+                    model->weights = NULL;
+                    pn_llama_qweights_free(qw);
+                    pn_model_free(model);
+                    pn_gguf_close(gguf);
+                    return NULL;
+                }
+                pn_logf("engine: %d matrices to Q8_0 at load\n", n_q8);
+            }
 #ifdef USE_CUDA
             /* Plain-Llama GPU forward: upload the (non-MoE) weights to a single
              * die and select the CUDA forward. No GPU or a failed upload is
@@ -1587,6 +1636,16 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
     if (arch == PN_ARCH_QWEN3_ASR) {
         model->config.arch = PN_ARCH_QWEN3;
         char asr_err[256];
+#if defined(USE_CUDA) && defined(PN_HAVE_ASR_CUDA)
+        /* A coded GGUF whose decoder stayed on the CPU: decode what the die would have taken. */
+        if (asr_pick && pn_gguf_is_coded(gguf) && !pn_llama_model_gpu_loaded(model) &&
+            pn_gguf_acquire(gguf, NULL, NULL, 4) != 0) {
+            pn_load_guard_refuse(path, "the .ingot weights did not decode");
+            pn_model_free(model);
+            pn_gguf_close(gguf);
+            return NULL;
+        }
+#endif
         if (!(model->asr = pn_qwen3_asr_attach(gguf, asr_err, sizeof(asr_err)))) {
             pn_logf("engine: qwen3asr: %s", asr_err);
             pn_model_free(model);
@@ -1602,6 +1661,10 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
             pn_gguf_close(gguf);
             return NULL;
         }
+        /* Attention on the die: the device holds the KV, the host ring is only a hand-back target. */
+        model->config.host_kv_lazy = pn_llama_cuda_attention_on_die(model);
+        if (model->config.host_kv_lazy)
+            pn_logf("engine: qwen3asr: host KV ring zero-on-demand (attention on the die)\n");
 #endif
     }
     /* Qwen3-TTS: the talker runs as plain Qwen3 (NEOX RoPE, qk-norm); the rest of the model rides along. */
@@ -1715,6 +1778,8 @@ void pn_model_free(pn_model *model) {
             if (gguf) pn_gguf_close(gguf);
         } else if (model->config.arch == PN_ARCH_KOKORO) {
             pn_tts_close((pn_tts *)model->weights);
+        } else if (model->config.arch == PN_ARCH_RIFE) {
+            pn_rife_model_close((pn_rife_model *)model->weights);
         } else if (model->config.arch == PN_ARCH_QWEN4EXP) {
             pn_qwen4exp_engine_close((pn_qwen4exp_engine *)model->weights);
         } else if (model->config.arch == PN_ARCH_INKLING2) {
@@ -1804,8 +1869,8 @@ pn_state* pn_state_new(pn_model *model) {
         return state;
     }
 
-    /* Kokoro: a speech model keeps no token state. */
-    if (model->config.arch == PN_ARCH_KOKORO) {
+    /* Kokoro (speech) and RIFE (frames) keep no token state. */
+    if (model->config.arch == PN_ARCH_KOKORO || model->config.arch == PN_ARCH_RIFE) {
         state->arena = NULL;
         return state;
     }
@@ -1867,7 +1932,8 @@ pn_state* pn_state_new(pn_model *model) {
     }
     state->host_admitted = session_bytes;
 
-    pn_llama_kv_cache *cache = pn_llama_kv_cache_new(
+    /* host_kv_lazy (a die-resident speech model): the same ring as zero-on-demand pages. */
+    pn_llama_kv_cache *cache = (model->config.host_kv_lazy ? pn_llama_kv_cache_new_lazy : pn_llama_kv_cache_new)(
         model->config.n_layer,
         model->config.n_kv_head,
         max_seq,
@@ -1896,7 +1962,7 @@ pn_state* pn_state_new(pn_model *model) {
 
 void pn_state_free(pn_state *state) {
     if (!state) return;
-    if (state->config && state->config->arch == PN_ARCH_KOKORO) {
+    if (state->config && (state->config->arch == PN_ARCH_KOKORO || state->config->arch == PN_ARCH_RIFE)) {
         free(state);
         return;
     }
@@ -1964,16 +2030,11 @@ void pn_state_reset(pn_state *state) {
         pn_inkling2_state_reset(state);
         return;
     }
-    if (state->config && state->config->arch == PN_ARCH_KOKORO)
+    if (state->config && (state->config->arch == PN_ARCH_KOKORO || state->config->arch == PN_ARCH_RIFE))
         return;
     state->pos = 0;
-    pn_llama_kv_cache *kv = (pn_llama_kv_cache *)state->kv_cache;
-    if (kv) {
-        for (int i = 0; i < kv->n_layers; i++) {
-            if (kv->k_cache[i]) tm_zero_(kv->k_cache[i]);
-            if (kv->v_cache[i]) tm_zero_(kv->v_cache[i]);
-        }
-    }
+    /* An eager ring is memset; a lazy one gives its written pages back. */
+    pn_llama_kv_cache_zero((pn_llama_kv_cache *)state->kv_cache);
 }
 
 /* ============================================================

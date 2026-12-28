@@ -1,0 +1,131 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   vocoder_ops_cuda_conv.c
+ * @brief  The CUDA vocoder table's GEMM convolutions: conv1d as transpose -> im2col -> cuBLAS ->
+ *         bias -> transpose, conv_transpose1d as transpose -> cuBLAS -> col2im (+ bias) ->
+ *         transpose (vocoder_ops_cuda.h). groups 1 only; the direct kernels cover the rest.
+ * @status complete
+ * @issues None
+ * @todo   None
+ *
+ * Tensors are channel-first [B][C][T]; Foundry's 1-D im2col / col2im and cuBLAS work on
+ * time-major rows, hence the transposes (cheap next to the GEMM). cuBLAS's reduction order
+ * is its own, so these paths are not bit-exact with the direct kernels (error bounded like any
+ * f32 GEMM; the CPU parity test bounds it). im2col runs in row chunks of at most
+ * VC_COL_FLOATS floats.
+ */
+#ifdef USE_CUDA
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "vocoder_ops_cuda_internal.h"
+
+#ifndef VC_RED
+#define VC_RED 0   /* red mutations for tests/test_vocoder_ops_cuda.c */
+#endif
+#define VC_COL_FLOATS ((size_t)16 << 20)   /* 64 MB of im2col rows at a time */
+
+int vc_conv_mode(void)   /* read every call, so a test can switch paths */
+{
+    const char *e = getenv("PN_VOC_CUDA_CONV");
+    return e && !strcmp(e, "direct") ? VC_CONV_DIRECT : e && !strcmp(e, "gemm") ? VC_CONV_GEMM : VC_CONV_AUTO;
+}
+
+/* x [C][T] of batch b -> xt [T][C]. */
+static int to_rows(fc_buffer *x, size_t off, fc_buffer *xt, int C, int T)
+{
+    fc_buffer *v = fc_buffer_offset_view(x, off * sizeof(float));
+    int rc = v ? fc_voc_transpose_ctx(vc_g.fc, v, xt, 1, C, T) : -1;
+    vc_put(v);
+    vc_rc(rc, "conv gemm: transpose in");
+    return rc;
+}
+
+/* yt [T][C] -> y [C][T] of batch b. */
+static int from_rows(fc_buffer *yt, fc_buffer *y, size_t off, int C, int T)
+{
+    fc_buffer *v = fc_buffer_offset_view(y, off * sizeof(float));
+    int rc = v ? fc_voc_transpose_ctx(vc_g.fc, yt, v, 1, T, C) : -1;
+    vc_put(v);
+    vc_rc(rc, "conv gemm: transpose out");
+    return rc;
+}
+
+int vc_conv1d_gemm(const fc_voc_conv1d_shape *s, fc_buffer *x, fc_buffer *w, fc_buffer *bias,
+                   fc_buffer *y)
+{
+    size_t ck = (size_t)s->Cin * s->K;
+    int chunk = (int)(VC_COL_FLOATS / ck);
+    if (chunk > s->T_out)
+        chunk = s->T_out;
+    if (chunk < 1)
+        return 1;
+    fc_buffer *xt = vc_tmp((size_t)s->T_in * s->Cin), *col = vc_tmp((size_t)chunk * ck);
+    fc_buffer *yt = vc_tmp((size_t)s->T_out * s->Cout);
+    int rc = xt && col && yt ? 0 : -1;
+#if VC_RED == 5
+    fc_conv1d_shape is = { s->T_in, s->Cin, s->K, s->stride, s->pad_left + 1, s->dilation, s->Cin };   /* red */
+#else
+    fc_conv1d_shape is = { s->T_in, s->Cin, s->K, s->stride, s->pad_left, s->dilation, s->Cin };
+#endif
+    for (int b = 0; rc == 0 && b < s->B; b++) {
+        rc = to_rows(x, (size_t)b * s->Cin * s->T_in, xt, s->Cin, s->T_in);
+        for (int t0 = 0; rc == 0 && t0 < s->T_out; t0 += chunk) {
+            int n = s->T_out - t0 < chunk ? s->T_out - t0 : chunk;
+            fc_buffer *yv = fc_buffer_offset_view(yt, (size_t)t0 * s->Cout * sizeof(float));
+            rc = fc_im2col_1d_ctx(vc_g.fc, xt, col, &is, t0, n);
+            vc_rc(rc, "conv gemm: im2col");
+            if (rc == 0 && yv) {
+                rc = fc_sgemm_nt_ctx(vc_g.fc, col, w, yv, n, s->Cout, (int)ck);
+                vc_rc(rc, "conv gemm: cuBLAS");
+            }
+            rc = yv ? rc : -1;
+            vc_put(yv);
+        }
+        if (rc == 0 && bias) {
+            rc = fc_bias_add_nx_ctx(vc_g.fc, yt, bias, s->T_out, s->Cout, 1);
+            vc_rc(rc, "conv gemm: bias");
+        }
+        if (rc == 0)
+            rc = from_rows(yt, y, (size_t)b * s->Cout * s->T_out, s->Cout, s->T_out);
+    }
+    vc_tmp_put(xt, (size_t)s->T_in * s->Cin);
+    vc_tmp_put(col, (size_t)chunk * ck);
+    vc_tmp_put(yt, (size_t)s->T_out * s->Cout);
+    return rc;
+}
+
+int vc_convt1d_gemm(const fc_voc_conv1d_shape *s, fc_buffer *x, fc_buffer *w, fc_buffer *bias,
+                    fc_buffer *y)
+{
+    /* col2im covers PyTorch's ConvTranspose1d without output_padding */
+    if ((s->T_in - 1) * s->stride - 2 * s->pad_left + s->K != s->T_out)
+        return 1;   /* not this path */
+    size_t nk = (size_t)s->Cout * s->K;
+    fc_buffer *xt = vc_tmp((size_t)s->T_in * s->Cin), *ym = vc_tmp((size_t)s->T_in * nk);
+    fc_buffer *yt = vc_tmp((size_t)s->T_out * s->Cout);
+    int rc = xt && ym && yt ? 0 : -1;
+    fc_convt1d_shape cs = { s->T_in, s->Cout, s->K, s->stride, s->pad_left, (int)nk, s->Cout };
+    for (int b = 0; rc == 0 && b < s->B; b++) {
+        rc = to_rows(x, (size_t)b * s->Cin * s->T_in, xt, s->Cin, s->T_in);
+        if (rc == 0) {   /* Y [T_in][Cout K] = xt [T_in][Cin] x W [Cin][Cout K] */
+            rc = fc_sgemm_nn_ctx(vc_g.fc, xt, s->Cin, w, (int)nk, ym, (int)nk, s->T_in, (int)nk,
+                                 s->Cin);
+            vc_rc(rc, "conv_t gemm: cuBLAS");
+        }
+        if (rc == 0) {
+            rc = fc_col2im_1d_ctx(vc_g.fc, ym, bias, yt, &cs, 0, s->T_out, 0, s->T_in);
+            vc_rc(rc, "conv_t gemm: col2im");
+        }
+        if (rc == 0)
+            rc = from_rows(yt, y, (size_t)b * s->Cout * s->T_out, s->Cout, s->T_out);
+    }
+    vc_tmp_put(xt, (size_t)s->T_in * s->Cin);
+    vc_tmp_put(ym, (size_t)s->T_in * nk);
+    vc_tmp_put(yt, (size_t)s->T_out * s->Cout);
+    return rc;
+}
+
+#endif /* USE_CUDA */
