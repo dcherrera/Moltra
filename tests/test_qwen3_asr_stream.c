@@ -1,0 +1,321 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   test_qwen3_asr_stream.c
+ * @brief  pn_asr_stream_* (qwen3_asr_stream.c) on the tiny Qwen3-ASR model, CPU: every live update equals a direct
+ *         pn_asr_pass of the same audio with the reference's prefix, rebuilt here from the rule (no prefix for the
+ *         first 2 chunks, then the raw output's tokens minus the last 5, backed off past split UTF-8); a tail shorter
+ *         than a chunk waits; finish equals pn_asr_transcribe of all the audio; push sizes and a 48 kHz open do not
+ *         change the samples; wake mode decodes only the last window and keeps no more, and dictate starts inside it;
+ *         the longest pass refuses more audio (-2); trailing silence is reported; bad options are refused.
+ *
+ * No child processes. Red proof: mutants of the prefix rule, the wake window and the silence measure (see the PR).
+ *
+ * @status Done.
+ * @issues None
+ * @todo   None
+ */
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "../include/moltra.h"
+#include "../src/audio/resample.h"
+#include "../src/core/bpe_specials.h"
+#include "../src/core/engine.h"
+#include "../src/models/qwen3_asr_load.h"
+#include "../src/models/qwen3_asr_pass.h"
+#include "qwen3_asr_tiny.h"
+
+#define DIR "build/test_qwen3_asr_stream"
+#define SR 16000
+
+static int g_failed;
+static pn_model *g_m;
+static pn_state *g_st;
+static const pn_asr_opts g_opts = { NULL, NULL, 24, 1 };   /* raw text, 24 tokens a pass */
+
+static void check(int ok, const char *what)
+{
+    printf("  %s: %s\n", ok ? "ok" : "FAIL", what);
+    g_failed |= !ok;
+}
+
+static float *make_audio(size_t n)
+{
+    float *x = malloc(n * sizeof(float));
+    for (size_t i = 0; x && i < n; i++)
+        x[i] = 0.3f * sinf(2.0f * 3.14159265f * 220.0f * (float)i / SR) +
+               0.1f * sinf(2.0f * 3.14159265f * (700.0f + (float)(i / 8000) * 150.0f) * (float)i / SR);
+    return x;
+}
+
+static char *pass_text(const float *x, size_t n, const char *prefix, char **raw)
+{
+    pn_asr_result r;
+    if (pn_asr_pass(g_m, g_st, x, n, &g_opts, prefix, &r, raw) != 0)
+        return NULL;
+    return r.text;
+}
+
+/* The reference prefix rule, written out again from qwen_asr streaming_transcribe. */
+static char *ref_prefix(const char *raw, int chunk_id)
+{
+    if (chunk_id < 2 || !raw[0])
+        return strdup("");
+    int n = 0;
+    int *ids = pn_bpe_encode_specials(g_m->tokenizer, raw, &n);
+    char *out = NULL;
+    for (int k = 5; ids; k++) {
+        int end = n - k > 0 ? n - k : 0;
+        size_t len = 0;
+        free(out);
+        out = calloc(1, 1);
+        for (int i = 0; out && i < end; i++) {
+            char *p = pn_asr_token_bytes(g_m->tokenizer, ids[i]);
+            out = realloc(out, len + strlen(p) + 1);
+            memcpy(out + len, p, strlen(p) + 1);
+            len += strlen(p);
+            free(p);
+        }
+        int whole = 1;   /* no split UTF-8 sequence */
+        for (size_t i = 0; out && i < len;) {
+            unsigned c = (unsigned char)out[i];
+            size_t w = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+            if (w == 0 || i + w > len) {
+                whole = 0;
+                break;
+            }
+            for (size_t j = 1; j < w; j++)
+                whole &= ((unsigned char)out[i + j] & 0xc0) == 0x80;
+            i += w;
+        }
+        if (end == 0 || whole)
+            break;
+    }
+    free(ids);
+    return out ? out : strdup("");
+}
+
+static pn_asr_stream *open16(int mode, double interval, double window)
+{
+    pn_asr_stream_opts so = { mode, interval, window };
+    char err[128] = "";
+    return pn_asr_stream_open(g_m, g_st, SR, &g_opts, &so, err, sizeof err);
+}
+
+static void test_dictation(const float *x, size_t n)
+{
+    pn_asr_stream *s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
+    check(s != NULL, "a dictation stream opens");
+    if (!s)
+        return;
+    pn_asr_stream_info info;
+    size_t chunk = 2 * SR, step = SR / 4, pushed = 0;
+    int updates = 0, match = 1, chunk_id = 0, buffered_ok = 1;
+    char *raw = strdup(""), *want = NULL;
+    for (; pushed + step <= n; pushed += step) {
+        int u = pn_asr_stream_push(s, x + pushed, step);
+        pn_asr_stream_get(s, &info);
+        if (u < 0)
+            match = 0;
+        if (u == 0 && (pushed + step) / chunk == (size_t)updates && info.decode_ms != 0)
+            buffered_ok = 0;
+        for (int i = 0; i < u; i++, updates++) {
+            char *prefix = ref_prefix(raw, chunk_id), *nraw = NULL;
+            free(want);
+            want = pass_text(x, (size_t)(updates + 1) * chunk, prefix, &nraw);
+            free(prefix);
+            free(raw);
+            raw = nraw ? nraw : strdup("");
+            chunk_id++;
+        }
+        if (u > 0 && (!want || strcmp(want, info.text) != 0))
+            match = 0;
+    }
+    pn_asr_stream_get(s, &info);
+    printf("  %d updates over %.2f s; last \"%.40s\"\n", updates, info.audio_s, info.text);
+    check(updates == (int)(pushed / chunk) && updates >= 3, "one re-decode per whole 2 s chunk, the tail waits");
+    check(match, "every update equals pn_asr_pass with the reference prefix");
+    check(buffered_ok, "a push that only buffers reports no decode time");
+    char *next = ref_prefix(raw, chunk_id);   /* raw text (no repetition fix): the next prefix as the text shows it */
+    size_t want_stable = next && strncmp(info.text, next, strlen(next)) == 0 ? strlen(next) : 0;
+    printf("  stable %zu of %zu bytes (the reference rule: %zu)\n", info.stable_bytes, strlen(info.text), want_stable);
+    check(want_stable > 0 && info.stable_bytes == want_stable, "stable bytes = the next prefix (5 tokens rolled back)");
+    free(next);
+    check(fabs(info.audio_s - (double)pushed / SR) < 1e-9, "audio_s counts every pushed sample");
+    pn_asr_result fin, off;
+    int f = pn_asr_stream_finish(s, &fin);
+    int o = pn_asr_transcribe(g_m, g_st, x, pushed, SR, &g_opts, NULL, NULL, &off);
+    check(f == 0 && o == 0 && strcmp(fin.text, off.text) == 0, "finish equals pn_asr_transcribe of all the audio");
+    if (f == 0)
+        pn_asr_result_free(&fin);
+    if (o == 0)
+        pn_asr_result_free(&off);
+    pn_asr_stream_close(s);
+
+    s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);   /* one push of everything: the same chunks, the same text */
+    int u = s ? pn_asr_stream_push(s, x, pushed) : -1;
+    pn_asr_stream_get(s, &info);
+    check(u == updates && want && strcmp(info.text, want) == 0, "one big push runs the same updates, same text");
+    pn_asr_stream_close(s);
+    free(raw);
+    free(want);
+}
+
+static void test_rate_48k(const float *x, size_t n)
+{
+    float *x48 = NULL;
+    size_t n48 = 0;
+    if (pn_resample(x, n, SR, 48000, &x48, &n48) != 0)
+        return;
+    pn_asr_stream_opts so = { PN_ASR_STREAM_DICTATE, 2.0, 0 };
+    char *texts[2] = { NULL, NULL };
+    size_t steps[2] = { 4800, 7001 };
+    for (int t = 0; t < 2; t++) {
+        pn_asr_stream *s = pn_asr_stream_open(g_m, g_st, 48000, &g_opts, &so, NULL, 0);
+        for (size_t at = 0; s && at < 2 * 96000; at += steps[t]) {
+            size_t k = 2 * 96000 - at < steps[t] ? 2 * 96000 - at : steps[t];
+            pn_asr_stream_push(s, x48 + at, k);
+        }
+        pn_asr_stream_info info;
+        pn_asr_stream_get(s, &info);
+        texts[t] = s ? strdup(info.text) : NULL;
+        pn_asr_stream_close(s);
+    }
+    float *back = NULL;
+    size_t nb = 0;
+    char *raw = NULL, *want = pn_resample(x48, 2 * 96000, 48000, SR, &back, &nb) == 0 ? pass_text(back, nb, "", &raw)
+                                                                                       : NULL;
+    check(texts[0] && texts[1] && strcmp(texts[0], texts[1]) == 0, "48 kHz: push sizes do not change the text");
+    check(want && texts[0] && strcmp(want, texts[0]) == 0, "48 kHz: the stream resamples what it decodes");
+    free(texts[0]);
+    free(texts[1]);
+    free(back);
+    free(raw);
+    free(want);
+    free(x48);
+}
+
+static void test_wake(const float *x, size_t n)
+{
+    pn_asr_stream *s = open16(PN_ASR_STREAM_WAKE, 1.0, 3.0);
+    check(s != NULL, "a wake stream opens");
+    if (!s || n < 7 * SR)
+        return;
+    pn_asr_stream_info info;
+    int u = 0;
+    for (size_t at = 0; at < 5 * SR; at += SR / 2)
+        u += pn_asr_stream_push(s, x + at, SR / 2);
+    pn_asr_stream_get(s, &info);
+    char *raw = NULL, *want = pass_text(x + 2 * SR, 3 * SR, "", &raw);
+    check(u == 5, "wake: one update per interval");
+    check(want && strcmp(info.text, want) == 0, "wake: the update decodes only the last window");
+    check(info.mode == PN_ASR_STREAM_WAKE && info.stable_bytes == 0, "wake: no prefix, nothing stable");
+    check(pn_asr_stream_dictate(s, 1.0) == -1, "dictate before the kept window is refused");
+    check(pn_asr_stream_dictate(s, 3.5) == 0, "dictate inside the window");
+    check(pn_asr_stream_dictate(s, 3.5) == -1, "dictate twice is refused");
+    u = pn_asr_stream_push(s, x + 5 * SR, (size_t)(0.5 * SR));
+    pn_asr_stream_get(s, &info);
+    free(want);
+    free(raw);
+    raw = NULL;
+    want = pass_text(x + (size_t)(3.5 * SR), 2 * SR, "", &raw);
+    check(u == 2 && info.mode == PN_ASR_STREAM_DICTATE && want && strcmp(info.text, want) == 0,
+          "after dictate: 1 s chunks from start_s (the stream's interval), no prefix yet");
+    free(want);
+    free(raw);
+    pn_asr_stream_close(s);
+}
+
+/* The rollback on chosen text: plain words (exactly 5 tokens off), the first chunks (none), split multi-byte
+ * characters (backed off to whole UTF-8), a special token kept as one. */
+static void test_rollback(void)
+{
+    const char *texts[] = { "the quick brown fox jumps over the lazy dog again",
+                            "na\xc3\xafve caf\xc3\xa9 \xe6\xbc\xa2\xe5\xad\x97\xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88",
+                            "language English<asr_text>hello there my friend, how are you",
+                            "language English<asr_text>ok" };
+    int same = 1, whole = 1;
+    for (int i = 0; i < 4; i++) {
+        char *got = pn_asr_rollback_prefix(g_m, texts[i], 2), *want = ref_prefix(texts[i], 2);
+        same &= got && want && strcmp(got, want) == 0;
+        whole &= got != NULL;
+        if (i == 0 && got) {
+            int n_all = 0, n_got = 0;
+            int *a = pn_bpe_encode_specials(g_m->tokenizer, texts[0], &n_all);
+            int *b = pn_bpe_encode_specials(g_m->tokenizer, got, &n_got);
+            printf("  rollback: %d tokens -> %d (\"%s\")\n", n_all, n_got, got);
+            check(n_all > 8 && n_got == n_all - 5, "plain text: exactly the last 5 tokens rolled back");
+            free(a);
+            free(b);
+        }
+        if (i == 2 && got)
+            check(strncmp(got, "language English<asr_text>", 26) == 0, "the <asr_text> special token survives");
+        free(got);
+        free(want);
+    }
+    check(same && whole, "the prefix equals the reference rule on plain, multi-byte and tagged text");
+    char *first = pn_asr_rollback_prefix(g_m, texts[0], 1);
+    check(first && first[0] == 0, "no prefix for the first 2 chunks");
+    free(first);
+}
+
+static void test_limits(const float *x)
+{
+    char err[128] = "";
+    pn_asr_stream_opts bad = { PN_ASR_STREAM_DICTATE, 0.1, 0 };
+    check(!pn_asr_stream_open(g_m, g_st, SR, NULL, &bad, err, sizeof err) && err[0], "a 0.1 s interval is refused");
+    check(!pn_asr_stream_open(g_m, g_st, 4000, NULL, NULL, err, sizeof err), "a 4 kHz rate is refused");
+    pn_asr_stream *s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
+    float *z = calloc((size_t)SR, sizeof(float));
+    if (s && z) {
+        pn_asr_stream_push(s, x, SR);
+        pn_asr_stream_push(s, z, (size_t)(0.6 * SR));
+        pn_asr_stream_info info;
+        pn_asr_stream_get(s, &info);
+        printf("  silence after 0.6 s of zeros: %.1f s\n", info.silence_s);
+        check(fabs(info.silence_s - 0.6) < 0.11, "trailing silence is reported");
+    }
+    pn_asr_stream_close(s);
+    int cap = g_m->config.ctx_cap;
+    g_m->config.ctx_cap = 1500;   /* a short longest pass */
+    pn_asr_stream *t = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
+    double pass = pn_asr_pass_seconds(pn_dense_session_max_seq(&g_m->config), &((pn_qwen3_asr_model *)g_m->asr)->hp);
+    size_t more = (size_t)((pass + 1.0) * SR);
+    float *big = calloc(more, sizeof(float));
+    check(t && big && pass > 2 && pn_asr_stream_push(t, big, more) == -2, "past the longest pass: -2, not appended");
+    pn_asr_stream_close(t);
+    g_m->config.ctx_cap = cap;
+    free(big);
+    free(z);
+}
+
+int main(void)
+{
+    char path[256];
+    mkdir("build", 0755);
+    mkdir(DIR, 0755);
+    snprintf(path, sizeof path, "%s/tiny-qwen3asr.gguf", DIR);
+    printf("test_qwen3_asr_stream\n");
+    g_m = qwen3_asr_tiny_write(path) == 0 ? pn_load(path) : NULL;
+    g_st = g_m ? pn_state_new(g_m) : NULL;
+    check(g_m && g_st, "the tiny Qwen3-ASR model loads");
+    size_t n = (size_t)(7.5 * SR);
+    float *x = make_audio(n);
+    if (g_m && g_st && x) {
+        test_dictation(x, n);
+        test_rate_48k(x, n);
+        test_wake(x, n);
+        test_rollback();
+        test_limits(x);
+    }
+    free(x);
+    pn_state_free(g_st);
+    pn_model_free(g_m);
+    printf(g_failed ? "test_qwen3_asr_stream: FAILED\n" : "test_qwen3_asr_stream: all passed\n");
+    return g_failed;
+}
