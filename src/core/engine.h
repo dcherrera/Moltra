@@ -11,6 +11,7 @@
 #include "tensor/tensor.h"
 #include "tokenizer/tokenizer.h"
 #include "../formats/gguf.h"
+#include "model_stats.h"
 
 /*
  * Internal engine types — not part of public API.
@@ -156,6 +157,7 @@ struct pn_model {
                                    accelerator residency, even in a build that
                                    carries both families. */
 #endif
+    pn_model_stats stats;       /* live speed for pn_model_status_get (model_stats.h) */
 };
 
 /* State struct (concrete definition, opaque to public API) */
