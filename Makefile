@@ -528,7 +528,7 @@ TTS_SRC = $(AUDIO_SRC) $(TEXT_SRC) src/models/vocoder_ops_cpu.c src/models/vocod
 	src/models/tts.c
 KOKORO_SRC = src/models/kokoro_load.c src/models/kokoro_blocks.c src/models/kokoro_text.c \
 	src/models/kokoro_decoder.c src/models/tts_kokoro.c src/models/tts_open.c \
-	src/models/speak_command.c src/models/tts_model.c
+	src/models/speak_command.c src/models/tts_model.c src/models/tts_qwen3tts.c
 QWEN3TTS_SRC = src/models/qwen3tts_codec.c src/models/qwen3tts_voice.c src/models/qwen3tts_sample.c
 QWEN3TTS_TEST_SRC = $(QWEN3TTS_SRC) src/core/sampling_modifiers.c
 # The Qwen3-TTS attachment (GGUF -> weights); part of libmoltra only.
@@ -3439,6 +3439,11 @@ tests/test_g2p_en: tests/test_g2p_en.c build/tests-out/fake_espeak.so $(PN_SRC) 
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # The public narration calls on pn_load models (PN_KOKORO_GGUF=<gguf> adds the real-model checks).
+# Qwen3-TTS through pn_tts_synthesize / pn_tts_voices on the tiny checkpoint test_qwen3tts_model writes.
+tests/test_tts_qwen3tts: tests/test_tts_qwen3tts.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_tts_qwen3tts.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 tests/test_tts_model: tests/test_tts_model.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_tts_model.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
