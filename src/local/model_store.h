@@ -75,6 +75,16 @@ uint64_t pn_model_store_stored_size(const pn_cat_file *f);
 bool pn_model_store_installed(const char *store_dir, const pn_cat_model *m);
 
 /**
+ * Bytes an install of `m` (a pn_cat_model_for_units copy) downloads now: every file not yet
+ * complete in the store, at pn_cat_file_download_bytes (a delta's base looked up in `catalog`,
+ * NULL: none). 0 when it is installed.
+ *
+ * Thread-safe: yes. Reentrant: yes. Signal-safe: no
+ */
+uint64_t pn_model_store_download_bytes(const char *store_dir, const pn_catalog_manifest *catalog,
+                                       const pn_cat_model *m);
+
+/**
  * Store path of an installed catalog file by its sha256: a file of any model of
  * `catalog` whose sha256 is `sha256` and whose final store file has its catalog
  * size (the store holds a final name only after verifying the file against that
