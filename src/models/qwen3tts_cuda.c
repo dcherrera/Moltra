@@ -33,6 +33,7 @@
 #ifdef USE_CUDA
 
 #include <math.h>
+#include <time.h>
 
 #include "llama_cuda_internal.h"
 
@@ -64,7 +65,17 @@ typedef struct {
     fc_graph *graph;
     int graph_tried;
     int pos_host;
+    int prof;                                         /* PN_Q3T_CP_PROF: time each phase (syncs added) */
+    double t_in, t_body, t_head, t_out, t_gap, t_end;
+    long n_steps, n_bodies;
 } cp_cuda;
+
+static double cp_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
 
 static fc_buffer *alloc_f(cp_cuda *c, size_t n)
 {
@@ -76,6 +87,12 @@ static void cp_cuda_free(void *vc)
     cp_cuda *c = vc;
     if (!c)
         return;
+    if (c->prof && c->n_steps > 0)
+        fprintf(stderr, "qwen3tts: code predictor profile: %ld steps, %ld bodies; per step ms: host between "
+                "%.3f, row in %.3f, body %.3f (%.3f per body), head %.3f, logits out %.3f\n", c->n_steps,
+                c->n_bodies, 1e3 * c->t_gap / (double)c->n_steps, 1e3 * c->t_in / (double)c->n_steps,
+                1e3 * c->t_body / (double)c->n_steps, 1e3 * c->t_body / (double)c->n_bodies,
+                1e3 * c->t_head / (double)c->n_steps, 1e3 * c->t_out / (double)c->n_steps);
     for (int i = 0; i < c->layers; i++) {
         cp_layer *L = &c->L[i];
         fc_buffer *b[] = { L->in_norm, L->post_norm, L->q_norm, L->k_norm, L->k_cache, L->v_cache,
@@ -194,6 +211,9 @@ static int cp_cuda_step(void *vc, int k, const float *rows, int n, float *logits
     cp_cuda *c = vc;
     if (!c || k < 0 || k >= Q3T_CODEBOOKS - 1 || n != (k == 0 ? 2 : 1) || !rows || !logits)
         return -1;
+    double t = c->prof ? cp_now() : 0.0, t1;
+    if (c->prof && k > 0)
+        c->t_gap += t - c->t_end;
     if (k == 0)
         c->pos_host = 0;
     for (int i = 0; i < n; i++) {
@@ -203,12 +223,35 @@ static int cp_cuda_step(void *vc, int k, const float *rows, int n, float *logits
         /* synchronous copies on a blocking stream: ordered after the previous step's launches */
         fc_buffer_from_cpu(c->in, rows + (size_t)i * c->td);
         fc_buffer_from_cpu_n(c->pos, &p, sizeof(p));
+        if (c->prof) {
+            fc_sync_ctx(c->ctx);
+            t1 = cp_now();
+            c->t_in += t1 - t;
+            t = t1;
+        }
         cp_body_graph(c);
+        if (c->prof) {
+            fc_sync_ctx(c->ctx);
+            t1 = cp_now();
+            c->t_body += t1 - t;
+            t = t1;
+            c->n_bodies++;
+        }
         c->pos_host++;
     }
     llama_gpu_matvec(c->ctx, &c->head[k], c->xn, c->logits, c->host, c->host);
     fc_sync_ctx(c->ctx);
+    if (c->prof) {
+        t1 = cp_now();
+        c->t_head += t1 - t;
+        t = t1;
+    }
     fc_buffer_to_cpu(c->logits, logits);
+    if (c->prof) {
+        c->t_end = cp_now();
+        c->t_out += c->t_end - t;
+        c->n_steps++;
+    }
     return 0;
 }
 
@@ -233,7 +276,8 @@ int pn_q3tts_cuda_attach(pn_model *model, char *err, size_t err_cap)
     }
     *c = (cp_cuda){ .ctx = tg->ctx, .layers = cp->layers, .d = cp->d, .td = m->d, .heads = cp->heads,
                     .kv_heads = cp->kv_heads, .hd = cp->head_dim, .ffn = cp->ffn, .vocab = cp->vocab,
-                    .eps = cp->eps, .theta = cp->theta };
+                    .eps = cp->eps, .theta = cp->theta,
+                    .prof = getenv("PN_Q3T_CP_PROF") != NULL };
     pn_llama_gpu_format fmt = tg->format == PN_LLAMA_GPU_NATIVE ? PN_LLAMA_GPU_F32 : tg->format;
     const int qd = c->heads * c->hd, kd = c->kv_heads * c->hd, D = c->d;
     if (c->layers < 1 || c->layers > Q3T_MAX_CP_LAYERS || c->hd % 16 != 0 || c->kv_heads < 1 ||
