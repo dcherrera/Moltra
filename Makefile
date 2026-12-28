@@ -290,6 +290,7 @@ PN_SRC = \
 	$(QWEN3_ASR_SRC) \
 	$(QWEN3_ASR_CUDA_SRC) \
 	src/core/lib_api.c \
+	src/core/model_stats.c \
 	src/core/pn_log.c \
 	src/core/embed.c \
 	src/core/load_guard.c \
@@ -528,13 +529,15 @@ TTS_SRC = $(AUDIO_SRC) $(TEXT_SRC) src/models/vocoder_ops_cpu.c src/models/vocod
 	src/models/tts.c
 KOKORO_SRC = src/models/kokoro_load.c src/models/kokoro_blocks.c src/models/kokoro_text.c \
 	src/models/kokoro_decoder.c src/models/tts_kokoro.c src/models/tts_open.c \
-	src/models/speak_command.c src/models/tts_model.c
+	src/models/speak_command.c src/models/tts_model.c src/models/tts_qwen3tts.c
 QWEN3TTS_SRC = src/models/qwen3tts_codec.c src/models/qwen3tts_voice.c src/models/qwen3tts_sample.c
 QWEN3TTS_TEST_SRC = $(QWEN3TTS_SRC) src/core/sampling_modifiers.c
+# The Qwen3-TTS attachment (GGUF -> weights); part of libmoltra only.
+QWEN3TTS_MODEL_SRC = src/models/qwen3tts_load.c src/models/qwen3tts_talker.c src/models/qwen3tts_cuda.c
 TTS_HDR = $(wildcard src/audio/*.h src/text/*.h) src/models/vocoder_ops.h tests/audio_check.h
 # The vocoder table on a CUDA die (stubs without USE_CUDA); links fc_cuda through FOUNDRY_SRC.
 VOC_CUDA_SRC = src/models/vocoder_ops_cuda.c src/models/vocoder_ops_cuda_dsp.c src/models/vocoder_ops_cuda_conv.c
-PN_SRC += $(TTS_SRC) $(KOKORO_SRC) $(QWEN3TTS_SRC) $(G2P_SRC)
+PN_SRC += $(TTS_SRC) $(KOKORO_SRC) $(QWEN3TTS_SRC) $(QWEN3TTS_MODEL_SRC) $(G2P_SRC)
 PN_SRC += $(VOC_CUDA_SRC)
 
 # Oracle numerics (src/oracle/, the qwen4exp oracle blocks): llama.cpp's CPU rounding, bit for
@@ -569,12 +572,12 @@ ZIMAGE_CFLAGS = $(filter-out -ffast-math -Ofast -O3,$(CFLAGS)) -O2 -fno-fast-mat
 ZIMAGE_CUDA_SRC = src/diffusion/pn_dit_ops_cuda.c src/models/zimage_ops_cuda.c
 PN_SRC += $(ZIMAGE_CUDA_SRC)
 PN_SRC += $(ZIMAGE_LIB)
-# RIFE (src/models/rife*.c, CPU parts): frame interpolation, with the strict FP flags of its C reference
-# (RIFE_CFLAGS below: products rounded before their adds) and the build's feature flags (rife_model.c
-# reads the engine's pn_model). Ahead of DIFFUSION_LIB, whose PNG codec the CLI uses.
+# RIFE (src/models/rife*.c; rife_ops_cuda.c in a CUDA build): frame interpolation, with the strict FP
+# flags of its C reference (RIFE_CFLAGS below: products rounded before their adds) and the build's feature
+# flags (rife_model.c reads the engine's pn_model). Ahead of DIFFUSION_LIB, whose PNG codec the CLI uses.
 RIFE_OBJDIR = build/rife
 RIFE_LIB    = $(RIFE_OBJDIR)/libpn_rife.a
-RIFE_SRC    = $(filter-out %_cuda.c %_metal.c,$(wildcard src/models/rife*.c))
+RIFE_SRC    = $(filter-out $(if $(USE_CUDA),,%_cuda.c) %_metal.c,$(wildcard src/models/rife*.c))
 RIFE_OBJS   = $(addprefix $(RIFE_OBJDIR)/,$(notdir $(RIFE_SRC:.c=.o)))
 PN_SRC += $(RIFE_LIB)
 PN_SRC += $(DIFFUSION_LIB)
@@ -1034,6 +1037,7 @@ LOCAL_TESTS_FULL += tests/test_local_desktop_fit
 # commands in TEST_RUNS_<name>, in order, joined with &&.
 TESTS_NOT_IN_SUITE = \
 	test_qwen3_asr_ops_cuda \
+	test_rife_ops_cuda \
 	test_llama_cuda_dense \
 	test_2die_swap \
 	test_batch_decode_correct \
@@ -3146,6 +3150,19 @@ tests/test_rife_interp: tests/test_rife_interp.c libmoltra.a $(FOUNDRY)/tt/conve
 	$(CC) $(CFLAGS) -o $@ tests/test_rife_interp.c $(RIFE_INTERP_MUT_O) $(FOUNDRY)/tt/convert/ft_gguf_write.c libmoltra.a \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# Seconds per in-between through pn_interp_frames on a converted model (R-G3): build/rife_bench --help
+build/rife_bench: tests/rife_bench.c libmoltra.a
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ tests/rife_bench.c libmoltra.a -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Gate R-G1c: pn_interp_frames vs the CPU oracle's frames, PSNR per case: build/rife_g1c (usage in the file).
+# G1C_SRC / G1C_BIN: tests/rife_g1c_mutants.sh builds mutated copies elsewhere.
+G1C_SRC ?= tests/rife_g1c.c
+G1C_BIN ?= build/rife_g1c
+$(G1C_BIN): $(G1C_SRC) libmoltra.a
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -o $@ $(G1C_SRC) libmoltra.a -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # The RIFE converter on synthetic torch checkpoints the test writes under build/scratch/
 tests/test_rife_convert: tests/test_rife_convert.c $(RIFE_CONVERT_SRC) src/models/rife_load.c $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_rife_convert.c $(RIFE_CONVERT_SRC) src/models/rife_load.c -lm
@@ -3155,11 +3172,33 @@ pantheon-convert: moltra-convert
 # RIFE ops: the C reference is built without fast-math or FMA contraction (products rounded before
 # their adds), so GPU kernels can be checked against it bit for bit. Red-proof: tests/rife_ops_mutants.sh.
 RIFE_CFLAGS = $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -ffp-contract=off
+# The blend's sigmoid is foundry's (cuda_kernels/rife_math.h), so every backend gets its bits.
 RIFE_OPS_SRC = src/models/rife_ops_cpu.c src/models/rife.c src/models/rife_arch.c
-tests/test_rife_ops: tests/test_rife_ops.c $(RIFE_OPS_SRC) src/models/rife.h src/models/rife_ops_cpu_internal.h
+RIFE_OPS_HDR = src/models/rife.h src/models/rife_ops_cpu_internal.h $(FOUNDRY)/cuda_kernels/rife_math.h \
+	$(FOUNDRY)/cuda_kernels/encoder_math.h
+tests/test_rife_ops: tests/test_rife_ops.c $(RIFE_OPS_SRC) $(RIFE_OPS_HDR)
 	$(CC) $(RIFE_CFLAGS) -o $@ tests/test_rife_ops.c $(RIFE_OPS_SRC) -lm
-tests/test_rife_net: tests/test_rife_net.c $(RIFE_OPS_SRC) src/models/rife.h src/models/rife_arch.h
+tests/test_rife_net: tests/test_rife_net.c $(RIFE_OPS_SRC) $(RIFE_OPS_HDR) src/models/rife_arch.h
 	$(CC) $(RIFE_CFLAGS) -o $@ tests/test_rife_net.c $(RIFE_OPS_SRC) -lm
+# The CUDA op table against the reference on ONE K80 die (USE_CUDA=1; not in `test`). RIFE_CUDA_SRC is
+# overridden by the red proof, tests/rife_ops_cuda_mutants.sh.
+RIFE_CUDA_SRC ?= src/models/rife_ops_cuda.c
+tests/test_rife_ops_cuda: tests/test_rife_ops_cuda.c $(RIFE_OPS_SRC) $(RIFE_CUDA_SRC) $(RIFE_OPS_HDR) \
+		src/models/rife_ops_cuda.h $(PN_PTX_HEADER)
+	$(CC) $(RIFE_CFLAGS) -o $@ tests/test_rife_ops_cuda.c $(RIFE_OPS_SRC) $(RIFE_CUDA_SRC) $(CUDA_SRC) -lm \
+		$(LDFLAGS_CUDA)
+# The BLAS backend against the reference (always built with BLAS: Accelerate on macOS, OpenBLAS elsewhere).
+ifeq ($(shell uname -s),Darwin)
+  RIFE_BLAS = -DUSE_BLAS -DACCELERATE_NEW_LAPACK -framework Accelerate
+else
+  RIFE_BLAS = -DUSE_BLAS -lopenblas
+endif
+RIFE_HOST_SRC = src/models/rife_ops_blas.c src/models/rife_ops_neon.c
+tests/test_rife_ops_blas: tests/test_rife_ops_blas.c $(RIFE_OPS_SRC) $(RIFE_HOST_SRC) src/models/rife.h \
+		src/models/rife_ops_cpu_internal.h src/models/rife_ops_neon.h
+	$(CC) $(RIFE_CFLAGS) -o $@ tests/test_rife_ops_blas.c $(RIFE_OPS_SRC) $(RIFE_HOST_SRC) -lm $(RIFE_BLAS)
+tests/bench_rife_ops: tests/bench_rife_ops.c $(RIFE_OPS_SRC) $(RIFE_HOST_SRC) src/models/rife.h src/models/rife_ops_neon.h
+	$(CC) $(RIFE_CFLAGS) -o $@ tests/bench_rife_ops.c $(RIFE_OPS_SRC) $(RIFE_HOST_SRC) -lm $(RIFE_BLAS)
 
 # Clean. Test/bench/debug binaries go by pattern (sources are .c/.h), the same rule as
 # .gitignore, so a new test cannot be missed.
@@ -3322,6 +3361,32 @@ $(TTS_CORE_TESTS): tests/%: tests/%.c $(TTS_SRC) $(TTS_HDR)
 tests/test_qwen3tts_sample: tests/test_qwen3tts_sample.c src/models/qwen3tts_sample.c src/models/qwen3tts_sample.h src/core/sampling_modifiers.c
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3tts_sample.c src/models/qwen3tts_sample.c src/core/sampling_modifiers.c -lm
 
+# Qwen3-TTS end to end on a tiny random checkpoint (convert, pn_load, generate, decode): run under the guard.
+tests/test_qwen3tts_model: tests/test_qwen3tts_model.c $(PN_SRC) $(FOUNDRY_SRC) $(QWEN3TTS_CONVERT_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3tts_model.c \
+		$(filter-out %.a,$(sort $(PN_SRC) $(FOUNDRY_SRC) $(QWEN3TTS_CONVERT_SRC))) $(filter %.a,$(PN_SRC)) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Qwen3-TTS G1a tool: generate the reference job's lines, write WAVs, compare with the reference WAVs.
+tests/qwen3tts_ref_check: tests/qwen3tts_ref_check.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen3tts_ref_check.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Qwen3-TTS G1a vs the reference dump (codes, logits): codec on its codes, free greedy, teacher forced.
+tests/qwen3tts_codes_check: tests/qwen3tts_codes_check.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen3tts_codes_check.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Qwen3-TTS greedy margins per frame (G1a debugging: how close each talker / code predictor pick is).
+tests/qwen3tts_margins: tests/qwen3tts_margins.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen3tts_margins.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Qwen3-TTS G1a intelligibility: Qwen3-ASR transcripts + WER of rendered WAVs against their lines.
+tests/qwen3tts_asr_check: tests/qwen3tts_asr_check.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen3tts_asr_check.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # The Qwen3-TTS speaker encoder: mel vs a direct DFT, ECAPA vs a double reference.
 tests/test_qwen3tts_voice: tests/test_qwen3tts_voice.c $(QWEN3TTS_SRC) $(TTS_SRC) $(TTS_HDR) src/models/qwen3tts_voice.h
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3tts_voice.c $(QWEN3TTS_TEST_SRC) $(TTS_SRC) -lm $(LDFLAGS_BLAS)
@@ -3397,6 +3462,10 @@ tests/test_qwen3_asr_decoder: tests/test_qwen3_asr_decoder.c $(PN_SRC) $(FOUNDRY
 tests/test_arch_names: tests/test_arch_names.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_arch_names.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# A loaded model's live speed (model_stats.h) through pn_model_status_get.
+tests/test_model_stats: tests/test_model_stats.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_model_stats.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # A transcript token's bytes (byte-level BPE symbols mapped back).
 tests/test_qwen3_asr_detok: tests/test_qwen3_asr_detok.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_detok.c $(PN_SRC) $(FOUNDRY_SRC) \
@@ -3428,6 +3497,11 @@ tests/test_g2p_en: tests/test_g2p_en.c build/tests-out/fake_espeak.so $(PN_SRC) 
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # The public narration calls on pn_load models (PN_KOKORO_GGUF=<gguf> adds the real-model checks).
+# Qwen3-TTS through pn_tts_synthesize / pn_tts_voices on the tiny checkpoint test_qwen3tts_model writes.
+tests/test_tts_qwen3tts: tests/test_tts_qwen3tts.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_tts_qwen3tts.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 tests/test_tts_model: tests/test_tts_model.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_tts_model.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
@@ -3464,6 +3538,11 @@ tests/test_local_desktop: tests/test_local_desktop.c $(PN_SRC) $(SERVE_SRC) $(FO
 tests/test_vocoder_ops_cuda: tests/test_vocoder_ops_cuda.c $(TTS_SRC) $(VOC_CUDA_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) $(if $(VC_RED),-DVC_RED=$(VC_RED)) -o $@ $< $(TTS_SRC) $(VOC_CUDA_SRC) \
 		$(if $(USE_CUDA),$(FOUNDRY)/cuda/fc_cuda.c) -lm $(LDFLAGS_BLAS) $(LDFLAGS_CUDA)
+
+# Qwen3-TTS talker + code predictor on one die vs the CPU oracle (--dump on a CPU box, --ref on the die).
+tests/qwen3tts_cuda_check: tests/qwen3tts_cuda_check.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen3tts_cuda_check.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Kokoro on one die vs the CPU oracle (by hand or as a job: needs the model and a die).
 tests/kokoro_cuda_check: tests/kokoro_cuda_check.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)

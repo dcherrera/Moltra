@@ -84,10 +84,25 @@ typedef struct pn_rife_ops {
     int (*pad)(void *be, float *y, const float *x, int c, int h, int w, int hp, int wp);
     /** Crop: y [c][h][w] = the top-left h x w of x [c][hp][wp]. */
     int (*crop)(void *be, float *y, const float *x, int c, int h, int w, int hp, int wp);
+    /** Optional (NULL: the caller converts on the host). RGB8 pixels rgb [hw][3] in host memory -> dst [3][hw],
+     *  each value / 255. */
+    int (*from_rgb8)(void *be, float *dst, const unsigned char *rgb, size_t hw);
+    /** Optional. src [3][hw] -> RGB8 pixels rgb [hw][3] in host memory: v = x * 255 + 0.5, 0 at or below 0, 255 at
+     *  or above 255, else truncated (the host conversion, bit for bit). */
+    int (*to_rgb8)(void *be, unsigned char *rgb, const float *src, size_t hw);
 } pn_rife_ops;
 
 /** The C reference backend (single thread, plain loops, the order every other backend is checked against). */
 const pn_rife_ops *pn_rife_ops_cpu(void);
+
+#ifdef USE_BLAS
+#define PN_RIFE_HOST_THREADS 4  /* the Mac's performance cores */
+/** The host backend: conv GEMMs on BLAS (Accelerate / OpenBLAS), pixel loops split over threads, resize and
+ *  warp bit-exact with the C reference. */
+const pn_rife_ops *pn_rife_ops_blas(void);
+/** Threads for the pixel loops (1 .. 16; default PN_RIFE_HOST_THREADS). Set before running a net. */
+void pn_rife_ops_blas_threads(int n);
+#endif
 
 /* ---- the network (rife.c) ---- */
 

@@ -402,6 +402,8 @@ int pn_asr_transcribe(pn_model *model, pn_state *state, const float *pcm, size_t
         pn_logf("pn_asr_transcribe: %s", a ? "no audio" : "not a speech-recognition model");
         return -1;
     }
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     double pass = pn_asr_pass_seconds(pn_dense_session_max_seq(&model->config), &a->hp);
     if (pass < 1.0) {
         pn_logf("pn_asr_transcribe: the context (%d rows) holds no audio", pn_dense_session_max_seq(&model->config));
@@ -429,6 +431,10 @@ int pn_asr_transcribe(pn_model *model, pn_state *state, const float *pcm, size_t
     }
     free(piece);
     free(x);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (rc == 0)   /* the loaded row's live real-time factor (model_stats.h) */
+        pn_model_note_audio(model, (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9,
+                            out->audio_s);
     if (rc != 0)
         pn_asr_result_free(out);
     return rc;
