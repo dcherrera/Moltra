@@ -441,6 +441,19 @@ tm_tensor *llama_cuda_logits_out(pn_llama_gpu *g)
     return logits;
 }
 
+/* The final-normed row (d_normed, after the output norm) into state->hidden_out when the caller asked for
+ * it; call after llama_cuda_logits_out (which syncs). One D2H of n_embd floats, only when set. */
+void llama_cuda_hidden_out(pn_llama_gpu *g, const pn_state *state)
+{
+#if defined(PN_LLAMA_CUDA_RED) && PN_LLAMA_CUDA_RED == 5   /* red: the row before the output norm */
+    fc_buffer *row = g->d_hidden;
+#else
+    fc_buffer *row = g->d_normed;
+#endif
+    if (state && state->hidden_out)
+        fc_buffer_to_cpu_n(row, state->hidden_out, (size_t)g->n_embd * sizeof(float));
+}
+
 /* One token with attention on the die; NULL when this state must take the host arm
  * (positions past the cache ring, or a device KV that cannot be bound). */
 static tm_tensor *forward_on_die(pn_model *model, pn_llama_gpu *g, uint32_t token,
@@ -461,6 +474,7 @@ static tm_tensor *forward_on_die(pn_model *model, pn_llama_gpu *g, uint32_t toke
     llama_cuda_decode_step_graph(model, g, pos);
     tm_tensor *logits = llama_cuda_logits_out(g);
     if (logits) {
+        llama_cuda_hidden_out(g, state);
         g->kv_valid = pos + 1;
         state->pos++;
     }
@@ -567,6 +581,8 @@ tm_tensor *pn_llama_forward_cuda(pn_model *model, uint32_t token, pn_state *stat
 
     free(scores);
     tm_tensor *logits = llama_cuda_logits_out(g);
+    if (logits)
+        llama_cuda_hidden_out(g, state);
 
     state->pos++;
     return logits;
