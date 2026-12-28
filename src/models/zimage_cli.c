@@ -274,6 +274,12 @@ int pn_zimage_cli_main(int argc, char **argv) {
         if (ds.die_tensors || ds.cpu_tensors)
             fprintf(stderr, "zimage: coded tensors: %llu decoded on the die (%.2f GB, %.1f s), %llu on the CPU\n",
                     ds.die_tensors, (double)ds.die_bytes / 1e9, ds.die_s, ds.cpu_tensors);
+        if (ds.match_tensors)
+            fprintf(stderr, "zimage: match tensors on the die: %llu (%.2f GB) in %llu walks, %.1f s "
+                            "(kernel %.1f s), partner pool peak %.2f GiB, lane peak %.2f GiB\n",
+                    ds.match_tensors, (double)ds.match_bytes / 1e9, ds.match_walks, ds.match_s,
+                    ds.match_kernel_s, (double)ds.match_pool_peak / 1073741824.0,
+                    (double)ds.match_held_peak / 1073741824.0);
     }
     float *cap = NULL, *noise = NULL, *lat = NULL;
     uint8_t *rgb = NULL;

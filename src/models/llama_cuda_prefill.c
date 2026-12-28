@@ -14,10 +14,19 @@
  * append, causal flash prefill, batched o projection, residual, batched SwiGLU FFN. Only
  * the last row goes through the final norm and the LM head. Chunks of
  * PN_LLAMA_CUDA_PREFILL_CHUNK rows (default 256) bound the scratch.
+ *
+ * Projections: a chunk of at least PN_LLAMA_CUDA_PREFILL_GEMM rows (default 8; 0 = never) runs
+ * each F32 or BF16 weight through cuBLAS SGEMM, a BF16 one widened to f32 first (bit-exact,
+ * fc_widen_bf16) into one scratch the size of the largest projection. The batched matvec reads
+ * the weight once per 4 rows, the GEMM once per chunk. cuBLAS sums in its own order, so the
+ * GEMM's rows are not bit-identical to the matvec's (G1c gates the model on it). Other types,
+ * shorter chunks, and a PTX header without fc_widen_bf16 keep the batched matvec.
  */
 #include "llama_cuda_internal.h"
 
 #ifdef USE_CUDA
+
+#include "cuda/fc_cuda_encoder.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -25,6 +34,7 @@
 #include <string.h>
 
 #define LLAMA_CUDA_PREFILL_CHUNK 256
+#define LLAMA_CUDA_PREFILL_GEMM 8
 #if defined(PN_LLAMA_CUDA_RED) && PN_LLAMA_CUDA_RED == 2   /* red: prefill RoPE one position off */
 #define LLAMA_CUDA_ROPE_POS0(p) ((p) + 1)
 #else
@@ -38,9 +48,57 @@ static int prefill_chunk_rows(void)
     return n > 0 ? n : LLAMA_CUDA_PREFILL_CHUNK;
 }
 
+/* Rows at or above which a chunk's projections take the GEMM (0: never). */
+static int prefill_gemm_rows(void)
+{
+    const char *v = getenv("PN_LLAMA_CUDA_PREFILL_GEMM");
+    int n = v ? atoi(v) : LLAMA_CUDA_PREFILL_GEMM;
+    return n >= 0 ? n : LLAMA_CUDA_PREFILL_GEMM;
+}
+
+static int gemm_takes(const llama_gpu_weight *w)
+{
+    return w->bytes && ((w->type == GGUF_QUANT_F32 && w->row_stride == w->cols * 4) ||
+                        w->type == GGUF_QUANT_BF16);
+}
+
+/* y[n][rows] = x[n][cols] . W^T for one projection: SGEMM when `gemm` (the chunk is long enough,
+ * the scratch and the widen kernel are there) and the weight takes it, else the batched matvec. */
+static void proj(pn_llama_gpu *g, int gemm, const llama_gpu_weight *w, fc_buffer *x, fc_buffer *y,
+                 int n)
+{
+    fc_buffer *wf = w->type == GGUF_QUANT_F32 ? w->bytes : g->batch.wf32;
+    if (gemm && gemm_takes(w) &&
+        (w->type == GGUF_QUANT_F32 || fc_widen_bf16_ctx(g->ctx, w->bytes, wf, w->rows, w->cols, w->row_stride) == 0) &&
+        fc_sgemm_nt_ctx(g->ctx, x, wf, y, n, w->rows, w->cols) == 0)
+        return;
+    llama_gpu_matvec_nx(g->ctx, w, x, y, n);
+}
+
+/* The widen scratch for the largest BF16 projection, once. 1 when the GEMM can run. */
+static int gemm_ready(pn_llama_gpu *g)
+{
+    if (g->batch.wf32)
+        return 1;
+    if (!fc_widen_bf16_available_ctx(g->ctx))
+        return 0;
+    size_t most = 0;
+    for (int i = 0; i < g->n_layers; i++) {
+        const llama_gpu_layer *d = &g->layers[i];
+        const llama_gpu_weight *ws[] = { &d->wq, &d->wk, &d->wv, &d->wo, &d->w_gate, &d->w_up, &d->w_down };
+        for (int j = 0; j < 7; j++)
+            if (ws[j]->type == GGUF_QUANT_BF16 && (size_t)ws[j]->rows * ws[j]->cols > most)
+                most = (size_t)ws[j]->rows * ws[j]->cols;
+    }
+    if (most == 0)
+        return 1;   /* F32 weights only: no scratch */
+    g->batch.wf32 = fc_buffer_alloc_ctx(g->ctx, most * sizeof(float));
+    return g->batch.wf32 != NULL;
+}
+
 void llama_cuda_batch_free(llama_gpu_batch *b)
 {
-    fc_buffer *all[] = { b->x, b->normed, b->q, b->k, b->v, b->attn, b->proj, b->gate, b->up };
+    fc_buffer *all[] = { b->x, b->normed, b->q, b->k, b->v, b->attn, b->proj, b->gate, b->up, b->wf32 };
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++)
         fc_buffer_free(all[i]);
     memset(b, 0, sizeof *b);
@@ -90,8 +148,9 @@ static int all_have_nx(const pn_llama_gpu *g)
     return 1;
 }
 
-/* One layer over n rows at pos0. 0, or -1 when flash prefill refused the shape. */
-static int prefill_layer(pn_model *model, pn_llama_gpu *g, int layer, int pos0, int n)
+/* One layer over n rows at pos0 (gemm: the projections take the GEMM). 0, or -1 when flash prefill
+ * refused the shape. */
+static int prefill_layer(pn_model *model, pn_llama_gpu *g, int layer, int pos0, int n, int gemm)
 {
     const pn_config *cfg = &model->config;
     llama_gpu_layer *d = &g->layers[layer];
@@ -100,9 +159,9 @@ static int prefill_layer(pn_model *model, pn_llama_gpu *g, int layer, int pos0, 
     float eps = cfg->rms_norm_eps;
 
     fc_rms_norm_nx_ctx(ctx, b->x, d->attn_norm, b->normed, g->n_embd, eps, n);
-    llama_gpu_matvec_nx(ctx, &d->wq, b->normed, b->q, n);
-    llama_gpu_matvec_nx(ctx, &d->wk, b->normed, b->k, n);
-    llama_gpu_matvec_nx(ctx, &d->wv, b->normed, b->v, n);
+    proj(g, gemm, &d->wq, b->normed, b->q, n);
+    proj(g, gemm, &d->wk, b->normed, b->k, n);
+    proj(g, gemm, &d->wv, b->normed, b->v, n);
     fc_qk_rms_norm_ctx(ctx, b->q, d->q_norm, n * g->n_head, g->head_dim, eps);
     fc_qk_rms_norm_ctx(ctx, b->k, d->k_norm, n * g->n_kv_head, g->head_dim, eps);
     int rope_pos0 = LLAMA_CUDA_ROPE_POS0(pos0);
@@ -116,14 +175,14 @@ static int prefill_layer(pn_model *model, pn_llama_gpu *g, int layer, int pos0, 
                                   g->n_kv_head, g->head_dim, g->kv_cap, pos0, n, 0, 0,
                                   1.0f / sqrtf((float)g->head_dim)) != 0)
         return -1;
-    llama_gpu_matvec_nx(ctx, &d->wo, b->attn, b->proj, n);
+    proj(g, gemm, &d->wo, b->attn, b->proj, n);
     fc_add_ctx(ctx, b->x, b->proj, b->x, n * g->n_embd);
 
     fc_rms_norm_nx_ctx(ctx, b->x, d->ffn_norm, b->normed, g->n_embd, eps, n);
-    llama_gpu_matvec_nx(ctx, &d->w_gate, b->normed, b->gate, n);
-    llama_gpu_matvec_nx(ctx, &d->w_up, b->normed, b->up, n);
+    proj(g, gemm, &d->w_gate, b->normed, b->gate, n);
+    proj(g, gemm, &d->w_up, b->normed, b->up, n);
     fc_moe_silu_mul_ctx(ctx, b->gate, b->up, b->gate, n * g->n_ff);
-    llama_gpu_matvec_nx(ctx, &d->w_down, b->gate, b->proj, n);
+    proj(g, gemm, &d->w_down, b->gate, b->proj, n);
     fc_add_ctx(ctx, b->x, b->proj, b->x, n * g->n_embd);
     return 0;
 }
@@ -148,7 +207,7 @@ tm_tensor *pn_llama_prefill_cuda(pn_model *model, const uint32_t *tokens,
     pn_llama_gpu *g = (pn_llama_gpu *)model->gpu;
     if (!g || !g->on_die || n_tokens <= 0 || !all_have_nx(g))
         return NULL;
-    int chunk = prefill_chunk_rows(), pos0 = state->pos;
+    int chunk = prefill_chunk_rows(), gemm_rows = prefill_gemm_rows(), pos0 = state->pos;
     if (chunk > n_tokens)
         chunk = n_tokens;
     if (batch_reserve(g, chunk) != 0 ||
@@ -157,8 +216,9 @@ tm_tensor *pn_llama_prefill_cuda(pn_model *model, const uint32_t *tokens,
     for (int i0 = 0; i0 < n_tokens; i0 += chunk) {
         int n = n_tokens - i0 < chunk ? n_tokens - i0 : chunk;
         stage_rows(model, g, tokens, embd_rows, i0, n);
+        int gemm = gemm_rows > 0 && n >= gemm_rows && gemm_ready(g);
         for (int layer = 0; layer < g->n_layers; layer++)
-            if (prefill_layer(model, g, layer, pos0 + i0, n) != 0) {
+            if (prefill_layer(model, g, layer, pos0 + i0, n, gemm) != 0) {
                 fprintf(stderr, "llama: flash prefill refused (pos %d, %d rows)\n", pos0 + i0, n);
                 return NULL;   /* device rows past kv_valid are unused; state unchanged */
             }
