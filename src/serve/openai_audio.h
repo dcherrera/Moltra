@@ -36,6 +36,7 @@
 #define PN_AUDIO_ESERVER (-1)     /* 500 */
 #define PN_AUDIO_EBADAUDIO (-2)   /* 400: the file is not audio the backend reads */
 #define PN_AUDIO_ESTOPPED (-3)    /* the delta callback asked to stop (client gone) */
+#define PN_AUDIO_ETOOLONG (-4)    /* 413: a live session's audio would pass the model's longest pass */
 
 typedef struct {
     const char *language;   /* the model's language name ("English") to force, or NULL */
@@ -62,10 +63,22 @@ typedef struct {
                       const pn_audio_asr_opts *opts, pn_audio_delta_fn on_delta, void *user,
                       pn_audio_asr_result *out, char *err, size_t err_cap);
     void (*result_free)(pn_audio_asr_result *r);
+    /* Live sessions (openai_audio_stream.c; NULL = not offered). The stream borrows state; every call runs under
+     * the model's lock. open: NULL with a plain-words reason in err. push: mono float PCM at the open rate; the
+     * re-decodes run (>= 0), PN_AUDIO_ESERVER or PN_AUDIO_ETOOLONG. dictate: 0 or -1. finish: a PN_AUDIO_* code. */
+    void *(*stream_open)(pn_model *model, pn_state *state, int sample_rate, const pn_audio_asr_opts *opts,
+                         const pn_asr_stream_opts *stream_opts, char *err, size_t err_cap);
+    int  (*stream_push)(void *stream, const float *pcm, size_t n);
+    void (*stream_get)(void *stream, pn_asr_stream_info *out);
+    int  (*stream_dictate)(void *stream, double start_s);
+    int  (*stream_finish)(void *stream, pn_audio_asr_result *out, char *err, size_t err_cap);
+    void (*stream_close)(void *stream);
 } pn_audio_backend;
 
 /** Install (or clear, NULL) the process-wide backend. Call before serving. */
 void oai_audio_set_backend(const pn_audio_backend *backend);
+/* The installed backend, or NULL. */
+const pn_audio_backend *oai_audio_backend(void);
 
 /** 1 when the installed backend transcribes with this model (for capabilities lists). */
 int oai_audio_model_transcribes(const pn_model *model);
@@ -88,6 +101,9 @@ typedef struct {
  * Parse req's multipart body into *out (pointing into req->body). Returns 0, or -1 after
  * answering the client. Split out so tests drive it without a registry.
  */
+/* The registry entry for `name` (one loaded model also answers for any name outside gateway mode), or NULL with
+ * the error sent. The caller mr_releases it. */
+mr_entry *oai_audio_route(int client_fd, mr_registry *reg, const char *name);
 int oai_audio_parse(int client_fd, const hs_request *req, pn_tx_request *out);
 
 /**

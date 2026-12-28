@@ -73,6 +73,7 @@
 #include "gateway_request_gate.h"
 #include "asr_backend.h"
 #include "openai_audio.h"
+#include "openai_audio_stream.h"
 #include "openai_embeddings.h"
 #include "openai_frames.h"
 #include "openai_music.h"
@@ -515,6 +516,18 @@ static int dispatch(int cfd, serve_ctx *ctx, const hs_request *req)
             return 0;
         }
         oai_handle_transcriptions(cfd, ctx->reg, req);
+        pn_serve_generation_leave();
+        return 0;
+    }
+    if (oai_audio_session_route(req)) {
+        /* Live sessions decode on push: bracketed like the transcription route. */
+        if (pn_serve_generation_enter() != 0) {
+            hs_send_error_ex(cfd, 503, "server_shutting_down",
+                             "the server is shutting down; retry shortly",
+                             "Retry-After: 1\r\n");
+            return 0;
+        }
+        oai_handle_transcription_sessions(cfd, ctx->reg, req);
         pn_serve_generation_leave();
         return 0;
     }
