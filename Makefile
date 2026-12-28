@@ -1038,6 +1038,8 @@ LOCAL_TESTS_FULL += tests/test_local_loads_by_person tests/test_local_serve_prin
 	tests/test_local_seats
 # Desktop mode: the mac-cpu budget, the fit refusal, load cancel.
 LOCAL_TESTS_FULL += tests/test_local_desktop_fit
+LOCAL_KEYED_TESTS = tests/test_local_flow tests/test_local_unit_types tests/test_local_p2p tests/test_local_desktop_load
+LOCAL_KEYED_SRC   = src/local/local_load.c src/local/catalog.c src/local/catalog_manifest.c
 
 # Build + run tests. Every tests/test_*.c is a host test that `make test` builds and runs, except
 # TESTS_NOT_IN_SUITE (run by hand: GPU, TT card, model file or long runs) and TESTS_BUILD_ONLY. A new
@@ -1122,8 +1124,10 @@ TEST_SHARD  ?= 0
 ifeq ($(TEST_SHARDS),1)
 HOST_TESTS = $(HOST_TESTS_ALL)
 else
-HOST_TESTS_ORDERED = $(filter $(HOST_TESTS_ALL),$(TESTS_HEAVY)) $(filter-out $(TESTS_HEAVY),$(HOST_TESTS_ALL))
-HOST_TESTS = $(shell echo '$(HOST_TESTS_ORDERED)' | tr ' ' '\n' | awk -v i=$(TEST_SHARD) -v n=$(TEST_SHARDS) '(NR-1)%n==i')
+# test_tts_qwen3tts reads the checkpoint test_qwen3tts_model writes: it always runs in the same shard, after it.
+HOST_TESTS_ORDERED = $(filter $(HOST_TESTS_ALL),$(TESTS_HEAVY)) $(filter-out $(TESTS_HEAVY) tests/test_tts_qwen3tts,$(HOST_TESTS_ALL))
+HOST_TESTS_PICKED = $(shell echo '$(HOST_TESTS_ORDERED)' | tr ' ' '\n' | awk -v i=$(TEST_SHARD) -v n=$(TEST_SHARDS) '(NR-1)%n==i')
+HOST_TESTS = $(HOST_TESTS_PICKED) $(if $(filter tests/test_qwen3tts_model,$(HOST_TESTS_PICKED)),tests/test_tts_qwen3tts)
 endif
 HOST_TEST_RUNS = $(filter-out $(addprefix tests/,$(TESTS_BUILD_ONLY)),$(HOST_TESTS))
 
@@ -3240,8 +3244,15 @@ clean:
 # ============================================================
 # LOCAL_TESTS_FULL is defined above the test: rule.
 
-$(LOCAL_TESTS_FULL): tests/%: tests/%.c tests/local_test_support.h $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+$(filter-out $(LOCAL_KEYED_TESTS),$(LOCAL_TESTS_FULL)): tests/%: tests/%.c tests/local_test_support.h $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ $< $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The keyed tests (defined above) compile with -DPN_LOCAL_TEST_CATALOG_KEY (target-specific CFLAGS), which
+# three of the serve's units read: those are compiled from source for them, the rest link the shared objects.
+LOCAL_KEYED_OBJ = $(patsubst %,$(LIB_OBJDIR)/%.o,$(LOCAL_KEYED_SRC))
+$(filter-out tests/test_local_desktop_load,$(LOCAL_KEYED_TESTS)): tests/%: tests/%.c tests/local_test_support.h $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ $< $(PN_OBJ) $(filter-out $(LOCAL_KEYED_OBJ),$(SERVE_OBJ)) $(LOCAL_KEYED_SRC) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 tests/test_sampling_defaults: tests/test_sampling_defaults.c src/serve/sampling_defaults.c src/serve/json_reader.c src/serve/json_writer.c $(ALL_HDR)
@@ -3545,8 +3556,8 @@ tests/kokoro_text_ids: tests/kokoro_text_ids.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HD
 
 # Desktop mode with a real model over the socket: refusal, cancel (held open by the test-only hook), serving.
 tests/test_local_desktop_load: CFLAGS += -DPN_LOCAL_TEST_CATALOG_KEY -DPN_LOCAL_TEST_LOAD_HOLD
-tests/test_local_desktop_load: tests/test_local_desktop_load.c tests/local_test_support.h $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_local_desktop_load.c $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) \
+tests/test_local_desktop_load: tests/test_local_desktop_load.c tests/local_test_support.h $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_local_desktop_load.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # The serve's sockets are close-on-exec (children never hold them).
