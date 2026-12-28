@@ -3321,7 +3321,8 @@ tests/test_qwen3tts_sample: tests/test_qwen3tts_sample.c src/models/qwen3tts_sam
 
 # Qwen3-TTS end to end on a tiny random checkpoint (convert, pn_load, generate, decode): run under the guard.
 tests/test_qwen3tts_model: tests/test_qwen3tts_model.c $(PN_SRC) $(FOUNDRY_SRC) $(QWEN3TTS_CONVERT_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_qwen3tts_model.c $(sort $(PN_SRC) $(FOUNDRY_SRC) $(QWEN3TTS_CONVERT_SRC)) \
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3tts_model.c \
+		$(filter-out %.a,$(sort $(PN_SRC) $(FOUNDRY_SRC) $(QWEN3TTS_CONVERT_SRC))) $(filter %.a,$(PN_SRC)) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Qwen3-TTS G1a tool: generate the reference job's lines, write WAVs, compare with the reference WAVs.
