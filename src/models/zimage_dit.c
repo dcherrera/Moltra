@@ -141,6 +141,13 @@ static int timestep(const zim_model *m, float sigma, pn_dit_buf **adaln, pn_dit_
     rc = rc ? rc : o->gemm(o->backend, *adaln, hid, &m->t_mlp2, 1);
     rc = rc ? rc : o->copy(o->backend, tmp, 0, *adaln, 0, 256);
     rc = rc ? rc : o->silu(o->backend, tmp, 256);
+    /* probe only: PN_ZIMAGE_FADA_BF16=1 rounds final_ada's input to bf16, as sd.cpp's final_layer.adaLN_modulation.1 */
+    if (rc == 0 && getenv("PN_ZIMAGE_FADA_BF16")) {
+        rc = o->download(o->backend, emb, tmp, 0, 256);
+        for (int i = 0; i < 256; i++)
+            emb[i] = probe_bf16(emb[i]);
+        rc = rc ? rc : o->upload(o->backend, tmp, 0, emb, 256);
+    }
     rc = rc ? rc : o->gemm(o->backend, *fscale, tmp, &m->final_ada, 1);
     pn_dit_buf *tmpf[] = { e, hid, tmp };
     for (int i = 0; i < 3; i++)
