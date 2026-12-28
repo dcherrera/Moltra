@@ -23,6 +23,7 @@
 #include "load_progress.h"
 #include "pn_log.h"
 #include "qweight.h"
+#include "../models/rife.h"
 #include "../models/rife_model.h"
 #ifdef USE_THREADS
 #include "threadpool/threadpool.h"
@@ -207,8 +208,10 @@ int pn_model_status_get(const pn_model *model, pn_model_status *out)
     out->backend = pn_model_on_accelerator(model) ? "accelerator" : "cpu";
     out->weights_bytes = model->path && stat(model->path, &st) == 0 ? (uint64_t)st.st_size : 0;
     out->host_bytes = model->host_admitted;
+    pn_model_stats_read(model, &out->rtf_last, &out->rtf_p50, &out->audio_s_total, &out->decode_tok_s);
     if (model->config.arch == PN_ARCH_RIFE && model->weights) {
         out->arch = "rife";
+        out->backend = pn_rife_model_ops((pn_rife_model *)model->weights)->name;
         pn_rife_model_stats((pn_rife_model *)model->weights, &out->s_per_frame_last, &out->frames_total, &out->busy);
     }
     return 0;

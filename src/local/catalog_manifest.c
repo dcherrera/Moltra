@@ -190,11 +190,24 @@ static int parse_hardware(parse_ctx *pc, const jr_value *h, pn_cat_profile *p, c
     return 0;
 }
 
-static int parse_measured(parse_ctx *pc, const jr_value *m, pn_cat_measured *out, const char *where)
+static int parse_measured(parse_ctx *pc, const jr_value *m, pn_cat_measured *out, bool transcription,
+                          const char *where)
 {
     const jr_value *tok = jr_object_get(m, "decode_tok_s");
     const jr_value *ttft = jr_object_get(m, "ttft");
 
+    if (transcription) {
+        const jr_value *rtf = jr_object_get(m, "rtf"), *wer = jr_object_get(m, "wer");
+        out->rtf_p50 = get_num(rtf, "p50", 0);
+        out->rtf_p95 = get_num(rtf, "p95", 0);
+        out->wer_clean = get_num(wer, "clean", 0);
+        out->wer_other = get_num(wer, "other", 0);
+        /* A profile ships only with measured numbers. */
+        if (!(out->rtf_p50 > 0) || !(out->rtf_p95 >= out->rtf_p50) || !(out->wer_clean > 0) ||
+            !(out->wer_other > 0))
+            return bad(pc, where, "measured numbers missing (rtf.p50, rtf.p95 >= p50, wer.clean, wer.other)");
+        return 0;
+    }
     out->decode_tok_s_8k = get_num(tok, "8k", 0);
     out->decode_tok_s_14k = get_num(tok, "14k", 0);
     out->decode_tok_s_32k = get_num(tok, "32k", 0);
@@ -259,7 +272,7 @@ static int parse_options(parse_ctx *pc, const jr_value *o, pn_cat_profile *p, co
     return 0;
 }
 
-static int parse_profile(parse_ctx *pc, const jr_value *o, pn_cat_profile *p, const char *model)
+static int parse_profile(parse_ctx *pc, const jr_value *o, pn_cat_profile *p, const char *model, bool transcription)
 {
     char where[160];
     const jr_value *load = jr_object_get(o, "load");
@@ -292,7 +305,7 @@ static int parse_profile(parse_ctx *pc, const jr_value *o, pn_cat_profile *p, co
         return bad(pc, where, serr);
     if (parse_options(pc, jr_object_get(o, "options"), p, where) != 0)
         return -1;
-    return parse_measured(pc, jr_object_get(o, "measured"), &p->measured, where);
+    return parse_measured(pc, jr_object_get(o, "measured"), &p->measured, transcription, where);
 }
 
 /* The model's text fields and capabilities. */
@@ -361,7 +374,8 @@ static int parse_model(parse_ctx *pc, const jr_value *o, pn_cat_model *m)
     if (jr_array_len(profiles) < 1 || jr_array_len(profiles) > PN_CAT_MAX_PROFILES)
         return bad(pc, where, "profiles");
     for (int i = 0; i < jr_array_len(profiles); i++)
-        if (parse_profile(pc, jr_array_get(profiles, i), &m->profiles[m->n_profiles++], m->id))
+        if (parse_profile(pc, jr_array_get(profiles, i), &m->profiles[m->n_profiles++], m->id,
+                          pn_cat_model_has_capability(m, "transcription")))
             return -1;
     return check_file_unit_types(pc, m, where);
 }
@@ -467,6 +481,14 @@ bool pn_cat_kv_type_allowed(const char *unit_type, const char *kv_type)
 bool pn_cat_file_needed(const pn_cat_file *f, unsigned units)
 {
     return f->unit_types == 0 || (f->unit_types & units) != 0;
+}
+
+bool pn_cat_model_has_capability(const pn_cat_model *m, const char *cap)
+{
+    for (int i = 0; m && cap && i < m->n_capabilities; i++)
+        if (strcmp(m->capabilities[i], cap) == 0)
+            return true;
+    return false;
 }
 
 void pn_cat_model_for_units(const pn_cat_model *model, unsigned units, pn_cat_model *out)

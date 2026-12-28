@@ -25,13 +25,14 @@ extern "C" {
 typedef struct pn_rife_model pn_rife_model;
 
 /**
- * Open `path` (GGUF or a .ingot of one, arch `rife`), decode a coded file's tensors and bind them.
+ * Open `path` (GGUF or a .ingot of one, arch `rife`), decode a coded file's tensors and bind them. `die` >= 0
+ * (USE_CUDA builds): run on that GPU die, the weights uploaded; -1 (or PN_RIFE_OPS=cpu): on the host.
  *
  * @return  the model, or NULL with the reason in err
  *
  * Thread-safe: yes. Reentrant: yes. Signal-safe: no
  */
-pn_rife_model *pn_rife_model_open(const char *path, char *err, size_t err_cap);
+pn_rife_model *pn_rife_model_open(const char *path, int die, char *err, size_t err_cap);
 void pn_rife_model_close(pn_rife_model *m);
 
 /** Last request's seconds per frame (0 = none yet), frames made since the open, and whether a request runs. */
@@ -39,6 +40,9 @@ void pn_rife_model_stats(pn_rife_model *m, double *s_per_frame_last, uint64_t *f
 
 /** The op table the model runs on. */
 const struct pn_rife_ops *pn_rife_model_ops(const pn_rife_model *m);
+
+/** 1 when the weights and the net live on a die (the CUDA table), else 0. */
+int pn_rife_model_on_die(const pn_rife_model *m);
 
 /** Head features computed since the open (each new keyframe content costs one). */
 uint64_t pn_rife_model_heads(pn_rife_model *m);

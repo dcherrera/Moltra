@@ -3,7 +3,8 @@
 /**
  * @file   rife_cli.c
  * @brief  `moltra interpolate`: the in-betweens of two PNG keyframes from a RIFE model, as PNGs
- *         (<out>/frame_NN.png, NN from 01), with the seconds per frame on stderr.
+ *         (<out>/frame_NN.png, NN from 01), with the seconds per frame on stderr. On one die in a CUDA build
+ *         unless --cpu.
  *
  * @status None
  * @issues None
@@ -40,7 +41,7 @@ static double now_s(void)
 static void usage(void)
 {
     fprintf(stderr, "usage: moltra interpolate --model rife.gguf --a a.png --b b.png (--n N | --times t,t,...)\n"
-                    "                          [--scale 1.0|0.5] --out DIR\n");
+                    "                          [--scale 1.0|0.5] [--cpu] --out DIR\n");
 }
 
 static unsigned char *read_all(const char *path, size_t *n)
@@ -111,9 +112,13 @@ static int on_frame(int i, float t, const uint8_t *rgb, void *user)
 int pn_rife_cli_main(int argc, char **argv)
 {
     const char *model_path = NULL, *a = NULL, *b = NULL, *out = NULL, *times_s = NULL;
-    int n = 0, w0, h0, w1, h1, rc = 1;
+    int n = 0, w0, h0, w1, h1, rc = 1, cpu = 0;
     float scale = 1.0f, times[MAX_TIMES];
     for (int i = 1; i < argc; i += 2) {
+        if (strcmp(argv[i], "--cpu") == 0) {
+            cpu = 1, i--;
+            continue;
+        }
         const char *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!v) {
             usage();
@@ -158,7 +163,7 @@ int pn_rife_cli_main(int argc, char **argv)
         fprintf(stderr, "interpolate: %s is %dx%d, %s is %dx%d\n", a, w0, h0, b, w1, h1);
         goto done;
     }
-    pn_open_opts oo = { .profile = "cpu" };
+    pn_open_opts oo = { .profile = cpu ? "cpu" : NULL };  /* default placement: one die in a CUDA build */
     double t0 = now_s();
     if (!(m = pn_open(model_path, &oo, err, sizeof(err)))) {
         fprintf(stderr, "interpolate: %s\n", err);

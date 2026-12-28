@@ -58,9 +58,13 @@ static void write_profile(json_writer *jw, const pn_cat_profile *p)
     jw_printf(jw, "\"mtp\":%s},\"sampling\":", p->mtp ? "true" : "false");
     write_sampling(jw, &p->sampling);
     jw_printf(jw, ",\"measured\":{\"decode_tok_s\":{\"8k\":%g,\"14k\":%g,\"32k\":%g},"
-                  "\"ttft\":{\"prompt_tokens\":%d,\"seconds\":%g},\"context_window\":%d}}",
+                  "\"ttft\":{\"prompt_tokens\":%d,\"seconds\":%g},\"context_window\":%d",
               m->decode_tok_s_8k, m->decode_tok_s_14k, m->decode_tok_s_32k,
               m->ttft_prompt_tokens, m->ttft_s, m->context_window);
+    if (m->rtf_p50 > 0)   /* a transcription profile: its numbers beside the (zero) chat ones */
+        jw_printf(jw, ",\"rtf\":{\"p50\":%g,\"p95\":%g},\"wer\":{\"clean\":%g,\"other\":%g}", m->rtf_p50,
+                  m->rtf_p95, m->wer_clean, m->wer_other);
+    jw_printf(jw, "}}");
 }
 
 /* L3: "options": the context x users choices that fit the units free now,
