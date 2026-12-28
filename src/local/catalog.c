@@ -44,6 +44,49 @@ int pn_catalog_trusted_keys(pn_minisign_pubkey *out, int max)
     return n;
 }
 
+int pn_catalog_check_files(const char *manifest_path, const char *sig_path,
+                           const pn_minisign_pubkey *keys, int n_keys, FILE *out, FILE *err)
+{
+    char *text = NULL, *sig = NULL, why[256];
+    size_t len = 0;
+    pn_minisign_pubkey own[MAX_KEYS];
+    pn_catalog_manifest *m = calloc(1, sizeof(*m));
+    int rc = 1;
+
+    if (!m || pn_local_read_file(manifest_path, CATALOG_MAX_BYTES, &text, &len) != 0) {
+        fprintf(err, "cannot read %s\n", manifest_path);
+        goto done;
+    }
+    if (pn_cat_manifest_parse(text, m, why, sizeof(why)) != 0) {
+        fprintf(err, "manifest refused: %s\n", why);
+        goto done;
+    }
+    fprintf(out, "manifest ok: version %lld, %d model(s)\n", m->version, m->n_models);
+    fflush(out);
+    if (sig_path) {
+        if (!keys) {
+            n_keys = pn_catalog_trusted_keys(own, MAX_KEYS);
+            keys = own;
+        }
+        if (pn_local_read_file(sig_path, 4096, &sig, NULL) != 0) {
+            fprintf(err, "signature refused: cannot read %s\n", sig_path);
+            goto done;
+        }
+        if (pn_minisign_verify((const uint8_t *)text, len, sig, keys, n_keys, NULL, NULL, why,
+                               sizeof(why)) != 0) {
+            fprintf(err, "signature refused: %s\n", why);
+            goto done;
+        }
+        fprintf(out, "signature ok (trusted by this build)\n");
+    }
+    rc = 0;
+done:
+    free(text);
+    free(sig);
+    free(m);
+    return rc;
+}
+
 static void state_path(const pn_catalog *c, const char *name, char *out, size_t cap)
 {
     if (pn_local_path_join(out, cap, c->dir, name) != 0)

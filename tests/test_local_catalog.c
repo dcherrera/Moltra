@@ -635,6 +635,57 @@ static void test_qwen4_kv_and_margin(void)
     free(m);
 }
 
+/* pn_catalog_check_files (check-catalog, build/tools/catalog_check) on `json` + `sig`
+ * with `n` keys; what it printed goes to out / err. */
+static int check_files(const char *json, const char *sig, const pn_minisign_pubkey *k, int n,
+                       char **out, char **err)
+{
+    size_t no = 0, ne = 0;
+    FILE *fo = open_memstream(out, &no), *fe = open_memstream(err, &ne);
+    int rc = pn_catalog_check_files(json, sig, k, n, fo, fe);
+    fclose(fo);
+    fclose(fe);
+    return rc;
+}
+
+static void test_check_files(void)
+{
+    pn_minisign_pubkey k;
+    char *out = NULL, *err = NULL;
+
+    printf("check_files:\n");
+    lt_make_dir(STATE);
+    int nk = test_keys(&k);
+    CHECK(check_files(FX "catalog_v2.json", FX "catalog_v2.json.minisig", &k, nk, &out, &err) == 0 &&
+          strstr(out, "manifest ok: version 2,") && strstr(out, "signature ok") && !err[0],
+          "a signed catalog checks: version and signature");
+    free(out), free(err);
+    CHECK(check_files(FX "catalog_v2.json", NULL, &k, nk, &out, &err) == 0 && !strstr(out, "signature"),
+          "no signature given: the manifest alone");
+    free(out), free(err);
+    CHECK(check_files(FX "catalog_v2_tampered.json", FX "catalog_v2_tampered.json.minisig", &k, nk, &out,
+                      &err) == 1 && strstr(err, "signature refused"),
+          "a tampered catalog is refused");
+    free(out), free(err);
+    CHECK(check_files(FX "catalog_v2.json", FX "catalog_v2.json.minisig", &k, 0, &out, &err) == 1 &&
+          strstr(err, "signature refused"),
+          "no trusted key: refused");
+    free(out), free(err);
+    CHECK(check_files(FX "catalog_v2.json", FX "no_such.minisig", &k, nk, &out, &err) == 1 &&
+          strstr(err, "cannot read"),
+          "a missing signature is refused");
+    free(out), free(err);
+    FILE *f = fopen(STATE "/bad_catalog.json", "w");
+    if (f) {
+        fputs("{\"version\": \"x\"}\n", f);
+        fclose(f);
+    }
+    CHECK(check_files(STATE "/bad_catalog.json", NULL, &k, nk, &out, &err) == 1 &&
+          strstr(err, "manifest refused") && !out[0],
+          "a manifest the box's parser refuses is refused");
+    free(out), free(err);
+}
+
 int main(void)
 {
     test_accept_and_rollback();
@@ -648,5 +699,6 @@ int main(void)
     test_ingot_fields();
     test_qwen4_kv_and_margin();
     test_transcription_measured();
+    test_check_files();
     return lt_report("test_local_catalog");
 }

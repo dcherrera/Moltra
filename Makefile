@@ -3245,6 +3245,16 @@ LOCAL_CATALOG_TEST_SRC = src/local/catalog.c src/local/catalog_manifest.c src/lo
 	src/serve/json_reader.c src/serve/json_writer.c $(MONOCYPHER_SRC)
 tests/test_local_catalog: tests/test_local_catalog.c $(LOCAL_CATALOG_TEST_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_local_catalog.c $(LOCAL_CATALOG_TEST_SRC) -lm $(LDFLAGS)
+# `moltra local check-catalog` without the engine, for tools/local/sign_catalog.sh and publish_catalog.sh.
+.PHONY: catalog-check
+catalog-check: build/tools/catalog_check
+build/tools/catalog_check: tools/local/catalog_check.c $(LOCAL_CATALOG_TEST_SRC) $(ALL_HDR)
+	@mkdir -p build/tools
+	$(CC) $(CFLAGS) -o $@ tools/local/catalog_check.c $(LOCAL_CATALOG_TEST_SRC) -lm $(LDFLAGS)
+# The same, also trusting the TEST ONLY key, for tests/local/test_publish_catalog.sh.
+build/tests/catalog_check_test: tools/local/catalog_check.c $(LOCAL_CATALOG_TEST_SRC) $(ALL_HDR)
+	@mkdir -p build/tests
+	$(CC) $(CFLAGS) -DPN_LOCAL_TEST_CATALOG_KEY -o $@ tools/local/catalog_check.c $(LOCAL_CATALOG_TEST_SRC) -lm $(LDFLAGS)
 
 LOCAL_DOWNLOAD_TEST_SRC = src/local/downloader.c src/local/install_worker.c src/local/model_store.c \
 	src/local/curl_runner.c src/local/sha256.c src/local/catalog_manifest.c src/local/unit_place.c \

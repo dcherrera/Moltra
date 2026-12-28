@@ -1,3 +1,7 @@
+check=${MOLTRA_CATALOG_CHECK:-$here/build/tools/catalog_check}
+if [ -z "${MOLTRA_CATALOG_CHECK:-}" ]; then
+    make -s -C "$here" catalog-check > /dev/null || { echo "make catalog-check failed (run it in $here to see why)"; exit 1; }
+fi
 #!/bin/bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David (Corey) Herrera
@@ -23,8 +27,10 @@
 # (PN_CATALOG_KEY_CURRENT / PN_CATALOG_KEY_BACKUP). The .pub files are public;
 # the .key files never go on the VPS, in CI or in any repo.
 #
-# The manifest is checked first with the same parser the box uses
-# (`pantheon local check-catalog`), and the signature is verified after signing.
+# The manifest is checked first with the same parser the box uses (build/tools/catalog_check,
+# `make catalog-check`: seconds, no engine build), and after signing the signature is checked
+# with the keys the boxes trust. MOLTRA_CATALOG_CHECK names another checker (tests only).
+# tools/local/publish_catalog.sh runs this, uploads, and checks what the repos serve.
 # Publish catalog.json and catalog.json.minisig side by side.
 set -euo pipefail
 
@@ -42,19 +48,17 @@ key=$(catalog_key "$which_key")
 
 command -v minisign > /dev/null || { echo "minisign is not installed (brew install minisign)"; exit 1; }
 [ -f "$key" ] || { echo "no secret key at $key (see the setup notes at the top of this script)"; exit 1; }
-[ -x "$here/pantheon" ] || { echo "build pantheon first (make pantheon) to validate the manifest"; exit 1; }
+check=${MOLTRA_CATALOG_CHECK:-$here/build/tools/catalog_check}
+if [ -z "${MOLTRA_CATALOG_CHECK:-}" ]; then
+    make -s -C "$here" catalog-check > /dev/null || { echo "make catalog-check failed (run it in $here to see why)"; exit 1; }
+fi
 
-"$here/pantheon" local check-catalog "$manifest"
+"$check" "$manifest"
 if grep -Eq '"revision":[[:space:]]*"0{40}"' "$manifest"; then
     echo "placeholder revision (40 zeros) in $manifest: put each file's HF upload commit in first"
     exit 1
 fi
 version=$(sed -n 's/^[[:space:]]*"version":[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$manifest" | head -1)
 minisign -S -s "$key" -m "$manifest" -x "$manifest.minisig" -t "pantheon catalog version $version"
-pub="${key%.key}.pub"
-if [ -f "$pub" ]; then
-    minisign -V -p "$pub" -m "$manifest" -x "$manifest.minisig" > /dev/null
-    echo "signed and verified: $manifest.minisig (version $version)"
-else
-    echo "signed: $manifest.minisig (version $version); no $pub next to the key to verify with"
-fi
+"$check" "$manifest" "$manifest.minisig" > /dev/null || { echo "the new signature does not verify with the keys the boxes trust"; exit 1; }
+echo "signed and verified: $manifest.minisig (version $version)"

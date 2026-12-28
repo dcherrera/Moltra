@@ -36,7 +36,11 @@ jobs:
 
       - name: Tools (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev
+        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev minisign
+
+      - name: Tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install minisign
 
       - name: Build
         run: make -j4 PORTABLE=1 USE_BLAS=1 pantheon
@@ -49,6 +53,9 @@ jobs:
 
       - name: Catalog key names (MOLTRA_CATALOG_KEY + the old name)
         run: sh tests/catalog_key_names.sh
+
+      - name: Catalog publish script (TEST key, a fake hf, no network)
+        run: make PORTABLE=1 USE_BLAS=1 build/tests/catalog_check_test && bash tests/local/test_publish_catalog.sh
 
       - name: Host tests
         run: make -j4 PORTABLE=1 USE_BLAS=1 test
