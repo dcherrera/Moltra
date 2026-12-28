@@ -60,7 +60,10 @@ static void on_step(void *user, int step, int k, const float *logits, int n, int
     forced_t *t = user;
     if (k > 0) {   /* the code predictor: the reference gives its picks, not its logits */
         if (step < t->frames) {
-            int ok = picked == t->ref[(size_t)step * CB + k];
+            const int want = t->ref[(size_t)step * CB + k], ok = picked == want;
+            if (!ok)   /* how close was it: our logit of our pick over our logit of the reference's code */
+                printf("  forced: code predictor miss frame %d codebook %d: ours %d, ref %d, our gap %.4f\n", step, k,
+                       picked, want, (double)logits[picked] - logits[want]);
             t->agree_cp += ok;
             t->total_cp++;
             t->frame_ok &= ok;

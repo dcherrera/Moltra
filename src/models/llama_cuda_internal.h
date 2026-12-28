@@ -53,6 +53,7 @@ typedef struct {
 typedef struct {
     int rows;
     fc_buffer *x, *normed, *q, *k, *v, *attn, *proj, *gate, *up;
+    fc_buffer *wf32;        /* one projection widened to f32 for the GEMM (largest weight) */
 } llama_gpu_batch;
 
 typedef struct {

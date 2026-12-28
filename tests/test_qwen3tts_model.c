@@ -379,6 +379,10 @@ int main(void)
     CHECK(p1[0] == a[0] && memcmp(t1.l0, t2.l0, sizeof(float) * (size_t)t1.n) == 0,
           "step 0 is the prompt's: same logits, the free run's pick");
     CHECK(memcmp(t1.l1, t2.l1, sizeof(float) * (size_t)t1.n) != 0, "the forced frame 0 is what step 1 reads");
+    int masked = 0;
+    for (int i = 0; i < t1.n; i++)
+        masked += t1.l0[i] < -1e29f;
+    CHECK(t1.n > CVOC && masked == 0, "the talker logits reach on_step unmasked (%d of %d masked)", masked, t1.n);
     int cp_moved = 0;
     for (int k = 2; k < 16; k++)
         cp_moved |= p1[k] != p3[k];

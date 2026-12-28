@@ -2,9 +2,9 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 #include "engine.h"
 #include "../models/qwen3_asr_load.h"
-#include "../models/llama_q8_load.h"
-#include "../models/qwen3tts_cp_dev.h"
 #include "../models/qwen3tts_model.h"
+#include "../models/qwen3tts_cp_dev.h"
+#include "../models/llama_q8_load.h"
 #include "engine_pool.h"
 #include "pn_log.h"
 #include "grammar_mask_shortlist.h"
@@ -1320,17 +1320,17 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
 
     /* Only the Qwen4 loader decodes a coded GGUF's tensors (layer by layer at upload); every other
      * loader reads the mapping directly, whose coded bytes fault. */
-    /* Qwen3-ASR decodes every tensor once here (it computes from the decoded weights on the CPU).
+    /* Qwen3-ASR and Qwen3-TTS decode every tensor once here (they compute from the decoded weights on the CPU).
      * A CUDA build that may upload decodes only what loading reads on the host: the GPU uploads
      * decode, upload and release the rest a layer at a time, and the ASR block below decodes
-     * the rest if the model stays on the CPU. Qwen3-TTS decodes all of it. */
+     * the rest if the model stays on the CPU. */
     pn_gguf_tensor_pick asr_pick = NULL;
 #if defined(USE_CUDA) && defined(PN_HAVE_ASR_CUDA)
-    if (!(opts && opts->cpu_only))
+    if (!(opts && opts->cpu_only) && arch == PN_ARCH_QWEN3_ASR)
         asr_pick = pn_qwen3_asr_host_pick;
 #endif
     if (pn_gguf_is_coded(gguf) && (arch == PN_ARCH_QWEN3_ASR || arch == PN_ARCH_QWEN3_TTS) &&
-        pn_gguf_acquire(gguf, arch == PN_ARCH_QWEN3_ASR ? asr_pick : NULL, gguf, 4) != 0) {
+        pn_gguf_acquire(gguf, asr_pick, gguf, 4) != 0) {
         pn_load_guard_refuse(path, "the .ingot weights did not decode");
         pn_gguf_close(gguf);
         return NULL;
