@@ -230,6 +230,17 @@ fc_buffer *llama_gpu_vec_upload(fc_cuda_ctx *ctx, const float *src, int n)
 void llama_gpu_matvec(fc_cuda_ctx *ctx, const llama_gpu_weight *w, fc_buffer *x, fc_buffer *y,
                       float *x_host, float *y_host)
 {
+    if (w->warp_rows && w->bytes) {   /* opted in (llama_gpu_weight); a shape the kernel refuses falls through */
+        int rc = -1;
+        if (w->type == GGUF_QUANT_F32)
+            rc = fc_matvec_f32_wr_ctx(ctx, w->bytes, x, y, w->rows, w->cols, w->row_stride);
+        else if (w->type == GGUF_QUANT_F16)
+            rc = fc_matvec_f16_wr_ctx(ctx, w->bytes, x, y, w->rows, w->cols, w->row_stride);
+        else if (w->type == GGUF_QUANT_BF16)
+            rc = fc_matvec_bf16_wr_ctx(ctx, w->bytes, x, y, w->rows, w->cols, w->row_stride);
+        if (rc == 0)
+            return;
+    }
     if (w->bytes) {
         switch (w->type) {
         case GGUF_QUANT_Q3_K:
