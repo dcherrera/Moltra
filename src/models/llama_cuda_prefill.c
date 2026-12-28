@@ -212,6 +212,13 @@ tm_tensor *pn_llama_prefill_cuda(pn_model *model, const uint32_t *tokens,
     pn_llama_gpu *g = (pn_llama_gpu *)model->gpu;
     if (!g || !g->on_die || n_tokens <= 0 || !all_have_nx(g))
         return NULL;
+    if (n_tokens == 1) {   /* one row: the decode step (one captured graph) does it in far fewer launches */
+        const float *had = state->embd_override;
+        state->embd_override = embd_rows && embd_rows[0] ? embd_rows[0] : NULL;
+        tm_tensor *t = pn_llama_forward_cuda(model, tokens[0], state);
+        state->embd_override = had;
+        return t;
+    }
     int chunk = prefill_chunk_rows(), gemm_rows = prefill_gemm_rows(), pos0 = state->pos;
     if (chunk > n_tokens)
         chunk = n_tokens;
