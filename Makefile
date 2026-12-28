@@ -1036,6 +1036,7 @@ LOCAL_TESTS_FULL += tests/test_local_desktop_fit
 # commands in TEST_RUNS_<name>, in order, joined with &&.
 TESTS_NOT_IN_SUITE = \
 	test_qwen3_asr_ops_cuda \
+	test_rife_ops_cuda \
 	test_llama_cuda_dense \
 	test_2die_swap \
 	test_batch_decode_correct \
