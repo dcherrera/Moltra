@@ -18,6 +18,16 @@
 
 #include "../diffusion/pn_dit_host.h"
 
+/* probe only (not for main): PN_ZIMAGE_XEMB_BF16=1 rounds the patches to bf16 (nearest even), as sd.cpp's x_embedder
+ * input is */
+static float probe_bf16(float v) {
+    unsigned u;
+    memcpy(&u, &v, sizeof(u));
+    u = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+    memcpy(&v, &u, sizeof(v));
+    return v;
+}
+
 /* Per-forward buffers, sized for the longest row count. */
 typedef struct {
     const pn_dit_ops *o;
@@ -184,6 +194,9 @@ int zim_dit_forward(zim_model *m, const float *x, int lh, int lw, float sigma, c
                     for (int c = 0; c < C; c++)
                         patches[((size_t)(ty * tw + tx)) * pin + (py * p + px) * C + c] =
                             x[((size_t)c * lh + ty * p + py) * lw + tx * p + px];
+    if (getenv("PN_ZIMAGE_XEMB_BF16"))
+        for (size_t i = 0; i < (size_t)n_img * pin; i++)
+            patches[i] = probe_bf16(patches[i]);
     for (int i = 0; i < capP; i++)
         pos[i * 3] = i + 1;
     for (int i = 0; i < n_img; i++) {
