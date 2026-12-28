@@ -29,11 +29,17 @@
 #include "src/core/engine.h"
 #include "src/formats/gguf.h"
 #include "src/formats/gguf_ingot.h"
+#ifdef USE_CUDA
+#include "rife_ops_cuda.h"
+#endif
 
 struct pn_rife_model {
     pn_gguf_file *gguf;
     pn_rife_weights w;
     const pn_rife_ops *ops;
+    pn_rife_ops *cuda;                /* the die's table (USE_CUDA), or NULL */
+    float *dev_w[PN_RIFE_TENSORS];   /* the weights on the die, or NULL (host backends read the file) */
+    const float *t[PN_RIFE_TENSORS]; /* the weights the net reads */
     pthread_mutex_t lock;            /* one request at a time */
     pn_rife_net *net;
     int h, w_px;                     /* the net's frame size */
@@ -54,7 +60,33 @@ static double now_s(void)
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
-pn_rife_model *pn_rife_model_open(const char *path, char *err, size_t err_cap)
+/* Move the model to GPU die `die`: its op table, and the weights uploaded. */
+static int to_die(pn_rife_model *m, int die, char *err, size_t err_cap)
+{
+#ifdef USE_CUDA
+    pn_rife_tensor_spec spec[PN_RIFE_TENSORS];
+    pn_rife_expected(spec);
+    if (!(m->cuda = pn_rife_ops_cuda_new(die, err, err_cap)))
+        return -1;
+    m->ops = m->cuda;
+    for (int i = 0; i < PN_RIFE_TENSORS; i++) {
+        const size_t n = (size_t)pn_rife_numel(&spec[i]);
+        if (!(m->dev_w[i] = m->ops->alloc(m->ops->backend, n)) ||
+            m->ops->upload(m->ops->backend, m->dev_w[i], m->w.t[i], n) != 0) {
+            snprintf(err, err_cap, "cannot upload the weights to die %d", die);
+            return -1;
+        }
+        m->t[i] = m->dev_w[i];
+    }
+    return 0;
+#else
+    (void)m;
+    snprintf(err, err_cap, "die %d asked of a build without CUDA", die);
+    return -1;
+#endif
+}
+
+pn_rife_model *pn_rife_model_open(const char *path, int die, char *err, size_t err_cap)
 {
     pn_rife_model *m = calloc(1, sizeof(*m));
     if (!m) {
@@ -69,6 +101,8 @@ pn_rife_model *pn_rife_model_open(const char *path, char *err, size_t err_cap)
     if (!ops || strcmp(ops, "cpu") != 0)
         m->ops = pn_rife_ops_blas();
 #endif
+    if (getenv("PN_RIFE_OPS") && strcmp(getenv("PN_RIFE_OPS"), "cpu") == 0)
+        die = -1;
     m->gguf = pn_gguf_open_any(path);
     if (!m->gguf) {
         snprintf(err, err_cap, "cannot open %s", path);
@@ -79,6 +113,10 @@ pn_rife_model *pn_rife_model_open(const char *path, char *err, size_t err_cap)
         goto fail;
     }
     if (pn_rife_bind(m->gguf, &m->w, err, err_cap) != 0)
+        goto fail;
+    for (int i = 0; i < PN_RIFE_TENSORS; i++)
+        m->t[i] = m->w.t[i];
+    if (die >= 0 && to_die(m, die, err, err_cap) != 0)
         goto fail;
     return m;
 fail:
@@ -108,6 +146,13 @@ void pn_rife_model_close(pn_rife_model *m)
     if (!m)
         return;
     drop_net(m);
+    for (int i = 0; i < PN_RIFE_TENSORS; i++)
+        if (m->dev_w[i])
+            m->ops->free_buf(m->ops->backend, m->dev_w[i]);
+#ifdef USE_CUDA
+    if (m->cuda)
+        pn_rife_ops_cuda_free(m->cuda);
+#endif
     if (m->gguf)
         pn_gguf_close(m->gguf);
     pthread_mutex_destroy(&m->lock);
@@ -129,6 +174,11 @@ const pn_rife_ops *pn_rife_model_ops(const pn_rife_model *m)
     return m->ops;
 }
 
+int pn_rife_model_on_die(const pn_rife_model *m)
+{
+    return m->cuda != NULL;
+}
+
 uint64_t pn_rife_model_heads(pn_rife_model *m)
 {
     pthread_mutex_lock(&m->stats_lock);
@@ -144,7 +194,7 @@ static int size_net(pn_rife_model *m, int h, int w, float scale, char *err, size
         return 0;
     drop_net(m);
     const size_t n = (size_t)3 * (size_t)h * (size_t)w;
-    m->net = pn_rife_net_new(m->ops, m->w.t, h, w, m->w.pad_to, scale, err, err_cap);
+    m->net = pn_rife_net_new(m->ops, m->t, h, w, m->w.pad_to, scale, err, err_cap);
     if (!m->net)
         return -1;
     m->host = malloc(n * sizeof(float));
@@ -160,6 +210,32 @@ static int size_net(pn_rife_model *m, int h, int w, float scale, char *err, size
     return 0;
 }
 
+/* A keyframe rgb [hw][3] into dev_in [3][hw]: on the backend when it converts RGB8 itself, else on the host. */
+static int frame_in(pn_rife_model *m, const uint8_t *rgb, size_t hw)
+{
+    if (m->ops->from_rgb8)
+        return m->ops->from_rgb8(m->ops->backend, m->dev_in, rgb, hw);
+    for (size_t i = 0; i < hw; i++)
+        for (int c = 0; c < 3; c++)
+            m->host[(size_t)c * hw + i] = (float)rgb[3 * i + (size_t)c] / 255.0f;
+    return m->ops->upload(m->ops->backend, m->dev_in, m->host, 3 * hw);
+}
+
+/* dev_out [3][hw] into m->rgb [hw][3], rounded: on the backend when it can (an RGB8 download), else on the host. */
+static int frame_out(pn_rife_model *m, size_t hw)
+{
+    if (m->ops->to_rgb8)
+        return m->ops->to_rgb8(m->ops->backend, m->rgb, m->dev_out, hw);
+    if (m->ops->download(m->ops->backend, m->host, m->dev_out, 3 * hw) != 0)
+        return -1;
+    for (size_t p = 0; p < hw; p++)
+        for (int c = 0; c < 3; c++) {
+            const float v = m->host[(size_t)c * hw + p] * 255.0f + 0.5f;
+            m->rgb[3 * p + (size_t)c] = v <= 0.0f ? 0 : v >= 255.0f ? 255 : (uint8_t)v;
+        }
+    return 0;
+}
+
 /* Put `rgb` (RGB8 interleaved) into `slot` and compute its Head, unless the slot already holds it. */
 static int load_slot(pn_rife_model *m, int slot, const uint8_t *rgb, char *err, size_t err_cap)
 {
@@ -168,11 +244,7 @@ static int load_slot(pn_rife_model *m, int slot, const uint8_t *rgb, char *err, 
         return 0;
     free(m->key[slot]);
     m->key[slot] = NULL;
-    for (size_t i = 0; i < hw; i++)
-        for (int c = 0; c < 3; c++)
-            m->host[(size_t)c * hw + i] = (float)rgb[3 * i + (size_t)c] / 255.0f;
-    if (m->ops->upload(m->ops->backend, m->dev_in, m->host, n) != 0 ||
-        pn_rife_net_set_image(m->net, slot, m->dev_in) != 0) {
+    if (frame_in(m, rgb, hw) != 0 || pn_rife_net_set_image(m->net, slot, m->dev_in) != 0) {
         snprintf(err, err_cap, "the %s backend failed on a keyframe", m->ops->name);
         return -1;
     }
@@ -241,16 +313,10 @@ static int run(pn_rife_model *m, const pn_interp_opts *o, pn_interp_frame_fn on_
     if (size_net(m, o->height, o->width, scale, err, err_cap) != 0 || load_gap(m, o, err, err_cap) != 0)
         return -1;
     for (int i = 0; i < o->n_times; i++) {
-        if (pn_rife_net_interp(m->net, o->times[i], m->dev_out, NULL, NULL) != 0 ||
-            m->ops->download(m->ops->backend, m->host, m->dev_out, 3 * hw) != 0) {
+        if (pn_rife_net_interp(m->net, o->times[i], m->dev_out, NULL, NULL) != 0 || frame_out(m, hw) != 0) {
             snprintf(err, err_cap, "the %s backend failed at t = %g", m->ops->name, (double)o->times[i]);
             return -1;
         }
-        for (size_t p = 0; p < hw; p++)
-            for (int c = 0; c < 3; c++) {
-                const float v = m->host[(size_t)c * hw + p] * 255.0f + 0.5f;
-                m->rgb[3 * p + (size_t)c] = v <= 0.0f ? 0 : v >= 255.0f ? 255 : (uint8_t)v;
-            }
         made++;
         pthread_mutex_lock(&m->stats_lock);
         m->frames++;

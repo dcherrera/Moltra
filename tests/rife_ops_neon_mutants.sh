@@ -4,6 +4,7 @@
 # the backend is not running the NEON rows. FMA mutants prove bit-exactness depends on unfused products.
 # NEON targets only. Run from the repo root.
 set -u
+F=${FOUNDRY:-$( [ -f foundry/cuda_kernels/rife_math.h ] && echo foundry || echo ../foundry )}
 D=build/scratch/rife_ops_neon_mutants
 mkdir -p "$D"
 if [ "$(uname -s)" = Darwin ]; then BL="-DACCELERATE_NEW_LAPACK -framework Accelerate"; else BL="-lopenblas"; fi
@@ -14,7 +15,7 @@ mut() {  # name sed-expression expect(pass|fail)
     rm -f "$D/t"
     cp src/models/rife.h src/models/rife_ops_cpu_internal.h src/models/rife_ops_neon.h "$D/"
     # shellcheck disable=SC2086
-    cc -std=c11 -O2 -fno-fast-math -ffp-contract=off -DUSE_BLAS -pthread -I. -o "$D/t" tests/test_rife_ops_blas.c \
+    cc -std=c11 -O2 -fno-fast-math -ffp-contract=off -DUSE_BLAS -pthread -I"$F" -I. -o "$D/t" tests/test_rife_ops_blas.c \
         src/models/rife_ops_blas.c "$D/rife_ops_neon.c" src/models/rife_ops_cpu.c src/models/rife.c \
         src/models/rife_arch.c -lm $BL || { echo "$1: does not build"; fail=1; return; }
     if "$D/t" >/dev/null 2>&1; then got=pass; else got=fail; fi
