@@ -9,6 +9,7 @@
  *
  * Usage: acestep_stage_run <dit.gguf> <text-encoder.gguf> <request.json> <out_dir> [--dcw off|double] [--threads N]
  *        [--vae <oobleck-vae.gguf> [--wav song.wav]]   (--vae: decode, dump vae_audio; --wav: the post-processed song)
+ *        [--force <ref_dir>]   (teacher forcing: each step starts from the reference's noise / dit_stepN_xt)
  *
  * @status Done.
  * @issues None
@@ -24,7 +25,34 @@
 #include "../src/models/acestep.h"
 #include "../src/serve/json_reader.h"
 
-static const char *out_dir;
+static const char *out_dir, *force_dir;
+static int force_bad;
+
+/* --force: after the sampler dumps its x (`noise`, then each `dit_stepN_xt`), overwrite x with the reference's
+ * dump of that stage, so every step's velocity sees the reference's input and dit_stepN_vt measures one step's
+ * error alone. The dump is handed the sampler's own malloc'd x, so writing through the cast is defined. */
+static void force_x(const char *name, const float *d, size_t n)
+{
+    const size_t len = strlen(name);
+    if (!force_dir || (strcmp(name, "noise") != 0 && (strncmp(name, "dit_step", 8) != 0 || len < 3 ||
+                                                      strcmp(name + len - 3, "_xt") != 0)))
+        return;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.bin", force_dir, name);
+    FILE *f = fopen(path, "rb");
+    int32_t nd = 0, shape[8];
+    size_t numel = 1;
+    int ok = f && fread(&nd, 4, 1, f) == 1 && nd > 0 && nd <= 8 && fread(shape, 4, (size_t)nd, f) == (size_t)nd;
+    for (int i = 0; ok && i < nd; i++)
+        numel *= (size_t)shape[i];
+    ok = ok && numel == n && fread((float *)d, sizeof(float), n, f) == n;
+    if (f)
+        fclose(f);
+    if (!ok) {
+        fprintf(stderr, "acestep_stage_run: cannot force %s from %s\n", name, path);
+        force_bad = 1;
+    }
+}
 
 /* The stages the reference reads out of its graph (ggml order: [ne0 = cols, ne1 = rows]). */
 static int graph_stage(const char *name)
@@ -59,6 +87,7 @@ static void write_stage(const char *name, const float *d, int rows, int cols, vo
         fprintf(stderr, "acestep_stage_run: cannot write %s\n", path);
     if (f)
         fclose(f);
+    force_x(name, d, (size_t)rows * cols);
 }
 
 static char *slurp(const char *path)
@@ -122,7 +151,7 @@ int main(int argc, char **argv)
 {
     if (argc < 5) {
         fprintf(stderr, "usage: %s <dit.gguf> <text-encoder.gguf> <request.json> <out_dir> [--dcw off|double] "
-                        "[--threads N] [--vae <oobleck-vae.gguf> [--wav song.wav]]\n", argv[0]);
+                        "[--threads N] [--vae <oobleck-vae.gguf> [--wav song.wav]] [--force <ref_dir>]\n", argv[0]);
         return 2;
     }
     out_dir = argv[4];
@@ -138,6 +167,8 @@ int main(int argc, char **argv)
             vae = argv[i + 1];
         else if (strcmp(argv[i], "--wav") == 0)
             wav = argv[i + 1];
+        else if (strcmp(argv[i], "--force") == 0)
+            force_dir = argv[i + 1];
     }
     char *json = slurp(argv[3]);
     jr_value *j = json ? jr_parse(json) : NULL;
@@ -168,7 +199,7 @@ int main(int argc, char **argv)
     if (pn_acestep_open(&a, argv[1], argv[2], threads) == 0 && (!vae || pn_acestep_open_vae(&a, vae, threads) == 0)) {
         const int T = pn_acestep_frames(&a, &r);
         float *x0 = T > 0 ? malloc(sizeof(float) * (size_t)T * a.dit.out_ch) : NULL;
-        rc = x0 && pn_acestep_latents(&a, &r, x0, NULL, NULL, write_stage, NULL) == PN_DIFF_OK ? 0 : 1;
+        rc = x0 && pn_acestep_latents(&a, &r, x0, NULL, NULL, write_stage, NULL) == PN_DIFF_OK && !force_bad ? 0 : 1;
         if (!rc && vae)
             rc = song(&a, x0, T, wav);
         printf("acestep_stage_run: T %d codes %d %s\n", T, r.n_codes, rc ? "FAILED" : "ok");
