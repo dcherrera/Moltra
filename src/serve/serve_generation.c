@@ -4044,6 +4044,7 @@ int sg_run_completion(pn_model *model, pn_state *state,
     pn_reqprof_note_generated(generated);
     result->completion_tokens = generated;
     result->decode_ms = sg_prefill_now_ms() - decode_t0;
+    pn_model_note_decode(model, generated, result->decode_ms / 1000.0);   /* the loaded row's tok/s */
     result->finish_reason = finish;
     result->content = em.content.data ? em.content.data : strdup("");
     result->reasoning = em.reasoning.data;  /* may be NULL */
@@ -4822,6 +4823,7 @@ out:
     pn_reqprof_note_generated(generated);
     result->completion_tokens = generated;
     result->decode_ms         = sg_prefill_now_ms() - batched_decode_t0;
+    pn_model_note_decode(model, generated, result->decode_ms / 1000.0);
     result->finish_reason     = finish;
     if (t_dec_end <= 0.0)
         t_dec_end = sg_request_timing_now_ms();   /* EOS first, legacy path */

@@ -221,8 +221,13 @@ int main(void)
                      pn_asr_transcribe(m, st, pcm, n, rate, &fo, collect, &got, &forced) == 0
                  ? 0
                  : -1;
+    double clip_s = rate > 0 ? (double)n / rate : 0;
     free(pcm);
     CHECK(rc == 0 && direct.text && direct.n_tokens > 0 && got.n > 0, "pn_asr_transcribe decodes tokens");
+    pn_model_status ms;   /* each transcription is noted: the loaded row's live real-time factor */
+    CHECK(pn_model_status_get(m, &ms) == 0 && ms.rtf_last > 0 && ms.rtf_p50 > 0 &&
+              ms.audio_s_total > 2 * clip_s - 1e-6 && ms.audio_s_total < 2 * clip_s + 1e-6,
+          "status: rtf_last, rtf_p50 and both clips' seconds");
     printf("  direct: %d tokens, %zu bytes\n", direct.n_tokens, direct.text ? strlen(direct.text) : 0);
 
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
