@@ -16,8 +16,9 @@
  * position 1). Frame start (k = 0) runs two steps (positions 0 and 1) and the head of the second.
  *
  * Weights are uploaded from the attachment's f32 host copies (exact widenings of the BF16 checkpoint) in the
- * talker's format through the dense forward's uploader: f16 (per-tensor f32 when a value does not fit), q8_0, or
- * f32 (for f32 and native). Inputs are host rows (the caller sums the codec embeddings on the host).
+ * talker's format through the dense forward's uploader: f16 (per-tensor f32 when a value does not fit), q8_0,
+ * f32, or for native the checkpoint's own BF16 (exact). Inputs are host rows (the caller sums the codec
+ * embeddings on the host).
  *
  * PN_Q3T_CP_CUDA_RED (build flag, gate only): 1 = attention scale wrong, 2 = no projection bias.
  */
@@ -140,12 +141,47 @@ static pn_qweight host_weight(const pn_vbuf *b, int rows, int cols)
                          .row_stride = (size_t)cols * sizeof(float) };
 }
 
+/* The checkpoint's BF16 back from its f32 widening (exact: every low half is 0) onto the die: 0, -1, or 1 when
+ * a value is not a BF16 widening or the die has no BF16 matvec (the caller uploads f32). */
+static int up_bf16(cp_cuda *c, llama_gpu_weight *g, const pn_qweight *h)
+{
+    const size_t n = (size_t)h->rows * (size_t)h->cols;
+    const uint32_t *src = h->data;
+    if (!fc_matvec_bf16_available_ctx(c->ctx))
+        return 1;
+    uint16_t *bf = malloc(n * sizeof(uint16_t));
+    if (!bf)
+        return -1;
+    for (size_t i = 0; i < n; i++) {
+        if (src[i] & 0xffffu) {
+            free(bf);
+            return 1;
+        }
+        bf[i] = (uint16_t)(src[i] >> 16);
+    }
+    pn_qweight q = *h;
+    q.data = bf;
+    q.type = GGUF_QUANT_BF16;
+    q.row_stride = (size_t)h->cols * sizeof(uint16_t);
+    const int rc = llama_gpu_weight_upload(c->ctx, g, &q, PN_LLAMA_GPU_NATIVE) == 0 && g->bytes ? 0 : -1;
+    g->cpu = h;   /* the copy goes; the host view (f32, its own type) stays the fallback's */
+    free(bf);
+    return rc;
+}
+
+/* fmt NATIVE: BF16 (the checkpoint's own values, half f32's bytes), else f32. */
 static int up_w(cp_cuda *c, llama_gpu_weight *g, pn_qweight *h, const pn_vbuf *b, int rows, int cols,
                 pn_llama_gpu_format fmt)
 {
     if (!b->ptr || b->count != (size_t)rows * cols)
         return -1;
     *h = host_weight(b, rows, cols);
+    if (fmt == PN_LLAMA_GPU_NATIVE) {
+        const int rc = up_bf16(c, g, h);
+        if (rc <= 0)
+            return rc;
+        fmt = PN_LLAMA_GPU_F32;
+    }
     return llama_gpu_weight_upload(c->ctx, g, h, fmt) == 0 && g->bytes ? 0 : -1;
 }
 
@@ -396,7 +432,7 @@ int pn_q3tts_cuda_attach(pn_model *model, char *err, size_t err_cap)
                     .eps = cp->eps, .theta = cp->theta,
                     .prof = getenv("PN_Q3T_CP_PROF") ? atoi(getenv("PN_Q3T_CP_PROF")) : 0,
                     .rows = fc_matvec_rows_available_ctx(tg->ctx) && !getenv("PN_Q3T_CP_NO_ROWS") };
-    pn_llama_gpu_format fmt = tg->format == PN_LLAMA_GPU_NATIVE ? PN_LLAMA_GPU_F32 : tg->format;
+    const pn_llama_gpu_format fmt = tg->format;   /* NATIVE: BF16 (up_w) */
     const int qd = c->heads * c->hd, kd = c->kv_heads * c->hd, D = c->d;
     if (c->layers < 1 || c->layers > Q3T_MAX_CP_LAYERS || c->hd % 16 != 0 || c->kv_heads < 1 ||
         c->heads % c->kv_heads != 0 || c->heads / c->kv_heads > 8) {   /* the flash kernels' limits */
