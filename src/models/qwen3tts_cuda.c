@@ -71,6 +71,7 @@ typedef struct {
     long n_steps, n_bodies;
     double t_op[CP_N_OPS], t_last;
     int benched;
+    int rows;   /* the warp-per-row matvecs (fc_cuda_rows.h) are loaded and not turned off */
 } cp_cuda;
 
 static const char *const cp_op_name[CP_N_OPS] = { "proj", "bias add", "in norm", "q", "k", "v", "qk norm rope",
@@ -83,6 +84,24 @@ static double cp_now(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+/* y = W x: a dense F32/F16/BF16 weight through the warp-per-row kernel (its 1-3k-column rows are bound by the
+ * block-per-row kernel's reduction, not by bytes), else (another format, a shape it refuses, an older Foundry,
+ * PN_Q3T_CP_NO_ROWS) the dense forward's matvec. */
+static void cp_matvec(cp_cuda *c, const llama_gpu_weight *w, fc_buffer *x, fc_buffer *y)
+{
+    int rc = -1;
+    if (c->rows && w->bytes) {
+        if (w->type == GGUF_QUANT_F32)
+            rc = fc_matvec_f32_wr_ctx(c->ctx, w->bytes, x, y, w->rows, w->cols, w->row_stride);
+        else if (w->type == GGUF_QUANT_F16)
+            rc = fc_matvec_f16_wr_ctx(c->ctx, w->bytes, x, y, w->rows, w->cols, w->row_stride);
+        else if (w->type == GGUF_QUANT_BF16)
+            rc = fc_matvec_bf16_wr_ctx(c->ctx, w->bytes, x, y, w->rows, w->cols, w->row_stride);
+    }
+    if (rc != 0)
+        llama_gpu_matvec(c->ctx, w, x, y, c->host, c->host);
 }
 
 static fc_buffer *alloc_f(cp_cuda *c, size_t n)
@@ -192,16 +211,16 @@ static void cp_body(cp_cuda *c)
         c->t_last = cp_now();
         cp_tick(c, CP_N_OPS - 1);
     }
-    CP_OP(0, llama_gpu_matvec(ctx, &c->proj, c->in, c->x, c->host, c->host));
+    CP_OP(0, cp_matvec(c, &c->proj, c->in, c->x));
 #if !(defined(PN_Q3T_CP_CUDA_RED) && PN_Q3T_CP_CUDA_RED == 2)
     CP_OP(1, fc_add_ctx(ctx, c->x, c->proj_b, c->x, c->d));
 #endif
     for (int i = 0; i < c->layers; i++) {
         cp_layer *L = &c->L[i];
         CP_OP(2, fc_rms_norm_ctx(ctx, c->x, L->in_norm, c->xn, c->d, c->eps));
-        CP_OP(3, llama_gpu_matvec(ctx, &L->q, c->xn, c->q, c->host, c->host));
-        CP_OP(4, llama_gpu_matvec(ctx, &L->k, c->xn, c->k, c->host, c->host));
-        CP_OP(5, llama_gpu_matvec(ctx, &L->v, c->xn, c->v, c->host, c->host));
+        CP_OP(3, cp_matvec(c, &L->q, c->xn, c->q));
+        CP_OP(4, cp_matvec(c, &L->k, c->xn, c->k));
+        CP_OP(5, cp_matvec(c, &L->v, c->xn, c->v));
         CP_OP(6, fc_attn_qknorm_rope_dpos_ctx(ctx, c->q, c->k, L->q_norm, L->k_norm, c->heads, c->kv_heads, c->hd,
                                               c->eps, c->hd, c->pos, c->theta));
         CP_OP(7, fc_attn_kv_append_dev_ctx(ctx, c->k, c->v, L->k_cache, L->v_cache, c->kv_heads, c->hd, CP_KV_CAP,
@@ -209,13 +228,13 @@ static void cp_body(cp_cuda *c)
         CP_OP(8, fc_attn_flash_decode_dev_ctx(ctx, c->q, L->k_cache, L->v_cache, c->m_scr, c->l_scr, c->acc_scr,
                                               c->a, c->heads, c->kv_heads, c->hd, CP_KV_CAP, c->pos, CP_KPS, 1, 0,
                                               0, CP_SCALE(c->hd)));
-        CP_OP(9, llama_gpu_matvec(ctx, &L->o, c->a, c->ao, c->host, c->host));
+        CP_OP(9, cp_matvec(c, &L->o, c->a, c->ao));
         CP_OP(10, fc_add_ctx(ctx, c->x, c->ao, c->x, c->d));
         CP_OP(11, fc_rms_norm_ctx(ctx, c->x, L->post_norm, c->xn, c->d, c->eps));
-        CP_OP(12, llama_gpu_matvec(ctx, &L->gate, c->xn, c->g, c->host, c->host));
-        CP_OP(13, llama_gpu_matvec(ctx, &L->up, c->xn, c->u, c->host, c->host));
+        CP_OP(12, cp_matvec(c, &L->gate, c->xn, c->g));
+        CP_OP(13, cp_matvec(c, &L->up, c->xn, c->u));
         CP_OP(14, fc_moe_silu_mul_ctx(ctx, c->g, c->u, c->g, c->ffn));
-        CP_OP(15, llama_gpu_matvec(ctx, &L->down, c->g, c->f, c->host, c->host));
+        CP_OP(15, cp_matvec(c, &L->down, c->g, c->f));
         CP_OP(16, fc_add_ctx(ctx, c->x, c->f, c->x, c->d));
     }
     CP_OP(17, fc_rms_norm_ctx(ctx, c->x, c->norm, c->xn, c->d, c->eps));
@@ -237,7 +256,8 @@ static void cp_body_graph(cp_cuda *c)
             if (g && fc_graph_launch(g) == 0) {
                 c->graph = g;
                 fprintf(stderr, "qwen3tts: code predictor step graph captured: %zu kernel launches per step "
-                        "(%d layers) + 1 head\n", fc_graph_node_count(g, 0), c->layers);
+                        "(%d layers) + 1 head, %s matvecs\n", fc_graph_node_count(g, 0), c->layers,
+                        c->rows ? "warp-per-row" : "block-per-row");
                 return;
             }
             if (g)
@@ -270,9 +290,9 @@ static void cp_bench(cp_cuda *c)
             else if (kind == 2)
                 fc_rms_norm_ctx(ctx, c->x, L->in_norm, c->ao, c->d, c->eps);
             else if (kind == 3)
-                llama_gpu_matvec(ctx, &L->q, c->xn, c->q, c->host, c->host);
+                cp_matvec(c, &L->q, c->xn, c->q);
             else if (kind == 4)
-                llama_gpu_matvec(ctx, &L->gate, c->xn, c->g, c->host, c->host);
+                cp_matvec(c, &L->gate, c->xn, c->g);
             else
                 fc_attn_flash_decode_dev_ctx(ctx, c->q, L->k_cache, L->v_cache, c->m_scr, c->l_scr, c->acc_scr,
                                              c->a, c->heads, c->kv_heads, c->hd, CP_KV_CAP, c->pos, CP_KPS, 1, 0,
@@ -323,7 +343,7 @@ static int cp_cuda_step(void *vc, int k, const float *rows, int n, float *logits
         }
         c->pos_host++;
     }
-    llama_gpu_matvec(c->ctx, &c->head[k], c->xn, c->logits, c->host, c->host);
+    cp_matvec(c, &c->head[k], c->xn, c->logits);
     fc_sync_ctx(c->ctx);
     if (c->prof) {
         t1 = cp_now();
@@ -361,7 +381,8 @@ int pn_q3tts_cuda_attach(pn_model *model, char *err, size_t err_cap)
     *c = (cp_cuda){ .ctx = tg->ctx, .layers = cp->layers, .d = cp->d, .td = m->d, .heads = cp->heads,
                     .kv_heads = cp->kv_heads, .hd = cp->head_dim, .ffn = cp->ffn, .vocab = cp->vocab,
                     .eps = cp->eps, .theta = cp->theta,
-                    .prof = getenv("PN_Q3T_CP_PROF") ? atoi(getenv("PN_Q3T_CP_PROF")) : 0 };
+                    .prof = getenv("PN_Q3T_CP_PROF") ? atoi(getenv("PN_Q3T_CP_PROF")) : 0,
+                    .rows = fc_matvec_rows_available_ctx(tg->ctx) && !getenv("PN_Q3T_CP_NO_ROWS") };
     pn_llama_gpu_format fmt = tg->format == PN_LLAMA_GPU_NATIVE ? PN_LLAMA_GPU_F32 : tg->format;
     const int qd = c->heads * c->hd, kd = c->kv_heads * c->hd, D = c->d;
     if (c->layers < 1 || c->layers > Q3T_MAX_CP_LAYERS || c->hd % 16 != 0 || c->kv_heads < 1 ||
