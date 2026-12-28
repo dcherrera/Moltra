@@ -9,7 +9,7 @@
  *         sentences of plain text (no phonemes); each renders as talker + code predictor frames (on the die
  *         when K3 attached it) through the codec, 24 kHz mono.
  *
- * Voices are x-vector-only (spec 4h): id "default" or another id names <voices dir>/<id>.xvec, f32
+ * Voices are x-vector-only: id "default" or another id names <voices dir>/<id>.xvec, f32
  * [spk.dim] in host order, where the voices dir is $PN_Q3T_VOICES or "<model path>.voices". Only those
  * vetted files speak: a clip is never encoded here (voice cloning needs a recorded consent).
  * A chunk renders with sampling (the model's settings) at the driver's per-chunk seed, capped at
