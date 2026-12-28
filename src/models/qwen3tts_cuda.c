@@ -2,6 +2,9 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   qwen3tts_cuda.c
+ * @status complete
+ * @issues None
+ * @todo   None
  * @brief  The Qwen3-TTS code predictor on the talker's CUDA die (qwen3tts_cp_dev.h): a second, small Qwen3
  *         stack (5 x 1024, GQA 16/8 x 128, q/k norm, SwiGLU) with its own fp32 device KV of 16 positions, new
  *         each frame.
@@ -17,10 +20,6 @@
  * f32 (for f32 and native). Inputs are host rows (the caller sums the codec embeddings on the host).
  *
  * PN_Q3T_CP_CUDA_RED (build flag, gate only): 1 = attention scale wrong, 2 = no projection bias.
- *
- * @status complete
- * @issues None
- * @todo   None
  */
 #include "qwen3tts_cp_dev.h"
 
