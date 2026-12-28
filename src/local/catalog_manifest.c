@@ -190,22 +190,25 @@ static int parse_hardware(parse_ctx *pc, const jr_value *h, pn_cat_profile *p, c
     return 0;
 }
 
-static int parse_measured(parse_ctx *pc, const jr_value *m, pn_cat_measured *out, bool transcription,
+static int parse_measured(parse_ctx *pc, const jr_value *m, pn_cat_measured *out, bool transcription, bool speech,
                           const char *where)
 {
     const jr_value *tok = jr_object_get(m, "decode_tok_s");
     const jr_value *ttft = jr_object_get(m, "ttft");
 
-    if (transcription) {
+    if (transcription || speech) {
         const jr_value *rtf = jr_object_get(m, "rtf"), *wer = jr_object_get(m, "wer");
         out->rtf_p50 = get_num(rtf, "p50", 0);
         out->rtf_p95 = get_num(rtf, "p95", 0);
         out->wer_clean = get_num(wer, "clean", 0);
         out->wer_other = get_num(wer, "other", 0);
-        /* A profile ships only with measured numbers. */
-        if (!(out->rtf_p50 > 0) || !(out->rtf_p95 >= out->rtf_p50) || !(out->wer_clean > 0) ||
-            !(out->wer_other > 0))
-            return bad(pc, where, "measured numbers missing (rtf.p50, rtf.p95 >= p50, wer.clean, wer.other)");
+        /* A profile ships only with measured numbers. A speech (text to voice) model carries its RTF and the WER of
+         * its audio read back by Qwen3-ASR (wer.clean); wer.other is a transcription number. */
+        if (!(out->rtf_p50 > 0) || !(out->rtf_p95 >= out->rtf_p50))
+            return bad(pc, where, "measured numbers missing (rtf.p50, rtf.p95 >= p50)");
+        if (speech ? !(out->wer_clean > 0) : (!(out->wer_clean > 0) || !(out->wer_other > 0)))
+            return bad(pc, where, speech ? "measured numbers missing (wer.clean)"
+                                         : "measured numbers missing (wer.clean, wer.other)");
         return 0;
     }
     out->decode_tok_s_8k = get_num(tok, "8k", 0);
@@ -272,7 +275,8 @@ static int parse_options(parse_ctx *pc, const jr_value *o, pn_cat_profile *p, co
     return 0;
 }
 
-static int parse_profile(parse_ctx *pc, const jr_value *o, pn_cat_profile *p, const char *model, bool transcription)
+static int parse_profile(parse_ctx *pc, const jr_value *o, pn_cat_profile *p, const char *model, bool transcription,
+                         bool speech)
 {
     char where[160];
     const jr_value *load = jr_object_get(o, "load");
@@ -305,7 +309,7 @@ static int parse_profile(parse_ctx *pc, const jr_value *o, pn_cat_profile *p, co
         return bad(pc, where, serr);
     if (parse_options(pc, jr_object_get(o, "options"), p, where) != 0)
         return -1;
-    return parse_measured(pc, jr_object_get(o, "measured"), &p->measured, transcription, where);
+    return parse_measured(pc, jr_object_get(o, "measured"), &p->measured, transcription, speech, where);
 }
 
 /* The model's text fields and capabilities. */
@@ -375,7 +379,8 @@ static int parse_model(parse_ctx *pc, const jr_value *o, pn_cat_model *m)
         return bad(pc, where, "profiles");
     for (int i = 0; i < jr_array_len(profiles); i++)
         if (parse_profile(pc, jr_array_get(profiles, i), &m->profiles[m->n_profiles++], m->id,
-                          pn_cat_model_has_capability(m, "transcription")))
+                          pn_cat_model_has_capability(m, "transcription"),
+                          pn_cat_model_has_capability(m, "speech")))
             return -1;
     return check_file_unit_types(pc, m, where);
 }
