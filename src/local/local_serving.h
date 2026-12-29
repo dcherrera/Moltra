@@ -33,6 +33,17 @@ int pn_local_serving_routes(int cfd, pn_local_ctx *ctx, const hs_request *req);
 int pn_local_serving_of(pn_local_ctx *ctx, const char *capability, char *out, size_t cap);
 
 /**
+ * The choices made (POST /local/models/serving) are kept in <state-dir>/serving.json, so a restart that reloads
+ * the remembered models (local_load.h) answers each capability with the model chosen before. The file is read by
+ * itself the first time a choice is needed and written on every choice.
+ * pn_local_serving_save / pn_local_serving_restore write and read such a file (0, or -1);
+ * pn_local_serving_chosen gives the remembered choice for `capability`, loaded or not (0, or -1: none).
+ */
+int pn_local_serving_save(const char *path);
+int pn_local_serving_restore(const char *path);
+int pn_local_serving_chosen(const char *capability, char *out, size_t cap);
+
+/**
  * A loaded row's live numbers: ,"capabilities":[...],"mem_bytes":N,"decode_tok_s":X,"rtf_p50":X,"rtf_last":X,
  * "serving":[...] (what this model answers now). 1, or 0 with nothing written when `catalog_id` is not in the
  * registry or its model reports no capability.

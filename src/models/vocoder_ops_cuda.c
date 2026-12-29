@@ -29,6 +29,8 @@ const pn_voc_ops *pn_voc_ops_cuda(int device, char *err, size_t cap)
 }
 int pn_voc_cuda_take_error(char *err, size_t cap) { (void)err; (void)cap; return 0; }
 void pn_voc_cuda_profile_report(FILE *f) { (void)f; }
+int pn_voc_cuda_device(void) { return -1; }
+
 unsigned long long pn_voc_cuda_launches(void) { return 0; }
 size_t pn_voc_cuda_bytes(size_t *peak) { if (peak) *peak = 0; return 0; }
 void pn_voc_cuda_sync(void) {}
@@ -634,6 +636,7 @@ const pn_voc_ops *pn_voc_ops_cuda(int device, char *err, size_t cap)
         return NULL;
     }
     vc_g.fc = fc;
+    vc_g.device = device;
     vc_g.next_base = VC_BASE;
     vc_g.prof = getenv("PN_VOC_CUDA_PROFILE") && atoi(getenv("PN_VOC_CUDA_PROFILE"));
     vc_ops = (pn_voc_ops){
@@ -666,6 +669,8 @@ int pn_voc_cuda_take_error(char *err, size_t cap)
     vc_g.err[0] = '\0';
     return 1;
 }
+
+int pn_voc_cuda_device(void) { return vc_g.fc ? vc_g.device : -1; }
 
 unsigned long long pn_voc_cuda_launches(void) { return vc_g.launches; }
 

@@ -142,6 +142,8 @@ struct pn_model {
                                  * weight copies; pn_host_admission.h), released
                                  * by pn_model_free */
     char profile[32];           /* the precision / placement profile pn_open loaded (status) */
+    char backend_note[320];     /* why the model is not where its profile asked (status), "" when it is */
+    void *metal;                /* the dense forward on Metal (llama_metal.h), NULL otherwise */
 #ifdef USE_THREADS
     struct fw_pool *pool;       /* Thread pool for parallel ops */
 #endif
@@ -171,6 +173,8 @@ struct pn_state {
                                  * last row's final-normed hidden state here (n_embd floats) */
     uint64_t host_admitted;    /* host bytes admitted for this state
                                  * (pn_host_admission.h); released on free */
+    uint64_t asr_tag;          /* nonzero: a Qwen3-ASR stream's rows are in the KV (qwen3_asr_cache.h);
+                                 * pn_state_reset clears it */
 };
 
 /* Attach a vision encoder (clip mmproj GGUF) to a loaded model, for pn_describe. */
@@ -264,6 +268,8 @@ typedef struct {
     bool cpu_only;            /* host CPU forward only: no accelerator upload in
                                * any build, and no die placement (Local `cpu`
                                * profile). */
+    bool metal;               /* the Apple GPU for what has a Metal path (Qwen3-ASR); the CPU when
+                               * Metal is missing or fails, said in backend_note (`mac-metal-*`) */
     int  kv_format;           /* pn_kv_format: the KV cache format this load asked
                                * for (qwen35 family). DEFAULT = QWEN35_KV_Q4 / the
                                * serve default, and the memory ladder may switch a

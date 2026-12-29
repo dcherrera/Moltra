@@ -31,6 +31,10 @@ const pn_voc_ops *pn_voc_ops_cuda(int device, char *err, size_t err_cap);
 /** 1 and the first failure since the last call (cleared), else 0. */
 int pn_voc_cuda_take_error(char *err, size_t err_cap);
 
+/** The CUDA device the table is on, or -1 before the first pn_voc_ops_cuda call (the table is one per
+ *  process: a second model on another die cannot use it). */
+int pn_voc_cuda_device(void);
+
 /** Kernel launches issued so far (the census counts these per audio second). */
 unsigned long long pn_voc_cuda_launches(void);
 

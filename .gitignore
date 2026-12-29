@@ -231,6 +231,7 @@ tests/test_qwen35_ckpt_band
 # then swept 2.8 MB of build artifacts into a commit. Pattern, not a roll-call.
 tests/test_*
 tests/bench_*
+tests/gate_*
 tests/gen_golden_*
 tests/*_check
 tests/qwen3tts_margins

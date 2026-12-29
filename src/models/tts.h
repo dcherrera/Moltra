@@ -45,6 +45,7 @@ struct pn_tts_backend {
     int rate;
     int max_phonemes;    /* per chunk, in phoneme symbols (code points) */
     int normalize_default;
+    int on_die;          /* the weights and the net run on an accelerator (a device op table) */
     /** Prepare a request (voice, language). 0, or -1 with a reason. */
     int (*begin)(void *self, const pn_tts_opts *o, char *err, size_t cap);
     /** Phonemes of one sentence (malloc'd UTF-8; NULL on no memory); oov words added. */
