@@ -160,8 +160,44 @@ static void test_two_whole_boards(void)
           "no rule: one per idle board first (why the profile needs per_card)");
 }
 
+/* A small model (share_die) takes a die of its own while one is free; with none free it joins
+ * a die that holds one speech-type model, never a die with an LLM, never a third model. */
+static void test_share_die(void)
+{
+    pn_hw_report hw;
+    int ids[8], n = 0, busy[] = { 0, 1, 2, 3 };
+    char why[160];
+
+    printf("share_die:\n");
+    make_k80(&hw, 2, busy, 4);   /* two boards, every die holds one model */
+    pn_unit_request r = req("k80-gpu", 1, false);
+    r.min_mem_per_unit = GIB(1);
+    CHECK(pn_unit_place(&hw, &r, ids, &n, why, sizeof(why)) == -1, "no flag: all dies taken, refused");
+    r.share_die = true;
+    for (int i = 0; i < 4; i++)
+        hw.units[i].n_llm = 1;   /* all four hold an LLM */
+    CHECK(pn_unit_place(&hw, &r, ids, &n, why, sizeof(why)) == -1, "flag, but every die holds an LLM: refused");
+    hw.units[2].n_llm = 0;       /* die 2 now holds a speech model */
+    CHECK(pn_unit_place(&hw, &r, ids, &n, why, sizeof(why)) == 0 && n == 1 && ids[0] == 2,
+          "joins the die that holds the speech model");
+    hw.units[2].n_models = 2;    /* it holds two now */
+    CHECK(pn_unit_place(&hw, &r, ids, &n, why, sizeof(why)) == -1, "never a third model on a die");
+    hw.units[2].n_models = 1;
+    hw.units[2].mem_free = GIB(1) - 1;
+    CHECK(pn_unit_place(&hw, &r, ids, &n, why, sizeof(why)) == -1, "refused when the model does not fit beside it");
+    hw.units[2].mem_free = GIB(6);
+    hw.units[3].n_models = 0;    /* die 3 is free */
+    hw.units[3].mem_free = GIB(11);
+    CHECK(pn_unit_place(&hw, &r, ids, &n, why, sizeof(why)) == 0 && ids[0] == 3,
+          "a free die is taken before one is shared");
+    hw.units[3].n_models = 1;
+    hw.units[2].in_use_other = true;
+    CHECK(pn_unit_place(&hw, &r, ids, &n, why, sizeof(why)) == -1, "not a die another program holds");
+}
+
 int main(void)
 {
+    test_share_die();
     test_pair_same_card();
     test_two_whole_boards();
     test_single_prefers_idle_card();

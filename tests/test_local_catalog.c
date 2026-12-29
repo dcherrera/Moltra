@@ -528,6 +528,34 @@ static void test_reasoning_reserve(void)
 /* A transcription model's profiles ship with RTF p50 / p95 and WER clean / other in place of the chat
  * numbers (decode tok/s, TTFT, context window): those alone are refused, RTF + WER parse and land on the
  * profile, p95 below p50 or a missing WER is refused. Chat models keep their rule (the fixture). */
+/* hardware.share_die: one die, and a memory bound that makes the model small. */
+static void test_share_die(void)
+{
+    pn_catalog_manifest *m = calloc(1, sizeof(*m));
+    char err[256];
+    char *fx = slurp(FX "catalog_v1.json", NULL);
+    const char *hw = "\"count\": 2,\n      \"same_card\": true,\n      \"min_mem_per_unit\": 10000000000,";
+
+    printf("share_die:\n");
+    CHECK(fx && strstr(fx, hw), "fixture: the k80-pair hardware block");
+    CHECK(fx && parse_swapped(fx, hw, "\"count\": 1, \"share_die\": true, \"min_mem_per_unit\": 1500000000,", m, err) == 0,
+          "one die, 1.5 GB: parses");
+    const pn_cat_model *q = pn_cat_find_model(m, "big-two-gpu");
+    const pn_cat_profile *p = q ? pn_cat_find_profile(q, "k80-pair") : NULL;
+    CHECK(p && p->hardware.share_die && p->hardware.count == 1, "the flag lands on the profile");
+    CHECK(fx && parse_swapped(fx, hw, "\"count\": 1, \"min_mem_per_unit\": 1500000000,", m, err) == 0 &&
+              !pn_cat_find_profile(pn_cat_find_model(m, "big-two-gpu"), "k80-pair")->hardware.share_die,
+          "off unless asked");
+    CHECK(fx && parse_swapped(fx, hw, "\"count\": 2, \"share_die\": true, \"min_mem_per_unit\": 1500000000,", m, err) == -1 &&
+              strstr(err, "share_die"), "two dies refused");
+    CHECK(fx && parse_swapped(fx, hw, "\"count\": 1, \"share_die\": true, \"min_mem_per_unit\": 3000000000,", m, err) == -1 &&
+              strstr(err, "share_die"), "3 GB is not small: refused");
+    CHECK(fx && parse_swapped(fx, hw, "\"count\": 1, \"share_die\": true,", m, err) == -1,
+          "no memory figure refused");
+    free(fx);
+    free(m);
+}
+
 static void test_transcription_measured(void)
 {
     pn_catalog_manifest *m = calloc(1, sizeof(*m));
@@ -746,6 +774,7 @@ int main(void)
     test_tt_profile_fields();
     test_ingot_fields();
     test_qwen4_kv_and_margin();
+    test_share_die();
     test_transcription_measured();
     test_check_files();
     test_speech_measured();

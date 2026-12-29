@@ -23,6 +23,7 @@
 #include "load_progress.h"
 #include "pn_log.h"
 #include "qweight.h"
+#include "../models/qwen3_asr_ops_metal.h"
 #include "../models/rife.h"
 #include "../models/rife_model.h"
 #ifdef USE_THREADS
@@ -148,10 +149,11 @@ pn_model *pn_open(const char *path, const pn_open_opts *o, char *err, size_t err
     pn_load_opts lo;
     memset(&lo, 0, sizeof(lo));
     lo.cpu_only = o && cpu_profile(o->profile);
+    lo.metal = o && o->profile && strncmp(o->profile, "mac-metal-", 10) == 0;
     lo.q8_weights = o && q8_profile(o->profile);
     lo.ctx_cap = o && o->ctx_cap > 0 ? o->ctx_cap : 0;
     pn_load_progress_hook(layer_hook, &ctx);
-    pn_model *m = pn_load_ex(path, lo.cpu_only || lo.q8_weights || lo.ctx_cap ? &lo : NULL);
+    pn_model *m = pn_load_ex(path, lo.cpu_only || lo.metal || lo.q8_weights || lo.ctx_cap ? &lo : NULL);
     pn_load_progress_hook(NULL, NULL);
     if (m && cancel_requested(o)) {
         pn_model_free(m);
@@ -206,6 +208,9 @@ int pn_model_status_get(const pn_model *model, pn_model_status *out)
     out->arch = model->asr ? "qwen3asr" : model->tts ? "qwen3tts" : arch_name(model->config.arch);
     out->profile = model->profile[0] ? model->profile : "default";
     out->backend = pn_model_on_accelerator(model) ? "accelerator" : "cpu";
+    out->backend_note = model->backend_note;
+    if (model->asr && pn_qwen3_asr_backend(model))
+        out->backend = pn_qwen3_asr_backend(model);
     out->weights_bytes = model->path && stat(model->path, &st) == 0 ? (uint64_t)st.st_size : 0;
     out->host_bytes = model->host_admitted;
     pn_model_stats_read(model, &out->rtf_last, &out->rtf_p50, &out->audio_s_total, &out->decode_tok_s);

@@ -187,6 +187,10 @@ static int parse_hardware(parse_ctx *pc, const jr_value *h, pn_cat_profile *p, c
     r->per_card = (int)get_num(h, "per_card", 0);
     if (r->per_card < 0 || (r->per_card > 0 && (r->count % r->per_card != 0 || r->same_card)))
         return bad(pc, where, "hardware.per_card must divide count (and not with same_card)");
+    r->share_die = jr_as_bool(jr_object_get(h, "share_die"), false);
+    if (r->share_die && (r->count != 1 || pn_unit_type_is_cpu(r->unit_type) ||
+                         r->min_mem_per_unit == 0 || r->min_mem_per_unit > PN_SHARE_DIE_MEM_MAX))
+        return bad(pc, where, "hardware.share_die needs one die and min_mem_per_unit of 2 GiB at most");
     return 0;
 }
 
