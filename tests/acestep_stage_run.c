@@ -9,7 +9,8 @@
  *
  * Usage: acestep_stage_run <dit.gguf> <text-encoder.gguf> <request.json> <out_dir> [--dcw off|double] [--threads N]
  *        [--vae <oobleck-vae.gguf> [--wav song.wav]]   (--vae: decode, dump vae_audio; --wav: the post-processed song)
- *        [--force <ref_dir>]   (teacher forcing: each step starts from the reference's noise / dit_stepN_xt)
+ *        [--force <ref_dir>]   (teacher forcing: the DiT reads the reference's enc_hidden, and each step starts
+ *                               from its noise / dit_stepN_xt)
  *
  * @status Done.
  * @issues None
@@ -28,14 +29,15 @@
 static const char *out_dir, *force_dir;
 static int force_bad;
 
-/* --force: after the sampler dumps its x (`noise`, then each `dit_stepN_xt`), overwrite x with the reference's
- * dump of that stage, so every step's velocity sees the reference's input and dit_stepN_vt measures one step's
- * error alone. The dump is handed the sampler's own malloc'd x, so writing through the cast is defined. */
+/* --force: after a stage the DiT reads is dumped (`enc_hidden`, `noise`, then each `dit_stepN_xt`), overwrite it
+ * with the reference's dump of that stage, so every step's velocity sees the reference's input and dit_stepN_vt
+ * measures one step's error alone. The dump is handed the pipeline's own malloc'd buffer, so writing through the
+ * cast is defined. Each forced stage logs a `forced <stage>` line. */
 static void force_x(const char *name, const float *d, size_t n)
 {
     const size_t len = strlen(name);
-    if (!force_dir || (strcmp(name, "noise") != 0 && (strncmp(name, "dit_step", 8) != 0 || len < 3 ||
-                                                      strcmp(name + len - 3, "_xt") != 0)))
+    if (!force_dir || (strcmp(name, "enc_hidden") != 0 && strcmp(name, "noise") != 0 &&
+                       (strncmp(name, "dit_step", 8) != 0 || len < 3 || strcmp(name + len - 3, "_xt") != 0)))
         return;
     char path[1024];
     snprintf(path, sizeof(path), "%s/%s.bin", force_dir, name);
@@ -51,6 +53,8 @@ static void force_x(const char *name, const float *d, size_t n)
     if (!ok) {
         fprintf(stderr, "acestep_stage_run: cannot force %s from %s\n", name, path);
         force_bad = 1;
+    } else {
+        fprintf(stderr, "acestep_stage_run: forced %s\n", name);
     }
 }
 
