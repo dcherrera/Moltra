@@ -294,8 +294,8 @@ void pn_tt_ikres_stats(const pn_tt_ikres *r, uint64_t *runs, double *seconds) {
     *seconds = r ? r->run_s : 0.0;
 }
 
-#endif /* USE_TT */
-
 int pn_tt_ikres_busy(const pn_tt_ikres *r, uint32_t w[4]) {
     return r ? pn_tt_queue_busy(r->device, &r->member.queue, w) : -1;
 }
+
+#endif /* USE_TT */

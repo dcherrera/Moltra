@@ -453,8 +453,6 @@ void pn_tt_ikattn_release(pn_tt_ikattn *a) {
     free(a);
 }
 
-#endif /* USE_TT */
-
 uint32_t pn_tt_ikattn_busy(const pn_tt_ikattn *a, uint32_t (*w)[4], uint32_t max) {
     uint32_t n = 0;
 
@@ -463,3 +461,5 @@ uint32_t pn_tt_ikattn_busy(const pn_tt_ikattn *a, uint32_t (*w)[4], uint32_t max
             n++;
     return n;
 }
+
+#endif /* USE_TT */
