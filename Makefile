@@ -3482,9 +3482,9 @@ tests/test_qwen3_asr_stream: tests/test_qwen3_asr_stream.c $(QWEN3_ASR_TINY_SRC)
 tests/test_qwen3_asr_cache: tests/test_qwen3_asr_cache.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_cache.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
-# A tied head on the die gives the embedding rows: no host f32 table (tiny model; skips without a CUDA die).
-tests/test_llama_cuda_embd_rows: tests/test_llama_cuda_embd_rows.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_llama_cuda_embd_rows.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+# No host f32 embedding table: rows decoded on lookup (CPU), or read from the tied head on the die (CUDA).
+tests/test_llama_embd_rows: tests/test_llama_embd_rows.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_llama_embd_rows.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # /v1/audio/transcriptions/sessions end to end on the CPU core with the tiny Qwen3-ASR model.
 tests/test_asr_stream_route_e2e: tests/test_asr_stream_route_e2e.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)

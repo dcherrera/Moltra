@@ -85,7 +85,7 @@ typedef struct {
 /* Llama model with quantized weights */
 typedef struct {
     int is_quantized;           /* Always 1, used to distinguish from pn_llama_weights */
-    float *tok_embd;            /* Token embeddings [n_vocab * n_embd] (F32, owned); NULL once embd_row reads them */
+    float *tok_embd;            /* Token embeddings [n_vocab * n_embd] (F32, owned), or NULL: embd_row gives the rows */
     /* With tok_embd NULL: one embedding row (n_embd floats, the values tok_embd held) into out; 0, or -1.
      * A GPU-resident tied head reads its rows on the die (llama_forward_cuda.c): no host table. */
     int (*embd_row)(void *ctx, uint32_t token, float *out);

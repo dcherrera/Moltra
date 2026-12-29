@@ -8,6 +8,7 @@
 #include "../memory/arena.h"
 #include "../accel/simd.h"
 #include "../formats/gguf_dequant.h"
+#include "../formats/gguf_tiled.h"
 #include "../core/mem/pn_host_admission.h"
 #include "../core/load_progress.h"
 #include "../core/pn_log.h"
@@ -111,6 +112,16 @@ static float* dequant_to_f32(pn_gguf_file *gguf, const char *name, size_t *numel
     return pn_gguf_dequantize_tensor(gguf, name, numel_out);
 }
 
+/* qw->embd_row with no table: row `token` of token_embd decoded from the GGUF (the mapped file, or a coded
+ * GGUF's decoded tensor), with the dequantizer pn_gguf_dequantize_tensor uses: the table's values. */
+static int gguf_embd_row(void *ctx, uint32_t token, float *out) {
+    const pn_llama_qweights *qw = ctx;
+#if defined(PN_LLAMA_EMBD_RED) && PN_LLAMA_EMBD_RED == 2   /* red: the next token's row */
+    token = (token + 1) % (uint32_t)qw->n_vocab;
+#endif
+    return pn_gguf_dequantize_row(qw->gguf, "token_embd.weight", token, (size_t)qw->n_embd, out) < 0 ? -1 : 0;
+}
+
 /* ============================================================
  * Helper: dequantize a GGUF tensor into a Foundry tm_tensor
  * (legacy, used by F32 loader)
@@ -206,10 +217,24 @@ pn_llama_qweights* pn_llama_load_gguf_quantized(pn_gguf_file *gguf, pn_config *c
     qw->n_vocab = config->n_vocab;
     qw->gguf = gguf;
 
-    /* Token embeddings: always dequant to F32 (needed for embedding lookup) */
+    /* Token embeddings: each row decoded when looked up (pn_llama_embd_row), from the GGUF's bytes with the
+     * dequantizer that would build the table, so no n_vocab x n_embd f32 copy (1.2 GB for a 152k x 2048
+     * vocab). A tiled type, or PN_LLAMA_EMBD_HOST=1 (the comparison arm), builds the table. */
     size_t embd_numel = 0;
-    qw->tok_embd = dequant_to_f32(gguf, "token_embd.weight", &embd_numel);
-    if (!qw->tok_embd) {
+    const pn_gguf_tensor_info *embd_info = pn_gguf_find_tensor(gguf, "token_embd.weight");
+    const char *host_table = getenv("PN_LLAMA_EMBD_HOST");
+    const int bs = embd_info ? pn_gguf_block_size(embd_info->type) : 0;
+    if (embd_info && !(host_table && host_table[0] == '1') && !pn_tiled_is_type(embd_info->type) && bs > 0 &&
+        config->n_embd > 0 && config->n_embd % bs == 0) {
+        embd_numel = 1;
+        for (uint32_t d = 0; d < embd_info->n_dims; d++)
+            embd_numel *= (size_t)embd_info->dims[d];
+        qw->embd_row = gguf_embd_row;
+        qw->embd_row_ctx = qw;
+    } else {
+        qw->tok_embd = dequant_to_f32(gguf, "token_embd.weight", &embd_numel);
+    }
+    if (!qw->tok_embd && !qw->embd_row) {
         pn_logf("llama: failed to load token_embd.weight\n");
         pn_llama_qweights_free(qw);
         return NULL;
