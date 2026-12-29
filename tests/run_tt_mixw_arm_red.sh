@@ -53,7 +53,7 @@ printf '%s\n' "$out" | sed 's/^/    /'
 run_arm mask_mixw   "$ARM_C" 's/return PN_TT_RESIDENT_MIXW;$/return PN_TT_RESIDENT_BFP8;/'
 run_arm force       "$ARM_C" \
     's/force_mixw ? PN_TT_RESIDENT_MIXW : PN_TT_RESIDENT_BFP8/PN_TT_RESIDENT_BFP8/'
-run_arm moe_skip    "$ARM_C" 's/ || pn_tt_entry_is_moe_block(entry))/)/'
+run_arm moe_skip    "$ARM_C" 's/ || pn_tt_entry_is_moe_block(entry) ||/ ||/'
 run_arm extra_fold  "$ARM_C" \
     's/mask |= pn_tt_artifact_dense_tile_mask(device, &device->extra_artifact);/(void)0;/'
 run_arm extra_admit "$ARM_C" 's/(extra \& PN_TT_TILE_MASK_BFP4) == 0u)/true)/'
