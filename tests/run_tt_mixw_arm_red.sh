@@ -15,7 +15,7 @@ DEV_C=src/accel/tt/pn_tt_device.c
 
 fresh_copy() {
     rm -rf "$COPY" && mkdir -p "$COPY/tests" &&
-        cp -R "$ROOT/src" "$ROOT/include" "$ROOT/cli" "$ROOT/Makefile" "$COPY/" &&
+        cp -R "$ROOT/src" "$ROOT/include" "$ROOT/cli" "$ROOT/third_party" "$ROOT/tools" "$ROOT/lib" "$ROOT/Makefile" "$COPY/" &&
         cp "$ROOT/tests/test_tt_mixw_arm.c" "$COPY/tests/"
 }
 
