@@ -5,7 +5,7 @@
  * @brief  Moltra Local desktop mode in a child process: the socket is 0600; over it (curl --unix-socket)
  *         /local/hardware and /v1/models answer 200; POST /v1/frames/interpolations reaches its route; pairing,
  *         people, keys and hosts routes answer 404; SIGTERM
- *         stops it with exit 0 and the socket file is gone.
+ *         stops it with exit 0 and the socket file is gone. The serving choice is kept in a file and read back.
  *
  * @status Done.
  * @issues None
@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include "../include/moltra.h"
+#include "../src/local/local_serving.h"
 
 #define DIR "build/test_local_desktop"
 #define SOCK DIR "/run/moltra.sock"
@@ -68,6 +69,33 @@ static int body_of(const char *method, const char *path, const char *data, char 
     snprintf(tail, sizeof(tail), "%s", nl + 1);
     *nl = '\0';
     return atoi(tail);
+}
+
+/* The serving choice kept across restarts (local_serving.h): written, read back, the unknown and empty skipped,
+ * the file 0600, a missing file refused. In this process only: the child serve has its own. */
+static void test_serving_kept(void)
+{
+    char id[64], b[512] = "";
+    struct stat st;
+    FILE *f = fopen(DIR "/serving_in.json", "w");
+    if (f) {
+        fputs("{\"transcription\":\"asr-a\",\"chat\":null,\"speak\":\"x\",\"embeddings\":\"\"}\n", f);
+        fclose(f);
+    }
+    CHECK(pn_local_serving_restore(DIR "/serving_in.json") == 0);
+    CHECK(pn_local_serving_chosen("transcription", id, sizeof(id)) == 0 && strcmp(id, "asr-a") == 0);
+    CHECK(pn_local_serving_chosen("chat", id, sizeof(id)) == -1);
+    CHECK(pn_local_serving_chosen("embeddings", id, sizeof(id)) == -1);
+    CHECK(pn_local_serving_chosen("speak", id, sizeof(id)) == -1);
+    CHECK(pn_local_serving_save(DIR "/serving_out.json") == 0);
+    f = fopen(DIR "/serving_out.json", "r");
+    size_t n = f ? fread(b, 1, sizeof(b) - 1, f) : 0;
+    if (f)
+        fclose(f);
+    b[n] = '\0';
+    CHECK(strstr(b, "\"transcription\":\"asr-a\"") && strstr(b, "\"chat\":null"));
+    CHECK(stat(DIR "/serving_out.json", &st) == 0 && (st.st_mode & 0777) == 0600);
+    CHECK(pn_local_serving_restore(DIR "/no_such.json") == -1);
 }
 
 int main(void)
@@ -125,6 +153,7 @@ int main(void)
                 WIFSIGNALED(status), WIFSIGNALED(status) ? WTERMSIG(status) : 0);
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     CHECK(stat(SOCK, &st) != 0);
+    test_serving_kept();
     if (failures) {
         fprintf(stderr, "test_local_desktop: %d failure(s) (log: " DIR "/serve.log)\n", failures);
         return 1;

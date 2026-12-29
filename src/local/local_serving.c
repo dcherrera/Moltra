@@ -20,6 +20,7 @@
 #include "../serve/json_reader.h"
 #include "../serve/model_registry.h"
 #include "loaded_set.h"
+#include "local_file_io.h"
 #include "local_load.h"
 
 static const struct {
@@ -32,12 +33,92 @@ static const struct {
 static pthread_mutex_t g_serving_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_serving[N_CAPS][PN_CAT_ID_MAX];   /* the chosen model per capability; "" = none chosen */
 
+static int g_restored;   /* <state-dir>/serving.json read (once per process) */
+
 static int cap_index(const char *name)
 {
     for (int i = 0; name && i < N_CAPS; i++)
         if (strcmp(k_caps[i].name, name) == 0)
             return i;
     return -1;
+}
+
+/* ---- the choices kept across restarts ---------------------------------------------------------- */
+
+int pn_local_serving_save(const char *path)
+{
+    json_writer jw;
+
+    if (!path || !jw_init(&jw))
+        return -1;
+    jw_raw(&jw, "{");
+    pthread_mutex_lock(&g_serving_lock);
+    for (int ci = 0; ci < N_CAPS; ci++) {
+        jw_printf(&jw, "%s\"%s\":", ci ? "," : "", k_caps[ci].name);
+        if (g_serving[ci][0])
+            jw_string(&jw, g_serving[ci]);
+        else
+            jw_raw(&jw, "null");
+    }
+    pthread_mutex_unlock(&g_serving_lock);
+    jw_raw(&jw, "}\n");
+    int rc = pn_local_write_file_atomic(path, jw.data, strlen(jw.data), 0600);
+    jw_free(&jw);
+    return rc;
+}
+
+int pn_local_serving_restore(const char *path)
+{
+    char *text = NULL;
+    size_t len = 0;
+
+    if (!path || pn_local_read_file(path, 64u << 10, &text, &len) != 0)
+        return -1;
+    jr_value *root = jr_parse(text);
+    free(text);
+    if (!root)
+        return -1;
+    pthread_mutex_lock(&g_serving_lock);
+    for (int ci = 0; ci < N_CAPS; ci++) {
+        const char *id = jr_as_string(jr_object_get(root, k_caps[ci].name));
+        if (id && *id && strlen(id) < sizeof(g_serving[ci]))
+            snprintf(g_serving[ci], sizeof(g_serving[ci]), "%s", id);
+    }
+    pthread_mutex_unlock(&g_serving_lock);
+    jr_free(root);
+    return 0;
+}
+
+int pn_local_serving_chosen(const char *capability, char *out, size_t cap)
+{
+    int ci = cap_index(capability);
+
+    if (ci < 0)
+        return -1;
+    pthread_mutex_lock(&g_serving_lock);
+    snprintf(out, cap, "%s", g_serving[ci]);
+    pthread_mutex_unlock(&g_serving_lock);
+    return out[0] ? 0 : -1;
+}
+
+static void serving_path(const pn_local_ctx *ctx, char *out, size_t cap)
+{
+    if (!ctx->state_dir[0] || pn_local_path_join(out, cap, ctx->state_dir, "serving.json") != 0)
+        out[0] = '\0';
+}
+
+/* The choices kept before the restart, the first time one is needed. */
+static void restore_once(pn_local_ctx *ctx)
+{
+    char path[PN_LOCAL_PATH_MAX + 16];
+
+    pthread_mutex_lock(&g_serving_lock);
+    int done = g_restored;
+    g_restored = 1;
+    pthread_mutex_unlock(&g_serving_lock);
+    serving_path(ctx, path, sizeof(path));
+    if (!done && path[0])
+        pn_local_serving_restore(path);
 }
 
 /* What the registry's copy of `id` can do (PN_CAP_*), and its status; 0 caps when it is not resident. */
@@ -74,6 +155,7 @@ static int serving_of_index(pn_local_ctx *ctx, int ci, char *out, size_t cap)
     pn_loaded_entry list[PN_LOADED_MAX];
     char chosen[PN_CAT_ID_MAX];
 
+    restore_once(ctx);
     pthread_mutex_lock(&g_serving_lock);
     snprintf(chosen, sizeof(chosen), "%s", g_serving[ci]);
     pthread_mutex_unlock(&g_serving_lock);
@@ -178,9 +260,14 @@ static void set_serving(int cfd, pn_local_ctx *ctx, const jr_value *body)
         hs_send_error(cfd, 404, "not_loaded", why);
         return;
     }
+    restore_once(ctx);   /* an older choice must not overwrite this one later */
     pthread_mutex_lock(&g_serving_lock);
     snprintf(g_serving[ci], sizeof(g_serving[ci]), "%s", id);
     pthread_mutex_unlock(&g_serving_lock);
+    char path[PN_LOCAL_PATH_MAX + 16];
+    serving_path(ctx, path, sizeof(path));
+    if (path[0] && pn_local_serving_save(path) != 0)
+        fprintf(stderr, "local: could not keep the serving choice in %s\n", path);
     send_serving(cfd, ctx);
 }
 
