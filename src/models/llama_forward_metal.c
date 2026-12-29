@@ -268,8 +268,10 @@ static void load_rows(const llama_metal *c, const pn_llama_qweights *qw, const u
     float *x = fm_buffer_data(c->s.x);
     int32_t *pos = fm_buffer_data(c->s.pos);
     for (int r = 0; r < n; r++) {
-        const float *src = embd_rows && embd_rows[r] ? embd_rows[r] : qw->tok_embd + (size_t)tokens[r] * c->d;
-        memcpy(x + (size_t)r * c->d, src, (size_t)c->d * sizeof(float));
+        if (embd_rows && embd_rows[r])
+            memcpy(x + (size_t)r * c->d, embd_rows[r], (size_t)c->d * sizeof(float));
+        else
+            pn_llama_embd_row(qw, tokens[r], x + (size_t)r * c->d);
         pos[r] = pos0 + r;
     }
 }

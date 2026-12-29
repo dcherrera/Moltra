@@ -132,12 +132,13 @@ static void add_tower(writer *w)
     add(w, "audio_tower.proj2.bias", DEC_D, 0, 0.02f, 0.0f);
 }
 
-static void add_decoder(writer *w)
+static void add_decoder(writer *w, int tied)
 {
     char n[64];
     add(w, "token_embd.weight", DEC_D, VOCAB, 0.5f, 0.0f);
     add(w, "output_norm.weight", DEC_D, 0, 0.1f, 1.0f);
-    add(w, "output.weight", DEC_D, VOCAB, 0.2f, 0.0f);
+    if (!tied)
+        add(w, "output.weight", DEC_D, VOCAB, 0.2f, 0.0f);
     for (int l = 0; l < DEC_LAYERS; l++) {
 #define DEC(s, c, r, sc, b) (snprintf(n, sizeof n, "blk.%d." s, l), add(w, n, c, r, sc, b))
         DEC("attn_norm.weight", DEC_D, 0, 0.1f, 1.0f);
@@ -186,7 +187,7 @@ static void add_keys(ft_gguf_kv_buffer *kv)
     pn_gguf_kv_add_arr(kv, "qwen3asr.token.stop", GGUF_TYPE_INT32, stop, 2);
 }
 
-int qwen3_asr_tiny_write(const char *path)
+static int write_model(const char *path, int tied)
 {
     static writer w;
     memset(&w, 0, sizeof w);
@@ -194,7 +195,7 @@ int qwen3_asr_tiny_write(const char *path)
     add_keys(&kv);
     int rc = tiny_add_vocab(&kv);
     add_tower(&w);
-    add_decoder(&w);
+    add_decoder(&w, tied);
     if (rc == 0 && !w.failed && !kv.failed)
         rc = ft_gguf_write_file(path, kv.bytes, kv.used, kv.count, w.t, (uint32_t)w.n, 32) ==
                      FT_GGUF_WRITE_OK
@@ -208,4 +209,14 @@ int qwen3_asr_tiny_write(const char *path)
     }
     ft_gguf_kv_free(&kv);
     return rc;
+}
+
+int qwen3_asr_tiny_write(const char *path)
+{
+    return write_model(path, 0);
+}
+
+int qwen3_asr_tiny_write_tied(const char *path)
+{
+    return write_model(path, 1);
 }
