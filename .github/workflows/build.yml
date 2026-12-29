@@ -122,7 +122,7 @@ jobs:
         run: make PORTABLE=1 USE_BLAS=1 build/tests/catalog_check_test && bash tests/local/test_publish_catalog.sh
 
       - name: Host tests
-        run: make -j4 PORTABLE=1 USE_BLAS=1 test
+        run: make -j4 PORTABLE=1 USE_BLAS=1 TEST_SHARDS=1 test
 
       - name: Library and header names (libmoltra.a, moltra.h + the old names)
         run: make -j4 PORTABLE=1 USE_BLAS=1 libmoltra.a >build/lib_build.log 2>&1 && sh tests/lib_names.sh || { tail -50 build/lib_build.log; exit 1; }
