@@ -145,6 +145,7 @@ typedef struct zim_model {
     /* block tap (zim_dit_set_tap), NULL when off */
     int (*tap)(void *user, const char *name, const float *v, int rows, int cols);
     void *tap_user;
+    int sdcpp_compat;            /* zim_dit_set_sdcpp_compat: round as stable-diffusion.cpp does (G1a compares only) */
 } zim_model;
 
 /** A tensor's bytes (a coded file: decoded in place first), or NULL; release gives a coded tensor's memory back. */
@@ -206,6 +207,13 @@ int zim_dit_forward(zim_model *m, const float *x, int lh, int lw, float sigma, c
  */
 void zim_dit_set_tap(zim_model *m, int (*fn)(void *user, const char *name, const float *v, int rows, int cols),
                      void *user);
+
+/**
+ * stable-diffusion.cpp compat, for the G1a compares against its references only (off by default: exact).
+ * sd.cpp keeps x_embedder and final_layer.adaLN_modulation.1 as stored bf16, so ggml rounds their inputs to
+ * bf16; on, the forward rounds the same two (the patches and silu(adaln), nearest even).
+ */
+void zim_dit_set_sdcpp_compat(zim_model *m, int on);
 
 /** Decode a latent [latent_ch][lh][lw] to planar RGB [3][8 lh][8 lw] in [-1, 1] (unclamped). 0 or -1. */
 int zim_vae_decode(zim_model *m, const float *latent, int lh, int lw, float *rgb);

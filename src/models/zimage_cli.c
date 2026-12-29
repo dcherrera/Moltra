@@ -8,6 +8,7 @@
  *         caption features and noise can be read from .npy instead.
  *         --dump-blocks DIR writes the first DiT forward's block outputs (zim_dit_set_tap) as DIR/NAME.npy
  *         [1][rows][cols], named as stable-diffusion.cpp's graph cuts, and stops after the last layer.
+ *         --compat sdcpp rounds the DiT as stable-diffusion.cpp does (zim_dit_set_sdcpp_compat), for G1a compares only.
  *         Step latents are named by schedule index: lat_K is the latent after step K of 8, so image-to-image
  *         from start index S writes lat_{S+1}..lat_8, as the reference does.
  *
@@ -198,18 +199,19 @@ static uint8_t *load_png(const char *path, int *w, int *h, int mask) {
 static void usage(void) {
     fprintf(stderr, "usage: moltra image --model Z.gguf --prompt TEXT [--size WxH] [--seed N] [-o out.png]\n"
                     "                    [--profile oracle|q8] [--te f32|q8] [--threads N] [--dump DIR] [--cap te.npy] [--noise noise.npy]\n"
-                    "                    [--dump-blocks DIR]\n"
+                    "                    [--dump-blocks DIR] [--compat exact|sdcpp]\n"
                     "                    [--backend cpu|cuda] [--device N]\n"
                     "                    [--init base.png [--strength S] [--mask repaint.png]]\n"
                     "  --init / --mask are resized to --size (Lanczos); without --size, the init image's size floored to 16\n"
                     "  --backend cuda: the DiT and VAE on one CUDA die (the q8 profile); the text encoder stays on the CPU\n"
-                    "  --dump-blocks: the first DiT forward's block outputs as .npy, then stop (per-block compares)\n");
+                    "  --dump-blocks: the first DiT forward's block outputs as .npy, then stop (per-block compares)\n"
+                    "  --compat sdcpp: round as stable-diffusion.cpp does (G1a compares against its references only)\n");
 }
 
 int pn_zimage_cli_main(int argc, char **argv) {
     const char *model = NULL, *prompt = NULL, *out = "out.png", *dump = NULL, *cap_in = NULL, *noise_in = NULL, *blocks = NULL;
     const char *init_in = NULL, *mask_in = NULL;
-    int q8 = 0, cuda = 0, device = 0;
+    int q8 = 0, cuda = 0, device = 0, sdcpp = 0;
     double strength = -1.0;
     int w = 512, h = 512, threads = 0, size_set = 0;
     unsigned long long seed = 42;
@@ -237,6 +239,8 @@ int pn_zimage_cli_main(int argc, char **argv) {
         else if (strcmp(a, "--backend") == 0 && v && (strcmp(v, "cpu") == 0 || strcmp(v, "cuda") == 0))
             cuda = strcmp(v, "cuda") == 0;
         else if (strcmp(a, "--device") == 0 && v) device = atoi(v);
+        else if (strcmp(a, "--compat") == 0 && v && (strcmp(v, "exact") == 0 || strcmp(v, "sdcpp") == 0))
+            sdcpp = strcmp(v, "sdcpp") == 0;
         else used = 0;
         if (!used) {
             usage();
@@ -287,6 +291,7 @@ int pn_zimage_cli_main(int argc, char **argv) {
         free(init_rgb), free(mask_full);
         return 1;
     }
+    zim_dit_set_sdcpp_compat(m, sdcpp);
     pn_dit_ops_cpu(threads);
     fprintf(stderr, "zimage: loaded in %.1f s\n", now_s() - t0);
     if (cuda) {
