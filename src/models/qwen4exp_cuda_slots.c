@@ -73,8 +73,8 @@ static int gdn_recurrence_row(pn_q4c *g, pn_q4c_die *dv, const pn_q4c_layer_stat
     for (int i = 0; i < 6; i++)
         rc |= v[i] ? 0 : -1;
     if (rc == 0)
-        fc_ssm_recurrence_ctx(dv->ctx, st->ssm_state, v[0], v[1], v[2], v[3], v[4], v[5], nv, S,
-                              1.0f / sqrtf((float)S));
+        pn_q4c_gdn_recurrence(g, dv->ctx, st->ssm_state, v[0], v[1], v[2], v[3], v[4], v[5], nv,
+                              S);
     free_views(v, 6);
     return rc;
 }
@@ -171,8 +171,9 @@ int pn_q4c_qsa_core_rows(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     int selects = 0;   /* indexer queries only when some row selects */
     for (int t = 0; t < n; t++)
         selects |= (pn_q4c_row_pos(g, t) + 1) / cr > budget;
-    if (pn_q4c_matvec_n(c, &d->q, s->m, s->qfull, n) || pn_q4c_matvec_n(c, &d->k, s->m, s->k, n) ||
-        pn_q4c_matvec_n(c, &d->v, s->m, s->v, n) || pn_q4c_matvec_n(c, &d->idx_k, s->m, s->ki, n) ||
+    const pn_q4c_weight *const w[4] = { &d->q, &d->k, &d->v, &d->idx_k };
+    fc_buffer *const out[4] = { s->qfull, s->k, s->v, s->ki };
+    if (pn_q4c_matvec_parts(g, c, 4, w, s->m, out, n) ||
         (selects && pn_q4c_matvec_n(c, &d->idx_q, s->m, s->qi, n) != 0))
         return -1;
     fc_attn_qz_split_ctx(c, s->qfull, s->q, s->zq, g->loc.n_head, hp->head_dim_k, n);

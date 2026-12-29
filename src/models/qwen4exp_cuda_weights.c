@@ -262,6 +262,39 @@ int pn_q4c_matvec_n(fc_cuda_ctx *ctx, const pn_q4c_weight *w, fc_buffer *x, fc_b
     return -1;
 }
 
+/* PN_Q4_MULTI_RED (test-only red proof, never set in a shipped build): 1 leaves the first part's
+ * last row unwritten in the one-launch form (it keeps the previous token's value). */
+#ifndef PN_Q4_MULTI_RED
+#define PN_Q4_MULTI_RED 0
+#endif
+int pn_q4c_matvec_parts(const pn_q4c *g, fc_cuda_ctx *ctx, int np, const pn_q4c_weight *const *w,
+                        fc_buffer *x, fc_buffer *const *out, int n) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PN_QWEN4_MULTI");
+        on = !(e && e[0] == '0');
+    }
+    int one = on && n == 1 && np >= 2 && np <= FC_MATVEC_Q80_MULTI && !pn_q4c_mk_on(g);
+    for (int i = 0; one && i < np; i++)
+        one = w[i]->type == GGUF_QUANT_Q8_0 && w[i]->cols == w[0]->cols;
+    if (one) {
+        fc_buffer *wb[FC_MATVEC_Q80_MULTI], *ob[FC_MATVEC_Q80_MULTI];
+        int rows[FC_MATVEC_Q80_MULTI], stride[FC_MATVEC_Q80_MULTI];
+        for (int i = 0; i < np; i++) {
+            wb[i] = w[i]->buf;
+            ob[i] = out[i];
+            rows[i] = w[i]->rows - (PN_Q4_MULTI_RED == 1 && i == 0 && w[i]->rows > 1);
+            stride[i] = w[i]->row_stride;
+        }
+        if (fc_matvec_q80_multi_ctx(ctx, np, wb, ob, rows, stride, x, w[0]->cols) == 0)
+            return 0;
+    }
+    for (int i = 0; i < np; i++)
+        if (pn_q4c_matvec_n(ctx, w[i], x, out[i], n) != 0)
+            return -1;
+    return 0;
+}
+
 /* An F32 vector of exactly n floats. */
 static fc_buffer *vec_f32(fc_cuda_ctx *ctx, const pn_qwen4exp_tensor *t, uint64_t n, const char *what) {
     if (!t->data || t->type != GGUF_QUANT_F32 || tensor_rows(t) * t->ne[0] != n) {

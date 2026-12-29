@@ -554,6 +554,12 @@ int pn_q4c_xchg_zero(struct pn_qwen4exp_cuda *g);
 int pn_q4c_gdn_proj(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *c, const pn_q4c_gdn *d,
                     pn_q4c_scratch *s, int n);
 
+/** One token's GDN recurrence on state: the one-position scan (warp kernels, the same bits as
+ * fc_ssm_recurrence), or fc_ssm_recurrence itself with megakernels on or PN_QWEN4_GDN_WARP=0. */
+void pn_q4c_gdn_recurrence(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *c, fc_buffer *state,
+                           fc_buffer *q, fc_buffer *k, fc_buffer *v, fc_buffer *gdec,
+                           fc_buffer *beta, fc_buffer *y, int nv, int S);
+
 /** Free every device weight. NULL-safe pieces. */
 void pn_q4c_weights_free(struct pn_qwen4exp_cuda *g);
 
@@ -563,6 +569,12 @@ int pn_q4c_matvec(fc_cuda_ctx *ctx, const pn_q4c_weight *w, fc_buffer *x, fc_buf
 /** out[t] = W x[t] for n token-major rows (n = 1: pn_q4c_matvec; each row's bits are the
  * single matvec's). 0 or -1 for an unsupported type. */
 int pn_q4c_matvec_n(fc_cuda_ctx *ctx, const pn_q4c_weight *w, fc_buffer *x, fc_buffer *out, int n);
+
+/** out[i] = W[i] x for np weights of one input (n rows each, as pn_q4c_matvec_n). One token of
+ * 2-4 Q8_0 weights with equal cols runs as one launch (fc_matvec_q80_multi_ctx: each output the
+ * part's own bits), unless megakernels are on or PN_QWEN4_MULTI=0. 0 or -1. */
+int pn_q4c_matvec_parts(const struct pn_qwen4exp_cuda *g, fc_cuda_ctx *ctx, int np,
+                        const pn_q4c_weight *const *w, fc_buffer *x, fc_buffer *const *out, int n);
 
 /* Batched rows (qwen4exp_cuda_slots.c), shared by the batched step, the verify and the MTP. */
 /** The position of batched row t: g->row_pos[t], else its sequence's length. */
