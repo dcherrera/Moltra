@@ -111,6 +111,11 @@ struct pn_ik_tt {
     int head_in_ready;                                        /* the head's input is on the card (head_in) */
     float *host_e;                                            /* [n_embd] */
     double st_s[12];
+    /* PN_IK_TT_CENSUS=1: after every stream step, each role's busy clock (control words 12-15) read and
+     * its delta charged to the step: per role the busiest core's busy (cycles >> 4) and the descriptors finished. */
+    int census;
+    uint32_t cen_last[1 + 16 + 64][3];           /* ikres, the ikattn members, the dense group: busy, idle, count */
+    uint64_t cen_busy[12][3], cen_desc[12][3];   /* [step][role]: ikres, ikattn, dense */
 };
 
 /* pn_ik_tt_report's stream families (ms a token). */
@@ -670,8 +675,35 @@ typedef struct {
     uint32_t n;
 } ik_tt_rows;
 
+/* The census read: every role's cores, the deltas since the last read charged to step k (k < 0: the baseline). */
+static void ik_tt_census(pn_ik_tt *t, int k) {
+    uint32_t w[1 + 16 + 64][4], n[3], base[3] = {0u, 1u, 17u};
+
+    n[0] = pn_tt_ikres_busy(t->ikr, w[0]) == 0 ? 1u : 0u;
+    n[1] = pn_tt_ikattn_busy(t->attn, w + 1, 16u);
+    n[2] = pn_tt_device_group_busy(t->device, w + 17, 64u);
+    for (int role = 0; role < 3; role++) {
+        uint32_t busy_max = 0u, desc = 0u;
+
+        for (uint32_t c = 0; c < n[role]; c++) {
+            uint32_t *last = t->cen_last[base[role] + c], d[3];
+
+            for (int j = 0; j < 3; j++) { /* a re-arm restarts a counter: its whole new count is this window's */
+                d[j] = w[base[role] + c][j + 1] >= last[j] ? w[base[role] + c][j + 1] - last[j] : w[base[role] + c][j + 1];
+                last[j] = w[base[role] + c][j + 1];
+            }
+            busy_max = d[0] > busy_max ? d[0] : busy_max;
+            desc += d[2];
+        }
+        if (k >= 0)
+            t->cen_busy[k][role] += busy_max, t->cen_desc[k][role] += desc;
+    }
+}
+
 static void ik_st_add(pn_ik_tt *t, int k, double t0) {
     t->st_s[k] += ik_now() - t0;
+    if (t->census)
+        ik_tt_census(t, k);
 }
 
 /* The mix of `rows` + `last` under `q` (nq queries) into `out`, normed with `g` when non-NULL. NULL, or the step. */
@@ -907,6 +939,9 @@ int pn_ik_tt_stream(pn_ik_tt *t, int mode) {
     t->m->token_fn = ik_tt_token;
     t->m->token_user = t;
     ik_tt_prefetch_embed(t->m);
+    t->census = getenv("PN_IK_TT_CENSUS") && strcmp(getenv("PN_IK_TT_CENSUS"), "0") != 0;
+    if (t->census)
+        ik_tt_census(t, -1);
     pn_tt_device_report_dram(t->device, mode == 2 ? "inkling2 stream on the card armed (mode 2: the MoE's conv there too)"
                                                   : "inkling2 stream on the card armed (mode 1)");
     return 0;
@@ -1445,6 +1480,17 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
             fprintf(stderr, "inkling2_tt:   %-28s %8.2f ms/token\n", ik_st_name[k], 1e3 * t->st_s[k] / tokens);
         fprintf(stderr, "inkling2_tt:   visit by step: projections %.2f, gate + ikattn_pre %.2f, W_o %.2f\n",
                 1e3 * t->vis_proj_s / tokens, 1e3 * t->vis_attn_s / tokens, 1e3 * t->vis_wo_s / tokens);
+        if (t->census) { /* busy in cycles >> 4 at the card's 1350 MHz wall clock */
+            const double ms = 16.0 / 1.35e9 * 1e3 / tokens;
+
+            fprintf(stderr, "inkling2_tt: census, ms/token (busiest core of each role; descriptors / token):\n");
+            for (int k = 0; k < IK_ST_N; k++)
+                fprintf(stderr, "inkling2_tt:   %-28s host %8.2f  ikres %7.2f (%5.1f)  ikattn %7.2f (%5.1f)  dense %7.2f "
+                                "(%5.1f)\n", ik_st_name[k], 1e3 * t->st_s[k] / tokens, ms * (double)t->cen_busy[k][0],
+                        (double)t->cen_desc[k][0] / tokens, ms * (double)t->cen_busy[k][1],
+                        (double)t->cen_desc[k][1] / tokens, ms * (double)t->cen_busy[k][2],
+                        (double)t->cen_desc[k][2] / tokens);
+        }
     }
     pn_tt_ikattn_report(t->attn, tokens);
     pn_tt_moe_report(t->device, tokens);

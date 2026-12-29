@@ -3164,4 +3164,13 @@ void pn_tt_device_wait_report(pn_tt_device *device, double tokens)
         pn_tt_wait_line(device, &device->eltwise.queue, "eltwise", tokens);
 }
 
+uint32_t pn_tt_device_group_busy(pn_tt_device *device, uint32_t (*w)[4], uint32_t max) {
+    uint32_t n = 0;
+
+    for (uint32_t m = 0; device && m < device->group.member_count && n < max; m++)
+        if (device->group.member[m].queue && pn_tt_queue_busy(device, device->group.member[m].queue, w[n]) == FT_TT_OK)
+            n++;
+    return n;
+}
+
 #endif /* USE_TT */
