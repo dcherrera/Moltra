@@ -3637,8 +3637,13 @@ tests/test_vocoder_ops_cuda: tests/test_vocoder_ops_cuda.c $(TTS_SRC) $(VOC_CUDA
 		$(if $(USE_CUDA),$(FOUNDRY)/cuda/fc_cuda.c) -lm $(LDFLAGS_BLAS) $(LDFLAGS_CUDA)
 
 # Qwen3-TTS talker + code predictor on one die vs the CPU oracle (--dump on a CPU box, --ref on the die).
-tests/qwen3tts_cuda_check: tests/qwen3tts_cuda_check.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/qwen3tts_cuda_check.c $(PN_OBJ) $(FOUNDRY_OBJ) \
+# Its gate's reds (CC="cc -DPN_Q3T_CP_CUDA_RED=N" / -DPN_LLAMA_CUDA_RED=N) live in these units: they are compiled
+# from source here, the rest link the shared objects.
+Q3T_RED_SRC = $(filter src/models/qwen3tts_cuda.c src/models/llama_cuda_attn.c src/models/llama_cuda_prefill.c \
+	src/models/llama_forward_cuda.c,$(PN_SRC))
+tests/qwen3tts_cuda_check: tests/qwen3tts_cuda_check.c $(PN_OBJ) $(Q3T_RED_SRC) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen3tts_cuda_check.c $(filter-out $(call lib_obj,$(Q3T_RED_SRC)),$(PN_OBJ)) \
+		$(Q3T_RED_SRC) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Kokoro on one die vs the CPU oracle (by hand or as a job: needs the model and a die).
