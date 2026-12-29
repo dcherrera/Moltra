@@ -59,7 +59,7 @@ static float *make_audio(size_t n)
 static char *pass_text(const float *x, size_t n, const char *prefix, char **raw)
 {
     pn_asr_result r;
-    if (pn_asr_pass(g_m, g_st, x, n, &g_opts, prefix, &r, raw) != 0)
+    if (pn_asr_pass(g_m, g_st, x, n, &g_opts, prefix, NULL, &r, raw) != 0)
         return NULL;
     return r.text;
 }
