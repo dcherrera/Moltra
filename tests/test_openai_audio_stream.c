@@ -13,7 +13,12 @@
  *   C. dictate: start_s required; the backend's refusal is 400; the reply has the mode;
  *   D. finish: text, language, usage; the session is gone (404) and closed; DELETE is 204 and closes;
  *   E. a session asked through another model's entry is 404 and dropped; an idle one is dropped;
- *   F. every backend call runs under the model's lock; the route matches only the session paths.
+ *   F. every backend call runs under the model's lock; the route matches only the session paths;
+ *   G. background sessions (open {background: true}, a fake decode that takes 300 ms): a push answers at once while
+ *      a decode runs, its audio queued; the next answer has the new text (updated) and decoded_s; finish waits for
+ *      the decode and the stream gets every pushed sample first; a failed append is answered on the next push
+ *      (413); DELETE answers at once and the stream closes when its decode ends; a backend without append/update
+ *      opens a plain session.
  *
  * No child processes.
  */
@@ -51,9 +56,15 @@ static float g_seen_pcm[8];
 static size_t g_seen_n;
 
 typedef struct {
-    double audio_s;
+    double audio_s, decoded_s;
     int mode;
+    size_t appended;   /* background: samples append took */
+    int passes;
 } fake_stream;
+
+static int g_append_rc;
+static useconds_t g_update_us;   /* a background decode's time */
+static size_t g_finish_appended;   /* what the stream had taken when finish ran */
 
 static void note_lock(void)
 {
@@ -107,6 +118,29 @@ static void fake_get(void *s, pn_asr_stream_info *out)
     out->audio_s = f->audio_s;
     out->decode_ms = 12.5;
     out->silence_s = 0.3;
+    out->decoded_s = f->decoded_s;
+}
+
+static int fake_append(void *s, const float *pcm, size_t n)
+{
+    (void)pcm;
+    note_lock();
+    fake_stream *f = s;
+    if (g_append_rc)
+        return g_append_rc;
+    f->appended += n;
+    f->audio_s += (double)n / 16000.0;
+    return 0;
+}
+
+static int fake_update(void *s)
+{
+    note_lock();
+    fake_stream *f = s;
+    usleep(g_update_us);
+    f->passes++;
+    f->decoded_s = f->audio_s;
+    return 1;
 }
 
 static int fake_dictate(void *s, double start_s)
@@ -121,8 +155,9 @@ static int fake_dictate(void *s, double start_s)
 
 static int fake_finish(void *s, pn_audio_asr_result *out, char *err, size_t err_cap)
 {
-    (void)s; (void)err; (void)err_cap;
+    (void)err; (void)err_cap;
     note_lock();
+    g_finish_appended = ((fake_stream *)s)->appended;
     out->text = strdup("Hello there.");
     snprintf(out->language, sizeof out->language, "English");
     out->n_tokens = 4;
@@ -134,7 +169,11 @@ static void fake_close(void *s) { free(s); g_closed++; }
 static void fake_result_free(pn_audio_asr_result *r) { free(r->text); r->text = NULL; }
 
 static const pn_audio_backend k_fake = { fake_is_transcriber, NULL,         fake_result_free, fake_open, fake_push,
-                                         fake_get,            fake_dictate, fake_finish,      fake_close };
+                                         fake_get,            fake_dictate, fake_finish,      fake_close,
+                                         fake_append,         fake_update };
+static const pn_audio_backend k_fake_sync = { fake_is_transcriber, NULL,         fake_result_free, fake_open, fake_push,
+                                              fake_get,            fake_dictate, fake_finish,      fake_close,
+                                              NULL,                NULL };
 
 /* ---- plumbing ---- */
 
@@ -352,6 +391,152 @@ static void test_drop()
     unsetenv("PN_AUDIO_SESSION_IDLE_S");
 }
 
+/* ---- background sessions: a request on its own thread, the answer read here ---- */
+
+typedef struct {
+    hs_request req;
+    char *copy;
+    int fd;
+    pthread_t th;
+} async_call;
+
+static void *async_main(void *arg)
+{
+    async_call *c = arg;
+    oai_audio_target t = { "a", k_asr, (pn_state *)0x10, &g_lock_a };
+    oai_audio_session_request(c->fd, &t, &c->req);
+    close(c->fd);
+    return NULL;
+}
+
+static double now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return 1e3 * (double)ts.tv_sec + 1e-6 * (double)ts.tv_nsec;
+}
+
+/* POST `len` bytes to path on k_asr from a new thread; the answer as soon as the connection says it is done (its
+ * thread may still decode: join with async_join). *ms = the time to the answer. */
+static char *async_post(const char *path, const void *body, size_t len, async_call *c, double *ms)
+{
+    memset(c, 0, sizeof *c);
+    c->copy = malloc(len + 1);
+    memcpy(c->copy, body, len);
+    c->req.method = "POST";
+    c->req.path = (char *)path;
+    c->req.body = c->copy;
+    c->req.body_len = len;
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
+        return strdup("");
+    c->fd = sv[1];
+    g_lock_of_call = &g_lock_a;
+    double t0 = now_ms();
+    pthread_create(&c->th, NULL, async_main, c);
+    char *out = drain(sv[0]);
+    *ms = now_ms() - t0;
+    close(sv[0]);
+    return out;
+}
+
+static void async_join(async_call *c)
+{
+    pthread_join(c->th, NULL);
+    free(c->copy);
+}
+
+static void test_background(void)
+{
+    char *r = post_json(k_asr, PN_AUDIO_SESSION_PATH, "{\"background\":true}"), id[64], p[128];
+    CHECK(strstr(r, " 201 ") && strstr(r, "\"background\":true"), "G: open {background: true}");
+    reply_id(r, id, sizeof id);
+    free(r);
+    path_of(p, sizeof p, id, "audio");
+    static int16_t pcm[1600];   /* 0.1 s at 16 kHz */
+    g_update_us = 300 * 1000;
+    async_call c1, c2, c3;
+    double ms1, ms2, ms3;
+    char *r1 = async_post(p, pcm, sizeof pcm, &c1, &ms1);   /* starts a 300 ms decode after its answer */
+    char *r2 = async_post(p, pcm, sizeof pcm, &c2, &ms2);
+    printf("  background push answers: %.1f ms, %.1f ms (a decode takes 300 ms)\n", ms1, ms2);
+    CHECK(strstr(r1, " 200 ") && strstr(r2, " 200 ") && ms1 < 150 && ms2 < 150,
+          "G: pushes answer at once while a decode runs");
+    CHECK(strstr(r1, "\"updated\":false") && strstr(r1, "\"audio_s\":0.100") && strstr(r2, "\"audio_s\":0.200"),
+          "G: the answer has the audio so far, no new text yet");
+    async_join(&c2);   /* queued only: its thread ends at once */
+    async_join(&c1);   /* its decode loop took c2's audio too */
+    char *r3 = async_post(p, pcm, sizeof pcm, &c3, &ms3);
+    CHECK(strstr(r3, "\"updated\":true") && strstr(r3, "\"decoded_s\":0.200") && strstr(r3, "\"audio_s\":0.300"),
+          "G: the next answer has the decode's text (updated) and how far it reaches (decoded_s)");
+    async_call c4;
+    double ms4;
+    char *r4 = async_post(p, pcm, sizeof pcm, &c4, &ms4);   /* queued behind c3's decode */
+    async_join(&c4);
+    path_of(p, sizeof p, id, "finish");
+    double t0 = now_ms();
+    char *fr = post_json(k_asr, p, NULL);   /* c3's decode runs: finish waits for it */
+    double fin_ms = now_ms() - t0;
+    async_join(&c3);
+    CHECK(strstr(fr, " 200 ") && g_finish_appended == 4 * 1600,
+          "G: finish follows every pushed sample (4 x 0.1 s, the last still queued when it came)");
+    free(r4);
+    CHECK(fin_ms > 100, "G: finish waited for the decode that ran");
+    free(r1);
+    free(r2);
+    free(r3);
+    free(fr);
+
+    /* a failed append is answered on the next push */
+    r = post_json(k_asr, PN_AUDIO_SESSION_PATH, "{\"background\":true}");
+    reply_id(r, id, sizeof id);
+    free(r);
+    path_of(p, sizeof p, id, "audio");
+    g_update_us = 0;
+    g_append_rc = PN_AUDIO_ETOOLONG;
+    r1 = async_post(p, pcm, sizeof pcm, &c1, &ms1);
+    async_join(&c1);
+    r2 = async_post(p, pcm, sizeof pcm, &c2, &ms2);
+    async_join(&c2);
+    g_append_rc = 0;
+    CHECK(strstr(r1, " 200 ") && strstr(r2, " 413 ") && strstr(r2, "audio_too_long"),
+          "G: past the longest pass: the next push is 413");
+    free(r1);
+    free(r2);
+
+    /* DELETE while a decode runs: 204 at once, the stream closed by the decode */
+    g_update_us = 300 * 1000;
+    r1 = async_post(p, pcm, sizeof pcm, &c1, &ms1);
+    int closed = g_closed;
+    path_of(p, sizeof p, id, NULL);
+    t0 = now_ms();
+    r = call(k_asr, "DELETE", p, NULL, 0);
+    double del_ms = now_ms() - t0;
+    int closed_then = g_closed;
+    async_join(&c1);
+    CHECK(strstr(r, " 204 ") && del_ms < 150 && closed_then == closed && g_closed == closed + 1,
+          "G: DELETE answers at once; the stream closes when its decode ends");
+    r2 = post_json(k_asr, PN_AUDIO_SESSION_PATH, NULL);
+    CHECK(strstr(r2, " 201 "), "G: the model takes a new session after it");
+    reply_id(r2, id, sizeof id);
+    path_of(p, sizeof p, id, NULL);
+    free(call(k_asr, "DELETE", p, NULL, 0));
+    free(r);
+    free(r1);
+    free(r2);
+    g_update_us = 0;
+
+    /* a backend without append / update: a plain session */
+    oai_audio_set_backend(&k_fake_sync);
+    r = post_json(k_asr, PN_AUDIO_SESSION_PATH, "{\"background\":true}");
+    CHECK(strstr(r, " 201 ") && strstr(r, "\"background\":false"), "G: no append/update in the backend: not background");
+    reply_id(r, id, sizeof id);
+    path_of(p, sizeof p, id, NULL);
+    free(call(k_asr, "DELETE", p, NULL, 0));
+    free(r);
+    oai_audio_set_backend(&k_fake);
+}
+
 static void test_route(void)
 {
     hs_request q;
@@ -384,6 +569,7 @@ int main(void)
     test_audio(wake_id);
     test_dictate_finish(wake_id);
     test_drop();
+    test_background();
     test_route();
     CHECK(g_unlocked_calls == 0, "F: every backend call ran under the model's lock");
     oai_audio_sessions_reset();

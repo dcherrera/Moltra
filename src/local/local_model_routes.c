@@ -43,8 +43,9 @@ static void send_status(int cfd, int code, const pn_install_status *st)
         return;
     }
     jw_printf(&jw, "{\"catalog_id\":\"%s\",\"state\":\"%s\",\"bytes\":%llu,\"total\":%llu,"
-                   "\"error\":", st->model_id, pn_install_state_name(st->state),
-              (unsigned long long)st->bytes, (unsigned long long)st->total);
+                   "\"download_total\":%llu,\"error\":", st->model_id, pn_install_state_name(st->state),
+              (unsigned long long)st->bytes, (unsigned long long)st->total,
+              (unsigned long long)st->download_total);
     if (st->error[0])
         jw_string(&jw, st->error);
     else
@@ -83,7 +84,7 @@ static void send_installed(int cfd, const pn_cat_model *need)
     snprintf(st.model_id, sizeof(st.model_id), "%s", need->id);
     st.state = PN_INSTALL_DONE;
     for (int i = 0; i < need->n_files; i++)
-        st.total += need->files[i].size;
+        st.total += pn_model_store_stored_size(&need->files[i]);
     st.bytes = st.total;
     send_status(cfd, 200, &st);
 }
