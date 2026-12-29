@@ -117,8 +117,11 @@ struct pn_ik_tt {
     uint32_t cen_last[1 + 16 + 64][3];           /* ikres, the ikattn members, the dense group: busy, idle, count */
     uint64_t cen_busy[12][3], cen_desc[12][3];   /* [step][role]: ikres, ikattn, dense */
     /* PN_IK_TT_BRIDGE=1: the attention mix is not awaited by the host; the visit's first norm waits for it on the
-     * card (pn_tt_ikres_hand_off), and its completion proves the mix's. */
+     * card (pn_tt_ikres_hand_off), and its completion proves the mix's. 2: also the visit chain (projections + the
+     * fused gate -> ikattn_pre -> W_o) with no await between them: ikattn gated on the dense chain's member 0, W_o on
+     * ikattn's member 0 (its join); W_o's own await proves the chain. */
     int bridge;
+    int proj_defer; /* ik_tt_project leaves the projections chained (unflushed) */
 };
 
 /* pn_ik_tt_report's stream families (ms a token). */
@@ -448,7 +451,7 @@ static const char *ik_tt_project(pn_ik_tt *t, int il, const float *in3, const fl
         if (t->w_proj[il][w].tile_cols && pn_tt_matvec_enqueue(t->device, &t->w_proj[il][w], in, &dst[w]) != 0)
             step = "projection";
     }
-    if (!step && pn_tt_matvec_flush(t->device) != 0)
+    if (!step && !t->proj_defer && pn_tt_matvec_flush(t->device) != 0)
         step = "projections";
     return step;
 }
@@ -517,6 +520,50 @@ static const char *ik_tt_visit_card(pn_ik_tt *t, const void *seq, int il, int sl
         if (pos != 0)
             return "a second sequence past position 0 (the card holds one sequence's caches)";
         t->attn_seq = seq;
+    }
+    if (t->bridge >= 2 && t->gate_fuse && !in3 && !msgs) {
+        const ft_tt_queue *proof;
+
+        t->proj_defer = 1;
+        step = ik_tt_project(t, il, NULL, NULL, has_msgs, t->raw_view);
+        t->proj_defer = 0;
+        if (!step && pn_tt_matvec_enqueue(t->device, &t->w_gate[il], &t->nrm[0], &t->gate) != 0)
+            step = "gate";
+        if (step)
+            return step;
+        t1 = ik_now();
+        t->vis_proj_s += t1 - t0;
+        /* the chain's proof: member 0's count, when its last descriptor carries the M2 pull; else flush as before */
+        if ((proof = pn_tt_group_chain_proof(t->device)) != NULL) {
+            if (pn_tt_ikattn_run_pre_gated(t->attn, (uint32_t)slot, (uint32_t)il, (uint32_t)pos, &t->raw,
+                                           &t->raw_layout, !t->m->hp.is_swa[il], tau, &t->gate, &t->att_out,
+                                           proof) != 0)
+                return "attention";
+            t0 = ik_now();
+            t->vis_attn_s += t0 - t1;
+            /* W_o's members wait on the card for ikattn's join; W_o's await then proves ikattn */
+            if (pn_tt_group_gate_next(t->device, pn_tt_ikattn_proof(t->attn)) != 0 ||
+                pn_tt_matvec_resident(t->device, &t->w_o[il], &t->att_out, &t->wo_out) != 0) {
+                (void)pn_tt_ikattn_settle(t->attn, 0);
+                return "output projection";
+            }
+            if (pn_tt_ikattn_settle(t->attn, 1) != 0)
+                return "attention";
+            t->vis_wo_s += ik_now() - t0;
+            return NULL;
+        }
+        if (pn_tt_matvec_flush(t->device) != 0)
+            return "projections";
+        t0 = ik_now();
+        if (pn_tt_ikattn_run_pre(t->attn, (uint32_t)slot, (uint32_t)il, (uint32_t)pos, &t->raw, &t->raw_layout,
+                                 !t->m->hp.is_swa[il], tau, &t->gate, &t->att_out) != 0)
+            return "attention";
+        t1 = ik_now();
+        t->vis_attn_s += t1 - t0;
+        if (pn_tt_matvec_resident(t->device, &t->w_o[il], &t->att_out, &t->wo_out) != 0)
+            return "output projection";
+        t->vis_wo_s += ik_now() - t1;
+        return NULL;
     }
     if ((step = ik_tt_project(t, il, in3, msgs, has_msgs, t->raw_view)) != NULL)
         return step;
@@ -952,9 +999,10 @@ int pn_ik_tt_stream(pn_ik_tt *t, int mode) {
     t->census = getenv("PN_IK_TT_CENSUS") && strcmp(getenv("PN_IK_TT_CENSUS"), "0") != 0;
     if (t->census)
         ik_tt_census(t, -1);
-    t->bridge = getenv("PN_IK_TT_BRIDGE") && strcmp(getenv("PN_IK_TT_BRIDGE"), "0") != 0;
+    t->bridge = getenv("PN_IK_TT_BRIDGE") ? (int)strtol(getenv("PN_IK_TT_BRIDGE"), NULL, 10) : 0;
     if (t->bridge)
-        fprintf(stderr, "inkling2_tt: the bridge: the attention mix hands off to the visit's first norm on the card\n");
+        fprintf(stderr, "inkling2_tt: the bridge (level %d): the attention mix hands off to the visit's first norm%s\n",
+                t->bridge, t->bridge >= 2 ? "; projections -> ikattn_pre -> W_o hand off on the card" : "");
     pn_tt_device_report_dram(t->device, mode == 2 ? "inkling2 stream on the card armed (mode 2: the MoE's conv there too)"
                                                   : "inkling2 stream on the card armed (mode 1)");
     return 0;

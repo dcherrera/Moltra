@@ -1590,4 +1590,22 @@ void pn_tt_device_idle_clock(pn_tt_device *device, int stage, double tokens);
  *  count; cycles >> 4) into w, at most max. The count read. */
 uint32_t pn_tt_device_group_busy(pn_tt_device *device, uint32_t (*w)[4], uint32_t max);
 
+struct ft_tt_queue;
+
+/**
+ * THE HAND-OFF INTO THE GROUP: every member's descriptor of the next projection waits on the card until `producer`
+ * has completed everything issued to it so far (its S2 sidecar entry, written before each member's head). One-shot.
+ * @return 0, or -1 (nothing recorded) when the group is not running or the producer has no gate (pn_tt_gate_words)
+ */
+int pn_tt_group_gate_next(pn_tt_device *device, const struct ft_tt_queue *producer);
+
+/**
+ * THE HAND-OFF OUT OF THE GROUP: the one queue whose completed count proves the whole chain issued so far, or NULL.
+ * Member 0's, when the chain's last member-0 descriptor is published WITH the M2 pull (its writer posts only after
+ * every member reached the chain's last split sequence, and members run in order); NULL when the pull is off, the
+ * last member-0 descriptor carries none, is held (PN_TT_MATMUL_PULL_DEFER) or nothing is chained: then only a flush
+ * proves the chain.
+ */
+const struct ft_tt_queue *pn_tt_group_chain_proof(const pn_tt_device *device);
+
 #endif /* PN_TT_DEVICE_H */

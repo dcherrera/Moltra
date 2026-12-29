@@ -46,6 +46,7 @@
 #include "pn_tt_timeline.h"
 #include "pn_tt_weight_banks.h"
 #include "pn_tt_replica_map.h"
+#include "tt/kernels/resident_precondition_protocol.h"
 #include "pn_tt_resadd_fuse.h"
 
 #include "tt/ft_tt_coord.h"
@@ -3123,6 +3124,43 @@ static int pn_tt_group_release_m0(pn_tt_device *device, bool last)
     return rc;
 }
 
+int pn_tt_group_gate_next(pn_tt_device *device, const ft_tt_queue *producer)
+{
+    pn_tt_matmul_group *group = device ? &device->group : NULL;
+
+    if (!group || group->member_count == 0u || !group->member[0].running ||
+        pn_tt_gate_words(producer, group->gate) != 0)
+        return -1;
+    for (uint32_t m = 0; m < group->member_count; m++)
+        if (group->member[m].queue == producer)
+            return -1;
+    group->gate_set = true;
+    return 0;
+}
+
+const ft_tt_queue *pn_tt_group_chain_proof(const pn_tt_device *device)
+{
+    const pn_tt_matmul_group *group = device ? &device->group : NULL;
+
+    if (!group || group->chained == 0u || group->grid_running || !group->pull_table_ok ||
+        !group->chain_last_pulled || !group->pending[0] || group->m0_held || !group->member[0].queue)
+        return NULL;
+    return group->member[0].queue;
+}
+
+/** The group's gate as member `slot`'s sidecar entry for its descriptor `index` (before its ring slot). */
+static int pn_tt_group_write_gate(pn_tt_device *device, const pn_tt_matmul_member *slot, uint32_t index)
+{
+    const pn_tt_matmul_group *group = &device->group;
+    const ft_tt_noc_access *access = pn_tt_issue_access(&device->runtime, group->issue_shape);
+    const uint32_t entry[4] = { index, group->gate[0], group->gate[1], group->gate[2] };
+
+    return access->write(access->user, slot->queue->x, slot->queue->y,
+                         slot->queue->control_address +
+                             ftq_pre_entry_offset(index, slot->queue->capacity - 1u),
+                         entry, sizeof(entry));
+}
+
 static int pn_tt_group_issue(pn_tt_device *device, const pn_tt_weight *weight,
                              const pn_tt_activation *input, const pn_tt_activation *output,
                              bool split, uint32_t members)
@@ -3261,6 +3299,11 @@ static int pn_tt_group_issue(pn_tt_device *device, const pn_tt_weight *weight,
                                &descriptor.a1, &descriptor.a2);
         /* a5 is the GROUP SEQUENCE, and it is what the writer posts beside the token. */
         descriptor.a5 = group->sequence;
+        /* THE HAND-OFF GATE (pn_tt_group_gate_next), this member's entry before its ring slot */
+        if (group->gate_set && pn_tt_group_write_gate(device, slot, index) != FT_TT_OK) {
+            group->gate_set = false;
+            return FT_TT_ERROR;
+        }
         /* STAGE THEN PUBLISH, NOT `enqueue` — the two halves go through DIFFERENT accessors
          * on the wide shape, and the head bump is on `noc` on both because a four-byte write
          * cannot come through the 16-byte L1 accessor at all (pn_tt_issue.h). Member 0's is
@@ -3310,6 +3353,7 @@ static int pn_tt_group_issue(pn_tt_device *device, const pn_tt_weight *weight,
                                     group->swiglu_up->shard_bank[member], false);
     }
 
+    group->gate_set = false;
     group->chain_issue_end = pn_tt_now_seconds();
     group->issue_seconds += group->chain_issue_end - issued_from;
     group->projections++;

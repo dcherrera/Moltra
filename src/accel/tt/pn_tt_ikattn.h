@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include "pn_tt_device.h"
+#include "tt/ft_tt_queue.h"
 
 typedef struct pn_tt_ikattn pn_tt_ikattn;
 
@@ -80,6 +81,25 @@ typedef struct {
 int pn_tt_ikattn_run_pre(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t pos, const pn_tt_activation *raw,
                          const pn_tt_ikattn_raw *layout, int global, float tau, const pn_tt_activation *gate,
                          const pn_tt_activation *output);
+
+/**
+ * THE HAND-OFF: pn_tt_ikattn_run_pre with no host await on either side. The projections are NOT flushed: each
+ * member's descriptor waits on the card until `producer` (pn_tt_group_chain_proof: the dense chain's member 0) has
+ * completed everything issued to it; member 0 then runs a NOP gated on each other member, so member 0's count
+ * (pn_tt_ikattn_proof) proves the whole run. Nothing is awaited until pn_tt_ikattn_settle (any other ikattn call
+ * settles first). `producer` NULL: -1.
+ */
+int pn_tt_ikattn_run_pre_gated(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t pos,
+                               const pn_tt_activation *raw, const pn_tt_ikattn_raw *layout, int global, float tau,
+                               const pn_tt_activation *gate, const pn_tt_activation *output,
+                               const ft_tt_queue *producer);
+/** The queue whose count proves a pending gated run (member 0's), or NULL when none is pending. */
+const ft_tt_queue *pn_tt_ikattn_proof(const pn_tt_ikattn *a);
+/** After the gated run's consumer: `consumer_ok` (it completed) proves the run complete; otherwise every member is
+ *  awaited here, so a failure surfaces. 0 or -1; 0 with nothing pending. */
+int pn_tt_ikattn_settle(pn_tt_ikattn *a, int consumer_ok);
+/** Gated runs their consumer proved. */
+uint64_t pn_tt_ikattn_hand_offs(const pn_tt_ikattn *a);
 
 /** One line: descriptors run, host wall a token. */
 void pn_tt_ikattn_report(const pn_tt_ikattn *a, double tokens);

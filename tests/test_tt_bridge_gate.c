@@ -10,6 +10,8 @@
  *     control + 0x900 + 16 * (index & mask), written BEFORE the consumer's head;
  *   - a gated descriptor does not run while its producer is short, and runs once it completes;
  *   - the gate is one-shot (the next descriptor runs at once);
+ *   - the join (ikattn's gated run): member 0's descriptor, then a cached NOP gated on each other member, so
+ *     member 0's count proves them all;
  *   - refusals: no producer work, a coordinate past six bits, the producer itself.
  *   The RED child (`PN_TT_RED=bridge_gate_stale`, its own process: the knob is read once)
  *   writes the entry under the next index and must FAIL.
@@ -226,6 +228,41 @@ static void test_hand_off(void)
     free(d);
 }
 
+/** The join, as ikattn's gated run builds it: member 0's own descriptor gated on the producer, then a cached NOP
+ *  gated on each other member (pn_tt_residency_gate_queue + pn_tt_residency_enqueue_cached), so member 0's count
+ *  reaches its last only after every member and the producer completed. */
+static void test_join(void)
+{
+    pn_tt_device *d = fake_device();
+    pn_tt_residency producer, m[3];
+
+    if (!d)
+        return;
+    fake_arm(d, &producer, "dense0", 5u);
+    fake_arm(d, &m[0], "ikattn0", 7u);
+    fake_arm(d, &m[1], "ikattn1", 8u);
+    fake_arm(d, &m[2], "ikattn2", 9u);
+    g_hold[0] = g_hold[2] = g_hold[3] = true; /* the producer and members 1, 2 still working */
+    check(issue(&producer) == 0, "the producer issues");
+    for (int g = 0; g < 3; g++)
+        check(pn_tt_residency_gate_queue(&m[g], &producer.queue) == 0 && issue(&m[g]) == 0,
+              "each member's descriptor issues gated on the producer");
+    for (int g = 1; g < 3; g++)
+        check(pn_tt_residency_gate_queue(&m[0], &m[g].queue) == 0 &&
+                  pn_tt_residency_enqueue_cached(&m[0], FT_TT_QUEUE_OP_NOP, m[0].queue.control_address, 0u, 0u,
+                                                 0u, 0u, 0u) == 0,
+              "member 0's NOP issues gated on the other member");
+    check(completed(1) == 0u, "the join: nothing on member 0 runs while the producer is short");
+    g_hold[0] = false;
+    check(completed(0) == 1u && completed(1) == 1u, "member 0's own descriptor runs once the producer completed");
+    g_hold[2] = false;
+    check(completed(2) == 1u && completed(1) == 2u, "member 0 passes member 1's NOP once member 1 completed");
+    check(completed(1) == 2u, "and waits at member 2's NOP while member 2 is short");
+    g_hold[3] = false;
+    check(completed(3) == 1u && completed(1) == 3u, "member 0's count proves every member once member 2 completed");
+    free(d);
+}
+
 /** What the gate refuses, recording nothing. */
 static void test_refusals(void)
 {
@@ -252,10 +289,12 @@ int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--red-child") == 0) {
         test_hand_off();
+        test_join();
         printf("test_tt_bridge_gate (red child): %d checks, %d failed\n", g_checks, g_failures);
         return g_failures ? 1 : 0;
     }
     test_hand_off();
+    test_join();
     test_refusals();
     {
         char command[1024];

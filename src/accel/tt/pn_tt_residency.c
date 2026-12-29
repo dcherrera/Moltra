@@ -829,22 +829,35 @@ int pn_tt_residency_write_param_extension(pn_tt_residency *residency, uint32_t o
     return 0;
 }
 
-int pn_tt_residency_gate_next(pn_tt_residency *residency, const pn_tt_residency *producer)
+int pn_tt_gate_words(const ft_tt_queue *producer, uint32_t out[3])
 {
     uint32_t xy;
 
-    if (!residency || !producer || residency == producer || !residency->running ||
-        !producer->running || producer->queue.issued == 0u)
+    if (!producer || producer->issued == 0u)
         return -1;
-    xy = ftq_pre_xy_word(producer->queue.x, producer->queue.y);
-    if (xy == 0u || producer->queue.run_nonce == 0u ||
-        producer->queue.run_nonce == (uint32_t)kPrePoison)
+    xy = ftq_pre_xy_word(producer->x, producer->y);
+    if (xy == 0u || producer->run_nonce == 0u || producer->run_nonce == (uint32_t)kPrePoison)
         return -1;
-    residency->gate[0] = xy;
-    residency->gate[1] = producer->queue.issued;
-    residency->gate[2] = producer->queue.run_nonce;
+    out[0] = xy;
+    out[1] = producer->issued;
+    out[2] = producer->run_nonce;
+    return 0;
+}
+
+int pn_tt_residency_gate_queue(pn_tt_residency *residency, const ft_tt_queue *producer)
+{
+    if (!residency || !residency->running || producer == &residency->queue ||
+        pn_tt_gate_words(producer, residency->gate) != 0)
+        return -1;
     residency->gate_set = true;
     return 0;
+}
+
+int pn_tt_residency_gate_next(pn_tt_residency *residency, const pn_tt_residency *producer)
+{
+    if (!producer || !producer->running)
+        return -1;
+    return pn_tt_residency_gate_queue(residency, &producer->queue);
 }
 
 /** The gate pn_tt_residency_gate_next() recorded, as the sidecar entry of the descriptor about

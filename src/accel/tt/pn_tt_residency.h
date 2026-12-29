@@ -438,6 +438,11 @@ void pn_tt_residency_mark_settled(pn_tt_residency *residency);
  *         nothing issued, or its coordinates do not fit the sidecar's six bits
  */
 int pn_tt_residency_gate_next(pn_tt_residency *residency, const pn_tt_residency *producer);
+/** The same gate on a producer QUEUE (a matmul group member's, which is not a residency). */
+int pn_tt_residency_gate_queue(pn_tt_residency *residency, const ft_tt_queue *producer);
+/** A gate's sidecar words 1..3 for `producer` as it stands: its xy | tag, its issued count, its run nonce.
+ *  -1 when it has nothing issued, a coordinate past six bits, or no live nonce. */
+int pn_tt_gate_words(const ft_tt_queue *producer, uint32_t out[3]);
 
 /** The await a `defer_await` window skipped, now (0 when none is pending). */
 int pn_tt_residency_settle(pn_tt_residency *residency, uint32_t timeout_ms);

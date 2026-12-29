@@ -420,6 +420,10 @@ typedef struct pn_tt_matmul_group {
     bool pull_serial;
     bool m0_held;
     ft_tt_queue_descriptor m0_held_descriptor;
+    /** A HAND-OFF GATE for the next projection (pn_tt_group_gate_next): each member's descriptor of it carries
+     *  this S2 sidecar entry (words 1..3: producer xy, count, nonce), so the group waits on the card. One-shot. */
+    bool gate_set;
+    uint32_t gate[3];
     uint64_t pulls_deferred; /**< member-0 descriptors published without the pull they had */
     /** PHASE G0: the descriptor word a1 every issue carries (0 = the shipped path; bit 31 =
      *  B stash at L1 address (a1 & 0xFFFFFF) << 4, bit 30 = RED skip the stash load) and the
@@ -834,6 +838,7 @@ uint32_t pn_tt_matmul_grid_last_mark(const pn_tt_device *device);
 int pn_tt_matmul_grid_wait_mark(pn_tt_device *device, uint32_t mark);
 
 int pn_tt_matmul_group_flush(pn_tt_device *device);
+/* pn_tt_group_gate_next / pn_tt_group_chain_proof (the hand-off in and out of the group): pn_tt_device.h. */
 
 /**
  * S3b: ISSUE one fused SwiGLU projection — one descriptor per member carrying `gate`'s and

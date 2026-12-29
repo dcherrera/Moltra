@@ -55,6 +55,8 @@ struct pn_tt_ikattn {
     uint16_t *row; /* one K or V row as bf16 */
     uint64_t runs, appends;
     double run_s, append_s;
+    int pending;        /* a gated run went out unawaited (pn_tt_ikattn_run_pre_gated): a settle owes it */
+    uint64_t hand_offs; /* gated runs proven by their consumer */
 };
 
 static double ik_now(void) {
@@ -232,7 +234,8 @@ int pn_tt_ikattn_append(pn_tt_ikattn *a, uint32_t slot, uint32_t pos, const floa
     const double t0 = ik_now();
     size_t n;
 
-    if (!a || slot >= a->slots || pos >= a->layout.capacity_positions)
+    if (!a || slot >= a->slots || pos >= a->layout.capacity_positions ||
+        (a->pending && pn_tt_ikattn_settle(a, 0) != 0))
         return -1;
     n = (size_t)a->kv_heads * a->head_dim;
     for (int which = 0; which < 2; which++) {
@@ -294,7 +297,7 @@ int pn_tt_ikattn_run(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t po
         query->tile_count < FT_TT_OP_IKATTN_PIECES * a->kv_heads * group_tiles ||
         output->tile_count < a->kv_heads * group_tiles)
         return -1;
-    if (pn_tt_matvec_flush(a->device) != 0)
+    if ((a->pending && pn_tt_ikattn_settle(a, 0) != 0) || pn_tt_matvec_flush(a->device) != 0)
         return -1;
     L = &a->layer[layer];
     if (L->window && pos + 1u > L->window)
@@ -351,9 +354,12 @@ int pn_tt_ikattn_run(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t po
     return 0;
 }
 
-int pn_tt_ikattn_run_pre(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t pos, const pn_tt_activation *raw,
-                         const pn_tt_ikattn_raw *layout, int global, float tau, const pn_tt_activation *gate,
-                         const pn_tt_activation *output) {
+/* One PRE run's descriptors, a KV-head member each. `producer` NULL: the projections flushed first, every member
+ * awaited. Otherwise each member's descriptor waits on the card for `producer` (the dense chain's proof), member 0
+ * joins the others (a NOP gated on each), and nothing is awaited: a->pending until pn_tt_ikattn_settle. */
+static int ikattn_pre_issue(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t pos, const pn_tt_activation *raw,
+                            const pn_tt_ikattn_raw *layout, int global, float tau, const pn_tt_activation *gate,
+                            const pn_tt_activation *output, const ft_tt_queue *producer) {
     const uint32_t group_tiles = a ? a->q_rows * a->dim_tiles : 0u;
     const double t0 = ik_now();
     const ikattn_layer *L;
@@ -362,7 +368,9 @@ int pn_tt_ikattn_run_pre(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_
     if (!a || !a->pre || slot >= a->slots || layer >= a->layers || pos >= a->layout.capacity_positions || !raw ||
         !layout || !output || output->tile_count < a->kv_heads * group_tiles)
         return -1;
-    if (pn_tt_matvec_flush(a->device) != 0)
+    if (a->pending && pn_tt_ikattn_settle(a, 0) != 0)
+        return -1;
+    if (!producer && pn_tt_matvec_flush(a->device) != 0)
         return -1;
     L = &a->layer[layer];
     if (L->window && pos + 1u > L->window)
@@ -413,7 +421,8 @@ int pn_tt_ikattn_run_pre(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_
         p.tau = tau;
         p.position = pos;
         p.global = (uint32_t)(global != 0);
-        if (ikattn_member_ready(a, g) != 0 || ft_tt_op_ikattn_pre_extension(&p, ext) != FT_TT_OK ||
+        if (ikattn_member_ready(a, g) != 0 || (producer && pn_tt_residency_gate_queue(&a->member[g], producer) != 0) ||
+            ft_tt_op_ikattn_pre_extension(&p, ext) != FT_TT_OK ||
             ikattn_gate(a, &a->member[g], gate, &r, ext, 0) != 0 ||
             ft_tt_op_ikattn_parameters(&r, words) != FT_TT_OK ||
             pn_tt_residency_write_param_extension(&a->member[g], 1u, ext) != 0 ||
@@ -421,6 +430,21 @@ int pn_tt_ikattn_run_pre(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_
             fprintf(stderr, "pn_tt: ikattn_pre: group %u at position %u did not issue\n", g, pos);
             return -1;
         }
+    }
+    if (producer) {
+        /* THE JOIN: member 0 runs a NOP gated on each other member, so its count proves all of them. Cached (no
+         * parameter write): member 0's attention parameters must stay intact while it waits at its own gate. */
+        for (uint32_t g = 1; g < a->kv_heads; g++)
+            if (pn_tt_residency_gate_queue(&a->member[0], &a->member[g].queue) != 0 ||
+                pn_tt_residency_enqueue_cached(&a->member[0], FT_TT_QUEUE_OP_NOP,
+                                               a->member[0].queue.control_address, 0u, 0u, 0u, 0u, 0u) != 0) {
+                fprintf(stderr, "pn_tt: ikattn_pre: the join on member %u did not issue\n", g);
+                return -1;
+            }
+        a->pending = 1;
+        a->runs++;
+        a->run_s += ik_now() - t0;
+        return 0;
     }
     for (uint32_t g = 0; g < a->kv_heads; g++)
         if (pn_tt_residency_await(&a->member[g], PN_TT_OP_TIMEOUT_MS) != 0) {
@@ -430,6 +454,45 @@ int pn_tt_ikattn_run_pre(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_
     a->runs++;
     a->run_s += ik_now() - t0;
     return 0;
+}
+
+int pn_tt_ikattn_run_pre(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t pos, const pn_tt_activation *raw,
+                         const pn_tt_ikattn_raw *layout, int global, float tau, const pn_tt_activation *gate,
+                         const pn_tt_activation *output) {
+    return ikattn_pre_issue(a, slot, layer, pos, raw, layout, global, tau, gate, output, NULL);
+}
+
+int pn_tt_ikattn_run_pre_gated(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t pos,
+                               const pn_tt_activation *raw, const pn_tt_ikattn_raw *layout, int global, float tau,
+                               const pn_tt_activation *gate, const pn_tt_activation *output,
+                               const ft_tt_queue *producer) {
+    return producer ? ikattn_pre_issue(a, slot, layer, pos, raw, layout, global, tau, gate, output, producer) : -1;
+}
+
+const ft_tt_queue *pn_tt_ikattn_proof(const pn_tt_ikattn *a) {
+    return a && a->pending ? &a->member[0].queue : NULL;
+}
+
+int pn_tt_ikattn_settle(pn_tt_ikattn *a, int consumer_ok) {
+    if (!a || !a->pending)
+        return 0;
+    a->pending = 0;
+    if (consumer_ok) {
+        for (uint32_t g = 0; g < a->kv_heads; g++)
+            pn_tt_residency_mark_settled(&a->member[g]);
+        a->hand_offs++;
+        return 0;
+    }
+    for (uint32_t g = 0; g < a->kv_heads; g++)
+        if (pn_tt_residency_await(&a->member[g], PN_TT_OP_TIMEOUT_MS) != 0) {
+            fprintf(stderr, "pn_tt: ikattn_pre: a gated run's group %u did not complete\n", g);
+            return -1;
+        }
+    return 0;
+}
+
+uint64_t pn_tt_ikattn_hand_offs(const pn_tt_ikattn *a) {
+    return a ? a->hand_offs : 0u;
 }
 
 void pn_tt_ikattn_report(const pn_tt_ikattn *a, double tokens) {
