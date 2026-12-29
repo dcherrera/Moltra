@@ -502,6 +502,7 @@ typedef struct {
     double audio_s;       /* audio pushed since open: the clock pn_asr_stream_dictate's start_s reads */
     double decode_ms;     /* wall time of the last push's re-decodes */
     double silence_s;     /* trailing low-energy audio (100 ms windows under 10 % of the loudest kept one) */
+    double decoded_s;     /* the transcript covers the audio up to here (audio_s clock; behind it = not decoded yet) */
 } pn_asr_stream_info;
 
 /* NULL with the reason in err (not a speech model, a bad rate or options). opts may be NULL; the stream copies
@@ -511,6 +512,11 @@ pn_asr_stream *pn_asr_stream_open(pn_model *model, pn_state *state, int sample_r
 /* Append mono float PCM at the open rate. The re-decodes run (>= 0); -1 a decode failed; -2 the dictation audio
  * would pass the model's longest pass (nothing appended: finish and open another). */
 int pn_asr_stream_push(pn_asr_stream *s, const float *pcm, size_t n);
+/* push split in two, for a caller that decodes off the push: append buffers only (0, -1, or -2 as push); update runs
+ * at most ONE re-decode, to the latest whole chunk (a decode that fell behind catches up in one pass; the live text
+ * then differs from the reference loop's, finish does not). update returns its re-decodes (0 or 1) or -1. */
+int pn_asr_stream_append(pn_asr_stream *s, const float *pcm, size_t n);
+int pn_asr_stream_update(pn_asr_stream *s);
 void pn_asr_stream_get(const pn_asr_stream *s, pn_asr_stream_info *out);
 /* Wake -> dictate from start_s (pn_asr_stream_info.audio_s clock): the audio from there is kept and the next push
  * re-decodes it. 0, or -1 (start_s outside the kept window, or already dictating). */

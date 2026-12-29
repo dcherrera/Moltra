@@ -9,10 +9,11 @@
  *
  *   POST   /v1/audio/transcriptions/sessions               json {model?, language?, prompt?, sample_rate (16000),
  *                                                          format pcm16le|f32le, mode dictate|wake, window_s (3),
- *                                                          interval_s (2)} -> 201 {id, sample_rate, format, mode,
- *                                                          interval_s}
+ *                                                          interval_s (2), background (false)} -> 201 {id,
+ *                                                          sample_rate, format, mode, interval_s, background}
  *   POST   /v1/audio/transcriptions/sessions/{id}/audio    raw mono PCM at sample_rate -> {text, stable_bytes,
- *                                                          updated, audio_s, decode_ms, silence_s, mode}
+ *                                                          updated, audio_s, decoded_s, decode_ms, silence_s, mode}
+ *                                                          (background: answered at once, decoded after)
  *   POST   /v1/audio/transcriptions/sessions/{id}/dictate  json {start_s} -> {mode, audio_s} (wake -> dictate)
  *   POST   /v1/audio/transcriptions/sessions/{id}/finish   -> {text, language?, usage} (an offline decode), closed
  *   DELETE /v1/audio/transcriptions/sessions/{id}          -> 204

@@ -11,6 +11,12 @@
  * and is checked against the routed model on every request: the stream borrowed that model's state, so a session
  * whose model is no longer the entry's (unloaded, reloaded) is dropped, never called. Closing a stream frees only
  * its own buffers, so the idle sweep and a drop need no model lock.
+ *
+ * A background session (open {background: true}) never decodes inside a push: the push queues its audio and answers
+ * at once with the last decode's text, then, when no decode runs, that request's thread runs the decode loop after
+ * the answer (still holding the routed entry): append what is queued, one catch-up re-decode, again while audio
+ * comes. dictate and finish wait for the pass that runs, then hand the queued audio to the stream first. A session
+ * dropped while its decode runs is closed by that decode when it ends.
  */
 #include "openai_audio_stream.h"
 
@@ -20,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
 
 #include "json_reader.h"
@@ -38,10 +45,17 @@ typedef struct {
     void *stream;
     int rate, f32, mode, busy;
     double interval_s, last;
+    /* background decode (g_lock) */
+    int bg, decoding, want, doomed, fresh, bg_err;
+    float *pend;                  /* audio not handed to the stream yet */
+    size_t pend_n, pend_cap, recv_n;
+    pn_asr_stream_info snap;      /* the last decode's info; its text is snap_text (owned) */
+    char *snap_text;
 } tx_session;
 
 static tx_session g_sessions[PN_AUDIO_MAX_SESSIONS];
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_decoded = PTHREAD_COND_INITIALIZER;   /* a background decode ended */
 
 static double now_s(void)
 {
@@ -59,9 +73,15 @@ static double idle_limit(void)
 
 static void drop_locked(tx_session *s)
 {
+    if (s->decoding) {   /* its decode uses the stream: it closes it when it ends */
+        s->doomed = 1;
+        return;
+    }
     const pn_audio_backend *b = oai_audio_backend();
     if (s->stream && b && b->stream_close)
         b->stream_close(s->stream);
+    free(s->pend);
+    free(s->snap_text);
     memset(s, 0, sizeof(*s));
 }
 
@@ -69,7 +89,7 @@ static void sweep_locked(void)
 {
     double t = now_s(), lim = idle_limit();
     for (int i = 0; i < PN_AUDIO_MAX_SESSIONS; i++)
-        if (g_sessions[i].id[0] && !g_sessions[i].busy && t - g_sessions[i].last > lim)
+        if (g_sessions[i].id[0] && !g_sessions[i].busy && !g_sessions[i].decoding && t - g_sessions[i].last > lim)
             drop_locked(&g_sessions[i]);
 }
 
@@ -148,11 +168,12 @@ static const char *mode_name(int mode)
 }
 
 /* The open body's fields. 0, or -1 with the error sent. */
-static int parse_open(int fd, const hs_request *req, int *rate, int *f32, pn_asr_stream_opts *so,
+static int parse_open(int fd, const hs_request *req, int *rate, int *f32, int *bg, pn_asr_stream_opts *so,
                       const char **language, char *prompt, size_t prompt_cap)
 {
     *rate = 16000;
     *f32 = 0;
+    *bg = 0;
     memset(so, 0, sizeof(*so));
     *language = NULL;
     prompt[0] = 0;
@@ -191,6 +212,8 @@ static int parse_open(int fd, const hs_request *req, int *rate, int *f32, pn_asr
     }
     if ((f = jr_object_get(v, "prompt")) && jr_as_string(f))
         snprintf(prompt, prompt_cap, "%s", jr_as_string(f));
+    if ((f = jr_object_get(v, "background")))
+        *bg = jr_as_bool(f, false);
     if (!why && (so->window_s < 0 || so->interval_s < 0))
         why = "window_s and interval_s must be numbers", param = so->window_s < 0 ? "window_s" : "interval_s";
     jr_free(v);
@@ -208,19 +231,20 @@ static void do_open(int fd, const oai_audio_target *t, const hs_request *req)
         bad(fd, 400, "model_not_supported", "model", "this model does not transcribe live audio");
         return;
     }
-    int rate, f32;
+    int rate, f32, bg;
     pn_asr_stream_opts so;
     const char *language;
     char prompt[2048], err[ERR_MAX] = "";
-    if (parse_open(fd, req, &rate, &f32, &so, &language, prompt, sizeof prompt) != 0)
+    if (parse_open(fd, req, &rate, &f32, &bg, &so, &language, prompt, sizeof prompt) != 0)
         return;
+    bg = bg && b->stream_append && b->stream_update;   /* a backend without them decodes in the push */
     pthread_mutex_lock(&g_lock);
     sweep_locked();
     tx_session *slot = NULL;
     int taken = 0;
     for (int i = 0; i < PN_AUDIO_MAX_SESSIONS; i++) {
-        if (g_sessions[i].id[0] && g_sessions[i].model == t->model)
-            taken = 1;
+        if (g_sessions[i].id[0] && !g_sessions[i].doomed && g_sessions[i].model == t->model)
+            taken = 1;   /* a dropped one whose last decode still runs does not count */
         if (!g_sessions[i].id[0] && !slot)
             slot = &g_sessions[i];
     }
@@ -257,6 +281,9 @@ static void do_open(int fd, const oai_audio_target *t, const hs_request *req)
     slot->f32 = f32;
     slot->mode = info.mode;
     slot->interval_s = so.interval_s > 0 ? so.interval_s : 2.0;
+    slot->bg = bg;
+    slot->snap = info;
+    slot->snap_text = NULL;
     slot->last = now_s();
     slot->busy = 0;
     json_writer jw;
@@ -270,8 +297,8 @@ static void do_open(int fd, const oai_audio_target *t, const hs_request *req)
     jw_raw(&jw, "{\"id\":");
     jw_string(&jw, id);
     jw_printf(&jw, ",\"object\":\"transcription.session\",\"sample_rate\":%d,\"format\":\"%s\",\"mode\":\"%s\","
-                   "\"interval_s\":%.3f}", rate, f32 ? "f32le" : "pcm16le", mode_name(info.mode), so.interval_s > 0
-                   ? so.interval_s : 2.0);
+                   "\"interval_s\":%.3f,\"background\":%s}", rate, f32 ? "f32le" : "pcm16le", mode_name(info.mode),
+              so.interval_s > 0 ? so.interval_s : 2.0, bg ? "true" : "false");
     if (jw.oom)
         bad(fd, 500, "server_error", NULL, "out of memory");
     else
@@ -288,6 +315,8 @@ static tx_session *take(int fd, const oai_audio_target *t, const char *id)
     for (int i = 0; i < PN_AUDIO_MAX_SESSIONS && !s; i++)
         if (g_sessions[i].id[0] && strcmp(g_sessions[i].id, id) == 0)
             s = &g_sessions[i];
+    if (s && s->doomed)
+        s = NULL;   /* dropped while its decode runs: gone */
     if (s && !s->busy && (s->model != t->model || s->state != t->state)) {
         drop_locked(s);   /* its model is gone: never call the stream again */
         s = NULL;
@@ -326,14 +355,149 @@ static void send_info(int fd, const pn_asr_stream_info *info)
     }
     jw_raw(&jw, "{\"text\":");
     jw_string(&jw, info->text ? info->text : "");
-    jw_printf(&jw, ",\"stable_bytes\":%zu,\"updated\":%s,\"audio_s\":%.3f,\"decode_ms\":%.1f,\"silence_s\":%.1f,"
-                   "\"mode\":\"%s\"}", info->stable_bytes, info->updates > 0 ? "true" : "false", info->audio_s,
-              info->decode_ms, info->silence_s, mode_name(info->mode));
+    jw_printf(&jw, ",\"stable_bytes\":%zu,\"updated\":%s,\"audio_s\":%.3f,\"decoded_s\":%.3f,\"decode_ms\":%.1f,"
+                   "\"silence_s\":%.1f,\"mode\":\"%s\"}", info->stable_bytes, info->updates > 0 ? "true" : "false",
+              info->audio_s, info->decoded_s, info->decode_ms, info->silence_s, mode_name(info->mode));
     if (jw.oom)
         bad(fd, 500, "server_error", NULL, "out of memory");
     else
         hs_send_json(fd, 200, jw.data);
     jw_free(&jw);
+}
+
+/* ---- background sessions ---- */
+
+/* Queue pcm on the session (g_lock held). 0, or -1 out of memory. */
+static int pend_append_locked(tx_session *s, const float *pcm, size_t n)
+{
+    if (n == 0)
+        return 0;
+    if (s->pend_n + n > s->pend_cap) {
+        size_t cap = s->pend_cap ? s->pend_cap : 16384;
+        while (cap < s->pend_n + n)
+            cap *= 2;
+        float *g = realloc(s->pend, cap * sizeof(float));
+        if (!g)
+            return -1;
+        s->pend = g;
+        s->pend_cap = cap;
+    }
+    memcpy(s->pend + s->pend_n, pcm, n * sizeof(float));
+    s->pend_n += n;
+    return 0;
+}
+
+/* The stream's info as the last decode left it (g_lock held); `text` takes over the snapshot's. */
+static void snap_store_locked(tx_session *s, const pn_asr_stream_info *info, char *text)
+{
+    free(s->snap_text);
+    s->snap_text = text;
+    s->snap = *info;
+    s->snap.text = NULL;
+}
+
+/* The queued audio, moved out (g_lock held): the caller frees *pcm. */
+static size_t pend_take_locked(tx_session *s, float **pcm)
+{
+    size_t n = s->pend_n;
+    *pcm = s->pend;
+    s->pend = NULL;
+    s->pend_n = s->pend_cap = 0;
+    return n;
+}
+
+/* Run on a push's thread after its answer: hand the queued audio to the stream and catch the decode up, while audio
+ * comes and nobody waits for the stream. */
+static void decode_loop(const oai_audio_target *t, tx_session *s)
+{
+    const pn_audio_backend *b = oai_audio_backend();
+    pthread_mutex_lock(&g_lock);
+    while (!s->doomed && !s->want && s->pend_n > 0) {
+        float *pcm;
+        size_t n = pend_take_locked(s, &pcm);
+        pthread_mutex_unlock(&g_lock);
+        pn_asr_stream_info info;
+        pthread_mutex_lock(t->lock);
+        int rc = b->stream_append(s->stream, pcm, n);
+        if (rc == 0)
+            rc = b->stream_update(s->stream);
+        b->stream_get(s->stream, &info);
+        char *text = strdup(info.text ? info.text : "");
+        pthread_mutex_unlock(t->lock);
+        free(pcm);
+        pthread_mutex_lock(&g_lock);
+        if (text)
+            snap_store_locked(s, &info, text);
+        s->fresh |= rc > 0;
+        s->last = now_s();
+        if (rc < 0) {
+            s->bg_err = rc;   /* the next push answers it */
+            break;
+        }
+    }
+    s->decoding = 0;
+    if (s->doomed)
+        drop_locked(s);
+    pthread_cond_broadcast(&g_decoded);
+    pthread_mutex_unlock(&g_lock);
+}
+
+/* dictate / finish on a background session (busy is ours): wait for the decode that runs, then hand the queued audio
+ * to the stream (under the model's lock, which the caller holds next). */
+static void bg_settle(const oai_audio_target *t, tx_session *s)
+{
+    const pn_audio_backend *b = oai_audio_backend();
+    float *pcm;
+    pthread_mutex_lock(&g_lock);
+    s->want = 1;
+    while (s->decoding)
+        pthread_cond_wait(&g_decoded, &g_lock);
+    s->want = 0;
+    size_t n = pend_take_locked(s, &pcm);
+    pthread_mutex_unlock(&g_lock);
+    if (n) {
+        pthread_mutex_lock(t->lock);
+        b->stream_append(s->stream, pcm, n);   /* past the longest pass: the rest is not kept (finish what is) */
+        pthread_mutex_unlock(t->lock);
+    }
+    free(pcm);
+}
+
+/* A background push: queue, answer with the last decode's text at once, then decode when nobody else is. */
+static void do_audio_bg(int fd, const oai_audio_target *t, tx_session *s, const float *pcm, size_t n)
+{
+    pthread_mutex_lock(&g_lock);
+    int err = s->bg_err;
+    s->bg_err = 0;
+    int oom = !err && pend_append_locked(s, pcm, n) != 0;
+    if (!err && !oom)
+        s->recv_n += n;
+    pn_asr_stream_info info = s->snap;
+    char *text = strdup(s->snap_text ? s->snap_text : "");
+    info.audio_s = (double)s->recv_n / s->rate;   /* every sample the session got: the clock dictate reads */
+    info.updates = s->fresh;
+    info.decode_ms = s->fresh ? s->snap.decode_ms : 0;
+    s->fresh = 0;
+    int run = !err && !oom && !s->decoding && !s->want;
+    s->decoding |= run;
+    s->busy = 0;   /* the next push may queue while this one decodes */
+    s->last = now_s();
+    pthread_mutex_unlock(&g_lock);
+    if (err == PN_AUDIO_ETOOLONG)
+        bad(fd, 413, "audio_too_long", NULL, "the session holds the model's longest pass: finish it and open another");
+    else if (err)
+        bad(fd, 500, "server_error", NULL, "transcription failed (see the server log)");
+    else if (oom || !text)
+        bad(fd, 500, "server_error", NULL, "out of memory");
+    else {
+        info.text = text;
+        send_info(fd, &info);
+    }
+    free(text);
+    if (!run)
+        return;
+    shutdown(fd, SHUT_WR);   /* the client has its answer; what follows is the session's decode */
+    decode_loop(t, s);
 }
 
 static void do_audio(int fd, const oai_audio_target *t, tx_session *s, const hs_request *req)
@@ -362,6 +526,11 @@ static void do_audio(int fd, const oai_audio_target *t, tx_session *s, const hs_
             pcm[i] = (float)(int16_t)(u[2 * i] | u[2 * i + 1] << 8) / 32768.0f;
         }
     }
+    if (s->bg) {
+        do_audio_bg(fd, t, s, pcm, n);
+        free(pcm);
+        return;
+    }
     pn_asr_stream_info info;
     pthread_mutex_lock(t->lock);
     int rc = b->stream_push(s->stream, pcm, n);
@@ -389,11 +558,19 @@ static void do_dictate(int fd, const oai_audio_target *t, tx_session *s, const h
         bad(fd, 400, "invalid_value", "start_s", "start_s (seconds of session audio) is required");
         return;
     }
+    if (s->bg)
+        bg_settle(t, s);
     pn_asr_stream_info info;
     pthread_mutex_lock(t->lock);
     int rc = b->stream_dictate(s->stream, start);
     b->stream_get(s->stream, &info);
+    char *text = s->bg ? strdup(info.text ? info.text : "") : NULL;
     pthread_mutex_unlock(t->lock);
+    if (text) {
+        pthread_mutex_lock(&g_lock);
+        snap_store_locked(s, &info, text);   /* a dictation starts with no text */
+        pthread_mutex_unlock(&g_lock);
+    }
     give_back(s, 0);
     if (rc != 0) {
         bad(fd, 400, "invalid_value", "start_s", "start_s is outside the kept wake window, or the session dictates");
@@ -410,6 +587,8 @@ static void do_finish(int fd, const oai_audio_target *t, tx_session *s)
     pn_audio_asr_result r;
     memset(&r, 0, sizeof r);
     char err[ERR_MAX] = "";
+    if (s->bg)
+        bg_settle(t, s);
     pthread_mutex_lock(t->lock);
     int rc = b->stream_finish(s->stream, &r, err, sizeof err);
     pthread_mutex_unlock(t->lock);

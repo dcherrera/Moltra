@@ -5,7 +5,8 @@
  * @brief  /v1/audio/transcriptions/sessions end to end on the CPU core with the tiny Qwen3-ASR model and the engine
  *         backend: a 48 kHz pcm16le dictation pushed in 0.2 s pieces ends with the same live text and the same
  *         finish text as pn_asr_stream_* called directly on the same samples; a wake session that turns into a
- *         dictation does too.
+ *         dictation does too; so does a background session whose decode keeps up (each push's decode runs after its
+ *         answer, so an empty push reads the text).
  *
  * No child processes (a socketpair per request).
  *
@@ -180,6 +181,34 @@ int main(void)
     check(strstr(r, " 200 ") && got_final && want_final && strcmp(got_final, want_final) == 0,
           "finish equals the direct stream's finish");
     free(r);
+
+    /* a background session: the decode runs after each answer (here, before the next call) */
+    free(id);
+    r = post_json(PN_AUDIO_SESSION_PATH, "{\"sample_rate\":48000,\"format\":\"pcm16le\",\"background\":true}");
+    id = field(r, "id");
+    check(strstr(r, " 201 ") && strstr(r, "\"background\":true") && id, "open a background dictation");
+    free(r);
+    snprintf(p, sizeof p, "%s/%s/audio", PN_AUDIO_SESSION_PATH, id ? id : "x");
+    all200 = 1;
+    for (size_t at = 0; at < n; at += piece) {
+        size_t k = n - at < piece ? n - at : piece;
+        r = call("POST", p, pcm + at, k * 2);
+        all200 &= strstr(r, " 200 ") != NULL;
+        free(r);
+    }
+    r = call("POST", p, NULL, 0);   /* nothing new: the answer is the last decode's */
+    char *bg_live = field(r, "text");
+    check(all200 && bg_live && want_live && strcmp(bg_live, want_live) == 0 && strstr(r, "\"decoded_s\":6.000"),
+          "background: a decode that keeps up has the direct stream's live text, decoded to 6 s");
+    free(r);
+    free(bg_live);
+    snprintf(p, sizeof p, "%s/%s/finish", PN_AUDIO_SESSION_PATH, id ? id : "x");
+    r = call("POST", p, NULL, 0);
+    char *bg_final = field(r, "text");
+    check(strstr(r, " 200 ") && bg_final && want_final && strcmp(bg_final, want_final) == 0,
+          "background: finish equals the direct stream's finish");
+    free(r);
+    free(bg_final);
 
     /* wake, then dictate from 2.5 s, through the route vs direct */
     pn_asr_stream_opts wo = { PN_ASR_STREAM_WAKE, 1.0, 3.0 };
