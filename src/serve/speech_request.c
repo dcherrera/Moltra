@@ -58,7 +58,7 @@ static int number_field(const jr_value *root, const char *key, double lo, double
 
     if (!v)
         return 0;
-    d = jr_as_number(v, NAN);
+    d = jr_as_number(v, 0.0);   /* the kind check below decides a non-number */
     if (jr_kind(v) != JR_NUMBER || !(d >= lo && d <= hi))
         return refuse(why, 400, "invalid_value", key, message);
     *out = d;

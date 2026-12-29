@@ -10,6 +10,7 @@
  */
 #include "spec_mtp.h"
 #include "spec_mtp_couple.h"
+#include "pn_fbits.h"
 
 #include <math.h>
 #include <stdbool.h>
@@ -73,7 +74,7 @@ static void mtp_present_short(float *row, int n_vocab, int *dense, int *prev, in
 {
     if (*dense) {
         for (int i = 0; i < n_vocab; i++)
-            row[i] = -INFINITY;
+            row[i] = pn_f32_neg_inf();
         *n_prev = 0;
         *dense = 0;
     }
@@ -144,7 +145,7 @@ void pn_mtp_present_row(float *row, int *prev, int *n_prev, const int *ids, cons
                         int k)
 {
     for (int i = 0; i < *n_prev; i++)
-        row[prev[i]] = -INFINITY;
+        row[prev[i]] = pn_f32_neg_inf();
     for (int i = 0; i < k; i++) {
         row[ids[i]] = vals[i];
         prev[i] = ids[i];
@@ -343,7 +344,7 @@ int pn_mtp_spec_generate(pn_model *model, pn_state *state, uint32_t seed, int ma
     if (!g.row)
         return -1;
     for (int i = 0; i < model->config.n_vocab; i++)
-        g.row[i] = -INFINITY;
+        g.row[i] = pn_f32_neg_inf();
     while (n < max_tokens && !stopped) {
         int switch_now = 0, ne;
         int d = switched ? 0 : mtp_pick_depth(&g, state->pos, &switch_now);
