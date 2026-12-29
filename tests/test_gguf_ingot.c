@@ -9,6 +9,7 @@
  * lanes share the tensors (one lane refusing leaves its tensors to the CPU). Red: a corrupted
  * payload byte fails its tensor's acquire; a decoder writing one wrong byte or failing fails it
  * too, on one lane or three; one changed weight byte changes the logits (the comparison can fail).
+ * Releasing every tensor drops the .ingot mapping's resident pages (its coded payloads; Linux smaps).
  */
 #include "lib/test.h"
 #include "../src/core/engine.h"
@@ -158,6 +159,51 @@ static void test_acquire_and_release(void) {
     ASSERT_INT_EQ(0, bytes_differ(g, c, NULL));        /* and decoded again */
     ASSERT_INT_EQ(0, pn_gguf_acquire(g, NULL, NULL, 2)); /* a plain GGUF: nothing to do */
     pn_gguf_close(g);
+    pn_gguf_close(c);
+}
+
+/* Rss (kB) of this process's mapping that holds p (/proc/self/smaps), or -1 without smaps (not Linux). */
+static long mapping_rss_kb(const void *p) {
+    FILE *f = fopen("/proc/self/smaps", "r");
+    char line[512];
+    int in = 0;
+    long rss = -1;
+    while (f && rss < 0 && fgets(line, sizeof line, f)) {
+        unsigned long lo, hi;
+        if (sscanf(line, "%lx-%lx ", &lo, &hi) == 2 && strchr(line, '-') < strchr(line, ' '))
+            in = (uintptr_t)p >= lo && (uintptr_t)p < hi;
+        else if (in && strncmp(line, "Rss:", 4) == 0)
+            rss = atol(line + 4);
+    }
+    if (f)
+        fclose(f);
+    return rss;
+}
+
+/* A released tensor's coded payload leaves the process: the .ingot mapping's resident pages, all of the
+ * payloads once every tensor decoded, go when every tensor is released (Linux: smaps). */
+static void test_release_drops_payload_pages(void) {
+    pn_gguf_file *c = pn_gguf_open_any(g_ingot);
+    ASSERT_NOT_NULL(c);
+    if (!c)
+        return;
+    uint64_t big = 0, size = 0;
+    ASSERT_NOT_NULL(interior(c, &big));
+    const uint8_t *payload = pn_gguf_coded_payload(c, c->tensors[big].name.data, NULL, &size);
+    ASSERT_NOT_NULL(payload);
+    if (!payload || mapping_rss_kb(payload) < 0) {
+        printf("    [SKIP] no /proc/self/smaps\n");
+        pn_gguf_close(c);
+        return;
+    }
+    ASSERT_INT_EQ(0, pn_gguf_acquire(c, NULL, NULL, 2));
+    const long held = mapping_rss_kb(payload);
+    pn_gguf_release(c, NULL, NULL);
+    const long after = mapping_rss_kb(payload);
+    printf("    .ingot mapping resident: %ld kB decoded, %ld kB released (largest payload %llu B)\n", held, after,
+           (unsigned long long)size);
+    ASSERT_TRUE(held >= (long)(size / 1024));
+    ASSERT_TRUE(after * 4 < held);
     pn_gguf_close(c);
 }
 
@@ -385,6 +431,7 @@ int main(void) {
     }
     RUN_TEST(header_and_table_equal);
     RUN_TEST(acquire_and_release);
+    RUN_TEST(release_drops_payload_pages);
     RUN_TEST(acquire_any_threads);
     RUN_TEST(red_corrupt_payload_refused);
     RUN_TEST(set_decoder_decodes);

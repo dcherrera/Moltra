@@ -1291,6 +1291,21 @@ void pn_llama_weights_free(pn_llama_weights *w) {
     free(w);
 }
 
+int pn_llama_embd_row(const pn_llama_qweights *qw, uint32_t token, float *out)
+{
+    const size_t n = (size_t)qw->n_embd;
+    if ((int)token < qw->n_vocab) {
+        if (qw->tok_embd) {
+            memcpy(out, qw->tok_embd + (size_t)token * n, n * sizeof(float));
+            return 0;
+        }
+        if (qw->embd_row && qw->embd_row(qw->embd_row_ctx, token, out) == 0)
+            return 0;
+    }
+    memset(out, 0, n * sizeof(float));
+    return -1;
+}
+
 void pn_llama_qweights_free(pn_llama_qweights *qw) {
     if (!qw) return;
     free(qw->tok_embd);
@@ -1643,7 +1658,7 @@ tm_tensor* pn_llama_forward(pn_model *model, uint32_t token, pn_state *state) {
     if (state->embd_override)
         memcpy(hidden, state->embd_override, n_embd * sizeof(float));
     else
-        memcpy(hidden, qw->tok_embd + (size_t)token * n_embd, n_embd * sizeof(float));
+        pn_llama_embd_row(qw, token, hidden);
 
     /* Pre-allocate attention scores buffer: [n_head, max_seq] */
     float *scores_buf = pn_arena_alloc_f32(arena, cfg->n_head * max_seq);
@@ -2230,8 +2245,7 @@ static int llama_batch_forward_seq(pn_model *model, const uint32_t *tokens,
         if (embd_rows && embd_rows[p])
             memcpy(dst, embd_rows[p], n_embd * sizeof(float));
         else
-            memcpy(dst, qw->tok_embd + (size_t)tokens[p] * n_embd,
-                   n_embd * sizeof(float));
+            pn_llama_embd_row(qw, tokens[p], dst);
     }
 
     float scale = 1.0f / sqrtf((float)head_dim);
@@ -2552,8 +2566,7 @@ int pn_llama_forward_batch(pn_model *model, const uint32_t *tokens,
         if (embd_rows && embd_rows[b])
             memcpy(dst, embd_rows[b], n_embd * sizeof(float));
         else
-            memcpy(dst, qw->tok_embd + (size_t)tokens[b] * n_embd,
-                   n_embd * sizeof(float));
+            pn_llama_embd_row(qw, tokens[b], dst);
     }
 
     float scale = 1.0f / sqrtf((float)head_dim);
@@ -2821,8 +2834,7 @@ int pn_llama_verify_batch(pn_model *model, const uint32_t *tokens,
 
     /* 1. Input embedding matrix [M, n_embd], one row per candidate token. */
     for (int r = 0; r < P; r++)
-        memcpy(hidden + (size_t)r * n_embd,
-               qw->tok_embd + (size_t)tokens[r] * n_embd, n_embd * sizeof(float));
+        pn_llama_embd_row(qw, tokens[r], hidden + (size_t)r * n_embd);
 
     float scale = 1.0f / sqrtf((float)head_dim);
 
