@@ -570,6 +570,12 @@ int pn_q4c_matvec(fc_cuda_ctx *ctx, const pn_q4c_weight *w, fc_buffer *x, fc_buf
  * single matvec's). 0 or -1 for an unsupported type. */
 int pn_q4c_matvec_n(fc_cuda_ctx *ctx, const pn_q4c_weight *w, fc_buffer *x, fc_buffer *out, int n);
 
+/** out[i] = W[i] x for np weights of one input (n rows each, as pn_q4c_matvec_n). One token of
+ * 2-4 Q8_0 weights with equal cols runs as one launch (fc_matvec_q80_multi_ctx: each output the
+ * part's own bits), unless megakernels are on or PN_QWEN4_MULTI=0. 0 or -1. */
+int pn_q4c_matvec_parts(const struct pn_qwen4exp_cuda *g, fc_cuda_ctx *ctx, int np,
+                        const pn_q4c_weight *const *w, fc_buffer *x, fc_buffer *const *out, int n);
+
 /* Batched rows (qwen4exp_cuda_slots.c), shared by the batched step, the verify and the MTP. */
 /** The position of batched row t: g->row_pos[t], else its sequence's length. */
 int pn_q4c_row_pos(const struct pn_qwen4exp_cuda *g, int t);

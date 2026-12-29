@@ -32,11 +32,10 @@ typedef struct pn_qwen4exp_cuda pn_q4c;
 /* The GDN input projections of n rows of m (qkv, z, beta, alpha): independent ops (one input,
  * four outputs), a megakernel group. 0 or -1. */
 int pn_q4c_gdn_proj(pn_q4c *g, fc_cuda_ctx *c, const pn_q4c_gdn *d, pn_q4c_scratch *s, int n) {
+    const pn_q4c_weight *const w[4] = { &d->qkv, &d->z, &d->beta, &d->alpha };
+    fc_buffer *const out[4] = { s->qkv, s->z, s->beta, s->alpha };
     pn_q4c_mk_group_begin(g, c, 1);
-    const int rc = pn_q4c_matvec_n(c, &d->qkv, s->m, s->qkv, n) ||
-                   pn_q4c_matvec_n(c, &d->z, s->m, s->z, n) ||
-                   pn_q4c_matvec_n(c, &d->beta, s->m, s->beta, n) ||
-                   pn_q4c_matvec_n(c, &d->alpha, s->m, s->alpha, n);
+    const int rc = pn_q4c_matvec_parts(g, c, 4, w, s->m, out, n);
     pn_q4c_mk_group_end(g, c);
     return rc ? -1 : 0;
 }
@@ -155,8 +154,9 @@ static int qsa_step(pn_q4c *g, pn_q4c_die *dv, int p, int il, int pos) {
     pn_q4c_scratch *s = &dv->sc;
     fc_cuda_ctx *c = dv->ctx;
     const int hd = hp->head_dim_k, nh = g->loc.n_head;
-    if (pn_q4c_matvec(c, &d->q, s->m, s->qfull) || pn_q4c_matvec(c, &d->k, s->m, s->k) ||
-        pn_q4c_matvec(c, &d->v, s->m, s->v))
+    const pn_q4c_weight *const w[3] = { &d->q, &d->k, &d->v };
+    fc_buffer *const out[3] = { s->qfull, s->k, s->v };
+    if (pn_q4c_matvec_parts(g, c, 3, w, s->m, out, 1) != 0)
         return -1;
     fc_attn_qz_split_ctx(c, s->qfull, s->q, s->zq, nh, hd, 1);
     if (pn_q4c_qsa_rope_append(g, dv, p, il, st, s->q, s->k, s->v, pos, s->pos) != 0 ||
@@ -400,8 +400,9 @@ int pn_q4c_moe_up(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     fc_buffer *sh = n == 1 ? s->hidl_row[k] : at(s->hidl, (size_t)n * k * ffl);
     fc_buffer *sg = s->sh_gate, *su = s->sh_up;
     pn_q4c_mk_group_begin(g, c, 1);   /* the shared expert's gate and up: one input, two outputs */
-    const int rc = !sh || pn_q4c_matvec_n(c, &d->gate_shexp, s->m, sg, n) ||
-                   pn_q4c_matvec_n(c, &d->up_shexp, s->m, su, n) ? -1 : 0;
+    const pn_q4c_weight *const w[2] = { &d->gate_shexp, &d->up_shexp };
+    fc_buffer *const out[2] = { sg, su };
+    const int rc = !sh || pn_q4c_matvec_parts(g, c, 2, w, s->m, out, n) ? -1 : 0;
     pn_q4c_mk_group_end(g, c);
     if (rc == 0)
         fc_moe_silu_mul_ctx(c, sg, su, sh, n * g->loc.sff);
