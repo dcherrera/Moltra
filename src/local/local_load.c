@@ -260,6 +260,7 @@ int pn_local_resolve_load(pn_local_ctx *ctx, const pn_local_load_request *rq,
     }
     pn_local_snapshot_hardware_fresh(ctx, &host, &hw);
     fill_entry(model, p, path, out);
+    snprintf(out->bundle, sizeof(out->bundle), "%s", rq->bundle ? rq->bundle : "");
     if (rq->loaded_by)
         snprintf(out->loaded_by, sizeof(out->loaded_by), "%s", rq->loaded_by);
     out->replica = ctx->loaded ? pn_loaded_set_next_replica(ctx->loaded, model->id) : 1;
@@ -399,8 +400,8 @@ static int load_entry_locked(pn_local_ctx *ctx, const pn_loaded_entry *e, char *
     return 0;
 }
 
-int pn_local_load_catalog(pn_local_ctx *ctx, const pn_local_load_request *rq,
-                          pn_loaded_entry *out, int *status, char *err, size_t errlen)
+static int load_one(pn_local_ctx *ctx, const pn_local_load_request *rq, pn_loaded_entry *out, int *status,
+                    char *err, size_t errlen)
 {
     int rc = -1;
 
@@ -482,8 +483,8 @@ int pn_local_unload(pn_local_ctx *ctx, const char *catalog_id, int replica, int 
     return pn_local_unload_as(ctx, catalog_id, replica, NULL, n_out, status, err, errlen);
 }
 
-int pn_local_unload_as(pn_local_ctx *ctx, const char *catalog_id, int replica,
-                       const char *person, int *n_out, int *status, char *err, size_t errlen)
+static int unload_one(pn_local_ctx *ctx, const char *catalog_id, int replica, const char *person,
+                      int *n_out, int *status, char *err, size_t errlen)
 {
     int rc = 0, first;
     char why[PN_RELOAD_REASON_MAX];
@@ -654,4 +655,81 @@ void pn_local_reload_async(pn_local_ctx *ctx)
     if (!ctx->loaded || pthread_create(&t, NULL, reload_main, ctx) != 0)
         return;
     pthread_detach(t);
+}
+
+/* ---- bundles (kind "bundle"): the members load on one die, the anchor first -------------------- */
+
+/* A copy of the catalog's bundle named `id`, or NULL when it is a plain model (or there is none). */
+static pn_cat_model *bundle_of(pn_local_ctx *ctx, const char *id)
+{
+    pn_catalog_manifest *m = ctx->catalog ? pn_catalog_snapshot(ctx->catalog) : NULL;
+    const pn_cat_model *b = m && id ? pn_cat_find_model(m, id) : NULL;
+    pn_cat_model *copy = b && b->n_members > 0 ? malloc(sizeof(*copy)) : NULL;
+
+    if (copy)
+        *copy = *b;
+    free(m);
+    return copy;
+}
+
+int pn_local_load_catalog(pn_local_ctx *ctx, const pn_local_load_request *rq,
+                          pn_loaded_entry *out, int *status, char *err, size_t errlen)
+{
+    pn_cat_model *b = rq->catalog_id ? bundle_of(ctx, rq->catalog_id) : NULL;
+    int rc = -1, done = 0;
+
+    if (!b)
+        return load_one(ctx, rq, out, status, err, errlen);
+    for (int i = 0; i < b->n_members; i++) {
+        pn_local_load_request mq = *rq;
+        pn_loaded_entry e;
+
+        mq.catalog_id = b->members[i].model;
+        mq.profile_id = b->members[i].profile;
+        mq.ctx_cap = mq.max_sessions = 0;   /* each member's recommended load */
+        mq.bundle = b->id;
+        if (i > 0) {                        /* the rest share the anchor's die */
+            memcpy(mq.units, out->units, sizeof(mq.units));
+            mq.n_units = out->n_units;
+        }
+        if (load_one(ctx, &mq, &e, status, err, errlen) != 0)
+            goto fail;
+        if (i == 0)
+            *out = e;
+        done++;
+    }
+    rc = 0;
+    goto end;
+fail: {
+    int n, st;
+    char why[PN_RELOAD_REASON_MAX];
+
+    for (int i = done - 1; i >= 0; i--)   /* a half-loaded pair is not left up */
+        unload_one(ctx, b->members[i].model, 0, NULL, &n, &st, why, sizeof(why));
+}
+end:
+    free(b);
+    return rc;
+}
+
+int pn_local_unload_as(pn_local_ctx *ctx, const char *catalog_id, int replica,
+                       const char *person, int *n_out, int *status, char *err, size_t errlen)
+{
+    pn_cat_model *b = catalog_id ? bundle_of(ctx, catalog_id) : NULL;
+    int rc = 0, n = 0;
+
+    if (!b)
+        return unload_one(ctx, catalog_id, replica, person, n_out, status, err, errlen);
+    *n_out = 0;
+    for (int i = b->n_members - 1; i >= 0 && rc == 0; i--) {   /* the small one first, the anchor last */
+        n = 0;
+        rc = unload_one(ctx, b->members[i].model, 0, person, &n, status, err, errlen);
+        if (rc != 0 && *status == 404)   /* that member is not loaded: the rest still go */
+            rc = 0;
+        *n_out += n;
+    }
+    if (rc == 0 && *n_out == 0)
+        rc = refuse(status, 404, err, errlen, "no such model");
+    free(b);
+    return rc;
 }

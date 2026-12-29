@@ -39,6 +39,7 @@ typedef struct {
     int         n_units;                    /* 0 = place automatically */
     int         ctx_cap, max_sessions;      /* the load option; 0 = recommended */
     const char *loaded_by;                  /* the caller's person (may be NULL) */
+    const char *bundle;                     /* the bundle loading this model (voice-pair); NULL = none */
 } pn_local_load_request;
 
 /**

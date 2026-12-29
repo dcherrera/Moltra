@@ -269,8 +269,9 @@ static int parse_options(parse_ctx *pc, const jr_value *o, pn_cat_profile *p, co
         return bad(pc, where, "options.ctx_min/ctx_max");
     if (op->sessions_max < 1 || op->sessions_max > 64)
         return bad(pc, where, "options.sessions_max");
-    if (op->mem_fixed == 0 || op->mem_kv_per_token == 0)
-        return bad(pc, where, "options.mem needs fixed and kv_per_token (measured)");
+    /* A model with a fixed context (ctx_min = ctx_max: Kokoro keeps no KV) has no per-token term. */
+    if (op->mem_fixed == 0 || (op->mem_kv_per_token == 0 && op->ctx_min != op->ctx_max))
+        return bad(pc, where, "options.mem needs fixed and kv_per_token (measured; 0 only when ctx_min = ctx_max)");
     if (op->mem_margin_set && (!(margin >= 0) || margin > (double)((uint64_t)1 << 32)))
         return bad(pc, where, "options.mem.margin must be 0 .. 4 GiB");
     op->mem_margin = op->mem_margin_set ? (uint64_t)margin : 0;
@@ -389,6 +390,91 @@ static int parse_model(parse_ctx *pc, const jr_value *o, pn_cat_model *m)
     return check_file_unit_types(pc, m, where);
 }
 
+/* A bundle (kind "bundle"): models of this manifest that load together on one die, the anchor
+ * (the one member that is not share_die) first. It has the members' files and one profile made
+ * from the anchor's, its memory the members' sum; installing it installs them all. */
+#define PN_CAT_BUNDLE_DIE_MAX 11500000000ull   /* a K80 die's usable bytes: the sum may not pass it */
+
+static int bundle_profile(parse_ctx *pc, const pn_catalog_manifest *out, pn_cat_model *m, const char *where)
+{
+    const pn_cat_profile *anchor = NULL;
+    pn_cat_profile *p = &m->profiles[0];
+    uint64_t mem = 0, fixed = 0, host_ram = 0;
+
+    for (int i = 0; i < m->n_members; i++) {
+        const pn_cat_model *mm = pn_cat_find_model(out, m->members[i].model);
+        const pn_cat_profile *mp = mm ? pn_cat_find_profile(mm, m->members[i].profile) : NULL;
+        pn_cat_model need;
+
+        if (!mp)
+            return bad(pc, where, "members[]: a model and profile of this manifest, defined before it");
+        if (mp->hardware.count != 1 || (anchor && strcmp(anchor->hardware.unit_type, mp->hardware.unit_type) != 0))
+            return bad(pc, where, "members[]: one unit each, all on one unit type");
+        if (i == 0 ? mp->hardware.share_die : !mp->hardware.share_die)
+            return bad(pc, where, "members[]: the first is the anchor (not share_die), the rest are share_die");
+        if (i == 0)
+            anchor = mp;
+        mem += mp->hardware.min_mem_per_unit;
+        fixed += mp->options.mem_fixed;
+        host_ram = mp->min_host_ram > host_ram ? mp->min_host_ram : host_ram;
+        pn_cat_model_for_units(mm, pn_cat_unit_type_bit(mp->hardware.unit_type), &need);
+        for (int f = 0; f < need.n_files; f++) {
+            if (m->n_files >= PN_CAT_MAX_FILES)
+                return bad(pc, where, "members[]: too many files");
+            m->files[m->n_files++] = need.files[f];
+        }
+        for (int c = 0; c < mm->n_capabilities && m->n_capabilities < PN_CAT_MAX_CAPS; c++) {
+            int have = 0;
+            for (int k = 0; k < m->n_capabilities; k++)
+                have |= strcmp(m->capabilities[k], mm->capabilities[c]) == 0;
+            if (!have)
+                snprintf(m->capabilities[m->n_capabilities++], 16, "%s", mm->capabilities[c]);
+        }
+    }
+    if (mem > PN_CAT_BUNDLE_DIE_MAX)
+        return bad(pc, where, "members[]: their memory does not fit one die");
+    *p = *anchor;
+    snprintf(p->id, sizeof(p->id), "pair-die");
+    p->hardware.min_mem_per_unit = mem;
+    p->min_host_ram = host_ram;
+    p->options.mem_fixed = fixed;
+    m->n_profiles = 1;
+    return 0;
+}
+
+static int parse_bundle(parse_ctx *pc, const jr_value *o, pn_cat_model *m, const pn_catalog_manifest *out,
+                        const char *where)
+{
+    const jr_value *mem = jr_object_get(o, "members");
+
+    if (jr_array_len(mem) < 2 || jr_array_len(mem) > PN_CAT_MAX_MEMBERS)
+        return bad(pc, where, "members must list 2 or 3 models");
+    for (int i = 0; i < jr_array_len(mem); i++) {
+        const jr_value *e = jr_array_get(mem, i);
+        pn_cat_member *b = &m->members[m->n_members++];
+
+        if (get_str(pc, e, "model", b->model, sizeof(b->model), CHARS_ID, true, where) != 0 ||
+            get_str(pc, e, "profile", b->profile, sizeof(b->profile), CHARS_ID, true, where) != 0)
+            return -1;
+    }
+    return bundle_profile(pc, out, m, where);
+}
+
+static int parse_bundle_model(parse_ctx *pc, const jr_value *o, pn_cat_model *m, const pn_catalog_manifest *out)
+{
+    char where[96];
+
+    if (get_str(pc, o, "id", m->id, sizeof(m->id), CHARS_ID, true, "model") != 0)
+        return -1;
+    snprintf(where, sizeof(where), "bundle %s", m->id);
+    if (parse_model_info(pc, o, m, where) != 0 || m->n_capabilities != 0)
+        return m->n_capabilities ? bad(pc, where, "capabilities are the members' (leave them out)") : -1;
+    if (parse_bundle(pc, o, m, out, where) != 0)
+        return -1;
+    m->profiles[0].rank = (int)get_num(o, "rank", 3);
+    return 0;
+}
+
 int pn_cat_manifest_parse(const char *json, pn_catalog_manifest *out, char *err, size_t errlen)
 {
     parse_ctx pc = { err, errlen, 0 };
@@ -412,8 +498,11 @@ int pn_cat_manifest_parse(const char *json, pn_catalog_manifest *out, char *err,
         bad(&pc, "manifest", "models");
     for (int i = 0; !pc.failed && i < jr_array_len(models); i++) {
         pn_cat_model *m = &out->models[out->n_models];
-        if (parse_model(&pc, jr_array_get(models, i), m) == 0 &&
-            pn_cat_find_model(out, m->id) != NULL)
+        const jr_value *mo = jr_array_get(models, i);
+        const char *kind = jr_as_string(jr_object_get(mo, "kind"));
+        int rc = kind && strcmp(kind, "bundle") == 0 ? parse_bundle_model(&pc, mo, m, out) : parse_model(&pc, mo, m);
+
+        if (rc == 0 && pn_cat_find_model(out, m->id) != NULL)
             bad(&pc, m->id, "duplicate model id");
         out->n_models++;
     }

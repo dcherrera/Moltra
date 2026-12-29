@@ -50,6 +50,8 @@ typedef struct {
     char              kv_long[8];                  /* the profile's options.kv_long (p150
                                                     * "k4h"); "" = none (written only when set) */
     pn_model_sampling sampling;
+    char              bundle[PN_CAT_ID_MAX];       /* the bundle this was loaded by (voice-pair), "" = on its own;
+                                                    * written only when set */
     char              loaded_by[PN_LOADED_PERSON_MAX];   /* person id; "" = not yet
                                                           * claimed (an entry from
                                                           * before people) */

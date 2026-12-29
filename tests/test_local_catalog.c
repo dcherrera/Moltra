@@ -639,7 +639,62 @@ static void test_speech_measured(void)
     CHECK(sp && parse_swapped(sp, meas, "\"measured\": {\"rtf\": {\"p50\": 0.2, \"p95\": 0.3}}", m, err) == -1 &&
               strstr(err, "wer.clean"),
           "a missing wer.clean is refused");
+    {   /* the shipped entry */
+        char *real = slurp("catalog/catalog.json", NULL);
+        const pn_cat_model *k = real && pn_cat_manifest_parse(real, m, err, sizeof(err)) == 0
+                                    ? pn_cat_find_model(m, "kokoro-82m") : NULL;
+        const pn_cat_profile *mp = k ? pn_cat_find_profile(k, "mac-cpu-f32") : NULL;
+        CHECK(k && pn_cat_model_has_capability(k, "speech") && k->n_files == 1 && k->files[0].ingot.present &&
+                  k->files[0].ingot.keep && k->files[0].size == 384897408 && mp && mp->measured.rtf_p50 > 0 &&
+                  mp->measured.rtf_p95 >= mp->measured.rtf_p50 && mp->measured.wer_clean > 0 &&
+                  pn_load_option_need(&mp->options, mp->ctx_cap, 1) >= 1000000000ull,
+              "catalog.json: kokoro-82m, a kept .ingot, mac-cpu-f32 with RTF, WER and its memory need");
+        const pn_cat_profile *kp = k ? pn_cat_find_profile(k, "k80-f32") : NULL;
+        const pn_cat_model *vp = k ? pn_cat_find_model(m, "voice-pair") : NULL;
+        CHECK(kp && kp->hardware.share_die && kp->measured.rtf_p50 > 0 && kp->measured.rtf_p95 >= kp->measured.rtf_p50 &&
+                  kp->measured.wer_clean > 0, "catalog.json: kokoro-82m k80-f32 shares a die, with its K80 RTF and WER");
+        CHECK(vp && vp->n_members == 2 && strcmp(vp->members[0].model, "qwen3-asr-1.7b") == 0 &&
+                  strcmp(vp->members[1].model, "kokoro-82m") == 0 && pn_cat_model_has_capability(vp, "transcription") &&
+                  pn_cat_model_has_capability(vp, "speech"), "catalog.json: voice-pair = Qwen3-ASR then Kokoro on one die");
+        CHECK(real && parse_swapped(real, "\"ctx_max\": 2048,", "\"ctx_max\": 4096,", m, err) == -1 &&
+                  strstr(err, "kv_per_token"), "a zero kv_per_token needs ctx_min = ctx_max");
+        free(real);
+    }
     free(sp);
+    free(fx);
+    free(m);
+}
+
+/* A bundle (kind "bundle"): members of the manifest that load on one die. */
+static void test_bundle(void)
+{
+    pn_catalog_manifest *m = calloc(1, sizeof(*m));
+    char err[256];
+    char *fx = slurp(FX "catalog_bundle.json", NULL);
+
+    printf("bundle:\n");
+    CHECK(fx && pn_cat_manifest_parse(fx, m, err, sizeof(err)) == 0, err);
+    const pn_cat_model *b = pn_cat_find_model(m, "voice-pair");
+    const pn_cat_profile *p = b && b->n_profiles == 1 ? &b->profiles[0] : NULL;
+    CHECK(b && b->n_members == 2 && strcmp(b->members[0].model, "qwen3-asr-1.7b") == 0 &&
+              strcmp(b->members[1].profile, "k80-f32") == 0, "two members, the anchor first");
+    CHECK(b && pn_cat_model_has_capability(b, "transcription") && pn_cat_model_has_capability(b, "speech") &&
+              b->n_files == 2, "the members' capabilities and both files");
+    CHECK(p && strcmp(p->hardware.unit_type, "k80-gpu") == 0 && p->hardware.count == 1 && !p->hardware.share_die &&
+              p->hardware.min_mem_per_unit == 5981077504ull + 1500000000ull &&
+              p->options.mem_fixed == 5036310528ull + 1200000000ull,
+          "one profile: the anchor's on one die, the members' memory added");
+    CHECK(fx && parse_swapped(fx, "\"profile\": \"k80-f32\"", "\"profile\": \"k80-nope\"", m, err) == -1 &&
+              strstr(err, "members"), "an unknown member profile is refused");
+    { char *rv = slurp(FX "catalog_bundle_reversed.json", NULL);
+        CHECK(rv && pn_cat_manifest_parse(rv, m, err, sizeof(err)) == -1 && strstr(err, "anchor"),
+              "the anchor must come first (a share_die member first is refused)");
+        free(rv);
+    }
+    CHECK(fx && parse_swapped(fx, "\"profile\": \"k80-f32\"", "\"profile\": \"mac-cpu-f32\"", m, err) == -1,
+          "members on different unit types are refused");
+    CHECK(fx && parse_swapped(fx, "\"min_mem_per_unit\": 5981077504", "\"min_mem_per_unit\": 11000000000", m, err) == -1 &&
+              strstr(err, "one die"), "memory above a die is refused");
     free(fx);
     free(m);
 }
@@ -775,6 +830,7 @@ int main(void)
     test_ingot_fields();
     test_qwen4_kv_and_margin();
     test_share_die();
+    test_bundle();
     test_transcription_measured();
     test_check_files();
     test_speech_measured();

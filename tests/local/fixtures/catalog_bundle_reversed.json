@@ -1,0 +1,244 @@
+{
+  "schema": 1,
+  "version": 1,
+  "published": "2026-12-28",
+  "models": [
+    {
+      "id": "qwen3-asr-1.7b",
+      "name": "Qwen3-ASR 1.7B",
+      "family": "qwen3-asr",
+      "description": "Qwen's 1.7B speech recognition model (30 languages, language detected): audio to text on the Mac CPU or one Tesla K80 GPU.",
+      "licence": {
+        "id": "apache-2.0",
+        "url": "https://huggingface.co/Qwen/Qwen3-ASR-1.7B"
+      },
+      "capabilities": [
+        "transcription"
+      ],
+      "files": [
+        {
+          "role": "weights",
+          "hf_repo": "TeamIDE/Qwen3-ASR-1.7B-Moltra",
+          "revision": "c1a1fa2fd800f48016860d0a59396de783a271a1",
+          "filename": "qwen3-asr-1.7b-bf16.gguf",
+          "size": 4082084384,
+          "sha256": "ce407a879f52635b4958e927576e180773fb1acf43150487c05c7feb2c0f105d",
+          "ingot": {
+            "filename": "qwen3-asr-1.7b-bf16.gguf.ingot",
+            "size": 2691515352,
+            "keep": true
+          }
+        }
+      ],
+      "profiles": [
+        {
+          "id": "mac-cpu-bf16",
+          "rank": 1,
+          "hardware": {
+            "unit_type": "mac-cpu",
+            "count": 1,
+            "min_mem_per_unit": 7120000000,
+            "min_host_ram": 0
+          },
+          "load": {
+            "ctx_cap": 5311,
+            "max_sessions": 1,
+            "max_concurrent": 0,
+            "reasoning_budget": 0,
+            "mtp": false
+          },
+          "options": {
+            "kv_type": "fp32",
+            "ctx_min": 2048,
+            "ctx_max": 17011,
+            "sessions_max": 1,
+            "mem": {
+              "fixed": 5900000000,
+              "ctx_per_token": 0,
+              "per_session": 0,
+              "kv_per_token": 229376
+            }
+          },
+          "measured": {
+            "rtf": {
+              "p50": 0.49,
+              "p95": 0.89
+            },
+            "wer": {
+              "clean": 1.6,
+              "other": 3.6
+            }
+          }
+        },
+        {
+          "id": "k80-bf16",
+          "rank": 2,
+          "hardware": {
+            "unit_type": "k80-gpu",
+            "count": 1,
+            "same_card": false,
+            "min_mem_per_unit": 5981077504,
+            "min_host_ram": 2500000000
+          },
+          "load": {
+            "ctx_cap": 4096,
+            "max_sessions": 1,
+            "max_concurrent": 0,
+            "reasoning_budget": 0,
+            "mtp": false
+          },
+          "options": {
+            "kv_type": "fp32",
+            "ctx_min": 2048,
+            "ctx_max": 4096,
+            "sessions_max": 1,
+            "mem": {
+              "fixed": 5036310528,
+              "ctx_per_token": 0,
+              "per_session": 5242880,
+              "kv_per_token": 229376
+            }
+          },
+          "measured": {
+            "rtf": {
+              "p50": 0.4,
+              "p95": 0.5
+            },
+            "wer": {
+              "clean": 1.65,
+              "other": 3.38
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "kokoro-82m",
+      "name": "Kokoro 82M",
+      "family": "kokoro",
+      "description": "hexgrad's 82M text-to-speech model (54 voices, American and British English): reads text aloud on the Mac CPU, and on a Tesla K80 die beside another model.",
+      "licence": {
+        "id": "apache-2.0",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "capabilities": [
+        "speech"
+      ],
+      "files": [
+        {
+          "role": "weights",
+          "hf_repo": "TeamIDE/Kokoro-82M-Moltra",
+          "revision": "f2eadcd306230cf55a1b1d8ab728b4dfd28d43d0",
+          "filename": "kokoro-82m.gguf",
+          "size": 384897408,
+          "sha256": "bd422788aafc1e1e582e37cddb1a60f022a150c1ba316174d2934d8997ef862a",
+          "ingot": {
+            "filename": "kokoro-82m.gguf.ingot",
+            "size": 384963704,
+            "keep": true
+          }
+        }
+      ],
+      "profiles": [
+        {
+          "id": "mac-cpu-f32",
+          "rank": 1,
+          "hardware": {
+            "unit_type": "mac-cpu",
+            "count": 1,
+            "min_mem_per_unit": 1400000000,
+            "min_host_ram": 0
+          },
+          "load": {
+            "ctx_cap": 2048,
+            "max_sessions": 1,
+            "max_concurrent": 0,
+            "reasoning_budget": 0,
+            "mtp": false
+          },
+          "options": {
+            "kv_type": "fp32",
+            "ctx_min": 2048,
+            "ctx_max": 2048,
+            "sessions_max": 1,
+            "mem": {
+              "fixed": 1200000000,
+              "ctx_per_token": 0,
+              "per_session": 0,
+              "kv_per_token": 0
+            }
+          },
+          "measured": {
+            "rtf": {
+              "p50": 0.248,
+              "p95": 0.406
+            },
+            "wer": {
+              "clean": 1.64
+            }
+          }
+        },
+        {
+          "id": "k80-f32",
+          "rank": 2,
+          "hardware": {
+            "unit_type": "k80-gpu",
+            "count": 1,
+            "share_die": true,
+            "min_mem_per_unit": 1500000000,
+            "min_host_ram": 1500000000
+          },
+          "load": {
+            "ctx_cap": 2048,
+            "max_sessions": 1,
+            "max_concurrent": 0,
+            "reasoning_budget": 0,
+            "mtp": false
+          },
+          "options": {
+            "kv_type": "fp32",
+            "ctx_min": 2048,
+            "ctx_max": 2048,
+            "sessions_max": 1,
+            "mem": {
+              "fixed": 1200000000,
+              "ctx_per_token": 0,
+              "per_session": 0,
+              "kv_per_token": 0
+            }
+          },
+          "measured": {
+            "rtf": {
+              "p50": 0.248,
+              "p95": 0.406
+            },
+            "wer": {
+              "clean": 1.64
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "voice-pair",
+      "kind": "bundle",
+      "name": "Voice pair",
+      "family": "voice",
+      "description": "Dictation and talk-back on one die: Qwen3-ASR with Kokoro.",
+      "licence": {
+        "id": "apache-2.0"
+      },
+      "rank": 3,
+      "members": [
+        {
+          "model": "kokoro-82m",
+          "profile": "k80-f32"
+        },
+        {
+          "model": "qwen3-asr-1.7b",
+          "profile": "k80-bf16"
+        }
+      ]
+    }
+  ]
+}

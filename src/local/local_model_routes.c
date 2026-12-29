@@ -149,6 +149,8 @@ static void write_entry_head(json_writer *jw, pn_local_ctx *ctx, const pn_loaded
         pn_local_write_person_short(jw, &p);
     else
         pn_local_write_person_short_of(jw, NULL, 0, e->loaded_by);
+    if (e->bundle[0])   /* loaded by a bundle (voice-pair): Connect tags the row */
+        jw_printf(jw, ",\"bundle\":\"%s\"", e->bundle);
     jw_raw(jw, ",\"units\":[");
 }
 
