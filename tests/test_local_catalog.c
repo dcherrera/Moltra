@@ -631,6 +631,18 @@ static void test_qwen4_kv_and_margin(void)
     snprintf(to, sizeof(to), "\"keep\": true, \"base_sha256\": \"%064d\"", 0);
     CHECK(parse_swapped(fx, "\"keep\": true", to, m, err) == -1 && strstr(err, "keep"),
           "keep on a delta refuses the catalog");
+    pn_cat_file f = { .size = 1000 };
+    CHECK(pn_cat_file_download_bytes(&f, false) == 1000, "download: no .ingot, the file");
+    f.ingot = (pn_cat_ingot){ .present = true, .size = 700 };
+    CHECK(pn_cat_file_download_bytes(&f, false) == 700, "download: a smaller .ingot");
+    f.ingot.size = 1000;
+    CHECK(pn_cat_file_download_bytes(&f, false) == 1000, "download: an .ingot no smaller, the file");
+    f.ingot.keep = true;
+    CHECK(pn_cat_file_download_bytes(&f, false) == 1000 && (f.ingot.size = 1200) &&
+          pn_cat_file_download_bytes(&f, false) == 1200, "download: a kept .ingot, whatever its size");
+    f.ingot = (pn_cat_ingot){ .present = true, .size = 90, .base_sha256 = "ab" };
+    CHECK(pn_cat_file_download_bytes(&f, false) == 1000 && pn_cat_file_download_bytes(&f, true) == 90,
+          "download: a delta only once its base is installed");
     free(fx);
     free(m);
 }

@@ -40,7 +40,8 @@ typedef struct {
     char             model_id[PN_CAT_ID_MAX];
     pn_install_state state;
     uint64_t         bytes;        /* on disk so far (finished files + part file) */
-    uint64_t         total;        /* sum of the model's file sizes */
+    uint64_t         total;        /* sum of the model's stored sizes (a kept .ingot's, else the file's) */
+    uint64_t         download_total; /* bytes the install downloads (set at submit) */
     char             error[256];
     time_t           started, finished;
 } pn_install_status;
