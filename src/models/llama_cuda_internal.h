@@ -35,6 +35,7 @@ typedef struct {
     int cols;
     int row_stride;         /* device row stride in bytes */
     const pn_qweight *cpu;  /* host weight (fallback) */
+    int warp_rows;          /* a dense weight a model opted into fc_cuda_rows.h (other rounding) */
 } llama_gpu_weight;
 
 /* Per-layer GPU weights; norms are uploaded so RMSNorm runs on the die. */

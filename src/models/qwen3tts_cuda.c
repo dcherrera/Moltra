@@ -16,8 +16,9 @@
  * position 1). Frame start (k = 0) runs two steps (positions 0 and 1) and the head of the second.
  *
  * Weights are uploaded from the attachment's f32 host copies (exact widenings of the BF16 checkpoint) in the
- * talker's format through the dense forward's uploader: f16 (per-tensor f32 when a value does not fit), q8_0, or
- * f32 (for f32 and native). Inputs are host rows (the caller sums the codec embeddings on the host).
+ * talker's format through the dense forward's uploader: f16 (per-tensor f32 when a value does not fit), q8_0,
+ * f32, or for native the checkpoint's own BF16 (exact). Inputs are host rows (the caller sums the codec
+ * embeddings on the host).
  *
  * PN_Q3T_CP_CUDA_RED (build flag, gate only): 1 = attention scale wrong, 2 = no projection bias.
  */
@@ -33,11 +34,13 @@
 #ifdef USE_CUDA
 
 #include <math.h>
+#include <time.h>
 
 #include "llama_cuda_internal.h"
 
 #define CP_KV_CAP Q3T_CODEBOOKS   /* 2 frame-start rows + 14 steps */
 #define CP_KPS Q3T_CODEBOOKS      /* one decode split holds every position */
+#define CP_N_OPS 19               /* PN_Q3T_CP_PROF=2 slots: the body's launch kinds + an empty sync */
 
 #if defined(PN_Q3T_CP_CUDA_RED) && PN_Q3T_CP_CUDA_RED == 1
 #define CP_SCALE(hd) (1.0f / sqrtf((float)(hd) * 1.5f))
@@ -64,7 +67,26 @@ typedef struct {
     fc_graph *graph;
     int graph_tried;
     int pos_host;
+    int prof;   /* PN_Q3T_CP_PROF: 1 = time each phase, 2 = + each body launch (no graph), 3 = + a launch bench */
+    double t_in, t_body, t_head, t_out, t_gap, t_end;
+    long n_steps, n_bodies;
+    double t_op[CP_N_OPS], t_last;
+    int benched;
+    int rows;   /* the warp-per-row matvecs (fc_cuda_rows.h) are loaded and not turned off */
 } cp_cuda;
+
+static const char *const cp_op_name[CP_N_OPS] = { "proj", "bias add", "in norm", "q", "k", "v", "qk norm rope",
+                                                  "kv append", "flash decode", "o", "residual add", "post norm",
+                                                  "gate", "up", "silu mul", "down", "residual add 2",
+                                                  "final norm", "empty sync" };
+
+static double cp_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
 
 static fc_buffer *alloc_f(cp_cuda *c, size_t n)
 {
@@ -76,6 +98,22 @@ static void cp_cuda_free(void *vc)
     cp_cuda *c = vc;
     if (!c)
         return;
+    if (c->prof && c->n_steps > 0)
+        fprintf(stderr, "qwen3tts: code predictor profile: %ld steps, %ld bodies; per step ms: host between "
+                "%.3f, row in %.3f, body %.3f (%.3f per body), head %.3f, logits out %.3f\n", c->n_steps,
+                c->n_bodies, 1e3 * c->t_gap / (double)c->n_steps, 1e3 * c->t_in / (double)c->n_steps,
+                1e3 * c->t_body / (double)c->n_steps, 1e3 * c->t_body / (double)c->n_bodies,
+                1e3 * c->t_head / (double)c->n_steps, 1e3 * c->t_out / (double)c->n_steps);
+    if (c->prof == 2 && c->n_bodies > 0) {
+        const double sync = c->t_op[CP_N_OPS - 1] / (double)c->n_bodies;   /* one empty sync per body */
+        for (int i = 0; i < CP_N_OPS; i++) {
+            const int per = i == 0 || i == 1 || i >= CP_N_OPS - 2 ? 1 : c->layers;   /* launches per body */
+            const double us = 1e6 * c->t_op[i] / (double)c->n_bodies;
+            const double less = i < CP_N_OPS - 1 ? 1e6 * sync * per : 0.0;
+            fprintf(stderr, "qwen3tts: code predictor op %-15s %8.1f us per body (%d launches, %.1f us each "
+                    "less the sync)\n", cp_op_name[i], us, per, (us - less) / per);
+        }
+    }
     for (int i = 0; i < c->layers; i++) {
         cp_layer *L = &c->L[i];
         fc_buffer *b[] = { L->in_norm, L->post_norm, L->q_norm, L->k_norm, L->k_cache, L->v_cache,
@@ -103,12 +141,47 @@ static pn_qweight host_weight(const pn_vbuf *b, int rows, int cols)
                          .row_stride = (size_t)cols * sizeof(float) };
 }
 
+/* The checkpoint's BF16 back from its f32 widening (exact: every low half is 0) onto the die: 0, -1, or 1 when
+ * a value is not a BF16 widening or the die has no BF16 matvec (the caller uploads f32). */
+static int up_bf16(cp_cuda *c, llama_gpu_weight *g, const pn_qweight *h)
+{
+    const size_t n = (size_t)h->rows * (size_t)h->cols;
+    const uint32_t *src = h->data;
+    if (!fc_matvec_bf16_available_ctx(c->ctx))
+        return 1;
+    uint16_t *bf = malloc(n * sizeof(uint16_t));
+    if (!bf)
+        return -1;
+    for (size_t i = 0; i < n; i++) {
+        if (src[i] & 0xffffu) {
+            free(bf);
+            return 1;
+        }
+        bf[i] = (uint16_t)(src[i] >> 16);
+    }
+    pn_qweight q = *h;
+    q.data = bf;
+    q.type = GGUF_QUANT_BF16;
+    q.row_stride = (size_t)h->cols * sizeof(uint16_t);
+    const int rc = llama_gpu_weight_upload(c->ctx, g, &q, PN_LLAMA_GPU_NATIVE) == 0 && g->bytes ? 0 : -1;
+    g->cpu = h;   /* the copy goes; the host view (f32, its own type) stays the fallback's */
+    free(bf);
+    return rc;
+}
+
+/* fmt NATIVE: BF16 (the checkpoint's own values, half f32's bytes), else f32. */
 static int up_w(cp_cuda *c, llama_gpu_weight *g, pn_qweight *h, const pn_vbuf *b, int rows, int cols,
                 pn_llama_gpu_format fmt)
 {
     if (!b->ptr || b->count != (size_t)rows * cols)
         return -1;
     *h = host_weight(b, rows, cols);
+    if (fmt == PN_LLAMA_GPU_NATIVE) {
+        const int rc = up_bf16(c, g, h);
+        if (rc <= 0)
+            return rc;
+        fmt = PN_LLAMA_GPU_F32;
+    }
     return llama_gpu_weight_upload(c->ctx, g, h, fmt) == 0 && g->bytes ? 0 : -1;
 }
 
@@ -132,35 +205,58 @@ static void drop_host(pn_q3tts_model *m, pn_vbuf *b, pn_qweight *h)
 }
 
 /* The step body: row in c->in at position c->pos -> final-normed hidden in c->xn. No host sync inside. */
+/* PN_Q3T_CP_PROF=2: the launch just made, synced and charged to slot `op`. */
+static void cp_tick(cp_cuda *c, int op)
+{
+    if (c->prof != 2)
+        return;
+    fc_sync_ctx(c->ctx);
+    double t = cp_now();
+    c->t_op[op] += t - c->t_last;
+    c->t_last = t;
+}
+
+#define CP_OP(op, call) \
+    do {                \
+        call;           \
+        cp_tick(c, op); \
+    } while (0)
+
 static void cp_body(cp_cuda *c)
 {
     fc_cuda_ctx *ctx = c->ctx;
-    llama_gpu_matvec(ctx, &c->proj, c->in, c->x, c->host, c->host);
+    if (c->prof == 2) {   /* the queue drained, then one empty sync timed */
+        fc_sync_ctx(ctx);
+        c->t_last = cp_now();
+        cp_tick(c, CP_N_OPS - 1);
+    }
+    CP_OP(0, llama_gpu_matvec(c->ctx, &c->proj, c->in, c->x, c->host, c->host));
 #if !(defined(PN_Q3T_CP_CUDA_RED) && PN_Q3T_CP_CUDA_RED == 2)
-    fc_add_ctx(ctx, c->x, c->proj_b, c->x, c->d);
+    CP_OP(1, fc_add_ctx(ctx, c->x, c->proj_b, c->x, c->d));
 #endif
     for (int i = 0; i < c->layers; i++) {
         cp_layer *L = &c->L[i];
-        fc_rms_norm_ctx(ctx, c->x, L->in_norm, c->xn, c->d, c->eps);
-        llama_gpu_matvec(ctx, &L->q, c->xn, c->q, c->host, c->host);
-        llama_gpu_matvec(ctx, &L->k, c->xn, c->k, c->host, c->host);
-        llama_gpu_matvec(ctx, &L->v, c->xn, c->v, c->host, c->host);
-        fc_attn_qknorm_rope_dpos_ctx(ctx, c->q, c->k, L->q_norm, L->k_norm, c->heads, c->kv_heads, c->hd, c->eps,
-                                     c->hd, c->pos, c->theta);
-        fc_attn_kv_append_dev_ctx(ctx, c->k, c->v, L->k_cache, L->v_cache, c->kv_heads, c->hd, CP_KV_CAP, c->pos);
-        fc_attn_flash_decode_dev_ctx(ctx, c->q, L->k_cache, L->v_cache, c->m_scr, c->l_scr, c->acc_scr, c->a,
-                                     c->heads, c->kv_heads, c->hd, CP_KV_CAP, c->pos, CP_KPS, 1, 0, 0,
-                                     CP_SCALE(c->hd));
-        llama_gpu_matvec(ctx, &L->o, c->a, c->ao, c->host, c->host);
-        fc_add_ctx(ctx, c->x, c->ao, c->x, c->d);
-        fc_rms_norm_ctx(ctx, c->x, L->post_norm, c->xn, c->d, c->eps);
-        llama_gpu_matvec(ctx, &L->gate, c->xn, c->g, c->host, c->host);
-        llama_gpu_matvec(ctx, &L->up, c->xn, c->u, c->host, c->host);
-        fc_moe_silu_mul_ctx(ctx, c->g, c->u, c->g, c->ffn);
-        llama_gpu_matvec(ctx, &L->down, c->g, c->f, c->host, c->host);
-        fc_add_ctx(ctx, c->x, c->f, c->x, c->d);
+        CP_OP(2, fc_rms_norm_ctx(ctx, c->x, L->in_norm, c->xn, c->d, c->eps));
+        CP_OP(3, llama_gpu_matvec(c->ctx, &L->q, c->xn, c->q, c->host, c->host));
+        CP_OP(4, llama_gpu_matvec(c->ctx, &L->k, c->xn, c->k, c->host, c->host));
+        CP_OP(5, llama_gpu_matvec(c->ctx, &L->v, c->xn, c->v, c->host, c->host));
+        CP_OP(6, fc_attn_qknorm_rope_dpos_ctx(ctx, c->q, c->k, L->q_norm, L->k_norm, c->heads, c->kv_heads, c->hd,
+                                              c->eps, c->hd, c->pos, c->theta));
+        CP_OP(7, fc_attn_kv_append_dev_ctx(ctx, c->k, c->v, L->k_cache, L->v_cache, c->kv_heads, c->hd, CP_KV_CAP,
+                                           c->pos));
+        CP_OP(8, fc_attn_flash_decode_dev_ctx(ctx, c->q, L->k_cache, L->v_cache, c->m_scr, c->l_scr, c->acc_scr,
+                                              c->a, c->heads, c->kv_heads, c->hd, CP_KV_CAP, c->pos, CP_KPS, 1, 0,
+                                              0, CP_SCALE(c->hd)));
+        CP_OP(9, llama_gpu_matvec(c->ctx, &L->o, c->a, c->ao, c->host, c->host));
+        CP_OP(10, fc_add_ctx(ctx, c->x, c->ao, c->x, c->d));
+        CP_OP(11, fc_rms_norm_ctx(ctx, c->x, L->post_norm, c->xn, c->d, c->eps));
+        CP_OP(12, llama_gpu_matvec(c->ctx, &L->gate, c->xn, c->g, c->host, c->host));
+        CP_OP(13, llama_gpu_matvec(c->ctx, &L->up, c->xn, c->u, c->host, c->host));
+        CP_OP(14, fc_moe_silu_mul_ctx(ctx, c->g, c->u, c->g, c->ffn));
+        CP_OP(15, llama_gpu_matvec(c->ctx, &L->down, c->g, c->f, c->host, c->host));
+        CP_OP(16, fc_add_ctx(ctx, c->x, c->f, c->x, c->d));
     }
-    fc_rms_norm_ctx(ctx, c->x, c->norm, c->xn, c->d, c->eps);
+    CP_OP(17, fc_rms_norm_ctx(ctx, c->x, c->norm, c->xn, c->d, c->eps));
 }
 
 /* The body through its graph (captured once, at the first step past position 0), else directly. */
@@ -171,7 +267,7 @@ static void cp_body_graph(cp_cuda *c)
     if (c->graph) {   /* a replay that fails: run directly from now on */
         fc_graph_free(c->graph);
         c->graph = NULL;
-    } else if (!c->graph_tried && c->pos_host >= 1 && !getenv("PN_Q3T_CP_NO_GRAPH")) {
+    } else if (!c->graph_tried && c->pos_host >= 1 && !getenv("PN_Q3T_CP_NO_GRAPH") && c->prof != 2) {
         c->graph_tried = 1;
         if (fc_graph_begin_ctx(c->ctx) == 0) {
             cp_body(c);
@@ -179,7 +275,8 @@ static void cp_body_graph(cp_cuda *c)
             if (g && fc_graph_launch(g) == 0) {
                 c->graph = g;
                 fprintf(stderr, "qwen3tts: code predictor step graph captured: %zu kernel launches per step "
-                        "(%d layers) + 1 head\n", fc_graph_node_count(g, 0), c->layers);
+                        "(%d layers) + 1 head, %s matvecs\n", fc_graph_node_count(g, 0), c->layers,
+                        c->rows ? "warp-per-row" : "block-per-row");
                 return;
             }
             if (g)
@@ -189,11 +286,57 @@ static void cp_body_graph(cp_cuda *c)
     cp_body(c);
 }
 
+/* PN_Q3T_CP_PROF=3, once (the graph captured, the row at position 1 in place): CP_BENCH_REPS of one launch
+ * queued back to back, the host's enqueue time and the time to drain each. Every launch writes only buffers the
+ * next body recomputes (or the same KV slot with the same values), so the run's results do not change. */
+#define CP_BENCH_REPS 200
+static void cp_bench(cp_cuda *c)
+{
+    fc_cuda_ctx *ctx = c->ctx;
+    const cp_layer *L = &c->L[0];
+    for (int kind = 0; kind < 6; kind++) {
+        static const char *const what[] = { "graph (whole body)", "add 1024", "rms norm 1024", "matvec q 1024->2048",
+                                            "matvec gate 1024->3072", "flash decode" };
+        if (kind == 0 && !c->graph)
+            continue;
+        fc_sync_ctx(ctx);
+        double t0 = cp_now();
+        for (int r = 0; r < CP_BENCH_REPS; r++) {
+            if (kind == 0)
+                fc_graph_launch(c->graph);
+            else if (kind == 1)
+                fc_add_ctx(ctx, c->ao, c->ao, c->f, c->d);
+            else if (kind == 2)
+                fc_rms_norm_ctx(ctx, c->x, L->in_norm, c->ao, c->d, c->eps);
+            else if (kind == 3)
+                llama_gpu_matvec(c->ctx, &L->q, c->xn, c->q, c->host, c->host);
+            else if (kind == 4)
+                llama_gpu_matvec(c->ctx, &L->gate, c->xn, c->g, c->host, c->host);
+            else
+                fc_attn_flash_decode_dev_ctx(ctx, c->q, L->k_cache, L->v_cache, c->m_scr, c->l_scr, c->acc_scr,
+                                             c->a, c->heads, c->kv_heads, c->hd, CP_KV_CAP, c->pos, CP_KPS, 1, 0,
+                                             0, CP_SCALE(c->hd));
+        }
+        double t1 = cp_now();
+        fc_sync_ctx(ctx);
+        double t2 = cp_now();
+        fprintf(stderr, "qwen3tts: code predictor bench %-24s enqueue %8.1f us, done %8.1f us per launch\n",
+                what[kind], 1e6 * (t1 - t0) / CP_BENCH_REPS, 1e6 * (t2 - t0) / CP_BENCH_REPS);
+    }
+}
+
 static int cp_cuda_step(void *vc, int k, const float *rows, int n, float *logits)
 {
     cp_cuda *c = vc;
     if (!c || k < 0 || k >= Q3T_CODEBOOKS - 1 || n != (k == 0 ? 2 : 1) || !rows || !logits)
         return -1;
+    if (c->prof == 3 && c->graph && !c->benched) {
+        c->benched = 1;
+        cp_bench(c);
+    }
+    double t = c->prof ? cp_now() : 0.0, t1;
+    if (c->prof && k > 0)
+        c->t_gap += t - c->t_end;
     if (k == 0)
         c->pos_host = 0;
     for (int i = 0; i < n; i++) {
@@ -203,13 +346,66 @@ static int cp_cuda_step(void *vc, int k, const float *rows, int n, float *logits
         /* synchronous copies on a blocking stream: ordered after the previous step's launches */
         fc_buffer_from_cpu(c->in, rows + (size_t)i * c->td);
         fc_buffer_from_cpu_n(c->pos, &p, sizeof(p));
+        if (c->prof) {
+            fc_sync_ctx(c->ctx);
+            t1 = cp_now();
+            c->t_in += t1 - t;
+            t = t1;
+        }
         cp_body_graph(c);
+        if (c->prof) {
+            fc_sync_ctx(c->ctx);
+            t1 = cp_now();
+            c->t_body += t1 - t;
+            t = t1;
+            c->n_bodies++;
+        }
         c->pos_host++;
     }
     llama_gpu_matvec(c->ctx, &c->head[k], c->xn, c->logits, c->host, c->host);
     fc_sync_ctx(c->ctx);
+    if (c->prof) {
+        t1 = cp_now();
+        c->t_head += t1 - t;
+        t = t1;
+    }
     fc_buffer_to_cpu(c->logits, logits);
+    if (c->prof) {
+        c->t_end = cp_now();
+        c->t_out += c->t_end - t;
+        c->n_steps++;
+    }
     return 0;
+}
+
+/* Dense weights of both stacks onto the warp-per-row matvecs (fc_cuda_rows.h): their 1-6k-column rows are bound by
+ * the block-per-row kernel's reduction, not by bytes (2-3x on these shapes). Only this model's weights opt in;
+ * PN_Q3T_CP_NO_ROWS / PN_Q3T_TALKER_NO_ROWS keep the old kernel for one stack. Before the talker's first decode,
+ * so its captured graph has them. */
+static void opt_into_rows(cp_cuda *c, pn_llama_gpu *tg)
+{
+    if (c->rows) {
+        for (int i = 0; i < c->layers; i++) {
+            cp_layer *L = &c->L[i];
+            llama_gpu_weight *w[] = { &L->q, &L->k, &L->v, &L->o, &L->gate, &L->up, &L->down };
+            for (size_t j = 0; j < sizeof(w) / sizeof(w[0]); j++)
+                w[j]->warp_rows = 1;
+        }
+        c->proj.warp_rows = 1;
+        for (int k = 0; k < Q3T_CODEBOOKS - 1; k++)
+            c->head[k].warp_rows = 1;
+    }
+    const int talker = fc_matvec_rows_available_ctx(tg->ctx) && !getenv("PN_Q3T_TALKER_NO_ROWS");
+    for (int i = 0; talker && i < tg->n_layers; i++) {
+        llama_gpu_layer *T = &tg->layers[i];
+        llama_gpu_weight *w[] = { &T->wq, &T->wk, &T->wv, &T->wo, &T->w_gate, &T->w_up, &T->w_down };
+        for (size_t j = 0; j < sizeof(w) / sizeof(w[0]); j++)
+            w[j]->warp_rows = 1;
+    }
+    if (talker)
+        tg->output.warp_rows = 1;
+    fprintf(stderr, "qwen3tts: matvecs: talker %s, code predictor %s\n", talker ? "warp-per-row" : "block-per-row",
+            c->rows ? "warp-per-row" : "block-per-row");
 }
 
 int pn_q3tts_cuda_attach(pn_model *model, char *err, size_t err_cap)
@@ -233,8 +429,10 @@ int pn_q3tts_cuda_attach(pn_model *model, char *err, size_t err_cap)
     }
     *c = (cp_cuda){ .ctx = tg->ctx, .layers = cp->layers, .d = cp->d, .td = m->d, .heads = cp->heads,
                     .kv_heads = cp->kv_heads, .hd = cp->head_dim, .ffn = cp->ffn, .vocab = cp->vocab,
-                    .eps = cp->eps, .theta = cp->theta };
-    pn_llama_gpu_format fmt = tg->format == PN_LLAMA_GPU_NATIVE ? PN_LLAMA_GPU_F32 : tg->format;
+                    .eps = cp->eps, .theta = cp->theta,
+                    .prof = getenv("PN_Q3T_CP_PROF") ? atoi(getenv("PN_Q3T_CP_PROF")) : 0,
+                    .rows = fc_matvec_rows_available_ctx(tg->ctx) && !getenv("PN_Q3T_CP_NO_ROWS") };
+    const pn_llama_gpu_format fmt = tg->format;   /* NATIVE: BF16 (up_w) */
     const int qd = c->heads * c->hd, kd = c->kv_heads * c->hd, D = c->d;
     if (c->layers < 1 || c->layers > Q3T_MAX_CP_LAYERS || c->hd % 16 != 0 || c->kv_heads < 1 ||
         c->heads % c->kv_heads != 0 || c->heads / c->kv_heads > 8) {   /* the flash kernels' limits */
@@ -297,6 +495,7 @@ int pn_q3tts_cuda_attach(pn_model *model, char *err, size_t err_cap)
     drop_host(m, &m->cp.proj_w, &c->hproj);
     for (int k = 0; k < Q3T_CODEBOOKS - 1; k++)
         drop_host(m, &m->cp.head[k], &c->hhead[k]);
+    opt_into_rows(c, tg);
     *be = (q3t_cp_backend){ .ctx = c, .step = cp_cuda_step, .free = cp_cuda_free };
     m->cp_dev = be;
     return 0;
