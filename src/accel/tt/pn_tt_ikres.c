@@ -316,6 +316,16 @@ int pn_tt_ikres_busy(const pn_tt_ikres *r, uint32_t w[4]) {
     return r ? pn_tt_queue_busy(r->device, &r->member.queue, w) : -1;
 }
 
+/* Reduce member m's residency: 0 the device's reduce, m > 0 the column split's extra members. */
+static pn_tt_residency *ikr_reduce_member(pn_tt_device *d, uint32_t m) {
+    return m == 0u ? &d->reduce : &d->reduce_member[m - 1u];
+}
+
+static void ikr_clear_reduce_gates(pn_tt_device *d) {
+    for (uint32_t m = 0; m < (d->reduce_members > 1u ? d->reduce_members : 1u); m++)
+        ikr_reduce_member(d, m)->gate_set = false;
+}
+
 void pn_tt_ikres_defer_next(pn_tt_ikres *r) {
     if (r)
         r->defer = 1;
@@ -327,21 +337,23 @@ int pn_tt_ikres_hand_off(pn_tt_ikres *r) {
     if (!r || !r->pending || r->handed)
         return 0;
     d = r->device;
-    /* one reduce core only: a column split's members would each need the gate */
-    if (d->reduce_members <= 1u && pn_tt_residency_gate_next(&d->reduce, &r->member) == 0) {
-        r->handed = 1;
-        return 0;
-    }
-    return pn_tt_ikres_hand_off_done(r, 0);
+    /* every reduce member: a column split's members each read the mix's output (one producer, several consumers) */
+    for (uint32_t m = 0; m < (d->reduce_members > 1u ? d->reduce_members : 1u); m++)
+        if (pn_tt_residency_gate_next(ikr_reduce_member(d, m), &r->member) != 0) {
+            ikr_clear_reduce_gates(d);
+            return pn_tt_ikres_hand_off_done(r, 0);
+        }
+    r->handed = 1;
+    return 0;
 }
 
 int pn_tt_ikres_hand_off_done(pn_tt_ikres *r, int consumer_ok) {
     if (!r || !r->pending)
         return 0;
-    if (r->handed && r->device->reduce.gate_set) { /* no reduce descriptor took it: nothing is proven */
-        r->device->reduce.gate_set = false;
+    if (r->handed && r->device->reduce.gate_set) /* member 0 took no descriptor: nothing is proven */
         consumer_ok = 0;
-    }
+    if (r->handed)
+        ikr_clear_reduce_gates(r->device); /* a split member a narrow norm skipped keeps none */
     r->pending = 0;
     if (r->handed && consumer_ok) {
         r->handed = 0;
