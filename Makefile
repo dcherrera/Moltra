@@ -1042,6 +1042,8 @@ LOCAL_TESTS_FULL += tests/test_local_loads_by_person tests/test_local_serve_prin
 	tests/test_local_seats
 # Desktop mode: the mac-cpu budget, the fit refusal, load cancel.
 LOCAL_TESTS_FULL += tests/test_local_desktop_fit
+# Desktop mode: a mac-metal-* profile asks the engine for Metal.
+LOCAL_TESTS_FULL += tests/test_local_metal_profile
 LOCAL_KEYED_TESTS = tests/test_local_flow tests/test_local_unit_types tests/test_local_p2p tests/test_local_desktop_load
 LOCAL_KEYED_SRC   = src/local/local_load.c src/local/catalog.c src/local/catalog_manifest.c
 

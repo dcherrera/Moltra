@@ -324,6 +324,13 @@ static int verify_placement(pn_local_ctx *ctx, const pn_loaded_entry *e, char *e
     return -1;
 }
 
+void pn_local_profile_placement(const char *profile_id, const char *unit_type, int *cpu_only, int *metal)
+{
+    /* `cpu` is the host CPU forward in every build: never auto-placed on a card. */
+    *cpu_only = pn_unit_type_is_cpu(unit_type);
+    *metal = profile_id && strncmp(profile_id, "mac-metal-", 10) == 0;
+}
+
 /* ma_load_model + remember. g_load_lock held. */
 static int load_entry_locked(pn_local_ctx *ctx, const pn_loaded_entry *e, char *err,
                              size_t errlen)
@@ -341,8 +348,10 @@ static int load_entry_locked(pn_local_ctx *ctx, const pn_loaded_entry *e, char *
     memcpy(lr.dies, e->units, (size_t)e->n_units * sizeof(int));
     lr.n_dies = e->n_units;
     lr.opts.ctx_cap = e->ctx_cap;
-    /* `cpu` is the host CPU forward in every build: never auto-placed on a card. */
-    lr.opts.cpu_only = pn_unit_type_is_cpu(e->hardware.unit_type);
+    int cpu_only = 0, metal = 0;
+    pn_local_profile_placement(e->profile_id, e->hardware.unit_type, &cpu_only, &metal);
+    lr.opts.cpu_only = cpu_only;
+    lr.opts.metal = metal;
     lr.opts.kv_format = pn_local_kv_format_of(e->kv_type);
     lr.reasoning_budget = e->reasoning_budget;
     lr.reasoning_reserve = e->reasoning_reserve;
