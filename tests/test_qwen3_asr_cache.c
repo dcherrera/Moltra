@@ -46,12 +46,13 @@ static void check(int ok, const char *what)
     g_failed |= !ok;
 }
 
-/* 3 s of zeros, then two tones (the upper one steps every 0.5 s), a burst 4.75x louder at 17 .. 17.5 s. */
+/* 3 s of zeros, then two tones (the upper one steps every 0.5 s), 2x louder at 3 .. 3.5 s (the maximum until the
+ * burst, by a margin no platform's libm rounding crosses), a burst 4.75x louder at 17 .. 17.5 s. */
 static float *make_audio(size_t n)
 {
     float *x = malloc(n * sizeof(float));
     for (size_t i = 0; x && i < n; i++) {
-        float t = (float)i / SR, g = i >= 17 * SR && i < 17 * SR + SR / 2 ? 4.75f : 1.0f;
+        float t = (float)i / SR, g = i >= 17 * SR && i < 17 * SR + SR / 2 ? 4.75f : i < 3 * SR + SR / 2 ? 2.0f : 1.0f;
         x[i] = i < 3 * SR ? 0.0f
                           : g * (0.15f * sinf(2.0f * 3.14159265f * 220.0f * t) +
                                  0.05f * sinf(2.0f * 3.14159265f * (700.0f + (float)(i / 8000) * 150.0f) * t));
@@ -138,8 +139,9 @@ static void test_encode(const float *x)
         printf(" %d", st[k]);
     printf("\n");
     check(all, "13 growing calls: every cached row equals pn_log_mel + pn_asr_encode of all the audio");
-    /* window 0 holds the silence, under any floor: it is kept only while the clip's maximum holds (14, 16 s) */
-    check(st[5] == 0 && st[7] == 104 && st[8] == 104, "a whole window (104 rows) is kept while its clamp holds");
+    /* window 0 holds the silence, under any floor: it is kept only while the clip's maximum holds (12 .. 16 s) */
+    check(st[5] == 0 && st[6] == 104 && st[7] == 104 && st[8] == 104,
+          "a whole window (104 rows) is kept while its clamp holds");
     check(st[9] == 0, "the burst raises the clamp floor: the window of digital silence is encoded again");
     check(st[13] >= 208, "after it, whole windows are kept again");
     size_t n = 26 * SR;
