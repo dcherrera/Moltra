@@ -904,6 +904,8 @@ typedef struct {
     double audio_s_total;                  /* audio seconds transcribed since load */
     double s_per_frame_last;               /* frame interpolation: last request's wall seconds per frame */
     uint64_t frames_total;                 /* frames interpolated since load */
+    const char *backend_note;              /* why the model is not where its profile asked ("" when it is),
+                                            * e.g. a mac-metal profile that fell back to the CPU */
 } pn_model_status;
 
 /** Fill `out` for `model`. 0, or -1 for a NULL model. */

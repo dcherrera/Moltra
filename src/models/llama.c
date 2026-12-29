@@ -12,6 +12,7 @@
 #include "../core/mem/pn_host_admission.h"
 #include "../core/load_progress.h"
 #include "../core/pn_log.h"
+#include "llama_metal.h"
 #ifdef USE_THREADS
 #include "threadpool/threadpool.h"
 #endif
@@ -2449,6 +2450,9 @@ static int llama_batch_forward_seq(pn_model *model, const uint32_t *tokens,
 tm_tensor* pn_llama_prefill(pn_model *model, const uint32_t *tokens,
                             const float *const *embd_rows, int n_tokens,
                             pn_state *state) {
+    /* The Metal dense forward prefills on the GPU. */
+    if (model && model->forward == pn_llama_forward_metal)
+        return state ? pn_llama_prefill_metal(model, tokens, embd_rows, n_tokens, state) : NULL;
 #ifdef USE_CUDA
     /* The CUDA dense forward prefills on the die when its attention runs there. */
     if (model && model->forward == pn_llama_forward_cuda)

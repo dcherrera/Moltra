@@ -207,9 +207,15 @@ int pn_local_write_row_stats(json_writer *jw, pn_local_ctx *ctx, const char *cat
         jw_printf(jw, "%s\"%s\"", first ? "" : ",", k_caps[i].name);
         first = 0;
     }
-    jw_printf(jw, "],\"mem_bytes\":%llu,\"decode_tok_s\":%.2f,\"rtf_p50\":%.4f,\"rtf_last\":%.4f,\"serving\":[",
+    jw_printf(jw, "],\"mem_bytes\":%llu,\"decode_tok_s\":%.2f,\"rtf_p50\":%.4f,\"rtf_last\":%.4f",
               (unsigned long long)status_mem_bytes(&st), st.decode_tok_s, st.rtf_p50,
               st.rtf_last);
+    /* where it runs ("cpu", "metal", ...) and, when that is not what its profile asked, why */
+    jw_raw(jw, ",\"backend\":");
+    jw_string(jw, st.backend ? st.backend : "cpu");
+    jw_raw(jw, ",\"backend_note\":");
+    jw_string(jw, st.backend_note ? st.backend_note : "");
+    jw_raw(jw, ",\"serving\":[");
     first = 1;
     for (int i = 0; i < N_CAPS; i++) {
         if (serving_of_index(ctx, i, id, sizeof(id)) != 0 || strcmp(id, catalog_id) != 0)

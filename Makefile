@@ -283,6 +283,8 @@ QWEN3_ASR_SRC = src/models/qwen3_asr_ops_cpu.c src/models/qwen3_asr_ops_blas.c s
 	src/models/llama_q8_load.c
 # The CUDA op table (Lane K; compiled in every build, empty without USE_CUDA).
 QWEN3_ASR_CUDA_SRC = src/models/qwen3_asr_ops_cuda.c
+# The Metal op table (Lane G; compiled in every build, a stub without USE_METAL).
+QWEN3_ASR_METAL_SRC = src/models/qwen3_asr_ops_metal.c src/models/llama_forward_metal.c
 # engine.c calls pn_qwen3_asr_cuda_attach only when the CUDA op table is in the build.
 CFLAGS += -DPN_HAVE_ASR_CUDA
 
@@ -290,6 +292,7 @@ PN_SRC = \
 	src/core/engine.c \
 	$(QWEN3_ASR_SRC) \
 	$(QWEN3_ASR_CUDA_SRC) \
+	$(QWEN3_ASR_METAL_SRC) \
 	src/core/lib_api.c \
 	src/core/model_stats.c \
 	src/core/pn_log.c \
@@ -1039,6 +1042,8 @@ LOCAL_TESTS_FULL += tests/test_local_loads_by_person tests/test_local_serve_prin
 	tests/test_local_seats
 # Desktop mode: the mac-cpu budget, the fit refusal, load cancel.
 LOCAL_TESTS_FULL += tests/test_local_desktop_fit
+# Desktop mode: a mac-metal-* profile asks the engine for Metal.
+LOCAL_TESTS_FULL += tests/test_local_metal_profile
 LOCAL_KEYED_TESTS = tests/test_local_flow tests/test_local_unit_types tests/test_local_p2p tests/test_local_desktop_load
 LOCAL_KEYED_SRC   = src/local/local_load.c src/local/catalog.c src/local/catalog_manifest.c
 
@@ -3485,6 +3490,23 @@ tests/test_qwen3_asr_cache: tests/test_qwen3_asr_cache.c $(QWEN3_ASR_TINY_SRC) $
 # No host f32 embedding table: rows decoded on lookup (CPU), or read from the tied head on the die (CUDA).
 tests/test_llama_embd_rows: tests/test_llama_embd_rows.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_llama_embd_rows.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# The Metal units link as objects built with OBJCFLAGS (the rest of Foundry as usual).
+METAL_LIB_OBJ = $(patsubst %,$(LIB_OBJDIR)/%.o,$(METAL_SRC))
+FOUNDRY_OBJ_NO_METAL = $(call lib_obj,$(filter-out $(METAL_SRC),$(FOUNDRY_SRC)))
+# The Metal encoder op table vs the reference and profile mac-metal-bf16 (only the fallback checks without USE_METAL).
+tests/test_qwen3_asr_ops_metal: tests/test_qwen3_asr_ops_metal.c $(QWEN3_ASR_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ_NO_METAL) \
+		$(METAL_LIB_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_ops_metal.c $(QWEN3_ASR_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ_NO_METAL) \
+		$(METAL_LIB_OBJ) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# The dense Qwen3 forward on Metal vs the CPU forward on the tiny model (only the refusal without USE_METAL).
+tests/test_llama_metal_dense: tests/test_llama_metal_dense.c $(QWEN3_ASR_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ_NO_METAL) \
+		$(METAL_LIB_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_llama_metal_dense.c $(QWEN3_ASR_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ_NO_METAL) \
+		$(METAL_LIB_OBJ) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# The opt-in real-model parity run of mac-metal-bf16 (not in the suite: it needs the model and clips; run it guarded).
+tests/gate_qwen3_asr_metal: tests/gate_qwen3_asr_metal.c $(PN_OBJ) $(FOUNDRY_OBJ_NO_METAL) $(METAL_LIB_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/gate_qwen3_asr_metal.c $(PN_OBJ) $(FOUNDRY_OBJ_NO_METAL) $(METAL_LIB_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # /v1/audio/transcriptions/sessions end to end on the CPU core with the tiny Qwen3-ASR model.
 tests/test_asr_stream_route_e2e: tests/test_asr_stream_route_e2e.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
