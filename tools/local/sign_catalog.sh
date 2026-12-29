@@ -1,7 +1,3 @@
-check=${MOLTRA_CATALOG_CHECK:-$here/build/tools/catalog_check}
-if [ -z "${MOLTRA_CATALOG_CHECK:-}" ]; then
-    make -s -C "$here" catalog-check > /dev/null || { echo "make catalog-check failed (run it in $here to see why)"; exit 1; }
-fi
 #!/bin/bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David (Corey) Herrera
