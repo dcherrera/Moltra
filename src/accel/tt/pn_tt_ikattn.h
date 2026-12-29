@@ -83,6 +83,8 @@ int pn_tt_ikattn_run_pre(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_
 
 /** One line: descriptors run, host wall a token. */
 void pn_tt_ikattn_report(const pn_tt_ikattn *a, double tokens);
+/** The census: each member's busy clock (control words 12-15, resident_busy_clock.h) into w, at most max. The count read. */
+uint32_t pn_tt_ikattn_busy(const pn_tt_ikattn *a, uint32_t (*w)[4], uint32_t max);
 
 /** Retire the residencies (by asking). NULL is a no-op. The DRAM stays with the device. */
 void pn_tt_ikattn_release(pn_tt_ikattn *a);

@@ -454,3 +454,12 @@ void pn_tt_ikattn_release(pn_tt_ikattn *a) {
 }
 
 #endif /* USE_TT */
+
+uint32_t pn_tt_ikattn_busy(const pn_tt_ikattn *a, uint32_t (*w)[4], uint32_t max) {
+    uint32_t n = 0;
+
+    for (uint32_t g = 0; a && g < a->kv_heads && n < max; g++)
+        if (pn_tt_queue_busy(a->device, &a->member[g].queue, w[n]) == FT_TT_OK)
+            n++;
+    return n;
+}
