@@ -100,9 +100,16 @@ int vc_conv1d_gemm(const fc_voc_conv1d_shape *s, fc_buffer *x, fc_buffer *w, fc_
 int vc_convt1d_gemm(const fc_voc_conv1d_shape *s, fc_buffer *x, fc_buffer *w, fc_buffer *bias,
                     fc_buffer *y)
 {
-    /* col2im covers PyTorch's ConvTranspose1d without output_padding */
-    if ((s->T_in - 1) * s->stride - 2 * s->pad_left + s->K != s->T_out)
+    /* col2im covers any output window inside the full length: PyTorch's padding, and a causal
+     * convolution's right trim (t_out = T_in * stride); not output_padding */
+    const int full = (s->T_in - 1) * s->stride - s->pad_left + s->K;
+    if (s->T_out < 1 || s->T_out > full)
         return 1;   /* not this path */
+#if VC_RED == 8
+    const int rows = s->T_out < full - s->pad_left ? s->T_out - 1 : s->T_out;   /* red: a trimmed one short */
+#else
+    const int rows = s->T_out;
+#endif
     size_t nk = (size_t)s->Cout * s->K;
     fc_buffer *xt = vc_tmp((size_t)s->T_in * s->Cin), *ym = vc_tmp((size_t)s->T_in * nk);
     fc_buffer *yt = vc_tmp((size_t)s->T_out * s->Cout);
@@ -116,7 +123,7 @@ int vc_convt1d_gemm(const fc_voc_conv1d_shape *s, fc_buffer *x, fc_buffer *w, fc
             vc_rc(rc, "conv_t gemm: cuBLAS");
         }
         if (rc == 0) {
-            rc = fc_col2im_1d_ctx(vc_g.fc, ym, bias, yt, &cs, 0, s->T_out, 0, s->T_in);
+            rc = fc_col2im_1d_ctx(vc_g.fc, ym, bias, yt, &cs, 0, rows, 0, s->T_in);
             vc_rc(rc, "conv_t gemm: col2im");
         }
         if (rc == 0)
