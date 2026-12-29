@@ -1231,9 +1231,11 @@ tests/test_admission_reserve: tests/test_admission_reserve.c $(PN_OBJ) $(FOUNDRY
 	$(CC) $(CFLAGS) -o $@ tests/test_admission_reserve.c $(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
-tests/test_context_budget: tests/test_context_budget.c src/serve/context_over_budget.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_context_budget.c src/serve/context_over_budget.c $(PN_OBJ) $(FOUNDRY_OBJ) \
-		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# The memory watcher reads fixed host numbers (tests/host_signals_fixed_stub.c), not this machine's.
+CONTEXT_BUDGET_OBJ = $(filter-out $(call lib_obj,src/core/mem/pn_host_signals.c),$(PN_OBJ))
+tests/test_context_budget: tests/test_context_budget.c src/serve/context_over_budget.c tests/host_signals_fixed_stub.c $(CONTEXT_BUDGET_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_context_budget.c src/serve/context_over_budget.c tests/host_signals_fixed_stub.c \
+		$(CONTEXT_BUDGET_OBJ) $(FOUNDRY_OBJ) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # The per-turn reasoning plan (answer reserve + line-end close); header-only.
 tests/test_reasoning_budget: tests/test_reasoning_budget.c src/serve/reasoning_budget.h
