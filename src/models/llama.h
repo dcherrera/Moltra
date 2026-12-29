@@ -85,7 +85,11 @@ typedef struct {
 /* Llama model with quantized weights */
 typedef struct {
     int is_quantized;           /* Always 1, used to distinguish from pn_llama_weights */
-    float *tok_embd;            /* Token embeddings [n_vocab * n_embd] (F32, owned) */
+    float *tok_embd;            /* Token embeddings [n_vocab * n_embd] (F32, owned), or NULL: embd_row gives the rows */
+    /* With tok_embd NULL: one embedding row (n_embd floats, the values tok_embd held) into out; 0, or -1.
+     * A GPU-resident tied head reads its rows on the die (llama_forward_cuda.c): no host table. */
+    int (*embd_row)(void *ctx, uint32_t token, float *out);
+    void *embd_row_ctx;
     float *output_norm;         /* Final RMSNorm [n_embd] (F32, owned) */
     pn_qweight output;          /* LM head (quantized or F32, mmap or owned) */
     float *output_f32;          /* LM head F32 if needed for tied embeddings (owned) */
@@ -466,6 +470,10 @@ pn_llama_qweights* pn_llama_load_safetensors(const char *model_path,
  * dir_path: directory containing vocab.json and merges.txt.
  * config: parsed config (used for bos/eos token IDs). */
 ft_tokenizer* pn_llama_load_hf_tokenizer(const char *dir_path, const pn_config *config);
+
+/* Token `token`'s embedding row (n_embd floats) into out: from tok_embd, or embd_row when the host keeps no
+ * table. 0, or -1 (out zeroed). */
+int pn_llama_embd_row(const pn_llama_qweights *qw, uint32_t token, float *out);
 
 /* Free */
 void pn_llama_weights_free(pn_llama_weights *w);

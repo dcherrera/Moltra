@@ -3510,6 +3510,10 @@ tests/test_qwen3_asr_stream: tests/test_qwen3_asr_stream.c $(QWEN3_ASR_TINY_SRC)
 tests/test_qwen3_asr_cache: tests/test_qwen3_asr_cache.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_cache.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# No host f32 embedding table: rows decoded on lookup (CPU), or read from the tied head on the die (CUDA).
+tests/test_llama_embd_rows: tests/test_llama_embd_rows.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_llama_embd_rows.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # The Metal units link as objects built with OBJCFLAGS (the rest of Foundry as usual).
 METAL_LIB_OBJ = $(patsubst %,$(LIB_OBJDIR)/%.o,$(METAL_SRC))
 FOUNDRY_OBJ_NO_METAL = $(call lib_obj,$(filter-out $(METAL_SRC),$(FOUNDRY_SRC)))
@@ -3633,8 +3637,13 @@ tests/test_vocoder_ops_cuda: tests/test_vocoder_ops_cuda.c $(TTS_SRC) $(VOC_CUDA
 		$(if $(USE_CUDA),$(FOUNDRY)/cuda/fc_cuda.c) -lm $(LDFLAGS_BLAS) $(LDFLAGS_CUDA)
 
 # Qwen3-TTS talker + code predictor on one die vs the CPU oracle (--dump on a CPU box, --ref on the die).
-tests/qwen3tts_cuda_check: tests/qwen3tts_cuda_check.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/qwen3tts_cuda_check.c $(PN_OBJ) $(FOUNDRY_OBJ) \
+# Its gate's reds (CC="cc -DPN_Q3T_CP_CUDA_RED=N" / -DPN_LLAMA_CUDA_RED=N) live in these units: they are compiled
+# from source here, the rest link the shared objects.
+Q3T_RED_SRC = $(filter src/models/qwen3tts_cuda.c src/models/llama_cuda_attn.c src/models/llama_cuda_prefill.c \
+	src/models/llama_forward_cuda.c,$(PN_SRC))
+tests/qwen3tts_cuda_check: tests/qwen3tts_cuda_check.c $(PN_OBJ) $(Q3T_RED_SRC) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen3tts_cuda_check.c $(filter-out $(call lib_obj,$(Q3T_RED_SRC)),$(PN_OBJ)) \
+		$(Q3T_RED_SRC) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Kokoro on one die vs the CPU oracle (by hand or as a job: needs the model and a die).

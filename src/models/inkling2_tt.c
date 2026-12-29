@@ -11,11 +11,14 @@
 
 #include "inkling2_tt.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "../accel/tt/pn_tt_device.h"
 #include "../accel/tt/pn_tt_ikattn.h"
@@ -838,6 +841,29 @@ static int ik_tt_token(void *user, pn_ik_state_t *st, const float *x, float tau,
     return 0;
 }
 
+/* The token embedding stays in the host's mapping of the GGUF: on a disk-backed mapping each new token's row is a
+ * seek (~20 ms a token on a laptop disk). Once the stream is armed (the uploads before it stream every weight through
+ * the page cache), the table is read in, in order: the advice, then one read a page (the advice alone is
+ * asynchronous and races the first tokens). The same bytes: nothing but the speed changes. PN_IK_EMBED_PREFETCH=0 skips
+ * it. */
+static void ik_tt_prefetch_embed(const pn_ik_model *m) {
+    const char *env = getenv("PN_IK_EMBED_PREFETCH");
+    const long page = sysconf(_SC_PAGESIZE);
+    const double t0 = ik_now();
+    uintptr_t lo, hi;
+
+    if ((env && strcmp(env, "0") == 0) || page <= 0 || !m->embed.data)
+        return;
+    lo = (uintptr_t)m->embed.data & ~(uintptr_t)(page - 1);
+    hi = (uintptr_t)m->embed.data + (size_t)m->hp.vocab_padded * m->embed.row_stride;
+    if (madvise((void *)lo, (size_t)(hi - lo), MADV_WILLNEED) != 0)
+        fprintf(stderr, "inkling2_tt: the embedding advice was refused (%s)\n", strerror(errno));
+    for (uintptr_t p = (uintptr_t)m->embed.data; p < hi; p = (p | (uintptr_t)(page - 1)) + 1u)
+        (void)*(const volatile unsigned char *)p;
+    fprintf(stderr, "inkling2_tt: the embedding read in (%.1f MB, %.2f s)\n", (double)(hi - lo) / 1048576.0,
+            ik_now() - t0);
+}
+
 int pn_ik_tt_stream(pn_ik_tt *t, int mode) {
     const pn_ik_model *m = t ? t->m : NULL;
     const pn_ik_hparams *hp = m ? &m->hp : NULL;
@@ -880,6 +906,7 @@ int pn_ik_tt_stream(pn_ik_tt *t, int mode) {
     t->stream = mode;
     t->m->token_fn = ik_tt_token;
     t->m->token_user = t;
+    ik_tt_prefetch_embed(t->m);
     pn_tt_device_report_dram(t->device, mode == 2 ? "inkling2 stream on the card armed (mode 2: the MoE's conv there too)"
                                                   : "inkling2 stream on the card armed (mode 1)");
     return 0;

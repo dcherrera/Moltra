@@ -81,6 +81,8 @@ typedef struct {
     fc_buffer *d_logits;    /* [n_vocab] */
     /* Host staging for the host arm's RoPE + attention round-trip. */
     float *h_q, *h_k, *h_v, *h_attn;
+    float *h_embd;          /* [n_embd] an embedding row read on the die (qw->embd_row) */
+    unsigned char *h_embd_raw; /* [n_embd * 2] its stored 16-bit values */
     int q_rows, k_rows, v_rows;
 
     /* ---- on-die arm ---- */
@@ -114,6 +116,10 @@ void llama_gpu_matvec(fc_cuda_ctx *ctx, const llama_gpu_weight *w, fc_buffer *x,
 int  llama_gpu_matvec_nx(fc_cuda_ctx *ctx, const llama_gpu_weight *w, fc_buffer *x,
                          fc_buffer *y, int n);
 int  llama_gpu_weight_has_nx(const llama_gpu_weight *w);
+/* Whether w's device rows are its dense values as stored (F32, F16, BF16): a row read back is exact. */
+int  llama_gpu_weight_row_exact(const llama_gpu_weight *w);
+/* Device row r of such a weight as f32 into out (cols floats); raw: cols * 2 bytes of scratch. 0, or -1. */
+int  llama_gpu_weight_row_f32(const llama_gpu_weight *w, int r, unsigned char *raw, float *out);
 pn_llama_gpu_format llama_gpu_format_from_env(void);
 
 /* llama_cuda_attn.c */
