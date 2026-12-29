@@ -80,8 +80,9 @@ int pn_ace_cond_rows(int n_text, int n_lyric);
 int pn_ace_cond_detok(const pn_ace_cond *c, const int *codes, int n, float *hints, pn_ace_dump_fn dump, void *user);
 
 /**
- * Context latents ctx[T][2 * latent_ch]: per frame the source (hints[t] while t < n_hints, else the silence latent;
- * hints NULL = silence only) then the chunk mask (1: every frame generated). 0 or -1 (T beyond the silence latent).
+ * Context latents ctx[T][2 * latent_ch]: per frame the source (hints[t] while t < n_hints, else the silence latent's
+ * frame t - n_hints; hints NULL = silence only) then the chunk mask (1: every frame generated). 0 or -1 (T beyond the
+ * silence latent).
  */
 int pn_ace_cond_context(const pn_ace_cond *c, const float *hints, int n_hints, int T, float *ctx);
 

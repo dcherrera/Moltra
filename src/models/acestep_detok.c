@@ -59,8 +59,9 @@ int pn_ace_cond_context(const pn_ace_cond *c, const float *hints, int n_hints, i
     const int L = c->latent_ch;
     if (T <= 0 || T > c->silence_frames)
         return -1;
-    for (int t = 0; t < T; t++) {
-        const float *src = hints && t < n_hints ? hints + (size_t)t * L : c->silence + (size_t)t * L;
+    const int nh = hints ? n_hints : 0;
+    for (int t = 0; t < T; t++) {  /* past the hints, the silence latent from its start (acestep.cpp) */
+        const float *src = t < nh ? hints + (size_t)t * L : c->silence + (size_t)(t - nh) * L;
         memcpy(ctx + (size_t)t * 2 * L, src, (size_t)L * sizeof(float));
         for (int j = 0; j < L; j++)
             ctx[(size_t)t * 2 * L + L + j] = 1.0f;

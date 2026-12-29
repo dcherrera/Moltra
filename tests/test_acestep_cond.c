@@ -281,16 +281,17 @@ static void test_detok(pn_ace_cond *c)
     CHECK(e <= 2e-5 * fmax(1.0, mag), "detok: max error %.3g (magnitude %.3g)", e, mag);
     const int bad[1] = { 64000 };
     CHECK(pn_ace_cond_detok(c, bad, 1, hints, NULL, NULL) == -1, "code 64000 accepted");
-    /* context: 8 frames, hints for the first 5, silence after; mask 1 */
+    /* context: 8 frames, hints for the first 5, then the silence latent from its start (acestep.cpp
+     * ops_build_context); mask 1 */
     CHECK(pn_ace_cond_context(c, hints, 5, 8, ctx) == 0, "context");
     const double *sil = V("silence_latent", 0);
     int ok = 1;
     for (int t = 0; t < 8; t++)
         for (int j = 0; j < TB; j++) {
-            ok &= ctx[t * 2 * TB + j] == (t < 5 ? hints[t * TB + j] : (float)sil[t * TB + j]);
+            ok &= ctx[t * 2 * TB + j] == (t < 5 ? hints[t * TB + j] : (float)sil[(t - 5) * TB + j]);
             ok &= ctx[t * 2 * TB + TB + j] == 1.0f;
         }
-    CHECK(ok, "context frames: hints then silence, mask 1");
+    CHECK(ok, "context frames: hints then silence from frame 0, mask 1");
     CHECK(pn_ace_cond_context(c, NULL, 0, 8, ctx) == 0 && ctx[2 * TB * 7] == (float)sil[7 * TB], "context (silence)");
     CHECK(pn_ace_cond_context(c, NULL, 0, SF + 1, ctx) == -1, "context longer than the silence latent accepted");
 }
