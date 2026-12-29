@@ -536,8 +536,15 @@ const pn_voc_ops *pn_q3tts_attach_ops(pn_model *model, char *err, size_t err_cap
 #ifdef USE_CUDA
     pn_llama_gpu *tg = model ? model->gpu : NULL;
     const char *cpu = getenv("PN_Q3T_CODEC_CPU");
-    if (tg && tg->loaded && model->forward == pn_llama_forward_cuda && !(cpu && cpu[0] == '1'))
-        return pn_voc_ops_cuda(fc_cuda_ctx_device_id(tg->ctx), err, err_cap);
+    if (tg && tg->loaded && model->forward == pn_llama_forward_cuda && !(cpu && cpu[0] == '1')) {
+        const int die = fc_cuda_ctx_device_id(tg->ctx), on = pn_voc_cuda_device();
+        if (on >= 0 && on != die) {   /* the table is one per process (as for Kokoro) */
+            if (err && err_cap)
+                snprintf(err, err_cap, "speech is on die %d already; one die per process", on);
+            return NULL;
+        }
+        return pn_voc_ops_cuda(die, err, err_cap);
+    }
 #else
     (void)model;
     (void)err;

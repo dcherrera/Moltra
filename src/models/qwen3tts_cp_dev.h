@@ -36,7 +36,7 @@ struct pn_voc_ops;
 /**
  * The op table for the attachment (text projection, codec, speaker encoder): the CUDA table on the die the talker
  * was uploaded to, else (talker on the CPU, or PN_Q3T_CODEC_CPU=1) the CPU table. NULL with a reason in err when
- * the die's table does not start.
+ * the die's table does not start, or when this process's table is already on another die (one per process).
  * Thread-safe: no. Reentrant: no. Signal-safe: no
  */
 const struct pn_voc_ops *pn_q3tts_attach_ops(struct pn_model *model, char *err, size_t err_cap);
