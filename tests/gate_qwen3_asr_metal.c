@@ -14,6 +14,8 @@
  *   --dump: PN_ASR_DUMP dirs DIR/cpu|metal/<id>, for the step-0 logits delta and, where the texts differ, the CPU's
  *   top-2 gap at the first differing step. Prints a table and `@assay` lines; exits 1 unless every encoder delta
  *   is within the bar, at least n - 1 transcripts are identical, and every mismatch is a near tie (gap < 0.01).
+ *   --only cpu|metal: one path only (profile mac-bf16 or mac-metal-bf16), one pass per clip, rows {id, ref, hyp,
+ *   audio_s, wall_s, encode_s, prefill_s, decode_s, tokens} to --out (CLIPS.tsv's third column = ref), RTF p50 / p95.
  *
  * @status Done.
  * @issues None
@@ -34,7 +36,7 @@
 #define MAX_CLIPS 512
 
 typedef struct {
-    char id[128], path[1024];
+    char id[128], path[1024], ref[2048];   /* ref: the TSV's third column (may be empty) */
     float *pcm;          /* 16 kHz */
     size_t n;
     float *enc;          /* the CPU profile's encoder output */
@@ -217,13 +219,94 @@ static int run_clip(pn_model *m, pn_state *st, clip *c, double *worst, const cha
     return 0;
 }
 
+static void json_str(FILE *f, const char *s)
+{
+    fputc('"', f);
+    for (; *s; s++) {
+        unsigned char ch = (unsigned char)*s;
+        if (ch == '"' || ch == '\\')
+            fprintf(f, "\\%c", ch);
+        else if (ch < 0x20)
+            fprintf(f, "\\u%04x", ch);
+        else
+            fputc(ch, f);
+    }
+    fputc('"', f);
+}
+
+static int cmp_dbl(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* --only: one path (cpu = profile mac-bf16, metal = mac-metal-bf16), every clip transcribed once; per-clip rows
+ * {id, ref, hyp, audio_s, wall_s, encode_s, prefill_s, decode_s} to `out` (the WER scorer's input), RTF = the
+ * three stages over the audio, p50 / p95 over the clips. */
+static int run_only(const char *model, int metal, int ctx, clip *cl, int n, const char *out)
+{
+    pn_model *m = load(model, metal ? "mac-metal-bf16" : "mac-bf16", ctx);
+    pn_state *st = m ? pn_state_new(m) : NULL;
+    pn_model_status ms;
+    if (m && metal && (pn_model_status_get(m, &ms) != 0 || strcmp(ms.backend, "metal") != 0)) {
+        fprintf(stderr, "--only metal: the load is not on Metal (%s); refusing to time it as Metal\n",
+                ms.backend_note[0] ? ms.backend_note : ms.backend);
+        return 2;
+    }
+    FILE *o = out ? fopen(out, "w") : NULL;
+    double *rtf = malloc((size_t)(n ? n : 1) * sizeof(double)), tot[3] = { 0 }, audio = 0.0;
+    if (!st || !rtf || (out && !o))
+        return 2;
+    for (int i = 0; i < n; i++) {
+        pn_asr_opts op = { NULL, NULL, 0, 0 };
+        pn_asr_result r;
+        memset(&r, 0, sizeof r);
+        if (pn_asr_transcribe(m, st, cl[i].pcm, cl[i].n, 16000, &op, NULL, NULL, &r) != 0) {
+            fprintf(stderr, "%s failed\n", cl[i].id);
+            return 2;
+        }
+        double a = (double)cl[i].n / 16000.0, w = r.encode_s + r.prefill_s + r.decode_s;
+        rtf[i] = w / a;
+        audio += a;
+        tot[0] += r.encode_s;
+        tot[1] += r.prefill_s;
+        tot[2] += r.decode_s;
+        if (o) {
+            fprintf(o, "{\"id\":");
+            json_str(o, cl[i].id);
+            fprintf(o, ",\"ref\":");
+            json_str(o, cl[i].ref);
+            fprintf(o, ",\"hyp\":");
+            json_str(o, r.text ? r.text : "");
+            fprintf(o, ",\"audio_s\":%.3f,\"wall_s\":%.4f,\"encode_s\":%.4f,\"prefill_s\":%.4f,\"decode_s\":%.4f,"
+                       "\"tokens\":%d}\n", a, w, r.encode_s, r.prefill_s, r.decode_s, r.n_tokens);
+            fflush(o);
+        }
+        pn_asr_result_free(&r);
+    }
+    qsort(rtf, (size_t)n, sizeof(double), cmp_dbl);
+    double p50 = n ? rtf[(n - 1) / 2] : 0.0, p95 = n ? rtf[(int)ceil(0.95 * n) - 1] : 0.0;
+    const char *k = metal ? "metal" : "cpu";
+    printf("%s: %d clips, audio %.1f s: encode %.1f s, prefill %.1f s, decode %.1f s; RTF p50 %.3f p95 %.3f all %.3f\n", k,
+           n, audio, tot[0], tot[1], tot[2], p50, p95, (tot[0] + tot[1] + tot[2]) / audio);
+    printf("@assay result %s_rtf_p50=%.4f %s_rtf_p95=%.4f %s_rtf_all=%.4f %s_encode_s=%.2f %s_prefill_s=%.2f "
+           "%s_decode_s=%.2f clips=%d audio_s=%.1f\n@assay done\n", k, p50, k, p95, k, (tot[0] + tot[1] + tot[2]) / audio,
+           k, tot[0], k, tot[1], k, tot[2], n, audio);
+    if (o)
+        fclose(o);
+    free(rtf);
+    pn_state_free(st);
+    pn_model_free(m);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     int ctx = 2000;
     double tol = 1e-3;
-    const char *dump = NULL;
+    const char *dump = NULL, *only = NULL, *out = NULL;
     if (argc < 3) {
-        fprintf(stderr, "usage: %s MODEL CLIPS.tsv [--ctx N] [--tol T] [--dump DIR]\n", argv[0]);
+        fprintf(stderr, "usage: %s MODEL CLIPS.tsv [--ctx N] [--tol T] [--dump DIR] [--only cpu|metal --out ROWS.jsonl]\n", argv[0]);
         return 2;
     }
     for (int i = 3; i + 1 < argc; i += 2) {
@@ -233,6 +316,10 @@ int main(int argc, char **argv)
             tol = atof(argv[i + 1]);
         else if (!strcmp(argv[i], "--dump"))
             dump = argv[i + 1];
+        else if (!strcmp(argv[i], "--only"))
+            only = argv[i + 1];
+        else if (!strcmp(argv[i], "--out"))
+            out = argv[i + 1];
     }
     static clip cl[MAX_CLIPS];
     int n = 0;
@@ -244,8 +331,12 @@ int main(int argc, char **argv)
             continue;
         *tab = '\0';
         tab[strcspn(tab + 1, "\r\n") + 1] = '\0';
+        char *tab2 = strchr(tab + 1, '\t');
+        if (tab2)
+            *tab2++ = '\0';
         snprintf(cl[n].id, sizeof cl[n].id, "%s", line);
         snprintf(cl[n].path, sizeof cl[n].path, "%s", tab + 1);
+        snprintf(cl[n].ref, sizeof cl[n].ref, "%s", tab2 ? tab2 : "");
         if (read_clip(&cl[n]) != 0) {
             fprintf(stderr, "cannot read %s\n", cl[n].path);
             return 2;
@@ -254,6 +345,8 @@ int main(int argc, char **argv)
     }
     if (f)
         fclose(f);
+    if (only)
+        return run_only(argv[1], !strcmp(only, "metal"), ctx, cl, n, out);
     pn_model *m = load(argv[1], "mac-metal-bf16", ctx);
     pn_state *st = m ? pn_state_new(m) : NULL;
     if (!st || !((pn_qwen3_asr_model *)m->asr)->ops) {
