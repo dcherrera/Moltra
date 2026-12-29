@@ -34,10 +34,23 @@ cd "$ROOT" || exit 2
 
 SAVED=()  # "original|copy" pairs, restored on exit whatever happens
 
+# A restored file keeps the mutant's objects unless they go: cp -p gives it its old mtime, older
+# than the mutant object, so make would link the mutant again. Touch it and delete every object
+# whose depfile names it (make 3.81 also skips a rebuild within the same second).
+forget_objects() {
+    local d
+    touch "$1"
+    rm -f "build/lib/$1.o"
+    while IFS= read -r d; do
+        rm -f "${d%.d}.o"
+    done < <(find build -name '*.d' -exec grep -lF -- "$1" {} + 2>/dev/null)
+}
+
 restore_all() {
     local pair
     for pair in "${SAVED[@]+"${SAVED[@]}"}"; do
         cp -p "${pair#*|}" "${pair%%|*}"
+        forget_objects "${pair%%|*}"
     done
 }
 trap restore_all EXIT
@@ -62,6 +75,7 @@ mutant() {
     cp -p "$file" "$saved"
     SAVED+=("$file|$saved")
     perl -0pi -e "$expr" "$file"
+    forget_objects "$file"
     if cmp -s "$file" "$saved"; then
         printf 'RED-SCRIPT %-24s the mutation did not apply\n' "$name" | tee -a "$SUMMARY"
         red=1
@@ -71,6 +85,7 @@ mutant() {
     rc=$?
     cp -p "$saved" "$file"
     cmp -s "$file" "$saved" || { echo "restore of $file failed" >&2; exit 2; }
+    forget_objects "$file"
     caught=$(grep -cE '^ *FAIL' "$OUT/$name.log" 2>/dev/null)
     if [ "$rc" = 3 ]; then
         printf 'GREEN %-24s the mutant does not compile (%s.build)\n' "$name" "$OUT/$name.log" | tee -a "$SUMMARY"
@@ -121,7 +136,8 @@ restore_all
 trap - EXIT
 build_and_run "$OUT/clean.log"
 rc=$?
-printf 'clean rebuild: rc=%s, %s\n' "$rc" "$(tail -1 "$OUT/clean.log")" | tee -a "$SUMMARY"
+printf 'clean rebuild: rc=%s, %s FAIL line(s)%s\n' "$rc" "$(grep -cE '^ *FAIL' "$OUT/clean.log")" \
+    "$(grep -E '^ *FAIL' "$OUT/clean.log" | head -3 | sed 's/^ */; /' | tr -d '\n')" | tee -a "$SUMMARY"
 [ "$rc" = 0 ] || red=1
 [ "$red" = 0 ] && echo "ALL MUTANTS RED, CLEAN GREEN" | tee -a "$SUMMARY"
 exit "$red"

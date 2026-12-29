@@ -80,6 +80,7 @@ static void test_admit_caps_dense_cpu_model(void)
     CHECK(pn_admit(m, 5000, &fit) == PN_ADMIT_CAPPED && fit == 4096,
           "no memory watcher: 5000 tokens at cap 4096 is capped to 4096");
     CHECK(pn_admit(m, 3000, &fit) == PN_ADMIT_FIT, "no memory watcher: 3000 fits");
+    /* The watcher reads tests/host_signals_fixed_stub.c (48 of 64 GiB free), not this machine. */
     if (pn_memwatch_start() == 0) {
         fit = 0;
         CHECK(pn_admit(m, 5000, &fit) == PN_ADMIT_CAPPED && fit == 4096,
