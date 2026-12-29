@@ -73,6 +73,10 @@ typedef struct {
     int  (*stream_dictate)(void *stream, double start_s);
     int  (*stream_finish)(void *stream, pn_audio_asr_result *out, char *err, size_t err_cap);
     void (*stream_close)(void *stream);
+    /* Background sessions (NULL = not offered): append buffers only (0, PN_AUDIO_ESERVER or PN_AUDIO_ETOOLONG);
+     * update runs at most one re-decode, to the latest whole chunk (>= 0, or PN_AUDIO_ESERVER). */
+    int  (*stream_append)(void *stream, const float *pcm, size_t n);
+    int  (*stream_update)(void *stream);
 } pn_audio_backend;
 
 /** Install (or clear, NULL) the process-wide backend. Call before serving. */
