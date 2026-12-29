@@ -9,7 +9,8 @@
  * lanes share the tensors (one lane refusing leaves its tensors to the CPU). Red: a corrupted
  * payload byte fails its tensor's acquire; a decoder writing one wrong byte or failing fails it
  * too, on one lane or three; one changed weight byte changes the logits (the comparison can fail).
- * Releasing every tensor drops the .ingot mapping's resident pages (its coded payloads; Linux smaps).
+ * Releasing every tensor drops the .ingot mapping's resident pages (its coded payloads; Linux smaps); red:
+ * -DPN_GGUF_INGOT_RED=1 keeps them, and that test fails.
  */
 #include "lib/test.h"
 #include "../src/core/engine.h"

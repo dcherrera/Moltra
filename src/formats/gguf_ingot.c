@@ -339,7 +339,9 @@ void pn_gguf_release(pn_gguf_file *file, pn_gguf_tensor_pick pick, void *ctx) {
         if (hi > lo)
             mmap(base + lo, hi - lo, PROT_NONE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+#if !(defined(PN_GGUF_INGOT_RED) && PN_GGUF_INGOT_RED == 1)   /* red: the payload pages stay */
         drop_payload(c, c->entry[i]);
+#endif
         c->held[i] = 0;
     }
 }
