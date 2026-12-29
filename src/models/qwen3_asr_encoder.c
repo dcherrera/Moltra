@@ -102,19 +102,9 @@ static int layer(const pn_asr_ops *ops, const pn_asr_hparams *hp, const pn_asr_e
                : 0;
 }
 
-/* Window boundaries over n valid tokens: windows of `per` tokens, the last one shorter. Returns the count. */
-static int windows(int n, int per, int *win)
-{
-    int k = 0;
-    for (int s = 0; s < n; s += per)
-        win[k++] = s;
-    win[k] = n;
-    return k;
-}
-
-/* Stem every chunk, add positions, keep each chunk's valid tokens: host xv [n_tok][d]. */
+/* Stem chunks [c0, c0 + n_chunks), add positions, keep each chunk's valid tokens: host xv [n_tok][d]. */
 static int stem_tokens(const pn_asr_ops *ops, const pn_asr_hparams *hp, const pn_asr_encoder_weights *w,
-                       const float *mel, int n_frames, int n_chunks, float *xv, int *n_tok)
+                       const float *mel, int n_frames, int c0, int n_chunks, float *xv, int *n_tok)
 {
     int d = hp->d_model, per = PN_ASR_CHUNK_TOKENS, total = n_chunks * per, rc = -1;
     float *xh = malloc((size_t)total * (size_t)d * sizeof(float));
@@ -122,9 +112,9 @@ static int stem_tokens(const pn_asr_ops *ops, const pn_asr_hparams *hp, const pn
     pn_asr_buf all = { 0 };
     if (!xh || !starts || ops->alloc(ops->ctx, &all, (size_t)total * (size_t)d) != 0)
         goto out;
-    for (int c0 = 0; c0 < n_chunks; c0 += STEM_BATCH) {
-        int nb = n_chunks - c0 < STEM_BATCH ? n_chunks - c0 : STEM_BATCH;
-        if (stem(ops, hp, w, mel, n_frames, c0, nb, xh + (size_t)c0 * (size_t)per * (size_t)d) != 0)
+    for (int cb = 0; cb < n_chunks; cb += STEM_BATCH) {
+        int nb = n_chunks - cb < STEM_BATCH ? n_chunks - cb : STEM_BATCH;
+        if (stem(ops, hp, w, mel, n_frames, c0 + cb, nb, xh + (size_t)cb * (size_t)per * (size_t)d) != 0)
             goto out;
     }
     for (int c = 0; c < n_chunks; c++)
@@ -134,7 +124,8 @@ static int stem_tokens(const pn_asr_ops *ops, const pn_asr_hparams *hp, const pn
         goto out;
     int n = 0;
     for (int c = 0; c < n_chunks; c++) {
-        int frames = n_frames - c * hp->chunk_frames, keep = frames >= hp->chunk_frames ? per : pn_asr_encoder_tokens(frames);
+        int frames = n_frames - (c0 + c) * hp->chunk_frames;
+        int keep = frames >= hp->chunk_frames ? per : pn_asr_encoder_tokens(frames);
         memcpy(xv + (size_t)n * (size_t)d, xh + (size_t)c * (size_t)per * (size_t)d, (size_t)keep * (size_t)d * sizeof(float));
         n += keep;
     }
@@ -148,35 +139,48 @@ out:
     return rc;
 }
 
+/* Each attention window (window_frames of mel: its chunks' tokens) runs alone, start to end. Attention stays inside
+ * a window (the reference cu_seqlens: 8 chunks x 13 tokens, every chunk but the clip's last full) and every other op
+ * is per row, so this is the whole-clip encoder; and a window's rows come from the same calls, with the same row
+ * count, whatever comes before it, so a window-aligned tail encoded alone equals that tail of the whole clip, bit for
+ * bit, on any op table (a BLAS GEMM's rounding may depend on its row count and thread split). */
 int pn_asr_encode(const pn_asr_ops *ops, const pn_asr_hparams *hp, const pn_asr_encoder_weights *w,
                   const float *mel, int n_frames, float *out, int *n_tok)
 {
-    if (n_frames <= 0 || hp->n_layer > PN_ASR_MAX_ENC_LAYERS)
+    if (n_frames <= 0 || hp->n_layer > PN_ASR_MAX_ENC_LAYERS || hp->window_frames < hp->chunk_frames)
         return -1;
-    int n_chunks = (n_frames + hp->chunk_frames - 1) / hp->chunk_frames, d = hp->d_model, n = 0, rc = -1;
-    float *xv = malloc((size_t)n_chunks * PN_ASR_CHUNK_TOKENS * (size_t)d * sizeof(float));
-    int *win = malloc(((size_t)n_chunks + 2) * sizeof(int));
+    int n_chunks = (n_frames + hp->chunk_frames - 1) / hp->chunk_frames, per_win = hp->window_frames / hp->chunk_frames;
+    int d = hp->d_model, od = hp->out_dim, n = 0, rc = -1;
+    int cap = (per_win < n_chunks ? per_win : n_chunks) * PN_ASR_CHUNK_TOKENS;   /* one window's tokens at most */
+    size_t nd = (size_t)cap * (size_t)d;
+    float *xv = malloc(nd * sizeof(float));
     enc_bufs b;
     void *c = ops->ctx;
     memset(&b, 0, sizeof(b));
     pn_asr_buf p1 = { 0 }, p2 = { 0 };
-    if (!xv || !win || stem_tokens(ops, hp, w, mel, n_frames, n_chunks, xv, &n) != 0)
+    if (!xv || ops->alloc(c, &b.h, nd) || ops->alloc(c, &b.t, nd) || ops->alloc(c, &b.q, nd) ||
+        ops->alloc(c, &b.k, nd) || ops->alloc(c, &b.v, nd) || ops->alloc(c, &b.a, nd) ||
+        ops->alloc(c, &b.f, (size_t)cap * (size_t)hp->ffn) || ops->alloc(c, &p1, nd) ||
+        ops->alloc(c, &p2, (size_t)cap * (size_t)od))
         goto out;
-    /* window = the most tokens a chunk keeps x chunks per window (the reference cu_seqlens) */
-    int chunk_max = n_chunks > 1 || n_frames >= hp->chunk_frames ? PN_ASR_CHUNK_TOKENS : n;
-    int n_win = windows(n, chunk_max * (hp->window_frames / hp->chunk_frames), win);
-    size_t nd = (size_t)n * (size_t)d;
-    if (ops->alloc(c, &b.h, nd) || ops->alloc(c, &b.t, nd) || ops->alloc(c, &b.q, nd) || ops->alloc(c, &b.k, nd) ||
-        ops->alloc(c, &b.v, nd) || ops->alloc(c, &b.a, nd) || ops->alloc(c, &b.f, (size_t)n * (size_t)hp->ffn) ||
-        ops->alloc(c, &p1, nd) || ops->alloc(c, &p2, (size_t)n * (size_t)hp->out_dim) || ops->upload(c, &b.h, xv, nd))
-        goto out;
-    for (int i = 0; i < hp->n_layer; i++)
-        if (layer(ops, hp, &w->layer[i], &b, n, win, n_win) != 0)
+    for (int c0 = 0; c0 < n_chunks; c0 += per_win) {
+        int nc = n_chunks - c0 < per_win ? n_chunks - c0 : per_win, nt = 0;
+        if (stem_tokens(ops, hp, w, mel, n_frames, c0, nc, xv, &nt) != 0)
             goto out;
-    if (ops->layer_norm_bias(c, &b.t, &b.h, &w->ln_post_g, &w->ln_post_b, n, d, hp->ln_eps) ||
-        ops->gemm_bias(c, &p1, &b.t, &w->proj1, &w->proj1_b, n) || ops->gelu_erf(c, &p1, nd) ||
-        ops->gemm_bias(c, &p2, &p1, &w->proj2, &w->proj2_b, n) || ops->download(c, out, &p2, p2.n))
-        goto out;
+        int win[2] = { 0, nt };
+        size_t td = (size_t)nt * (size_t)d;
+        if (ops->upload(c, &b.h, xv, td))
+            goto out;
+        for (int i = 0; i < hp->n_layer; i++)
+            if (layer(ops, hp, &w->layer[i], &b, nt, win, 1) != 0)
+                goto out;
+        if (ops->layer_norm_bias(c, &b.t, &b.h, &w->ln_post_g, &w->ln_post_b, nt, d, hp->ln_eps) ||
+            ops->gemm_bias(c, &p1, &b.t, &w->proj1, &w->proj1_b, nt) || ops->gelu_erf(c, &p1, td) ||
+            ops->gemm_bias(c, &p2, &p1, &w->proj2, &w->proj2_b, nt) ||
+            ops->download(c, out + (size_t)n * (size_t)od, &p2, (size_t)nt * (size_t)od))
+            goto out;
+        n += nt;
+    }
     *n_tok = n;
     rc = 0;
 out:
@@ -188,6 +192,5 @@ out:
     if (p2.p)
         ops->release(ops->ctx, &p2);
     free(xv);
-    free(win);
     return rc;
 }

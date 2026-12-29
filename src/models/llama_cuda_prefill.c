@@ -199,9 +199,11 @@ static void stage_rows(pn_model *model, pn_llama_gpu *g, const uint32_t *tokens,
     const pn_llama_qweights *qw = (const pn_llama_qweights *)model->weights;
     size_t row = (size_t)g->n_embd * sizeof(float);
     for (int i = 0; i < n; i++) {
-        const float *src = (embd_rows && embd_rows[i0 + i]) ? embd_rows[i0 + i]
-                         : qw->tok_embd + (size_t)tokens[i0 + i] * g->n_embd;
-        memcpy(g->h_rows + (size_t)i * g->n_embd, src, row);
+        float *dst = g->h_rows + (size_t)i * g->n_embd;
+        if (embd_rows && embd_rows[i0 + i])
+            memcpy(dst, embd_rows[i0 + i], row);
+        else
+            pn_llama_embd_row(qw, tokens[i0 + i], dst);
     }
     fc_buffer_from_cpu_n(g->batch.x, g->h_rows, (size_t)n * row);
 }

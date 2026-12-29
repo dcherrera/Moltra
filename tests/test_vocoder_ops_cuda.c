@@ -13,7 +13,10 @@
  *
  *         Red proof: build vocoder_ops_cuda*.c with -DVC_RED=1 (LSTM reverse flag dropped),
  *         2 (concat order swapped), 3 (STFT magnitude and phase swapped), 4 (a reused buffer not
- *         zeroed) or 5 (the GEMM conv's im2col padding one off); each must fail.
+ *         zeroed), 5 (the GEMM conv's im2col padding one off), 6 (gather ignores accumulate), 7 (the
+ *         attention bias dropped) or 8 (the GEMM conv_transpose one row short on a causal trim);
+ *         each must fail. Codec shapes: rms_norm, rope_neox, causal-window and cross attention, the
+ *         RVQ gather sum, channel_affine, SiLU / clamp, causal conv_transpose1d.
  *
  * @status None
  * @issues None
@@ -160,15 +163,19 @@ static void check_conv_mode(const char *mode)
         CK(y, y.n, 1e-5, "conv1d");   /* the GEMM path sums in cuBLAS's order */
         drop(&x); drop(&w); drop(&b); drop(&y);
     }
-    /* generator upsamplers: 512 -> 256 k20 s10, 256 -> 128 k12 s6 (padding (k - s) / 2) */
-    int ci[2] = { 512, 256 }, co[2] = { 256, 128 }, k[2] = { 20, 12 }, s[2] = { 10, 6 }, t[2] = { 80, 800 };
-    for (int i = 0; i < 2; i++) {
-        int pad = (k[i] - s[i]) / 2;
-        pn_voc_conv_t1d p = { 1, ci[i], t[i], co[i], k[i], s[i], 1, pad, (t[i] - 1) * s[i] - 2 * pad + k[i] };
-        pair x = mk((size_t)ci[i] * t[i], 41 + i, 1.0f, 0.0f), w = mk((size_t)ci[i] * co[i] * k[i], 51 + i, 0.05f, 0.0f);
+    /* generator upsamplers: 512 -> 256 k20 s10, 256 -> 128 k12 s6 (padding (k - s) / 2); the Qwen3-TTS
+     * codec's causal ones (no padding, the last k - s trimmed): 768 -> 384 k10 s5, 192 -> 96 k6 s3 */
+    int ci[4] = { 512, 256, 768, 192 }, co[4] = { 256, 128, 384, 96 }, k[4] = { 20, 12, 10, 6 };
+    int s[4] = { 10, 6, 5, 3 }, t[4] = { 80, 800, 60, 800 };
+    for (int i = 0; i < 4; i++) {
+        int causal = i >= 2, pad = causal ? 0 : (k[i] - s[i]) / 2;
+        pn_voc_conv_t1d p = { 1, ci[i], t[i], co[i], k[i], s[i], 1, pad,
+                              causal ? t[i] * s[i] : (t[i] - 1) * s[i] - 2 * pad + k[i] };
+        pair x = mk((size_t)ci[i] * t[i], 41 + i, 1.0f, 0.0f);
+        pair w = mk((size_t)ci[i] * co[i] * k[i], 51 + i, 0.05f, 0.0f);
         pair b = mk((size_t)co[i], 61 + i, 0.1f, 0.0f), y = zeros((size_t)co[i] * p.t_out);
         BOTH(C->conv_transpose1d(&p, &x.c, &w.c, &b.c, &y.c), G->conv_transpose1d(&p, &x.g, &w.g, &b.g, &y.g));
-        CK(y, y.n, 1e-5, "conv_transpose1d");
+        CK(y, y.n, 1e-5, causal ? "conv_transpose1d (causal)" : "conv_transpose1d");
         drop(&x); drop(&w); drop(&b); drop(&y);
     }
 }
@@ -309,6 +316,64 @@ static void check_dsp(void)
     drop(&f0); drop(&noise); drop(&mw); drop(&src); drop(&mag); drop(&ph); drop(&spec); drop(&wav);
 }
 
+
+/* The Qwen3-TTS codec transformer and speaker encoder's ops at their shapes (325-frame chunk, 16 x 64 heads,
+ * causal window 72; RVQ sum of 16 codebooks [2048][512]; ECAPA's channel affine). */
+static void check_codec(void)
+{
+    const int T = 325, H = 16, D = 64, W = 72;
+    pair x = mk((size_t)T * 512, 131, 2.0f, 0.1f), w = mk(512, 132, 0.3f, 1.0f), y = zeros((size_t)T * 512);
+    BOTH(C->rms_norm(T, 512, 1e-5f, &x.c, &w.c, &y.c), G->rms_norm(T, 512, 1e-5f, &x.g, &w.g, &y.g));
+    CK(y, y.n, 1e-5, "rms_norm 325 x 512");
+    pair r = mk((size_t)T * H * D, 133, 1.0f, 0.0f);
+    BOTH(C->rope_neox(T, H, D, 0, 10000.0f, &r.c), G->rope_neox(T, H, D, 0, 10000.0f, &r.g));
+    CK(r, r.n, 1e-5, "rope_neox 325 x 16 x 64");
+    BOTH(C->rope_neox(T, H, D, 25, 10000.0f, &r.c), G->rope_neox(T, H, D, 25, 10000.0f, &r.g));
+    CK(r, r.n, 1e-5, "rope_neox from position 25");
+    pair q = mk((size_t)T * H * D, 134, 1.0f, 0.0f), k = mk((size_t)T * H * D, 135, 1.0f, 0.0f);
+    pair v = mk((size_t)T * H * D, 136, 1.0f, 0.0f), o = zeros((size_t)T * H * D);
+    size_t nm = (size_t)H * T * T;
+    float *mh = malloc(sizeof(float) * nm);
+    for (int h = 0; h < H; h++)
+        for (int i = 0; i < T; i++)
+            for (int j = 0; j < T; j++)
+                mh[((size_t)h * T + i) * T + j] = j <= i && j > i - W ? 0.0f : -1e30f;
+    pair m = zeros(nm);
+    C->upload(&m.c, mh, nm);
+    G->upload(&m.g, mh, nm);
+    pn_voc_attn ap = { H, T, T, D, 0.125f };
+    BOTH(C->attn(&ap, &q.c, &k.c, &v.c, &m.c, &o.c), G->attn(&ap, &q.g, &k.g, &v.g, &m.g, &o.g));
+    CK(o, o.n, 1e-5, "attn causal window 72");
+    pn_voc_attn cross = { H, 40, T, D, 0.125f };
+    BOTH(C->attn(&cross, &q.c, &k.c, &v.c, NULL, &o.c), G->attn(&cross, &q.g, &k.g, &v.g, NULL, &o.g));
+    CK(o, (size_t)40 * H * D, 1e-5, "attn 40 queries over 325 keys");
+    const int V = 2048, R = 300;
+    pair tab = mk((size_t)16 * V * 512, 137, 1.0f, 0.0f), g = zeros((size_t)R * 512);
+    int *ids = malloc(sizeof(int) * R);
+    uint64_t s = 138;
+    for (int cb = 0; cb < 16; cb++) {
+        for (int i = 0; i < R; i++)
+            ids[i] = (int)(check_rand_f(&s) * 0.5f * V + 0.5f * V) % V;
+        pn_vbuf tc = { tab.c.ptr + (size_t)cb * V * 512, (size_t)V * 512 };
+        pn_vbuf tg = { tab.g.ptr + (size_t)cb * V * 512, (size_t)V * 512 };
+        BOTH(C->gather_rows(R, 512, &tc, ids, cb > 0, &g.c), G->gather_rows(R, 512, &tg, ids, cb > 0, &g.g));
+    }
+    CK(g, g.n, 2e-6, "gather_rows: 16 codebooks summed");
+    pair ax = mk((size_t)512 * 1000, 139, 3.0f, 0.0f), sc = mk(512, 140, 0.5f, 1.0f), sh = mk(512, 141, 1.0f, 0.0f);
+    BOTH(C->channel_affine(1, 512, 1000, &ax.c, &sc.c, &sh.c, &ax.c), G->channel_affine(1, 512, 1000, &ax.g, &sc.g, &sh.g, &ax.g));
+    CK(ax, ax.n, 2e-6, "channel_affine 512 x 1000");
+    pn_voc_act acts[] = { PN_VOC_ACT_SILU, PN_VOC_ACT_CLAMP };
+    for (int i = 0; i < 2; i++) {
+        pair a = mk(100000, 142 + i, 6.0f, 0.0f);
+        BOTH(C->act(acts[i], 1.0f, a.n, &a.c, &a.c), G->act(acts[i], 1.0f, a.n, &a.g, &a.g));
+        CK(a, a.n, 2e-6, i ? "act clamp" : "act silu");
+        drop(&a);
+    }
+    free(mh);
+    free(ids);
+    drop(&x); drop(&w); drop(&y); drop(&r); drop(&q); drop(&k); drop(&v); drop(&o); drop(&m);
+    drop(&tab); drop(&g); drop(&ax); drop(&sc); drop(&sh);
+}
 static void check_missing(void)
 {
     pair x = zeros(64), y = zeros(64);
@@ -316,9 +381,10 @@ static void check_missing(void)
     char err[256];
     CHECK(pn_voc_cuda_take_error(err, sizeof(err)) == 1 && strstr(err, "interp_linear"),
           "an op the die lacks sets the error");
-    CHECK(G->rms_norm && G->rope_neox && G->gather_rows, "the table has no NULL op");
-    G->rms_norm(1, 64, 1e-6f, &x.g, &x.g, &y.g);
-    CHECK(pn_voc_cuda_take_error(err, sizeof(err)) == 1 && strstr(err, "rms_norm"), "rms_norm sets the error");
+    CHECK(G->conv2d && G->group_norm, "the table has no NULL op");
+    pn_voc_norm gn = { 1, 8, 8, 1e-5f };
+    G->group_norm(&gn, 2, &x.g, NULL, NULL, &y.g);
+    CHECK(pn_voc_cuda_take_error(err, sizeof(err)) == 1 && strstr(err, "group_norm"), "group_norm sets the error");
     drop(&x); drop(&y);
 }
 
@@ -342,6 +408,7 @@ int main(void)
     check_lstm_attn();
     check_layout();
     check_dsp();
+    check_codec();
     check_missing();
     size_t peak;
     pn_voc_cuda_bytes(&peak);

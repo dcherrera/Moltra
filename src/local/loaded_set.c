@@ -73,6 +73,10 @@ static void write_entry(json_writer *jw, const pn_loaded_entry *e)
         jw_printf(jw, "\"kv_long\":\"%s\",", e->kv_long);
     if (e->reasoning_reserve > 0)   /* likewise */
         jw_printf(jw, "\"reasoning_reserve\":%d,", e->reasoning_reserve);
+    if (e->bundle[0])        /* likewise */
+        jw_printf(jw, "\"bundle\":\"%s\",", e->bundle);
+    if (e->hardware.share_die)
+        jw_raw(jw, "\"share_die\":true,");
     jw_raw(jw, "\"sampling\":");
     write_sampling(jw, &e->sampling);
     jw_raw(jw, ",\"loaded_by\":");
@@ -121,6 +125,10 @@ static int read_entry(const jr_value *o, pn_loaded_entry *e)
     const char *kv_long = jr_as_string(jr_object_get(o, "kv_long"));   /* before: absent */
     if (kv_long && strlen(kv_long) < sizeof(e->kv_long))
         snprintf(e->kv_long, sizeof(e->kv_long), "%s", kv_long);
+    const char *bundle = jr_as_string(jr_object_get(o, "bundle"));   /* before bundles: absent */
+    if (bundle && strlen(bundle) < sizeof(e->bundle))
+        snprintf(e->bundle, sizeof(e->bundle), "%s", bundle);
+    e->hardware.share_die = jr_as_bool(jr_object_get(o, "share_die"), false);
     read_sampling(jr_object_get(o, "sampling"), &e->sampling);
     const jr_value *by = jr_object_get(o, "loaded_by");   /* before people: absent */
     if (by && (!jr_as_string(by) || strlen(jr_as_string(by)) >= sizeof(e->loaded_by)))

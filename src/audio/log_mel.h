@@ -31,6 +31,21 @@ size_t pn_log_mel_frames(size_t n, int hop);
  */
 int pn_log_mel(const float *pcm, size_t n, int sample_rate, int n_fft, int hop, int n_mels, float *mel);
 
+/**
+ * The log10 values before the clamp, frames t0 .. pn_log_mel_frames(n, hop) - 1 only: `raw` (caller allocates
+ * n_mels * (frames - t0) floats) gets [n_mels][frames - t0], each value bit-identical to the same frame of a t0 = 0
+ * call. 0, or -1 (also t0 past the last frame).
+ *
+ * Thread-safe: yes. Reentrant: yes. Signal-safe: no
+ */
+int pn_log_mel_raw(const float *pcm, size_t n, int sample_rate, int n_fft, int hop, int n_mels, size_t t0, float *raw);
+
+/** The clamp floor for a clip whose largest raw value is mx. */
+float pn_log_mel_floor(float mx);
+
+/** One raw value clamped at floor and scaled, as pn_log_mel writes it. */
+float pn_log_mel_scale(float raw, float floor);
+
 #ifdef __cplusplus
 }
 #endif

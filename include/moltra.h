@@ -475,6 +475,56 @@ int pn_asr_transcribe(pn_model *model, pn_state *state, const float *pcm, size_t
                       const pn_asr_opts *opts, pn_asr_delta_fn on_delta, void *user, pn_asr_result *out);
 void pn_asr_result_free(pn_asr_result *r);
 
+/*
+ * Live speech recognition (qwen3_asr_stream.c): the reference streaming re-feed. Audio is pushed as it is captured;
+ * every interval_s of new audio (2 s) the stream re-decodes ALL its dictation audio with the previous output as an
+ * assistant prefix (none for the first 2 chunks, then the output minus its last 5 tokens, backed off while that
+ * would end inside a UTF-8 character). Wake mode decodes only the last window_s seconds, no prefix, and keeps no
+ * older audio, so an armed stream costs the same each update; pn_asr_stream_dictate turns it into a dictation from
+ * a point inside that window. pn_asr_stream_finish is an offline pn_asr_transcribe of the dictation audio.
+ * The stream borrows `state` (the caller serializes every call on it with other users of the state).
+ */
+typedef struct pn_asr_stream pn_asr_stream;
+
+enum { PN_ASR_STREAM_DICTATE = 0, PN_ASR_STREAM_WAKE = 1 };
+
+typedef struct {
+    int mode;            /* PN_ASR_STREAM_DICTATE (default) or PN_ASR_STREAM_WAKE */
+    double interval_s;   /* new audio between re-decodes; 0 = 2.0 (the reference chunk) */
+    double window_s;     /* wake: seconds each re-decode reads, the last ones; 0 = 3.0 */
+} pn_asr_stream_opts;
+
+typedef struct {
+    const char *text;     /* the current transcript (the stream's; valid until its next call) */
+    size_t stable_bytes;  /* leading bytes of text the next re-decode is fed as its prefix (kept verbatim) */
+    int mode;             /* PN_ASR_STREAM_DICTATE or PN_ASR_STREAM_WAKE */
+    int updates;          /* re-decodes the last push ran (0: it only buffered) */
+    double audio_s;       /* audio pushed since open: the clock pn_asr_stream_dictate's start_s reads */
+    double decode_ms;     /* wall time of the last push's re-decodes */
+    double silence_s;     /* trailing low-energy audio (100 ms windows under 10 % of the loudest kept one) */
+    double decoded_s;     /* the transcript covers the audio up to here (audio_s clock; behind it = not decoded yet) */
+} pn_asr_stream_info;
+
+/* NULL with the reason in err (not a speech model, a bad rate or options). opts may be NULL; the stream copies
+ * its strings. Thread-safe: no. Reentrant: no. Signal-safe: no (likewise for every pn_asr_stream call). */
+pn_asr_stream *pn_asr_stream_open(pn_model *model, pn_state *state, int sample_rate, const pn_asr_opts *opts,
+                                  const pn_asr_stream_opts *stream_opts, char *err, size_t err_cap);
+/* Append mono float PCM at the open rate. The re-decodes run (>= 0); -1 a decode failed; -2 the dictation audio
+ * would pass the model's longest pass (nothing appended: finish and open another). */
+int pn_asr_stream_push(pn_asr_stream *s, const float *pcm, size_t n);
+/* push split in two, for a caller that decodes off the push: append buffers only (0, -1, or -2 as push); update runs
+ * at most ONE re-decode, to the latest whole chunk (a decode that fell behind catches up in one pass; the live text
+ * then differs from the reference loop's, finish does not). update returns its re-decodes (0 or 1) or -1. */
+int pn_asr_stream_append(pn_asr_stream *s, const float *pcm, size_t n);
+int pn_asr_stream_update(pn_asr_stream *s);
+void pn_asr_stream_get(const pn_asr_stream *s, pn_asr_stream_info *out);
+/* Wake -> dictate from start_s (pn_asr_stream_info.audio_s clock): the audio from there is kept and the next push
+ * re-decodes it. 0, or -1 (start_s outside the kept window, or already dictating). */
+int pn_asr_stream_dictate(pn_asr_stream *s, double start_s);
+/* An offline pn_asr_transcribe of the dictation audio (wake mode: the kept window). 0, or -1. */
+int pn_asr_stream_finish(pn_asr_stream *s, pn_asr_result *out);
+void pn_asr_stream_close(pn_asr_stream *s);
+
 /* WAV bytes -> mono float PCM (caller frees *pcm). 0, or a negative PN_WAV_* code. */
 int pn_audio_wav_decode(const void *bytes, size_t n, float **pcm, size_t *n_out, int *sample_rate);
 
@@ -854,6 +904,8 @@ typedef struct {
     double audio_s_total;                  /* audio seconds transcribed since load */
     double s_per_frame_last;               /* frame interpolation: last request's wall seconds per frame */
     uint64_t frames_total;                 /* frames interpolated since load */
+    const char *backend_note;              /* why the model is not where its profile asked ("" when it is),
+                                            * e.g. a mac-metal profile that fell back to the CPU */
 } pn_model_status;
 
 /** Fill `out` for `model`. 0, or -1 for a NULL model. */

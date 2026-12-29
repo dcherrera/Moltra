@@ -35,6 +35,7 @@
 #include "../src/local/curl_runner.h"
 #include "../src/local/downloader.h"
 #include "../src/local/ingot_fetch.h"
+#include "../src/local/install_worker.h"
 #include "../src/local/model_store.h"
 #include "../src/local/sha256.h"
 
@@ -434,6 +435,7 @@ static void test_keep(const fx_file *whole, const fx_file *ing)
     snprintf(part, sizeof(part), "%s.part", kept);
     CHECK(strstr(kept, ".ingot") && pn_model_store_stored_size(&k->files[0]) == ing->size,
           "a kept file's stored form is <id>-<sha12>.ingot at the .ingot's size");
+    CHECK(pn_model_store_download_bytes(STORE, g_cat, k) == ing->size, "download size: the kept .ingot");
     int rc = pn_download_file(&c, k, &k->files[0], NULL, NULL, err, sizeof(err));
     CHECK(rc == 0, rc == 0 ? "kept .ingot installed (cut once in transit)" : err);
     file_identity(kept, &got);
@@ -441,6 +443,7 @@ static void test_keep(const fx_file *whole, const fx_file *ing)
           "the store holds the .ingot byte for byte");
     CHECK(access(decoded, F_OK) != 0 && access(part, F_OK) != 0, "no decoded file, no part");
     CHECK(pn_model_store_installed(STORE, k), "installed");
+    CHECK(pn_model_store_download_bytes(STORE, g_cat, k) == 0, "download size once kept: 0");
     CHECK(pn_download_file(&c, k, &k->files[0], NULL, NULL, err, sizeof(err)) == 0,
           "a second install finds it there");
 
@@ -529,6 +532,45 @@ static int download_big_child(void *arg)
         return 1;
     }
     return 0;
+}
+
+/* The install worker's status of a .ingot install: total = what the store holds once
+ * installed (the file it decodes to; a kept .ingot itself), download_total = the .ingot. */
+static void test_worker_sizes(const fx_file *whole, const fx_file *ing)
+{
+    pn_download_cfg c = cfg_with(NULL);
+    pn_install_status st;
+    char err[256];
+
+    printf("worker_sizes:\n");
+    pn_cat_model *dec = add_model(g_cat, "worker-dec", "mid.gguf", whole, "mid.gguf.ingot",
+                                  ing->size, NULL);
+    pn_cat_model *kept = add_model(g_cat, "worker-keep", "mid.gguf", whole, "mid.gguf.ingot",
+                                   ing->size, NULL);
+    kept->files[0].ingot.keep = true;
+    const pn_cat_model *ms[2] = { dec, kept };
+    const uint64_t total[2] = { whole->size, ing->size };
+    const char *what[2] = { "decoded: total = the file, download = the .ingot",
+                            "kept: total = the .ingot, download = the .ingot" };
+    pn_install_worker *w = pn_install_worker_start(&c);
+    for (int i = 0; i < 2; i++) {
+        CHECK(pn_install_worker_submit(w, ms[i], g_cat, err, sizeof(err)) == 0, err);
+        CHECK(pn_install_worker_status(w, ms[i]->id, &st) == 0 && st.total == total[i] &&
+              st.download_total == ing->size, what[i]);
+        for (int t = 0; t < 2; t++) {   /* the fixture may cut the first fetch: one resubmit */
+            for (int k = 0; k < 400; k++) {
+                pn_install_worker_status(w, ms[i]->id, &st);
+                if (st.state == PN_INSTALL_DONE || st.state == PN_INSTALL_FAILED)
+                    break;
+                usleep(50000);
+            }
+            if (st.state == PN_INSTALL_DONE || t == 1)
+                break;
+            pn_install_worker_submit(w, ms[i], g_cat, err, sizeof(err));
+        }
+        CHECK(st.state == PN_INSTALL_DONE && st.bytes == total[i], "installed: bytes reach total");
+    }
+    pn_install_worker_stop(w);
 }
 
 /* 200+ MB from its .ingot alone (big.gguf itself is not on the server), in bounded memory. */
@@ -655,18 +697,25 @@ static void test_delta(fx_file *target_out, fx_file *ing_out, char *base_sha)
     const pn_cat_model *d1 = add_model(cat, "delta-a", "no.gguf", &target, "target.gguf.ingot",
                                        ing.size, base.sha);
     pn_download_cfg c = cfg_with(cat);
+    CHECK(pn_model_store_download_bytes(STORE, cat, d1) == ing.size,
+          "download size, base installed: the delta");
     CHECK(pn_download_file(&c, d1, &d1->files[0], NULL, NULL, err, sizeof(err)) == 0, err);
     CHECK(installed_as(d1, &target), "delta decoded against the installed base: identical");
+    CHECK(pn_model_store_download_bytes(STORE, cat, d1) == 0, "download size once installed: 0");
 
     /* No catalog to find it by, or the base not installed: the whole file instead. */
     const pn_cat_model *d2 = add_model(cat, "delta-b", "target.gguf", &target,
                                        "target.gguf.ingot", ing.size, base.sha);
     pn_download_cfg no_cat = cfg_with(NULL);
+    CHECK(pn_model_store_download_bytes(STORE, NULL, d2) == target.size,
+          "download size, no catalog to find the base by: the whole file");
     CHECK(pn_download_file(&no_cat, d2, &d2->files[0], NULL, NULL, err, sizeof(err)) == 0 &&
           installed_as(d2, &target), "no catalog: downloaded the whole file");
     unlink(base_path);
     const pn_cat_model *d3 = add_model(cat, "delta-c", "target.gguf", &target,
                                        "target.gguf.ingot", ing.size, base.sha);
+    CHECK(pn_model_store_download_bytes(STORE, cat, d3) == target.size,
+          "download size, base not installed: the whole file");
     CHECK(pn_download_file(&c, d3, &d3->files[0], NULL, NULL, err, sizeof(err)) == 0 &&
           installed_as(d3, &target), "base not installed: downloaded the whole file");
 
@@ -729,6 +778,7 @@ int main(void)
     test_delta(&target, &target_ing, base_sha);
     test_part_choice(&mid_whole, &mid_ing, &target, &target_ing, base_sha);
     test_keep(&mid_whole, &mid_ing);
+    test_worker_sizes(&mid_whole, &mid_ing);
     kill(httpd, SIGKILL);
     waitpid(httpd, NULL, 0);
     lt_clean_dir(DIR);

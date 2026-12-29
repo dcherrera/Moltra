@@ -91,7 +91,7 @@ static int run_job(pn_install_worker *w, char *err, size_t errlen)
         if (pn_download_file(&cfg, &w->job, &w->job.files[i], on_phase, w, err, errlen) != 0)
             return -1;
         pthread_mutex_lock(&w->lock);
-        w->done_bytes += w->job.files[i].size;
+        w->done_bytes += pn_model_store_stored_size(&w->job.files[i]);
         w->part_path[0] = '\0';
         w->bytes_known = false;
         pthread_mutex_unlock(&w->lock);
@@ -204,7 +204,8 @@ int pn_install_worker_submit(pn_install_worker *w, const pn_cat_model *m,
         r->bytes = 0;
         r->total = 0;
         for (int i = 0; i < m->n_files; i++)
-            r->total += m->files[i].size;
+            r->total += pn_model_store_stored_size(&m->files[i]);
+        r->download_total = pn_model_store_download_bytes(w->store_dir, copy, m);
         r->started = time(NULL);
         r->finished = 0;
         pthread_cond_signal(&w->wake);

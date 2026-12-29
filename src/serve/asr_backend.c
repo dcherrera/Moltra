@@ -92,7 +92,67 @@ static void result_free(pn_audio_asr_result *r)
     r->text = NULL;
 }
 
-static const pn_audio_backend k_backend = { is_transcriber, transcribe, result_free };
+/* Live sessions: pn_asr_stream_* (moltra.h). */
+static void *stream_open(pn_model *model, pn_state *state, int sample_rate, const pn_audio_asr_opts *opts,
+                         const pn_asr_stream_opts *so, char *err, size_t err_cap)
+{
+    pn_asr_opts o = { 0 };
+    o.language = opts ? opts->language : NULL;
+    o.context = opts ? opts->context : NULL;
+    return pn_asr_stream_open(model, state, sample_rate, &o, so, err, err_cap);
+}
+
+static int stream_push(void *s, const float *pcm, size_t n)
+{
+    int rc = pn_asr_stream_push(s, pcm, n);
+    return rc >= 0 ? rc : rc == -2 ? PN_AUDIO_ETOOLONG : PN_AUDIO_ESERVER;
+}
+
+static void stream_get(void *s, pn_asr_stream_info *out)
+{
+    pn_asr_stream_get(s, out);
+}
+
+static int stream_dictate(void *s, double start_s)
+{
+    return pn_asr_stream_dictate(s, start_s);
+}
+
+static int stream_finish(void *s, pn_audio_asr_result *out, char *err, size_t err_cap)
+{
+    pn_asr_result r;
+    if (pn_asr_stream_finish(s, &r) != 0) {
+        snprintf(err, err_cap, "transcription failed (see the server log)");
+        return PN_AUDIO_ESERVER;
+    }
+    out->text = r.text;   /* ownership moves to out (result_free) */
+    snprintf(out->language, sizeof(out->language), "%s", r.language);
+    out->no_speech = r.no_speech;
+    out->n_tokens = r.n_tokens;
+    out->audio_s = r.audio_s;
+    return PN_AUDIO_OK;
+}
+
+static void stream_close(void *s)
+{
+    pn_asr_stream_close(s);
+}
+
+static int stream_append(void *s, const float *pcm, size_t n)
+{
+    int rc = pn_asr_stream_append(s, pcm, n);
+    return rc == 0 ? 0 : rc == -2 ? PN_AUDIO_ETOOLONG : PN_AUDIO_ESERVER;
+}
+
+static int stream_update(void *s)
+{
+    int rc = pn_asr_stream_update(s);
+    return rc >= 0 ? rc : PN_AUDIO_ESERVER;
+}
+
+static const pn_audio_backend k_backend = { is_transcriber, transcribe,     result_free,    stream_open,
+                                            stream_push,    stream_get,     stream_dictate, stream_finish,
+                                            stream_close,   stream_append,  stream_update };
 
 const pn_audio_backend *pn_asr_audio_backend(void)
 {

@@ -73,6 +73,7 @@
 #include "gateway_request_gate.h"
 #include "asr_backend.h"
 #include "openai_audio.h"
+#include "openai_audio_stream.h"
 #include "openai_embeddings.h"
 #include "openai_frames.h"
 #include "openai_music.h"
@@ -121,6 +122,7 @@ typedef struct {
     const char *mtp_file;               /* --mtp-file; qwen4exp: the MTP block's GGUF / .ingot
                                          * (implies --mtp) */
     bool        cpu;                    /* --cpu; the host CPU forward, asked for */
+    bool        metal;                  /* --metal; the Apple GPU where the model has a Metal path */
     pn_model_sampling sampling;         /* --sampling T,top_p,top_k: per-model defaults (as a
                                          * Local profile sets them); absent = serve fallback */
 } serve_model_arg;
@@ -196,6 +198,9 @@ static void print_serve_usage(void)
     printf("  --cpu                 Run this model on the host CPU forward (an accelerator\n");
     printf("                        build otherwise refuses a model its dies cannot take).\n");
     printf("                        Refused too when its weights do not fit host RAM.\n");
+    printf("  --metal               Run this model on the Apple GPU where it has a Metal path\n");
+    printf("                        (Qwen3-ASR); else on the CPU, the reason in the log.\n");
+    printf("                        Host CPU only otherwise (implies --cpu).\n");
     printf("  --reasoning-budget <n>  Cap reasoning to <n> tokens on this model: once\n");
     printf("                        the model has generated <n> tokens inside <think>\n");
     printf("                        without closing it, force </think> so it answers\n");
@@ -515,6 +520,18 @@ static int dispatch(int cfd, serve_ctx *ctx, const hs_request *req)
             return 0;
         }
         oai_handle_transcriptions(cfd, ctx->reg, req);
+        pn_serve_generation_leave();
+        return 0;
+    }
+    if (oai_audio_session_route(req)) {
+        /* Live sessions decode on push: bracketed like the transcription route. */
+        if (pn_serve_generation_enter() != 0) {
+            hs_send_error_ex(cfd, 503, "server_shutting_down",
+                             "the server is shutting down; retry shortly",
+                             "Retry-After: 1\r\n");
+            return 0;
+        }
+        oai_handle_transcription_sessions(cfd, ctx->reg, req);
         pn_serve_generation_leave();
         return 0;
     }
@@ -1015,6 +1032,13 @@ int pn_serve_main(int argc, char **argv)
                 return 1;
             }
             specs[n_specs - 1].cpu = true;
+        } else if (strcmp(argv[i], "--metal") == 0) {
+            if (n_specs == 0) {
+                fprintf(stderr, "serve: --metal must follow a --model\n");
+                return 1;
+            }
+            specs[n_specs - 1].cpu = true;
+            specs[n_specs - 1].metal = true;
         } else if (strcmp(argv[i], "--max-concurrent") == 0 && i + 1 < argc) {
             if (n_specs == 0) {
                 fprintf(stderr, "serve: --max-concurrent must follow a --model\n");
@@ -1221,6 +1245,7 @@ int pn_serve_main(int argc, char **argv)
          * so set it on the shared opts before each model's load. */
         opts.ctx_cap = specs[i].ctx_cap;
         opts.cpu_only = specs[i].cpu;
+        opts.metal = specs[i].metal;
         opts.kv_format = specs[i].kv_format;
         fprintf(stderr, "serve: loading %s ...\n", specs[i].path);
         int load_rc = serve_load_model(&reg, &specs[i], &opts, err, sizeof(err));

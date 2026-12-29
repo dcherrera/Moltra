@@ -50,22 +50,44 @@ static int is_dense(int type)
 }
 
 /* Row r of a dense weight widened to fp32. */
-static void dense_row_f32(const pn_qweight *w, int r, float *out)
+/* One dense row (F32, F16 or BF16 bytes) as f32. */
+static void dense_bytes_f32(int type, const unsigned char *row, int cols, float *out)
 {
-    const unsigned char *row = (const unsigned char *)w->data + (size_t)r * w->row_stride;
-    if (w->type == GGUF_QUANT_F32) {
-        memcpy(out, row, (size_t)w->cols * sizeof(float));
-    } else if (w->type == GGUF_QUANT_F16) {
+    if (type == GGUF_QUANT_F32) {
+        memcpy(out, row, (size_t)cols * sizeof(float));
+    } else if (type == GGUF_QUANT_F16) {
         const uint16_t *h = (const uint16_t *)row;
-        for (int c = 0; c < w->cols; c++)
+        for (int c = 0; c < cols; c++)
             out[c] = pn_half_to_float(h[c]);
     } else {
         const uint16_t *b = (const uint16_t *)row;
-        for (int c = 0; c < w->cols; c++) {
+        for (int c = 0; c < cols; c++) {
             uint32_t bits = (uint32_t)b[c] << 16;
             memcpy(&out[c], &bits, sizeof(float));
         }
     }
+}
+
+static void dense_row_f32(const pn_qweight *w, int r, float *out)
+{
+    dense_bytes_f32((int)w->type, (const unsigned char *)w->data + (size_t)r * w->row_stride, w->cols, out);
+}
+
+int llama_gpu_weight_row_exact(const llama_gpu_weight *g)
+{
+    return g->bytes && !g->warp_rows && (g->type == GGUF_QUANT_F32 || g->type == GGUF_QUANT_F16 || g->type == GGUF_QUANT_BF16);
+}
+
+int llama_gpu_weight_row_f32(const llama_gpu_weight *g, int r, unsigned char *raw, float *out)
+{
+    if (!llama_gpu_weight_row_exact(g) || r < 0 || r >= g->rows)
+        return -1;
+    size_t bytes = (size_t)g->cols * (g->type == GGUF_QUANT_F32 ? sizeof(float) : sizeof(uint16_t));
+    unsigned char *dst = g->type == GGUF_QUANT_F32 ? (unsigned char *)out : raw;
+    fc_buffer_to_cpu_at(g->bytes, dst, (size_t)r * (size_t)g->row_stride, bytes);
+    if (g->type != GGUF_QUANT_F32)
+        dense_bytes_f32(g->type, raw, g->cols, out);
+    return 0;
 }
 
 /* Upload `bytes` host bytes as g's device weight, as they are. */
@@ -230,6 +252,17 @@ fc_buffer *llama_gpu_vec_upload(fc_cuda_ctx *ctx, const float *src, int n)
 void llama_gpu_matvec(fc_cuda_ctx *ctx, const llama_gpu_weight *w, fc_buffer *x, fc_buffer *y,
                       float *x_host, float *y_host)
 {
+    if (w->warp_rows && w->bytes) {   /* opted in (llama_gpu_weight); a shape the kernel refuses falls through */
+        int rc = -1;
+        if (w->type == GGUF_QUANT_F32)
+            rc = fc_matvec_f32_wr_ctx(ctx, w->bytes, x, y, w->rows, w->cols, w->row_stride);
+        else if (w->type == GGUF_QUANT_F16)
+            rc = fc_matvec_f16_wr_ctx(ctx, w->bytes, x, y, w->rows, w->cols, w->row_stride);
+        else if (w->type == GGUF_QUANT_BF16)
+            rc = fc_matvec_bf16_wr_ctx(ctx, w->bytes, x, y, w->rows, w->cols, w->row_stride);
+        if (rc == 0)
+            return;
+    }
     if (w->bytes) {
         switch (w->type) {
         case GGUF_QUANT_Q3_K:

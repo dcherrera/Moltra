@@ -97,7 +97,9 @@ int pn_gguf_acquire(pn_gguf_file *file, pn_gguf_tensor_pick pick, void *ctx, int
 
 /**
  * Give back the picked tensors' memory: their bytes read as faults again. Pages a tensor shares
- * with a neighbour stay mapped (the neighbour may be acquired). A plain GGUF: nothing to do.
+ * with a neighbour stay mapped (the neighbour may be acquired). A plain GGUF: the file pages wholly
+ * inside each picked tensor are dropped (from the page cache too); a later read faults them back
+ * from the file, the same bytes.
  * Thread-safe: no   Reentrant: yes   Signal-safe: no
  */
 void pn_gguf_release(pn_gguf_file *file, pn_gguf_tensor_pick pick, void *ctx);

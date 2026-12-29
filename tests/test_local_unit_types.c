@@ -94,8 +94,9 @@ static int install(const char *key, const char *profile_id)
 }
 
 /* The catalog row of model `id`, profile `profile_id`: 1 installed, 0 not, -1 no
- * row; *size = the row's model.size. */
-static int row_of(const char *key, const char *id, const char *profile_id, double *size)
+ * row; *size = the row's model.size, *download its model.download_size. */
+static int row_of(const char *key, const char *id, const char *profile_id, double *size,
+                  double *download)
 {
     char *body = NULL;
     int found = -1;
@@ -112,6 +113,8 @@ static int row_of(const char *key, const char *id, const char *profile_id, doubl
             found = jr_as_bool(jr_object_get(model, "installed"), false);
             if (size)
                 *size = jr_as_number(jr_object_get(model, "size"), -1);
+            if (download)
+                *download = jr_as_number(jr_object_get(model, "download_size"), -1);
         }
     }
     jr_free(root);
@@ -121,7 +124,7 @@ static int row_of(const char *key, const char *id, const char *profile_id, doubl
 
 static int row_installed(const char *key, const char *profile_id)
 {
-    return row_of(key, ID, profile_id, NULL);
+    return row_of(key, ID, profile_id, NULL, NULL);
 }
 
 static int body_has(const char *key, const char *path, const char *needle)
@@ -170,23 +173,25 @@ static void run_flow(void)
     free(body);
 
     printf("per_unit_weights_p150_install:\n");
-    double size = 0;
+    double size = 0, download = 0;
     CHECK(install_model(key, QID, "p150-one") == 202, "install q36 p150-one accepted");
     CHECK(exists(QMETA) && exists(QTRUNK) && exists(QHEAD), "metadata GGUF + both .fttw in the store");
     CHECK(!exists(QGGUF), "the K80 GGUF is NOT downloaded");
     CHECK(body_has(key, "/local/models/install/" QID, "\"total\":2816"),
           "install total = the three TT files");
-    CHECK(row_of(key, QID, "p150-one", &size) == 1 && size == 2816,
-          "p150-one row: installed, size = the three TT files");
-    CHECK(row_of(key, QID, "k80-one", &size) == 0 && size == 4096,
-          "k80-one row: not installed, size = the K80 GGUF");
+    CHECK(body_has(key, "/local/models/install/" QID, "\"download_total\":2816"),
+          "install download_total = the three TT files (no .ingot)");
+    CHECK(row_of(key, QID, "p150-one", &size, &download) == 1 && size == 2816 && download == 0,
+          "p150-one row: installed, size = the three TT files, nothing to download");
+    CHECK(row_of(key, QID, "k80-one", &size, &download) == 0 && size == 4096 && download == 4096,
+          "k80-one row: not installed, size and download = the K80 GGUF");
 
     printf("per_unit_weights_k80_install:\n");
     CHECK(install_model(key, QID, "k80-one") == 202, "install q36 k80-one accepted");
     CHECK(exists(QGGUF), "the K80 GGUF in the store");
     CHECK(body_has(key, "/local/models/install/" QID, "\"total\":4096"),
           "install total = the K80 GGUF only");
-    CHECK(row_of(key, QID, "k80-one", NULL) == 1, "k80-one row reads installed");
+    CHECK(row_of(key, QID, "k80-one", NULL, NULL) == 1, "k80-one row reads installed");
     body = NULL;
     st = lt_http(g_port, "POST", "/local/models/uninstall", key,
                  "{\"catalog_id\":\"" QID "\"}", &body);

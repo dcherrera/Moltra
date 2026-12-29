@@ -96,16 +96,17 @@ static void write_options(json_writer *jw, const pn_cat_profile *p, const pn_hw_
     jw_raw(jw, "]}");
 }
 
-/* `need` = the model's files for this row's unit type: "size" is what its install
- * downloads (a p150 row of Qwen3.6 is the metadata GGUF + the .fttw files, not the
- * K80 GGUF). */
+/* `need` = the model's files for this row's unit type (a p150 row of Qwen3.6 is the
+ * metadata GGUF + the .fttw files, not the K80 GGUF): "size" is their bytes once installed,
+ * "download_size" what installing them downloads now (the .ingot where there is one, 0
+ * once installed). */
 static void write_model(json_writer *jw, const pn_cat_model *m, const pn_cat_model *need,
-                        bool installed)
+                        bool installed, uint64_t download)
 {
     uint64_t size = 0;
 
     for (int i = 0; i < need->n_files; i++)
-        size += need->files[i].size;
+        size += pn_model_store_stored_size(&need->files[i]);
 
     jw_printf(jw, "{\"id\":\"%s\",\"name\":", m->id);
     jw_string(jw, m->name);
@@ -118,8 +119,8 @@ static void write_model(json_writer *jw, const pn_cat_model *m, const pn_cat_mod
     jw_raw(jw, "},\"capabilities\":[");
     for (int i = 0; i < m->n_capabilities; i++)
         jw_printf(jw, "%s\"%s\"", i ? "," : "", m->capabilities[i]);
-    jw_printf(jw, "],\"size\":%llu,\"installed\":%s}", (unsigned long long)size,
-              installed ? "true" : "false");
+    jw_printf(jw, "],\"size\":%llu,\"download_size\":%llu,\"installed\":%s}",
+              (unsigned long long)size, (unsigned long long)download, installed ? "true" : "false");
 }
 
 /* Whether the files this profile's unit type needs are in the store. */
@@ -157,7 +158,8 @@ static void handle_catalog(int cfd, pn_local_ctx *ctx)
     for (int i = 0; i < n; i++) {
         jw_raw(&jw, i ? ",{\"model\":" : "{\"model\":");
         bool installed = profile_installed(ctx, &entries[i], scratch);
-        write_model(&jw, entries[i].model, scratch, installed);
+        write_model(&jw, entries[i].model, scratch, installed,
+                    pn_model_store_download_bytes(ctx->store_dir, m, scratch));
         jw_raw(&jw, ",\"profile\":");
         write_profile(&jw, entries[i].profile);
         jw_raw(&jw, ",\"options\":");

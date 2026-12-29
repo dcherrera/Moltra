@@ -50,6 +50,8 @@ int main(void)
     struct stat sb;
 
     a.reasoning_reserve = 3072;   /* b keeps 0 = the serve default */
+    snprintf(a.bundle, sizeof(a.bundle), "voice-pair");   /* b: on its own */
+    a.hardware.share_die = true;
 
     printf("loaded_set:\n");
     lt_clean_dir(DIR);
@@ -73,6 +75,8 @@ int main(void)
     CHECK(out[0].reasoning_reserve == 3072 && out[1].reasoning_reserve == 0,
           "reasoning_reserve kept; absent stays 0");
     CHECK(strcmp(out[0].kv_type, "fp32") == 0, "the KV choice (a reboot keeps fp32)");
+    CHECK(strcmp(out[0].bundle, "voice-pair") == 0 && out[1].bundle[0] == 0 && out[0].hardware.share_die &&
+              !out[1].hardware.share_die, "the bundle and share_die survive a restart; absent stays off");
     CHECK(out[0].sampling.has_top_k && out[0].sampling.top_k == 20 &&
           out[0].sampling.has_temperature && out[0].sampling.temperature == 0.0f &&
           !out[0].sampling.has_top_p && !out[0].sampling.has_presence_penalty,
