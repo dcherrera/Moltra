@@ -35,6 +35,7 @@ typedef struct {
 
 typedef struct {
     fc_cuda_ctx *fc;
+    int device;                /* the CUDA device fc was made on (valid when fc is set) */
     vc_alloc *allocs;          /* sorted by base (bases only grow) */
     size_t n_allocs, cap_allocs;
     uintptr_t next_base;

@@ -29,7 +29,7 @@
 static void test_k80_bank(void)
 {
     pn_hw_report hw;
-    mr_info models[1];
+    mr_info models[2];
 
     printf("k80_bank:\n");
     CHECK(pn_dm_init_logical(16, GIB(11)) == 0, "16 logical dies");
@@ -39,7 +39,12 @@ static void test_k80_bank(void)
     models[0].dies[1] = 7;
     models[0].n_dies = 2;
     CHECK(pn_dm_bind(models[0].dies, 2, "qwen", GIB(16)) == 0, "bind qwen on 6,7");
-    pn_hw_report_build(PN_HW_FAMILY_K80, models, 1, GIB(8), &hw);
+    snprintf(models[1].name, sizeof(models[1].name), "asr");
+    models[1].dies[0] = 0;
+    models[1].n_dies = 1;
+    models[1].transcription = true;
+    CHECK(pn_dm_bind(models[1].dies, 1, "asr", GIB(5)) == 0, "bind a transcription model on 0");
+    pn_hw_report_build(PN_HW_FAMILY_K80, models, 2, GIB(8), &hw);
     CHECK(hw.n_cards == 8, "8 cards");
     CHECK(hw.n_units == 16, "16 units");
     CHECK(strcmp(hw.cards[0].type, "k80") == 0, "card type k80");
@@ -48,7 +53,12 @@ static void test_k80_bank(void)
     CHECK(strcmp(hw.units[6].model, "qwen") == 0 && hw.units[7].n_models == 1,
           "qwen shows on units 6 and 7");
     CHECK(hw.units[6].mem_free == GIB(3), "unit 6 free = 11 - 8 GiB");
-    CHECK(hw.units[0].n_models == 0 && hw.units[0].mem_free == GIB(11), "unit 0 free");
+    CHECK(hw.units[0].n_models == 1 && hw.units[0].n_llm == 0 && hw.units[6].n_llm == 1 &&
+          hw.units[7].n_llm == 1, "a transcription model is not an LLM on its die; qwen is");
+    CHECK(hw.units[1].n_models == 0 && hw.units[1].mem_free == GIB(11), "unit 1 free");
+    CHECK(!pn_hw_unit_available(&hw.units[0]) && pn_hw_unit_takes(&hw.units[0], true) &&
+          !pn_hw_unit_takes(&hw.units[0], false) && !pn_hw_unit_takes(&hw.units[6], true),
+          "a small model may join the transcription die, never the LLM's");
 
     json_writer jw;
     jw_init(&jw);
