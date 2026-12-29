@@ -8,9 +8,11 @@
 #include "../memory/arena.h"
 #include "../accel/simd.h"
 #include "../formats/gguf_dequant.h"
+#include "../formats/gguf_tiled.h"
 #include "../core/mem/pn_host_admission.h"
 #include "../core/load_progress.h"
 #include "../core/pn_log.h"
+#include "llama_metal.h"
 #ifdef USE_THREADS
 #include "threadpool/threadpool.h"
 #endif
@@ -111,6 +113,16 @@ static float* dequant_to_f32(pn_gguf_file *gguf, const char *name, size_t *numel
     return pn_gguf_dequantize_tensor(gguf, name, numel_out);
 }
 
+/* qw->embd_row with no table: row `token` of token_embd decoded from the GGUF (the mapped file, or a coded
+ * GGUF's decoded tensor), with the dequantizer pn_gguf_dequantize_tensor uses: the table's values. */
+static int gguf_embd_row(void *ctx, uint32_t token, float *out) {
+    const pn_llama_qweights *qw = ctx;
+#if defined(PN_LLAMA_EMBD_RED) && PN_LLAMA_EMBD_RED == 2   /* red: the next token's row */
+    token = (token + 1) % (uint32_t)qw->n_vocab;
+#endif
+    return pn_gguf_dequantize_row(qw->gguf, "token_embd.weight", token, (size_t)qw->n_embd, out) < 0 ? -1 : 0;
+}
+
 /* ============================================================
  * Helper: dequantize a GGUF tensor into a Foundry tm_tensor
  * (legacy, used by F32 loader)
@@ -206,10 +218,24 @@ pn_llama_qweights* pn_llama_load_gguf_quantized(pn_gguf_file *gguf, pn_config *c
     qw->n_vocab = config->n_vocab;
     qw->gguf = gguf;
 
-    /* Token embeddings: always dequant to F32 (needed for embedding lookup) */
+    /* Token embeddings: each row decoded when looked up (pn_llama_embd_row), from the GGUF's bytes with the
+     * dequantizer that would build the table, so no n_vocab x n_embd f32 copy (1.2 GB for a 152k x 2048
+     * vocab). A tiled type, or PN_LLAMA_EMBD_HOST=1 (the comparison arm), builds the table. */
     size_t embd_numel = 0;
-    qw->tok_embd = dequant_to_f32(gguf, "token_embd.weight", &embd_numel);
-    if (!qw->tok_embd) {
+    const pn_gguf_tensor_info *embd_info = pn_gguf_find_tensor(gguf, "token_embd.weight");
+    const char *host_table = getenv("PN_LLAMA_EMBD_HOST");
+    const int bs = embd_info ? pn_gguf_block_size(embd_info->type) : 0;
+    if (embd_info && !(host_table && host_table[0] == '1') && !pn_tiled_is_type(embd_info->type) && bs > 0 &&
+        config->n_embd > 0 && config->n_embd % bs == 0) {
+        embd_numel = 1;
+        for (uint32_t d = 0; d < embd_info->n_dims; d++)
+            embd_numel *= (size_t)embd_info->dims[d];
+        qw->embd_row = gguf_embd_row;
+        qw->embd_row_ctx = qw;
+    } else {
+        qw->tok_embd = dequant_to_f32(gguf, "token_embd.weight", &embd_numel);
+    }
+    if (!qw->tok_embd && !qw->embd_row) {
         pn_logf("llama: failed to load token_embd.weight\n");
         pn_llama_qweights_free(qw);
         return NULL;
@@ -1291,6 +1317,21 @@ void pn_llama_weights_free(pn_llama_weights *w) {
     free(w);
 }
 
+int pn_llama_embd_row(const pn_llama_qweights *qw, uint32_t token, float *out)
+{
+    const size_t n = (size_t)qw->n_embd;
+    if ((int)token < qw->n_vocab) {
+        if (qw->tok_embd) {
+            memcpy(out, qw->tok_embd + (size_t)token * n, n * sizeof(float));
+            return 0;
+        }
+        if (qw->embd_row && qw->embd_row(qw->embd_row_ctx, token, out) == 0)
+            return 0;
+    }
+    memset(out, 0, n * sizeof(float));
+    return -1;
+}
+
 void pn_llama_qweights_free(pn_llama_qweights *qw) {
     if (!qw) return;
     free(qw->tok_embd);
@@ -1643,7 +1684,7 @@ tm_tensor* pn_llama_forward(pn_model *model, uint32_t token, pn_state *state) {
     if (state->embd_override)
         memcpy(hidden, state->embd_override, n_embd * sizeof(float));
     else
-        memcpy(hidden, qw->tok_embd + (size_t)token * n_embd, n_embd * sizeof(float));
+        pn_llama_embd_row(qw, token, hidden);
 
     /* Pre-allocate attention scores buffer: [n_head, max_seq] */
     float *scores_buf = pn_arena_alloc_f32(arena, cfg->n_head * max_seq);
@@ -2230,8 +2271,7 @@ static int llama_batch_forward_seq(pn_model *model, const uint32_t *tokens,
         if (embd_rows && embd_rows[p])
             memcpy(dst, embd_rows[p], n_embd * sizeof(float));
         else
-            memcpy(dst, qw->tok_embd + (size_t)tokens[p] * n_embd,
-                   n_embd * sizeof(float));
+            pn_llama_embd_row(qw, tokens[p], dst);
     }
 
     float scale = 1.0f / sqrtf((float)head_dim);
@@ -2410,6 +2450,9 @@ static int llama_batch_forward_seq(pn_model *model, const uint32_t *tokens,
 tm_tensor* pn_llama_prefill(pn_model *model, const uint32_t *tokens,
                             const float *const *embd_rows, int n_tokens,
                             pn_state *state) {
+    /* The Metal dense forward prefills on the GPU. */
+    if (model && model->forward == pn_llama_forward_metal)
+        return state ? pn_llama_prefill_metal(model, tokens, embd_rows, n_tokens, state) : NULL;
 #ifdef USE_CUDA
     /* The CUDA dense forward prefills on the die when its attention runs there. */
     if (model && model->forward == pn_llama_forward_cuda)
@@ -2552,8 +2595,7 @@ int pn_llama_forward_batch(pn_model *model, const uint32_t *tokens,
         if (embd_rows && embd_rows[b])
             memcpy(dst, embd_rows[b], n_embd * sizeof(float));
         else
-            memcpy(dst, qw->tok_embd + (size_t)tokens[b] * n_embd,
-                   n_embd * sizeof(float));
+            pn_llama_embd_row(qw, tokens[b], dst);
     }
 
     float scale = 1.0f / sqrtf((float)head_dim);
@@ -2821,8 +2863,7 @@ int pn_llama_verify_batch(pn_model *model, const uint32_t *tokens,
 
     /* 1. Input embedding matrix [M, n_embd], one row per candidate token. */
     for (int r = 0; r < P; r++)
-        memcpy(hidden + (size_t)r * n_embd,
-               qw->tok_embd + (size_t)tokens[r] * n_embd, n_embd * sizeof(float));
+        pn_llama_embd_row(qw, tokens[r], hidden + (size_t)r * n_embd);
 
     float scale = 1.0f / sqrtf((float)head_dim);
 

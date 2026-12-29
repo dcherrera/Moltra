@@ -5,9 +5,8 @@
  * @brief  The 1-D vocoder op table (vocoder_ops.h) on one CUDA die, from Foundry's vocoder
  *         kernels (cuda/fc_cuda_vocoder.h) plus cuBLAS for linear layers.
  * @status complete
- * @issues conv2d, channel_affine, group_norm, interp_linear, rms_norm, rope_neox, gather_rows,
- *         cross- or biased attention, the SiLU / clamp activations and the
- *         sinegen uv output are not on the die yet: they set the error (no model on the die calls them).
+ * @issues conv2d, group_norm, interp_linear and the sinegen uv output are not on the die yet: they set
+ *         the error (no model on the die calls them).
  * @todo   None
  *
  * One instance per process (the table's functions take no context): the first
@@ -31,6 +30,10 @@ const pn_voc_ops *pn_voc_ops_cuda(int device, char *err, size_t err_cap);
 
 /** 1 and the first failure since the last call (cleared), else 0. */
 int pn_voc_cuda_take_error(char *err, size_t err_cap);
+
+/** The CUDA device the table is on, or -1 before the first pn_voc_ops_cuda call (the table is one per
+ *  process: a second model on another die cannot use it). */
+int pn_voc_cuda_device(void);
 
 /** Kernel launches issued so far (the census counts these per audio second). */
 unsigned long long pn_voc_cuda_launches(void);

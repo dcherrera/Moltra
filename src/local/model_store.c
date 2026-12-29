@@ -90,6 +90,24 @@ bool pn_model_store_installed(const char *store_dir, const pn_cat_model *m)
     return m->n_files > 0;
 }
 
+uint64_t pn_model_store_download_bytes(const char *store_dir, const pn_catalog_manifest *catalog,
+                                       const pn_cat_model *m)
+{
+    char path[1024];
+    uint64_t total = 0;
+
+    for (int i = 0; i < m->n_files; i++) {
+        const pn_cat_file *f = &m->files[i];
+        if (present_path(store_dir, m, f, path, sizeof(path)) == 0)
+            continue;
+        bool base = f->ingot.base_sha256[0] && catalog &&
+                    pn_model_store_find_sha256(store_dir, catalog, f->ingot.base_sha256, path,
+                                               sizeof(path)) == 0;
+        total += pn_cat_file_download_bytes(f, base);
+    }
+    return total;
+}
+
 int pn_model_store_check_space(const char *store_dir, uint64_t need, char *reason, size_t cap)
 {
     struct statvfs vfs;

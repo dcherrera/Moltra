@@ -62,5 +62,7 @@ int pn_tt_ikres_mix(pn_tt_ikres *r, const uint32_t *rows, uint32_t nr, uint32_t 
 
 /** Descriptors run and their host wall (issue + await). */
 void pn_tt_ikres_stats(const pn_tt_ikres *r, uint64_t *runs, double *seconds);
+/** The census: the core's busy clock, control words 12-15 (resident_busy_clock.h). 0, or the read's error. */
+int pn_tt_ikres_busy(const pn_tt_ikres *r, uint32_t w[4]);
 
 #endif /* PN_TT_IKRES_H */

@@ -16,6 +16,7 @@ All bodies are JSON unless noted (SSE for streaming).
 | `POST` | `/v1/chat/completions` | chat completion | client |
 | `POST` | `/v1/embeddings` | text embeddings | client |
 | `POST` | `/v1/audio/transcriptions` | speech to text | client |
+| `POST`, `DELETE` | `/v1/audio/transcriptions/sessions…` | live speech to text (push audio, read the text so far) | client |
 | `POST` | `/v1/audio/generations` | songs from a music model | client |
 | `POST` | `/v1/audio/speech` | narration from a speech model | client |
 | `GET` | `/v1/audio/voices` | a speech model's preset voices | client |
@@ -651,6 +652,70 @@ Audio with no speech gives `"text":""`. Each request writes one `[usage]` line
 | 503 | `server_shutting_down` | Server is draining |
 
 Source: `openai_audio.c`, `transcription_request.c`, `multipart.c`.
+
+---
+
+## /v1/audio/transcriptions/sessions (live)
+
+Live speech to text from the same speech model: the client pushes audio as it is captured and gets the transcript
+so far back. Moltra's own route (OpenAI has no equivalent); `pn_asr_stream_*` in `moltra.h` underneath.
+
+```sh
+id=$(curl -s localhost:8080/v1/audio/transcriptions/sessions -d '{"sample_rate":48000}' | jq -r .id)
+curl -s localhost:8080/v1/audio/transcriptions/sessions/$id/audio --data-binary @chunk.pcm   # repeat
+curl -s -X POST localhost:8080/v1/audio/transcriptions/sessions/$id/finish
+```
+
+| Method | Path | Body → reply |
+|---|---|---|
+| `POST` | `/v1/audio/transcriptions/sessions` | JSON (below) → `201 {"id","object":"transcription.session","sample_rate","format","mode","interval_s","background"}` |
+| `POST` | `…/sessions/{id}/audio` | raw mono PCM at `sample_rate` in `format` → `200 {"text","stable_bytes","updated","audio_s","decoded_s","decode_ms","silence_s","mode"}` |
+| `POST` | `…/sessions/{id}/dictate` | `{"start_s":S}` → `200 {"mode":"dictate","audio_s"}` |
+| `POST` | `…/sessions/{id}/finish` | — → `200 {"text","language","usage":{"type":"duration","seconds","output_tokens"}}`; the session closes |
+| `DELETE` | `…/sessions/{id}` | — → `204` |
+
+Open fields (all optional): `model` (routed like the file route), `language`, `prompt` (as above), `sample_rate`
+(8000–192000, default 16000), `format` (`pcm16le` default, `f32le`), `mode` (`dictate` default, `wake`),
+`interval_s` (new audio between re-decodes, 0.5–30, default 2), `window_s` (wake, 1–30, default 3),
+`background` (`false` default; `true`: decode off the push, below).
+
+- **dictate**: the reference streaming re-feed. Every `interval_s` of new audio the whole session audio is
+  re-decoded, the previous output fed as a prefix (none for the first 2 chunks, then it minus its last 5 tokens).
+  `text` is the transcript so far; its first `stable_bytes` are the prefix the next re-decode keeps verbatim.
+  `updated` is false when the push only buffered. `finish` is an offline decode of all of it (the file route's
+  quality), so its text can differ from the last live one.
+- **wake**: each `interval_s` decodes only the last `window_s` seconds (no prefix) and older audio is dropped, so an
+  armed microphone costs the same each update. `dictate` with `start_s` inside that window (the `audio_s` clock:
+  seconds pushed since open) turns the session into a dictation from there.
+- **background**: a push never decodes. It queues its audio and answers at once with the last decode's text;
+  then, when no decode runs, its request keeps decoding after the answer: the queued audio goes to the stream and
+  ONE re-decode catches up to the latest whole chunk (chunks it skipped still count for the prefix rule), again
+  while audio comes. A model slower than real time skips updates instead of making the client wait; the live text
+  can then differ from the reference loop's, `finish` cannot. `updated` is true when a decode ended since the last
+  answer; `decoded_s` says how far `text` reaches (`audio_s - decoded_s` = audio not decoded yet). `dictate` and
+  `finish` wait for the decode that runs and take every queued sample first. A failed decode, or audio past the
+  longest pass, is answered on the next push (500 / 413). The open reply's `background` is `false` when the
+  backend cannot (then every push decodes as below).
+- `audio_s` counts every pushed second; `decoded_s` is where the last re-decode's audio ends (same clock);
+  `decode_ms` is the push's re-decode time (0 when it buffered);
+  `silence_s` is the trailing quiet (100 ms windows under 10 % of the loudest kept one), a hint for end of speech;
+  the server never ends a session itself.
+- One live session per model; a session idle `PN_AUDIO_SESSION_IDLE_S` (default 60) is dropped; one whose model
+  was unloaded or reloaded is gone. Dictation audio is capped at the model's longest pass (about 216 s at
+  `--ctx-cap 4096`). Every decode runs under the model's lock, like a file transcription.
+
+| Status | `code` | Condition |
+|--------|--------|-----------|
+| 400 | `invalid_json` / `invalid_value` | Open body not a JSON object; a bad `format`, `mode`, `language`, rate, interval or window; `dictate` without `start_s` or outside the kept window |
+| 400 | `invalid_audio` | A push that is not whole samples |
+| 400 | `model_not_supported` | The model does not transcribe (or the backend has no live sessions) |
+| 404 | `session_not_found` | No live session with that id (finished, deleted, idle, or its model is gone) |
+| 409 | `session_busy` | Another request is running on the session |
+| 413 | `audio_too_long` | The dictation would pass the model's longest pass (the session is kept: finish it) |
+| 429 | `session_limit` | The model already has a live session |
+| 500 | `server_error` | A decode failed |
+
+Source: `openai_audio_stream.c`, `asr_backend.c`, `qwen3_asr_stream.c`.
 
 ---
 

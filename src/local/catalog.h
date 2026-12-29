@@ -17,6 +17,7 @@
 #define PN_LOCAL_CATALOG_H
 
 #include <stddef.h>
+#include <stdio.h>
 
 #include "catalog_manifest.h"
 #include "minisign_verify.h"
@@ -35,6 +36,18 @@ typedef struct pn_catalog pn_catalog;
  * Thread-safe: yes. Reentrant: yes. Signal-safe: no
  */
 int pn_catalog_trusted_keys(pn_minisign_pubkey *out, int max);
+
+/**
+ * Check catalog files before they are published: the manifest parses with the box's own
+ * parser and, with `sig_path`, its signature verifies with `keys` (NULL: the compiled-in
+ * keys). Prints "manifest ok: version N, M model(s)" and "signature ok" to `out`, the
+ * reason to `err`.
+ * @return 0 ok, 1 refused or unreadable
+ *
+ * Thread-safe: yes. Reentrant: yes. Signal-safe: no
+ */
+int pn_catalog_check_files(const char *manifest_path, const char *sig_path,
+                           const pn_minisign_pubkey *keys, int n_keys, FILE *out, FILE *err);
 
 /**
  * Open the catalog state in state_dir and load the cached accepted manifest

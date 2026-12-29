@@ -2168,8 +2168,7 @@ tm_tensor *pn_llama_forward_tt(pn_model *model, uint32_t token, pn_state *state)
     if (state->embd_override)
         memcpy(g->hidden, state->embd_override, (size_t)cfg->n_embd * sizeof(float));
     else
-        memcpy(g->hidden, qw->tok_embd + (size_t)token * cfg->n_embd,
-               (size_t)cfg->n_embd * sizeof(float));
+        pn_llama_embd_row(qw, token, g->hidden);
     g->card.slot = 0;
     g->hidden_on_host = true;
     g->hidden_on_card = false;
@@ -2446,9 +2445,7 @@ static int llama_tt_prefill_pass(pn_llama_tt *g, pn_model *model, pn_state *stat
             memcpy(g->b_hidden + (size_t)r * n_embd, embd_rows[r],
                    (size_t)n_embd * sizeof(float));
         else
-            memcpy(g->b_hidden + (size_t)r * n_embd,
-                   qw->tok_embd + (size_t)tokens[r] * n_embd,
-                   (size_t)n_embd * sizeof(float));
+            pn_llama_embd_row(qw, tokens[r], g->b_hidden + (size_t)r * n_embd);
     }
     s->slot = 0;
     g->hidden_on_host = false;

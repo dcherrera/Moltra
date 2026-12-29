@@ -1,0 +1,42 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   qwen3_asr_pass.h
+ * @brief  One Qwen3-ASR pass over prepared audio with an optional assistant prefix (qwen3_asr.c): the step the live
+ *         stream (qwen3_asr_stream.c) repeats. Internal to the engine.
+ * @status Done.
+ * @issues None
+ * @todo   None
+ */
+#ifndef PN_QWEN3_ASR_PASS_H
+#define PN_QWEN3_ASR_PASS_H
+
+#include <stddef.h>
+
+#include "../../include/moltra.h"
+
+struct pn_asr_cache;
+
+/**
+ * Transcribe `n` samples of 16 kHz mono float PCM, used as given (no resampling or peak normalisation; the caller
+ * prepared them), in one pass. `prefix` (NULL or "" = none) is text appended after the prompt's assistant turn
+ * (special tokens such as <asr_text> recognised), as the reference streaming re-feed does; the model continues it.
+ * `out` gets the parsed transcript of prefix + generated text; `*raw` (when not NULL) that raw text (caller frees).
+ * Audio shorter than 0.5 s is zero-padded to it. With `cache` (qwen3_asr_cache.h; NULL = none) the pass reuses what
+ * the cache's previous pass computed and stays bit-identical to an uncached one. 0, or -1 with the reason logged.
+ *
+ * Thread-safe: no (one caller per state). Reentrant: no. Signal-safe: no
+ */
+int pn_asr_pass(pn_model *model, pn_state *state, const float *pcm16k, size_t n, const pn_asr_opts *opts,
+                const char *prefix, struct pn_asr_cache *cache, pn_asr_result *out, char **raw);
+
+/**
+ * The live stream's prefix for chunk `chunk_id` (qwen3_asr_stream.c), the reference rule: "" for the first 2 chunks,
+ * else `raw`'s tokens (special tokens recognised) minus the last 5, one more while their decode is not whole UTF-8.
+ * New string (caller frees), or NULL.
+ *
+ * Thread-safe: yes (the tokenizer is read only). Reentrant: yes. Signal-safe: no
+ */
+char *pn_asr_rollback_prefix(pn_model *model, const char *raw, int chunk_id);
+
+#endif /* PN_QWEN3_ASR_PASS_H */

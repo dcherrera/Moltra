@@ -39,6 +39,7 @@ typedef struct {
     int         n_units;                    /* 0 = place automatically */
     int         ctx_cap, max_sessions;      /* the load option; 0 = recommended */
     const char *loaded_by;                  /* the caller's person (may be NULL) */
+    const char *bundle;                     /* the bundle loading this model (voice-pair); NULL = none */
 } pn_local_load_request;
 
 /**
@@ -100,6 +101,10 @@ int pn_local_load_in_flight(pn_loaded_entry *out);
  * (pn_local_desktop_units). 0 when it fits, else -1 with "needs 6.1 GB, the Mac has 3.2 GB free". */
 int pn_local_desktop_fits(const pn_cat_profile *p, const pn_loaded_entry *e, const pn_hw_report *hw, char *why,
                           size_t cap);
+
+/* The engine placement a profile asks for: cpu_only for a host-CPU unit type, metal for a mac-metal-* profile
+ * (the Apple GPU where the model has a Metal path, else the CPU with the reason in the loaded row). */
+void pn_local_profile_placement(const char *profile_id, const char *unit_type, int *cpu_only, int *metal);
 
 /* POST /local/models/load/cancel: ask the running load (of `catalog_id`; NULL or "" = whichever runs) to
  * stop. It ends when the loaders return, unloaded, and the load answers 409 "load of X cancelled".

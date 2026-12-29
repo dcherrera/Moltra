@@ -186,8 +186,13 @@ static void test_widened_exactly(void) {
         return;
     const uint16_t *e = g_data[spec_index("token_embd.weight")];
     int bad = 0;
-    for (size_t i = 0; i < (size_t)EMBD * VOCAB; i++)
-        bad += g_qw->tok_embd[i] != bf16_widen(e[i]);
+    float row[EMBD];
+    ASSERT_TRUE(g_qw->tok_embd == NULL);   /* rows decoded on lookup: no f32 table */
+    for (int t = 0; t < VOCAB; t++) {
+        bad += pn_llama_embd_row(g_qw, (uint32_t)t, row) != 0;
+        for (int c = 0; c < EMBD; c++)
+            bad += row[c] != bf16_widen(e[(size_t)t * EMBD + c]);
+    }
     ASSERT_INT_EQ(0, bad);
     const float *n = g_data[spec_index("blk.0.attn_norm.weight")];
     for (int i = 0; i < EMBD; i++)

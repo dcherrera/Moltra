@@ -124,6 +124,14 @@ typedef struct {
     pn_cat_load_options options;        /* the load's ctx_cap/max_sessions = recommended */
 } pn_cat_profile;
 
+/* A bundle's member: a model of the same manifest and one of its profiles. */
+typedef struct {
+    char model[PN_CAT_ID_MAX];
+    char profile[PN_CAT_ID_MAX];
+} pn_cat_member;
+
+#define PN_CAT_MAX_MEMBERS 3
+
 typedef struct {
     char           id[PN_CAT_ID_MAX];
     char           name[128];
@@ -137,6 +145,9 @@ typedef struct {
     int            n_files;
     pn_cat_profile profiles[PN_CAT_MAX_PROFILES];
     int            n_profiles;
+    pn_cat_member  members[PN_CAT_MAX_MEMBERS];   /* a bundle (kind "bundle"): the models it loads on one
+                                                   * die, the anchor first; its files are theirs */
+    int            n_members;
 } pn_cat_model;
 
 typedef struct {
@@ -195,6 +206,15 @@ bool pn_cat_kv_type_allowed(const char *unit_type, const char *kv_type);
  * Thread-safe: yes. Reentrant: yes. Signal-safe: yes
  */
 bool pn_cat_file_needed(const pn_cat_file *f, unsigned units);
+
+/**
+ * Bytes an install moves for the file (what the downloader picks): the .ingot when it is kept,
+ * or when it is smaller than the file and is not a delta whose base is missing
+ * (`base_installed`: the store holds ingot.base_sha256); else the whole file.
+ *
+ * Thread-safe: yes. Reentrant: yes. Signal-safe: yes
+ */
+uint64_t pn_cat_file_download_bytes(const pn_cat_file *f, bool base_installed);
 
 /**
  * Whether the model lists the capability (e.g. "transcription", whose profiles carry RTF / WER).
