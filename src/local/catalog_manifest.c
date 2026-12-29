@@ -483,6 +483,15 @@ bool pn_cat_file_needed(const pn_cat_file *f, unsigned units)
     return f->unit_types == 0 || (f->unit_types & units) != 0;
 }
 
+uint64_t pn_cat_file_download_bytes(const pn_cat_file *f, bool base_installed)
+{
+    const pn_cat_ingot *g = &f->ingot;
+
+    if (g->present && (g->keep || (g->size < f->size && (!g->base_sha256[0] || base_installed))))
+        return g->size;
+    return f->size;
+}
+
 bool pn_cat_model_has_capability(const pn_cat_model *m, const char *cap)
 {
     for (int i = 0; m && cap && i < m->n_capabilities; i++)

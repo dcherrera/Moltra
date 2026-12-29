@@ -8,6 +8,9 @@
  *         than a chunk waits; finish equals pn_asr_transcribe of all the audio; push sizes and a 48 kHz open do not
  *         change the samples; wake mode decodes only the last window and keeps no more, and dictate starts inside it;
  *         the longest pass refuses more audio (-2); trailing silence is reported; bad options are refused.
+ *         append + update (the serve's background sessions): append only buffers; update runs ONE re-decode to the
+ *         latest whole chunk (6 s of audio: one pass over 6 s, no prefix; the 3 chunks count, so the next pass has
+ *         the reference prefix); decoded_s says how far the text reaches; wake: one pass over the last window.
  *
  * No child processes. Red proof: mutants of the prefix rule, the wake window and the silence measure (see the PR).
  *
@@ -264,6 +267,61 @@ static void test_rollback(void)
     free(first);
 }
 
+static void test_catch_up(const float *x, size_t n)
+{
+    pn_asr_stream *s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
+    check(s != NULL, "catch-up: a dictation stream opens");
+    if (!s || n < 7 * SR)
+        return;
+    pn_asr_stream_info info;
+    int a = pn_asr_stream_append(s, x, 6 * SR);
+    pn_asr_stream_get(s, &info);
+    check(a == 0 && info.updates == 0 && info.decoded_s == 0 && fabs(info.audio_s - 6.0) < 1e-9,
+          "append buffers 6 s and decodes nothing (decoded_s 0)");
+    int u = pn_asr_stream_update(s);
+    pn_asr_stream_get(s, &info);
+    char *raw = NULL, *want = pass_text(x, 6 * SR, "", &raw);
+    check(u == 1 && want && strcmp(info.text, want) == 0, "update: ONE re-decode over all 6 s (no prefix yet)");
+    check(fabs(info.decoded_s - 6.0) < 1e-9, "decoded_s = 6 s");
+    check(pn_asr_stream_update(s) == 0, "update with no new whole chunk: nothing");
+    free(want);
+    pn_asr_stream_append(s, x + 6 * SR, (size_t)(1.5 * SR));
+    check(pn_asr_stream_update(s) == 0, "1.5 s more is no whole chunk: it waits");
+    pn_asr_stream_append(s, x, SR / 2);   /* 8 s now */
+    char *prefix = ref_prefix(raw, 3), *nraw = NULL;
+    float *x8 = malloc((size_t)8 * SR * sizeof(float));
+    memcpy(x8, x, (size_t)(7.5 * SR) * sizeof(float));
+    memcpy(x8 + (size_t)(7.5 * SR), x, (size_t)(0.5 * SR) * sizeof(float));
+    want = pass_text(x8, 8 * SR, prefix, &nraw);
+    u = pn_asr_stream_update(s);
+    pn_asr_stream_get(s, &info);
+    check(u == 1 && prefix && prefix[0] && want && strcmp(info.text, want) == 0 && fabs(info.decoded_s - 8.0) < 1e-9,
+          "the 3 chunks the first pass covered count: the next has the reference prefix (chunk 3)");
+    free(prefix);
+    free(nraw);
+    free(raw);
+    free(want);
+    free(x8);
+    pn_asr_stream_close(s);
+
+    s = open16(PN_ASR_STREAM_WAKE, 1.0, 3.0);
+    if (!s)
+        return;
+    pn_asr_stream_append(s, x, 5 * SR);
+    u = pn_asr_stream_update(s);
+    pn_asr_stream_get(s, &info);
+    raw = NULL;
+    want = pass_text(x + 2 * SR, 3 * SR, "", &raw);
+    check(u == 1 && want && strcmp(info.text, want) == 0 && fabs(info.decoded_s - 5.0) < 1e-9 &&
+              fabs(info.audio_s - 5.0) < 1e-9,
+          "wake: append keeps the window, update decodes it once (decoded_s = audio_s)");
+    check(pn_asr_stream_dictate(s, 2.5) == 0 && (pn_asr_stream_get(s, &info), info.decoded_s == 2.5),
+          "after dictate nothing of the dictation is decoded (decoded_s = its start)");
+    free(want);
+    free(raw);
+    pn_asr_stream_close(s);
+}
+
 static void test_limits(const float *x)
 {
     char err[128] = "";
@@ -312,6 +370,7 @@ int main(void)
         test_wake(x, n);
         test_rollback();
         test_limits(x);
+        test_catch_up(x, n);
     }
     free(x);
     pn_state_free(g_st);

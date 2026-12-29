@@ -18,6 +18,9 @@
  * re-decodes share a cache (qwen3_asr_cache.h): each recomputes only the mel frames, encoder windows and decoder rows
  * the new audio changes, with the same result.
  * Wake: every interval_s of new audio one re-decode of the last window_s seconds, no prefix; older audio is dropped.
+ * pn_asr_stream_append + pn_asr_stream_update split a push for a caller that decodes off the push (the serve's
+ * background sessions): append only buffers; update runs at most one re-decode, to the latest whole chunk, so a
+ * decode that fell behind catches up in one pass (the chunks it skipped still count for the prefix rule).
  */
 #include <math.h>
 #include <stdint.h>
@@ -52,6 +55,7 @@ struct pn_asr_stream {
     size_t n, cap;
     size_t base;              /* absolute sample index of aud[0] */
     size_t done;              /* dictation: samples already consumed into whole chunks; wake: since the update */
+    size_t decoded_end;       /* absolute sample index where the last re-decode's audio ends */
     int chunk_id;
     char *raw, *text;
     size_t stable;
@@ -180,6 +184,7 @@ static int redecode(pn_asr_stream *s, size_t from, size_t len, const char *prefi
     s->raw = raw;
     s->text = r.text;
     s->updates++;
+    s->decoded_end = s->base + from + len;
     return 0;
 }
 
@@ -254,41 +259,67 @@ static void trim_window(pn_asr_stream *s)
     s->base += drop;
 }
 
-int pn_asr_stream_push(pn_asr_stream *s, const float *pcm, size_t n)
+int pn_asr_stream_append(pn_asr_stream *s, const float *pcm, size_t n)
 {
     if (!s || (!pcm && n))
         return -1;
-    s->updates = 0;
-    s->decode_ms = 0;
     if (s->mode == PN_ASR_STREAM_DICTATE && s->n + n > s->max_keep)
         return -2;
     if (n && append(s, pcm, n) != 0)
         return -1;
+    if (s->mode == PN_ASR_STREAM_WAKE) {
+        s->done += n;
+        trim_window(s);   /* the update reads only the last window */
+    }
+    return 0;
+}
+
+/* The re-decodes due: the reference's one per whole chunk, or (catch_up) one to the latest whole chunk. */
+static int run(pn_asr_stream *s, int catch_up)
+{
     double t0 = now_ms();
     int rc = 0;
     if (s->mode == PN_ASR_STREAM_WAKE) {
-        s->done += n;
         if (s->done >= s->chunk) {
             s->done = 0;
             size_t len = s->n < s->window ? s->n : s->window;
             rc = redecode(s, s->n - len, len, "");
             s->stable = 0;
         }
-        trim_window(s);
     } else {
         while (rc == 0 && s->n - s->done >= s->chunk) {
+            size_t k = catch_up ? (s->n - s->done) / s->chunk : 1;
             char *prefix = next_prefix(s);
-            s->done += s->chunk;
+            s->done += k * s->chunk;
             rc = prefix ? redecode(s, 0, s->done, prefix) : -1;
             free(prefix);
             if (rc == 0) {
-                s->chunk_id++;
+                s->chunk_id += (int)k;
                 set_stable(s);
             }
         }
     }
     s->decode_ms = s->updates ? now_ms() - t0 : 0;
     return rc == 0 ? s->updates : -1;
+}
+
+int pn_asr_stream_push(pn_asr_stream *s, const float *pcm, size_t n)
+{
+    if (!s || (!pcm && n))
+        return -1;
+    s->updates = 0;
+    s->decode_ms = 0;
+    int rc = pn_asr_stream_append(s, pcm, n);
+    return rc != 0 ? rc : run(s, 0);
+}
+
+int pn_asr_stream_update(pn_asr_stream *s)
+{
+    if (!s)
+        return -1;
+    s->updates = 0;
+    s->decode_ms = 0;
+    return run(s, 1);
 }
 
 /* Trailing 100 ms windows whose mean |x| is under 10 % of the loudest kept window (and 1e-3), the split's measure. */
@@ -327,6 +358,7 @@ void pn_asr_stream_get(const pn_asr_stream *s, pn_asr_stream_info *out)
     out->mode = s->mode;
     out->updates = s->updates;
     out->audio_s = (double)(s->base + s->n) / s->rate;
+    out->decoded_s = (double)s->decoded_end / s->rate;
     out->decode_ms = s->decode_ms;
     out->silence_s = trailing_silence(s);
 }
@@ -345,6 +377,7 @@ int pn_asr_stream_dictate(pn_asr_stream *s, double start_s)
     s->base += from;
     s->mode = PN_ASR_STREAM_DICTATE;
     s->done = 0;
+    s->decoded_end = s->base;   /* the dictation has decoded nothing yet */
     s->chunk_id = 0;
     pn_asr_cache_clear(s->cache);
     free(s->raw);

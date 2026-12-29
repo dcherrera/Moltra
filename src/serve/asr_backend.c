@@ -138,9 +138,21 @@ static void stream_close(void *s)
     pn_asr_stream_close(s);
 }
 
+static int stream_append(void *s, const float *pcm, size_t n)
+{
+    int rc = pn_asr_stream_append(s, pcm, n);
+    return rc == 0 ? 0 : rc == -2 ? PN_AUDIO_ETOOLONG : PN_AUDIO_ESERVER;
+}
+
+static int stream_update(void *s)
+{
+    int rc = pn_asr_stream_update(s);
+    return rc >= 0 ? rc : PN_AUDIO_ESERVER;
+}
+
 static const pn_audio_backend k_backend = { is_transcriber, transcribe,     result_free,    stream_open,
                                             stream_push,    stream_get,     stream_dictate, stream_finish,
-                                            stream_close };
+                                            stream_close,   stream_append,  stream_update };
 
 const pn_audio_backend *pn_asr_audio_backend(void)
 {

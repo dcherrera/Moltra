@@ -197,6 +197,15 @@ bool pn_cat_kv_type_allowed(const char *unit_type, const char *kv_type);
 bool pn_cat_file_needed(const pn_cat_file *f, unsigned units);
 
 /**
+ * Bytes an install moves for the file (what the downloader picks): the .ingot when it is kept,
+ * or when it is smaller than the file and is not a delta whose base is missing
+ * (`base_installed`: the store holds ingot.base_sha256); else the whole file.
+ *
+ * Thread-safe: yes. Reentrant: yes. Signal-safe: yes
+ */
+uint64_t pn_cat_file_download_bytes(const pn_cat_file *f, bool base_installed);
+
+/**
  * Whether the model lists the capability (e.g. "transcription", whose profiles carry RTF / WER).
  *
  * Thread-safe: yes. Reentrant: yes. Signal-safe: yes

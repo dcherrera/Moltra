@@ -668,15 +668,16 @@ curl -s -X POST localhost:8080/v1/audio/transcriptions/sessions/$id/finish
 
 | Method | Path | Body → reply |
 |---|---|---|
-| `POST` | `/v1/audio/transcriptions/sessions` | JSON (below) → `201 {"id","object":"transcription.session","sample_rate","format","mode","interval_s"}` |
-| `POST` | `…/sessions/{id}/audio` | raw mono PCM at `sample_rate` in `format` → `200 {"text","stable_bytes","updated","audio_s","decode_ms","silence_s","mode"}` |
+| `POST` | `/v1/audio/transcriptions/sessions` | JSON (below) → `201 {"id","object":"transcription.session","sample_rate","format","mode","interval_s","background"}` |
+| `POST` | `…/sessions/{id}/audio` | raw mono PCM at `sample_rate` in `format` → `200 {"text","stable_bytes","updated","audio_s","decoded_s","decode_ms","silence_s","mode"}` |
 | `POST` | `…/sessions/{id}/dictate` | `{"start_s":S}` → `200 {"mode":"dictate","audio_s"}` |
 | `POST` | `…/sessions/{id}/finish` | — → `200 {"text","language","usage":{"type":"duration","seconds","output_tokens"}}`; the session closes |
 | `DELETE` | `…/sessions/{id}` | — → `204` |
 
 Open fields (all optional): `model` (routed like the file route), `language`, `prompt` (as above), `sample_rate`
 (8000–192000, default 16000), `format` (`pcm16le` default, `f32le`), `mode` (`dictate` default, `wake`),
-`interval_s` (new audio between re-decodes, 0.5–30, default 2), `window_s` (wake, 1–30, default 3).
+`interval_s` (new audio between re-decodes, 0.5–30, default 2), `window_s` (wake, 1–30, default 3),
+`background` (`false` default; `true`: decode off the push, below).
 
 - **dictate**: the reference streaming re-feed. Every `interval_s` of new audio the whole session audio is
   re-decoded, the previous output fed as a prefix (none for the first 2 chunks, then it minus its last 5 tokens).
@@ -686,12 +687,22 @@ Open fields (all optional): `model` (routed like the file route), `language`, `p
 - **wake**: each `interval_s` decodes only the last `window_s` seconds (no prefix) and older audio is dropped, so an
   armed microphone costs the same each update. `dictate` with `start_s` inside that window (the `audio_s` clock:
   seconds pushed since open) turns the session into a dictation from there.
-- `audio_s` counts every pushed second; `decode_ms` is the push's re-decode time (0 when it buffered);
+- **background**: a push never decodes. It queues its audio and answers at once with the last decode's text;
+  then, when no decode runs, its request keeps decoding after the answer: the queued audio goes to the stream and
+  ONE re-decode catches up to the latest whole chunk (chunks it skipped still count for the prefix rule), again
+  while audio comes. A model slower than real time skips updates instead of making the client wait; the live text
+  can then differ from the reference loop's, `finish` cannot. `updated` is true when a decode ended since the last
+  answer; `decoded_s` says how far `text` reaches (`audio_s - decoded_s` = audio not decoded yet). `dictate` and
+  `finish` wait for the decode that runs and take every queued sample first. A failed decode, or audio past the
+  longest pass, is answered on the next push (500 / 413). The open reply's `background` is `false` when the
+  backend cannot (then every push decodes as below).
+- `audio_s` counts every pushed second; `decoded_s` is where the last re-decode's audio ends (same clock);
+  `decode_ms` is the push's re-decode time (0 when it buffered);
   `silence_s` is the trailing quiet (100 ms windows under 10 % of the loudest kept one), a hint for end of speech;
   the server never ends a session itself.
 - One live session per model; a session idle `PN_AUDIO_SESSION_IDLE_S` (default 60) is dropped; one whose model
   was unloaded or reloaded is gone. Dictation audio is capped at the model's longest pass (about 216 s at
-  `--ctx-cap 4096`). Every push runs under the model's lock, like a file transcription.
+  `--ctx-cap 4096`). Every decode runs under the model's lock, like a file transcription.
 
 | Status | `code` | Condition |
 |--------|--------|-----------|

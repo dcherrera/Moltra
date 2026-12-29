@@ -1,31 +1,43 @@
 name: build
 
-# CPU build and the host test suite on every pull request and on main.
+# CPU build and the host test suite on every pull request, on main and every night.
 # GitHub-hosted runners only; no GPU, no secrets. PORTABLE=1: the x86-64-v2 target we ship
 # (no AVX), not the runner's own CPU. The same commands run locally:
 #   make PORTABLE=1 USE_BLAS=1 pantheon && make PORTABLE=1 USE_BLAS=1 test
+#
+# The suite is split across runners (TEST_SHARDS), not trimmed: every host test runs in a pull
+# request, in one of the shards. `host-tests (ubuntu-latest)` is the required check; it passes
+# only when every shard passed. macOS runs the whole suite on one runner, so it runs on main
+# and nightly, not on pull requests.
 
 on:
   pull_request:
     branches: [main]
   push:
     branches: [main]
+  schedule:
+    - cron: '17 7 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TEST_SHARDS: 6
 
 jobs:
-  host-tests:
+  host-tests-shard:
+    name: host-tests shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 150
+        shard: [0, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,8 +47,64 @@ jobs:
         run: sh tools/ingot_pin_check.sh
 
       - name: Tools (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev
+        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev minisign
+
+      # The binary, the name checks and the library check run once, in shard 4 (the lightest).
+      - name: Build
+        if: matrix.shard == 4
+        run: make -j4 PORTABLE=1 USE_BLAS=1 pantheon
+
+      - name: Binary names (moltra + the old pantheon names)
+        if: matrix.shard == 4
+        run: sh tests/binary_names.sh
+
+      - name: Service and box names (moltra-local.service + the old names)
+        if: matrix.shard == 4
+        run: sh tests/unit_names.sh
+
+      - name: Catalog key names (MOLTRA_CATALOG_KEY + the old name)
+        if: matrix.shard == 4
+        run: sh tests/catalog_key_names.sh
+
+      - name: Catalog publish script (TEST key, a fake hf, no network)
+        if: matrix.shard == 4
+        run: make PORTABLE=1 USE_BLAS=1 build/tests/catalog_check_test && bash tests/local/test_publish_catalog.sh
+
+      - name: Host tests (shard ${{ matrix.shard }} of ${{ env.TEST_SHARDS }})
+        run: make -j4 PORTABLE=1 USE_BLAS=1 TEST_SHARDS=${{ env.TEST_SHARDS }} TEST_SHARD=${{ matrix.shard }} test
+
+      - name: Library and header names (libmoltra.a, moltra.h + the old names)
+        if: matrix.shard == 4
+        run: make -j4 PORTABLE=1 USE_BLAS=1 libmoltra.a >build/lib_build.log 2>&1 && sh tests/lib_names.sh || { tail -50 build/lib_build.log; exit 1; }
+
+  # The required check: its name is what branch protection matches.
+  host-tests-ubuntu:
+    name: host-tests (ubuntu-latest)
+    needs: host-tests-shard
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every shard passed
+        run: |
+          echo "shards: ${{ needs.host-tests-shard.result }}"
+          test "${{ needs.host-tests-shard.result }}" = success
+
+  host-tests-macos:
+    name: host-tests (macos-latest)
+    if: github.event_name != 'pull_request'
+    runs-on: macos-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Ingot pin check (third_party/ingot == foundry's third_party/ingot)
+        run: sh tools/ingot_pin_check.sh
+
+      - name: Tools (macOS)
+        run: brew install minisign
 
       - name: Build
         run: make -j4 PORTABLE=1 USE_BLAS=1 pantheon
@@ -50,8 +118,11 @@ jobs:
       - name: Catalog key names (MOLTRA_CATALOG_KEY + the old name)
         run: sh tests/catalog_key_names.sh
 
+      - name: Catalog publish script (TEST key, a fake hf, no network)
+        run: make PORTABLE=1 USE_BLAS=1 build/tests/catalog_check_test && bash tests/local/test_publish_catalog.sh
+
       - name: Host tests
-        run: make -j4 PORTABLE=1 USE_BLAS=1 test
+        run: make -j4 PORTABLE=1 USE_BLAS=1 TEST_SHARDS=1 test
 
       - name: Library and header names (libmoltra.a, moltra.h + the old names)
         run: make -j4 PORTABLE=1 USE_BLAS=1 libmoltra.a >build/lib_build.log 2>&1 && sh tests/lib_names.sh || { tail -50 build/lib_build.log; exit 1; }
