@@ -33,6 +33,7 @@
 #include "../src/core/load_guard.h"
 #include "../src/models/qwen3tts_model.h"
 #include "../src/models/qwen3tts_talker.h"
+#include "../src/models/vocoder_ops_cuda.h"
 
 #define CB Q3T_CODEBOOKS
 #define TIE 1e-4
@@ -414,6 +415,10 @@ int main(int argc, char **argv)
     }
     if (lf)
         fclose(lf);
+    if (getenv("PN_VOC_CUDA_PROFILE") && atoi(getenv("PN_VOC_CUDA_PROFILE"))) {   /* codec + speaker encoder ops */
+        printf("die time per op (every launch synced, %.2f s audio):\n", T.codec_audio_s);
+        pn_voc_cuda_profile_report(stdout);
+    }
     int pass = !bad && n > 0;
     if (!dump) {
         double agree = T.total ? (double)T.agree / (double)T.total : 0.0;
