@@ -124,6 +124,14 @@ typedef struct {
     pn_cat_load_options options;        /* the load's ctx_cap/max_sessions = recommended */
 } pn_cat_profile;
 
+/* A bundle's member: a model of the same manifest and one of its profiles. */
+typedef struct {
+    char model[PN_CAT_ID_MAX];
+    char profile[PN_CAT_ID_MAX];
+} pn_cat_member;
+
+#define PN_CAT_MAX_MEMBERS 3
+
 typedef struct {
     char           id[PN_CAT_ID_MAX];
     char           name[128];
@@ -137,6 +145,9 @@ typedef struct {
     int            n_files;
     pn_cat_profile profiles[PN_CAT_MAX_PROFILES];
     int            n_profiles;
+    pn_cat_member  members[PN_CAT_MAX_MEMBERS];   /* a bundle (kind "bundle"): the models it loads on one
+                                                   * die, the anchor first; its files are theirs */
+    int            n_members;
 } pn_cat_model;
 
 typedef struct {

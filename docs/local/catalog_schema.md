@@ -136,3 +136,17 @@ with `root` is fetched by `tswarm get <sha256> --size <size> --root <root>` into
 `sha256` before the rename, and any failure falls back to the HF download above. The HF URL
 is a web seed unless the file's `.ingot` moves fewer bytes (then LAN peers only). Kept
 `.ingot` extras always come from HF.
+
+## Bundles
+
+A model with `"kind": "bundle"` loads other models of the same manifest together on one die (the voice pair: Qwen3-ASR for
+dictation and Kokoro for talk-back).
+
+| Field | Rule |
+|---|---|
+| `members` | 2-3 of `{ "model", "profile" }`, each defined earlier in the manifest. The first is the anchor (its profile is not `share_die`); the rest are `share_die` profiles. All one unit each, one unit type; their `min_mem_per_unit` sum fits a die (11.5 GB). |
+| `name`, `family`, `description`, `licence`, `rank` | as a model. No `capabilities` (the members', joined), no `files` (the members' files, so installing the bundle installs them all), no `profiles` (one is made: `pair-die`, the anchor's with the memory summed). |
+
+`POST /local/models/load` of a bundle loads the anchor, then each other member on the anchor's die; a failure unloads what loaded.
+`/admin/models/unload` of it unloads every member (each by its own rules: a member with a live session refuses). A loaded row
+loaded this way carries `"bundle": "<id>"`.
