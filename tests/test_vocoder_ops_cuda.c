@@ -13,9 +13,10 @@
  *
  *         Red proof: build vocoder_ops_cuda*.c with -DVC_RED=1 (LSTM reverse flag dropped),
  *         2 (concat order swapped), 3 (STFT magnitude and phase swapped), 4 (a reused buffer not
- *         zeroed), 5 (the GEMM conv's im2col padding one off), 6 (gather ignores accumulate) or 7 (the
- *         attention bias dropped); each must fail. Codec shapes: rms_norm, rope_neox, causal-window and
- *         cross attention, the RVQ gather sum, channel_affine, SiLU / clamp.
+ *         zeroed), 5 (the GEMM conv's im2col padding one off), 6 (gather ignores accumulate), 7 (the
+ *         attention bias dropped) or 8 (the GEMM conv_transpose one row short on a causal trim);
+ *         each must fail. Codec shapes: rms_norm, rope_neox, causal-window and cross attention, the
+ *         RVQ gather sum, channel_affine, SiLU / clamp, causal conv_transpose1d.
  *
  * @status None
  * @issues None
@@ -162,15 +163,19 @@ static void check_conv_mode(const char *mode)
         CK(y, y.n, 1e-5, "conv1d");   /* the GEMM path sums in cuBLAS's order */
         drop(&x); drop(&w); drop(&b); drop(&y);
     }
-    /* generator upsamplers: 512 -> 256 k20 s10, 256 -> 128 k12 s6 (padding (k - s) / 2) */
-    int ci[2] = { 512, 256 }, co[2] = { 256, 128 }, k[2] = { 20, 12 }, s[2] = { 10, 6 }, t[2] = { 80, 800 };
-    for (int i = 0; i < 2; i++) {
-        int pad = (k[i] - s[i]) / 2;
-        pn_voc_conv_t1d p = { 1, ci[i], t[i], co[i], k[i], s[i], 1, pad, (t[i] - 1) * s[i] - 2 * pad + k[i] };
-        pair x = mk((size_t)ci[i] * t[i], 41 + i, 1.0f, 0.0f), w = mk((size_t)ci[i] * co[i] * k[i], 51 + i, 0.05f, 0.0f);
+    /* generator upsamplers: 512 -> 256 k20 s10, 256 -> 128 k12 s6 (padding (k - s) / 2); the Qwen3-TTS
+     * codec's causal ones (no padding, the last k - s trimmed): 768 -> 384 k10 s5, 192 -> 96 k6 s3 */
+    int ci[4] = { 512, 256, 768, 192 }, co[4] = { 256, 128, 384, 96 }, k[4] = { 20, 12, 10, 6 };
+    int s[4] = { 10, 6, 5, 3 }, t[4] = { 80, 800, 60, 800 };
+    for (int i = 0; i < 4; i++) {
+        int causal = i >= 2, pad = causal ? 0 : (k[i] - s[i]) / 2;
+        pn_voc_conv_t1d p = { 1, ci[i], t[i], co[i], k[i], s[i], 1, pad,
+                              causal ? t[i] * s[i] : (t[i] - 1) * s[i] - 2 * pad + k[i] };
+        pair x = mk((size_t)ci[i] * t[i], 41 + i, 1.0f, 0.0f);
+        pair w = mk((size_t)ci[i] * co[i] * k[i], 51 + i, 0.05f, 0.0f);
         pair b = mk((size_t)co[i], 61 + i, 0.1f, 0.0f), y = zeros((size_t)co[i] * p.t_out);
         BOTH(C->conv_transpose1d(&p, &x.c, &w.c, &b.c, &y.c), G->conv_transpose1d(&p, &x.g, &w.g, &b.g, &y.g));
-        CK(y, y.n, 1e-5, "conv_transpose1d");
+        CK(y, y.n, 1e-5, causal ? "conv_transpose1d (causal)" : "conv_transpose1d");
         drop(&x); drop(&w); drop(&b); drop(&y);
     }
 }
