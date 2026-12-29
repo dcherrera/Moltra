@@ -308,6 +308,22 @@ int pn_gguf_acquire(pn_gguf_file *file, pn_gguf_tensor_pick pick, void *ctx, int
     return rc ? -1 : 0;
 }
 
+/* The coded payload of a released tensor leaves this process's memory: its file pages (read once to decode
+ * it) are dropped, and fault back from the file if it is acquired again. Whole pages around it: a
+ * neighbour's bytes on an edge page are clean file pages too, read again when touched. */
+static void drop_payload(const coded_gguf *c, size_t entry) {
+    uint64_t size = 0;
+    const uint8_t *p = ingot_reader_payload(c->r, entry, &size);
+    if (!p || size == 0)
+        return;
+    const uintptr_t lo = (uintptr_t)p / c->page * c->page;
+    const uintptr_t hi = ((uintptr_t)p + (uintptr_t)size + c->page - 1) / c->page * c->page;
+#ifdef MADV_PAGEOUT
+    madvise((void *)lo, (size_t)(hi - lo), MADV_PAGEOUT);   /* out of the page cache as well */
+#endif
+    madvise((void *)lo, (size_t)(hi - lo), MADV_DONTNEED);
+}
+
 void pn_gguf_release(pn_gguf_file *file, pn_gguf_tensor_pick pick, void *ctx) {
     coded_gguf *c = file ? file->coded : NULL;
     if (!c)
@@ -323,6 +339,9 @@ void pn_gguf_release(pn_gguf_file *file, pn_gguf_tensor_pick pick, void *ctx) {
         if (hi > lo)
             mmap(base + lo, hi - lo, PROT_NONE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+#if !(defined(PN_GGUF_INGOT_RED) && PN_GGUF_INGOT_RED == 1)   /* red: the payload pages stay */
+        drop_payload(c, c->entry[i]);
+#endif
         c->held[i] = 0;
     }
 }
