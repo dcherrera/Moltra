@@ -1222,7 +1222,7 @@ uint32_t pn_tt_device_usable_bank(const pn_tt_device *device, uint32_t want, uin
 
 #endif /* USE_TT */
 
-/** CENSUS (plan 5.4a): control words 12-15 of a queue (a writer's busy clock: last end stamp, busy, idle, count;
+/** CENSUS: control words 12-15 of a queue (a writer's busy clock: last end stamp, busy, idle, count;
  *  cycles >> 4; resident_matmul_writer.c, resident_busy_clock.h). FT_TT_OK or the read's error. */
 static inline int pn_tt_queue_busy(pn_tt_device *device, const ft_tt_queue *q, uint32_t w[4])
 {

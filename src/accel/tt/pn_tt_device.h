@@ -1586,7 +1586,7 @@ void pn_tt_device_telemetry_log(pn_tt_device *device, const char *label);
  *  clock; stage 1 prints card-busy per family and the host-attributable card idle. */
 void pn_tt_device_idle_clock(pn_tt_device *device, int stage, double tokens);
 
-/** The census (plan 5.4a): the dense group's members' busy clocks (control words 12-15: last end stamp, busy, idle,
+/** The census: the dense group's members' busy clocks (control words 12-15: last end stamp, busy, idle,
  *  count; cycles >> 4) into w, at most max. The count read. */
 uint32_t pn_tt_device_group_busy(pn_tt_device *device, uint32_t (*w)[4], uint32_t max);
 

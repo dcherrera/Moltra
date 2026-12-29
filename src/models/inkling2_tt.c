@@ -111,7 +111,7 @@ struct pn_ik_tt {
     int head_in_ready;                                        /* the head's input is on the card (head_in) */
     float *host_e;                                            /* [n_embd] */
     double st_s[12];
-    /* PN_IK_TT_CENSUS=1 (plan 5.4a): after every stream step, each role's busy clock (control words 12-15) read and
+    /* PN_IK_TT_CENSUS=1: after every stream step, each role's busy clock (control words 12-15) read and
      * its delta charged to the step: per role the busiest core's busy (cycles >> 4) and the descriptors finished. */
     int census;
     uint32_t cen_last[1 + 16 + 64][3];           /* ikres, the ikattn members, the dense group: busy, idle, count */
@@ -1480,7 +1480,7 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
             fprintf(stderr, "inkling2_tt:   %-28s %8.2f ms/token\n", ik_st_name[k], 1e3 * t->st_s[k] / tokens);
         fprintf(stderr, "inkling2_tt:   visit by step: projections %.2f, gate + ikattn_pre %.2f, W_o %.2f\n",
                 1e3 * t->vis_proj_s / tokens, 1e3 * t->vis_attn_s / tokens, 1e3 * t->vis_wo_s / tokens);
-        if (t->census) { /* busy in cycles >> 4 at the card's 1350 MHz wall clock (the MoE census's fit, spec §27.7) */
+        if (t->census) { /* busy in cycles >> 4 at the card's 1350 MHz wall clock */
             const double ms = 16.0 / 1.35e9 * 1e3 / tokens;
 
             fprintf(stderr, "inkling2_tt: census, ms/token (busiest core of each role; descriptors / token):\n");
