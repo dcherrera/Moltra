@@ -36,6 +36,10 @@ struct pn_tt_ikres {
     size_t host_values;
     uint64_t runs;
     double run_s;
+    int defer;          /* the next descriptor goes out without its await (pn_tt_ikres_defer_next) */
+    int pending;        /* one went out unawaited: a hand-off or an await owes it */
+    int handed;         /* its completion is the reduce's gate (pn_tt_ikres_hand_off) */
+    uint64_t hand_offs; /* hand-offs proven by the reduce */
 };
 
 static double ikr_now(void) {
@@ -103,7 +107,11 @@ static int ikr_arm_member(pn_tt_ikres *r) {
 
 static int ikr_run(pn_tt_ikres *r, const uint32_t words[FT_TT_OP_IKRES_WORDS]) {
     const double t0 = ikr_now();
+    const int defer = r->defer;
 
+    r->defer = 0;
+    if (r->pending && pn_tt_ikres_hand_off_done(r, 0) != 0) /* an earlier descriptor still owed */
+        return -1;
     /* idle-retired (a serve between requests): armed again on its core, its replica table put back */
     if (!pn_tt_residency_enqueue_ready(&r->member)) {
         pn_tt_residency_release(&r->member);
@@ -114,6 +122,16 @@ static int ikr_run(pn_tt_ikres *r, const uint32_t words[FT_TT_OP_IKRES_WORDS]) {
         }
         r->member.last_alive_seconds = 0.0; /* just armed: no idle retire before its first completion */
         r->rearms++;
+    }
+    if (defer) {
+        if (pn_tt_residency_enqueue(&r->member, FT_TT_QUEUE_OP_ATTENTION, words, 1u) != 0) {
+            fprintf(stderr, "pn_tt: ikres: a descriptor (mode %u) did not issue\n", words[0] & 0xFFu);
+            return -1;
+        }
+        r->pending = 1;
+        r->runs++;
+        r->run_s += ikr_now() - t0;
+        return 0;
     }
     if (pn_tt_residency_enqueue(&r->member, FT_TT_QUEUE_OP_ATTENTION, words, 1u) != 0 ||
         pn_tt_residency_await(&r->member, PN_TT_OP_TIMEOUT_MS) != 0) {
@@ -185,7 +203,7 @@ void pn_tt_ikres_release(pn_tt_ikres *r) {
 }
 
 int pn_tt_ikres_put(pn_tt_ikres *r, uint32_t v, const float *x) {
-    if (v >= r->vectors)
+    if (v >= r->vectors || (r->pending && pn_tt_ikres_hand_off_done(r, 0) != 0))
         return -1;
     ft_tt_op_ikres_build_vector(x, r->strip_tiles, r->host);
     return pn_tt_write_dram(r->device, r->pool.logical_bank,
@@ -194,7 +212,7 @@ int pn_tt_ikres_put(pn_tt_ikres *r, uint32_t v, const float *x) {
 }
 
 int pn_tt_ikres_get(pn_tt_ikres *r, uint32_t v, float *x) {
-    if (v >= r->vectors ||
+    if (v >= r->vectors || (r->pending && pn_tt_ikres_hand_off_done(r, 0) != 0) ||
         pn_tt_read_dram(r->device, r->pool.logical_bank, (uint32_t)r->pool.address + v * r->vector_tiles * PN_TT_TILE_BF16,
                         r->host, (size_t)r->vector_tiles * PN_TT_TILE_BF16) != 0)
         return -1;
@@ -296,6 +314,51 @@ void pn_tt_ikres_stats(const pn_tt_ikres *r, uint64_t *runs, double *seconds) {
 
 int pn_tt_ikres_busy(const pn_tt_ikres *r, uint32_t w[4]) {
     return r ? pn_tt_queue_busy(r->device, &r->member.queue, w) : -1;
+}
+
+void pn_tt_ikres_defer_next(pn_tt_ikres *r) {
+    if (r)
+        r->defer = 1;
+}
+
+int pn_tt_ikres_hand_off(pn_tt_ikres *r) {
+    pn_tt_device *d;
+
+    if (!r || !r->pending || r->handed)
+        return 0;
+    d = r->device;
+    /* one reduce core only: a column split's members would each need the gate */
+    if (d->reduce_members <= 1u && pn_tt_residency_gate_next(&d->reduce, &r->member) == 0) {
+        r->handed = 1;
+        return 0;
+    }
+    return pn_tt_ikres_hand_off_done(r, 0);
+}
+
+int pn_tt_ikres_hand_off_done(pn_tt_ikres *r, int consumer_ok) {
+    if (!r || !r->pending)
+        return 0;
+    if (r->handed && r->device->reduce.gate_set) { /* no reduce descriptor took it: nothing is proven */
+        r->device->reduce.gate_set = false;
+        consumer_ok = 0;
+    }
+    r->pending = 0;
+    if (r->handed && consumer_ok) {
+        r->handed = 0;
+        r->hand_offs++;
+        pn_tt_residency_mark_settled(&r->member);
+        return 0;
+    }
+    r->handed = 0;
+    if (pn_tt_residency_await(&r->member, PN_TT_OP_TIMEOUT_MS) != 0) {
+        fprintf(stderr, "pn_tt: ikres: a deferred descriptor did not complete\n");
+        return -1;
+    }
+    return 0;
+}
+
+uint64_t pn_tt_ikres_hand_offs(const pn_tt_ikres *r) {
+    return r ? r->hand_offs : 0u;
 }
 
 #endif /* USE_TT */

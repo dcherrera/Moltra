@@ -65,4 +65,16 @@ void pn_tt_ikres_stats(const pn_tt_ikres *r, uint64_t *runs, double *seconds);
 /** The census: the core's busy clock, control words 12-15 (resident_busy_clock.h). 0, or the read's error. */
 int pn_tt_ikres_busy(const pn_tt_ikres *r, uint32_t w[4]);
 
+/** THE HAND-OFF (no host await between the ikres and the norm that reads its output): the next ikres descriptor
+ *  goes out without its await. A later ikres call, put or get awaits it first. */
+void pn_tt_ikres_defer_next(pn_tt_ikres *r);
+/** After a deferred descriptor: the device reduce's next descriptor waits on the card for it (its S2 gate,
+ *  pn_tt_residency_gate_next); where the reduce cannot take a gate (a column split) it is awaited here. 0 or -1. */
+int pn_tt_ikres_hand_off(pn_tt_ikres *r);
+/** After the gated consumer: `consumer_ok` (it completed) proves the deferred descriptor complete; otherwise (or
+ *  when no reduce descriptor took the gate) it is awaited here, so its own failure surfaces. 0 or -1. */
+int pn_tt_ikres_hand_off_done(pn_tt_ikres *r, int consumer_ok);
+/** Hand-offs the reduce proved. */
+uint64_t pn_tt_ikres_hand_offs(const pn_tt_ikres *r);
+
 #endif /* PN_TT_IKRES_H */

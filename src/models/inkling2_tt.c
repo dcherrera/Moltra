@@ -116,6 +116,9 @@ struct pn_ik_tt {
     int census;
     uint32_t cen_last[1 + 16 + 64][3];           /* ikres, the ikattn members, the dense group: busy, idle, count */
     uint64_t cen_busy[12][3], cen_desc[12][3];   /* [step][role]: ikres, ikattn, dense */
+    /* PN_IK_TT_BRIDGE=1: the attention mix is not awaited by the host; the visit's first norm waits for it on the
+     * card (pn_tt_ikres_hand_off), and its completion proves the mix's. */
+    int bridge;
 };
 
 /* pn_ik_tt_report's stream families (ms a token). */
@@ -740,7 +743,11 @@ static const char *ik_tt_stream_visit(pn_ik_tt *t, pn_ik_state *st, int il, int 
     if (c2 >= IK_TT_POOL)
         return "pool";
     if (L->attn_query) {
+        if (t->bridge)
+            pn_tt_ikres_defer_next(t->ikr);
         step = ik_tt_mix(t, blocks, *cur, &t->q_attn[il], swa ? 1u : 3u, NULL, &t->in3s);
+        if (!step && t->bridge && pn_tt_ikres_hand_off(t->ikr) != 0)
+            step = "mix hand-off";
     } else { /* no depth mix (layer 0): every role's input is cur itself */
         const float *x = x0;
 
@@ -756,6 +763,9 @@ static const char *ik_tt_stream_visit(pn_ik_tt *t, pn_ik_state *st, int il, int 
     t0 = ik_now();
     if (!step)
         step = ik_tt_visit_card(t, st, il, slot, st->n_pos, NULL, NULL, has_msgs, tau);
+    /* the first norm (inside the visit) consumed the mix's gate: its completion proves the mix's */
+    if (t->bridge && pn_tt_ikres_hand_off_done(t->ikr, step == NULL) != 0 && !step)
+        step = "mix hand-off";
     ik_st_add(t, IK_ST_VISIT, t0);
     t0 = ik_now();
     if (step)
@@ -942,6 +952,9 @@ int pn_ik_tt_stream(pn_ik_tt *t, int mode) {
     t->census = getenv("PN_IK_TT_CENSUS") && strcmp(getenv("PN_IK_TT_CENSUS"), "0") != 0;
     if (t->census)
         ik_tt_census(t, -1);
+    t->bridge = getenv("PN_IK_TT_BRIDGE") && strcmp(getenv("PN_IK_TT_BRIDGE"), "0") != 0;
+    if (t->bridge)
+        fprintf(stderr, "inkling2_tt: the bridge: the attention mix hands off to the visit's first norm on the card\n");
     pn_tt_device_report_dram(t->device, mode == 2 ? "inkling2 stream on the card armed (mode 2: the MoE's conv there too)"
                                                   : "inkling2 stream on the card armed (mode 1)");
     return 0;
@@ -1476,6 +1489,9 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
         fprintf(stderr, "inkling2_tt: stream on the card (%s): %.1f ms/token over the visits; ikres %llu descriptors, "
                         "%.2f ms/token\n", t->stream == 2 ? "mode 2" : "mode 1", 1e3 * sum / tokens,
                 (unsigned long long)runs, 1e3 * secs / tokens);
+        if (t->bridge)
+            fprintf(stderr, "inkling2_tt: the bridge: %llu mix hand-offs proven on the card\n",
+                    (unsigned long long)pn_tt_ikres_hand_offs(t->ikr));
         for (int k = 0; k < IK_ST_N; k++)
             fprintf(stderr, "inkling2_tt:   %-28s %8.2f ms/token\n", ik_st_name[k], 1e3 * t->st_s[k] / tokens);
         fprintf(stderr, "inkling2_tt:   visit by step: projections %.2f, gate + ikattn_pre %.2f, W_o %.2f\n",

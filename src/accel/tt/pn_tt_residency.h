@@ -159,6 +159,10 @@ typedef struct pn_tt_residency {
      *  replay. */
     bool defer_await;
     bool await_pending;
+    /** A HAND-OFF GATE for the next descriptor this residency enqueues (pn_tt_residency_gate_next):
+     *  its S2 sidecar words 1..3 (producer xy, completed count, producer nonce). One-shot. */
+    bool gate_set;
+    uint32_t gate[3];
 
     /** How this residency's awaits read completion. Decided ONCE, at arm time, from the env
      *  knob AND `ft_tt_queue_completion_line_is_addressable()` — not per descriptor, because
@@ -420,6 +424,20 @@ int pn_tt_residency_enqueue_words(pn_tt_residency *residency, uint32_t opcode,
  * the unawaited count and restarts the idle clock as a host await would.
  */
 void pn_tt_residency_mark_settled(pn_tt_residency *residency);
+
+/**
+ * A HAND-OFF WITHOUT A HOST AWAIT: the next descriptor `residency` enqueues waits ON THE CARD
+ * until `producer` has completed everything issued to it so far. Its reader honours the S2
+ * sidecar (resident_precondition.h): the entry {index, producer xy, producer's issued count,
+ * producer's run nonce} is written with the ring slot, before the head. One-shot; the wait is
+ * bounded on the card (the reader aborts the descriptor at its spin bound or on a stop), so a
+ * producer that never completes surfaces as this residency's failed await, not a hung core.
+ * Once that descriptor completes, the producer's work is proven complete: the caller marks
+ * it settled (pn_tt_residency_mark_settled).
+ * @return 0, or -1 (nothing recorded) when either side is not running, the producer has
+ *         nothing issued, or its coordinates do not fit the sidecar's six bits
+ */
+int pn_tt_residency_gate_next(pn_tt_residency *residency, const pn_tt_residency *producer);
 
 /** The await a `defer_await` window skipped, now (0 when none is pending). */
 int pn_tt_residency_settle(pn_tt_residency *residency, uint32_t timeout_ms);

@@ -536,6 +536,7 @@ void pn_tt_residency_release(pn_tt_residency *residency)
 {
     if (!residency)
         return;
+    residency->gate_set = false;
     pn_tt_residency_stop(residency);
     if (residency->images_loaded) {
         ft_tt_runtime_images_release(&residency->program);
@@ -828,6 +829,59 @@ int pn_tt_residency_write_param_extension(pn_tt_residency *residency, uint32_t o
     return 0;
 }
 
+int pn_tt_residency_gate_next(pn_tt_residency *residency, const pn_tt_residency *producer)
+{
+    uint32_t xy;
+
+    if (!residency || !producer || residency == producer || !residency->running ||
+        !producer->running || producer->queue.issued == 0u)
+        return -1;
+    xy = ftq_pre_xy_word(producer->queue.x, producer->queue.y);
+    if (xy == 0u || producer->queue.run_nonce == 0u ||
+        producer->queue.run_nonce == (uint32_t)kPrePoison)
+        return -1;
+    residency->gate[0] = xy;
+    residency->gate[1] = producer->queue.issued;
+    residency->gate[2] = producer->queue.run_nonce;
+    residency->gate_set = true;
+    return 0;
+}
+
+/** The gate pn_tt_residency_gate_next() recorded, as the sidecar entry of the descriptor about
+ *  to be staged (index = `issued`): written before the ring slot, so the publish's barrier lands
+ *  it ahead of the head, as the puller's PRECOND entry does. */
+static int residency_write_gate(pn_tt_residency *residency, const ft_tt_noc_access *payload)
+{
+    /* RED `bridge_gate_stale` (PN_TT_RED, read once): the entry under the NEXT index, which the
+     * reader takes for a stale slot and ignores: the descriptor runs at once, ungated. */
+    static int red = -1;
+    uint32_t entry[4];
+
+    if (!residency->gate_set)
+        return 0;
+    residency->gate_set = false;
+    if (residency->queue.capacity == 0u)
+        return -1;
+    if (red < 0) {
+        const char *v = getenv("PN_TT_RED");
+
+        red = v && strcmp(v, "bridge_gate_stale") == 0;
+    }
+    entry[kPreWordIndex] = residency->queue.issued + (red ? 1u : 0u);
+    entry[kPreWordXy] = residency->gate[0];
+    entry[kPreWordCount] = residency->gate[1];
+    entry[kPreWordNonce] = residency->gate[2];
+    if (payload->write(payload->user, residency->queue.x, residency->queue.y,
+                       residency->queue.control_address +
+                           ftq_pre_entry_offset(residency->queue.issued,
+                                                residency->queue.capacity - 1u),
+                       entry, sizeof(entry)) != FT_TT_OK) {
+        fprintf(stderr, "pn_tt: %s hand-off gate refused\n", residency->name);
+        return -1;
+    }
+    return 0;
+}
+
 /** The enqueue every variant above shares; `pull` / `pull_target` / `sequence` are the
  *  descriptor's a3 / a4 / a5, all 0 for a descriptor that pulls and posts nothing. */
 static int residency_enqueue(pn_tt_residency *residency, uint32_t opcode,
@@ -931,6 +985,8 @@ static int residency_enqueue(pn_tt_residency *residency, uint32_t opcode,
         }
     }
 
+    if (residency_write_gate(residency, payload) != 0)
+        return -1;
     at = pn_tt_residency_now();
     rc = pn_tt_timeline_queue_stage(payload, &residency->queue, descriptor, repeat,
                                     residency->name, parameters);
@@ -1001,6 +1057,8 @@ int pn_tt_residency_enqueue_cached(pn_tt_residency *residency, uint32_t opcode,
     descriptor.a3 = a3;
     descriptor.a4 = a4;
     descriptor.a5 = a5;
+    if (residency_write_gate(residency, payload) != 0)
+        return -1;
     at = pn_tt_residency_now();
     rc = pn_tt_timeline_queue_stage(payload, &residency->queue, &descriptor, 1u,
                                     residency->name, NULL);
