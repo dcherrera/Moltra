@@ -37,6 +37,7 @@ static void check(int ok, const char *what)
     g_failed |= !ok;
 }
 
+#ifdef USE_METAL
 static double rel_err(const float *a, const float *b, size_t n)
 {
     double ss = 0.0, worst = 0.0;
@@ -58,6 +59,8 @@ static int argmax(const float *v, int n)
     return b;
 }
 
+#endif
+
 static pn_model *open_profile(const char *path, const char *profile)
 {
     char err[256];
@@ -68,6 +71,7 @@ static pn_model *open_profile(const char *path, const char *profile)
     return m;
 }
 
+#ifdef USE_METAL
 /* A prompt of N_PROMPT rows: tokens, rows 10 .. 19 replaced by embedding rows. */
 static uint32_t g_tok[1024];
 static float g_emb[10 * 128];
@@ -104,7 +108,6 @@ static int run(pn_model *m, pn_state *st, int n_prompt, float *out, int *ids)
     return st->pos == n_prompt + N_STEPS ? 0 : -1;
 }
 
-#ifdef USE_METAL
 static void test_metal_vs_cpu(pn_model *cpu, pn_model *mt)
 {
     int v = cpu->config.n_vocab, ids0[N_STEPS + 1], ids1[N_STEPS + 1];

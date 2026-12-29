@@ -27,8 +27,10 @@
 #include "../include/moltra.h"
 #include "../src/audio/log_mel.h"
 #include "../src/core/engine.h"
+#include "../src/models/qwen3_asr_cache.h"
 #include "../src/models/qwen3_asr_load.h"
 #include "../src/models/qwen3_asr_ops_metal.h"
+#include "../src/models/qwen3_asr_pass.h"
 #include "qwen3_asr_tiny.h"
 
 #define DIR "build/test_qwen3_asr_ops_metal"
@@ -36,13 +38,15 @@
 #define ENC_TOL 1e-4
 
 static int g_failed;
-static uint32_t g_rng = 0x1234567u;
 
 static void check(int ok, const char *what)
 {
     printf("  %s: %s\n", ok ? "ok" : "FAIL", what);
     g_failed |= !ok;
 }
+
+#ifdef USE_METAL
+static uint32_t g_rng = 0x1234567u;
 
 static float urand(void)
 {
@@ -65,7 +69,6 @@ static double rel_err(const float *a, const float *b, size_t n)
     return n && ss > 0.0 ? worst / sqrt(ss / (double)n) : worst;
 }
 
-#ifdef USE_METAL
 /* The synthetic encoder: matrices carved out of one mapping, vectors on the heap. */
 typedef struct {
     pn_asr_hparams hp;
@@ -235,6 +238,7 @@ static pn_model *open_profile(const char *path, const char *profile)
     return m;
 }
 
+#ifdef USE_METAL
 /* The tiny model's encoder output for a tone (caller frees). */
 static float *tiny_encode(pn_model *m, int *n_tok)
 {
@@ -274,6 +278,45 @@ static int transcribes(pn_model *m, char *text, size_t cap)
     return rc;
 }
 
+/* The live re-decode cache on the Metal model: growing passes with the cache (decoder rows kept, state->pos rewound)
+ * give the raw text of uncached passes on a second state. */
+static void test_metal_cache(pn_model *mt)
+{
+    pn_state *st = pn_state_new(mt), *ref = pn_state_new(mt);
+    pn_asr_cache *c = pn_asr_cache_new();
+    size_t n_all = (size_t)12 * SR;
+    float *x = malloc(n_all * sizeof(float));
+    for (size_t i = 0; x && i < n_all; i++)
+        x[i] = 0.15f * sinf(2.0f * 3.14159265f * (220.0f + (float)(i / 8000) * 40.0f) * (float)i / SR);
+    const pn_asr_opts o = { NULL, NULL, 16, 1 };
+    char *raw = strdup("");
+    int same = st && ref && c && x, kept = 0;
+    for (int k = 1; same && k <= 6; k++) {
+        char *prefix = pn_asr_rollback_prefix(mt, raw, k - 1), *rc = NULL, *rr = NULL;
+        pn_asr_result a, b;
+        int ok = prefix && pn_asr_pass(mt, st, x, (size_t)k * 2 * SR, &o, prefix, c, &a, &rc) == 0 &&
+                 pn_asr_pass(mt, ref, x, (size_t)k * 2 * SR, &o, prefix, NULL, &b, &rr) == 0;
+        same = ok && strcmp(rc, rr) == 0;
+        kept += ok && pn_asr_cache_kept(c) > 0;
+        if (ok) {
+            pn_asr_result_free(&a);
+            pn_asr_result_free(&b);
+        }
+        free(raw);
+        raw = rr ? rr : strdup("");
+        free(rc);
+        free(prefix);
+    }
+    printf("    cached Metal passes keeping decoder rows: %d of 6\n", kept);
+    check(same && kept >= 5, "Metal: 6 cached passes (rows kept, the state rewound) = the uncached passes");
+    free(raw);
+    free(x);
+    pn_asr_cache_free(c);
+    pn_state_free(st);
+    pn_state_free(ref);
+}
+#endif
+
 static void test_tiny_profiles(const char *path)
 {
     pn_model_status s;
@@ -296,6 +339,7 @@ static void test_tiny_profiles(const char *path)
         check(transcribes(cpu, t0, sizeof t0) == 0 && transcribes(mt, t1, sizeof t1) == 0,
               "both profiles transcribe");
         printf("    texts %s\n", strcmp(t0, t1) == 0 ? "identical" : "differ (random weights, a near tie)");
+        test_metal_cache(mt);
     }
     pn_model_free(mt);
     setenv("PN_METAL_DISABLE", "1", 1);
