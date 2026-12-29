@@ -23,6 +23,7 @@
 #include "../src/core/engine.h"
 #include "../src/models/llama.h"
 #include "../src/models/zimage.h"
+#include "../src/formats/gguf_encode.h"
 #include "../src/formats/gguf_ingot.h"
 #include "../src/image/png.h"
 #include "../src/image/rgb.h"
@@ -33,6 +34,14 @@
 #define ZPATH DIR "/tiny_zimage.gguf"
 
 static tz_model TZ;
+static int R_SDCPP;   /* r_dit rounds as zim_dit_set_sdcpp_compat: the patches and silu(adaln) to bf16 */
+
+static float r_bf16(float v) {
+    const uint32_t u = (uint32_t)pn_float_to_bf16(v) << 16;
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return R_SDCPP ? f : v;
+}
 
 /* ---- naive references ---- */
 
@@ -154,7 +163,7 @@ static void r_dit(const float *x, int lh, int lw, float sigma, const float *cap,
         hid[i] = r_silu(hid[i]);
     r_lin(hid, 1, G("dit.t_embedder.mlp.2.weight"), G("dit.t_embedder.mlp.2.bias"), 256, 128, adaln);
     for (int i = 0; i < 256; i++)
-        sa[i] = r_silu(adaln[i]);
+        sa[i] = r_bf16(r_silu(adaln[i]));
     r_lin(sa, 1, G("dit.final_layer.adaLN_modulation.1.weight"), G("dit.final_layer.adaLN_modulation.1.bias"), d, 256,
           fscale);
     float *seq = calloc((size_t)rows * d, 4), *patch = malloc((size_t)n_img * pin * 4), *cn = malloc((size_t)n_cap * TZ_CAP * 4);
@@ -168,7 +177,7 @@ static void r_dit(const float *x, int lh, int lw, float sigma, const float *cap,
             for (int px = 0; px < 2; px++)
                 for (int c = 0; c < TZ_IN; c++)
                     patch[(size_t)i * pin + (py * 2 + px) * TZ_IN + c] =
-                        x[((size_t)c * lh + (i / tw) * 2 + py) * lw + (i % tw) * 2 + px];
+                        r_bf16(x[((size_t)c * lh + (i / tw) * 2 + py) * lw + (i % tw) * 2 + px]);
     float *img = seq + (size_t)capP * d;
     r_lin(patch, n_img, G("dit.x_embedder.weight"), G("dit.x_embedder.bias"), d, pin, img);
     for (int r = n_img; r < imgP; r++)
@@ -236,6 +245,26 @@ static void test_dit_matches_reference(void) {
     /* a different sigma changes the output (the timestep path is live) */
     ASSERT_INT_EQ(0, zim_dit_forward(m, x, LH, LW, 0.3f, cap, NC, ref));
     ASSERT_TRUE(rel_err(ours, ref, sizeof(ours) / 4) > 1e-3f);
+    zim_close(m);
+}
+
+/* sdcpp compat: the forward matches the reference rounded the same way; off again, the exact forward */
+static void test_dit_sdcpp_compat(void) {
+    zim_model *m = zim_open(ZPATH, ZIM_TE_F32);
+    ASSERT_NOT_NULL(m);
+    enum { LH = 8, LW = 12, NC = 7 };
+    float x[TZ_IN * LH * LW], cap[NC * TZ_CAP], plain[TZ_IN * LH * LW], ours[TZ_IN * LH * LW], ref[TZ_IN * LH * LW];
+    fill(x, sizeof(x) / 4, 11), fill(cap, sizeof(cap) / 4, 12);
+    ASSERT_INT_EQ(0, zim_dit_forward(m, x, LH, LW, 0.75f, cap, NC, plain));
+    zim_dit_set_sdcpp_compat(m, 1);
+    ASSERT_INT_EQ(0, zim_dit_forward(m, x, LH, LW, 0.75f, cap, NC, ours));
+    R_SDCPP = 1, r_dit(x, LH, LW, 0.75f, cap, NC, ref), R_SDCPP = 0;
+    const float e = rel_err(ours, ref, sizeof(ours) / 4), moved = rel_err(ours, plain, sizeof(ours) / 4);
+    printf("    compat rel err %.3g, vs exact %.3g\n", (double)e, (double)moved);
+    ASSERT_TRUE(e < 2e-5f && moved > 1e-4f);
+    zim_dit_set_sdcpp_compat(m, 0);
+    ASSERT_INT_EQ(0, zim_dit_forward(m, x, LH, LW, 0.75f, cap, NC, ours));
+    ASSERT_TRUE(memcmp(plain, ours, sizeof(plain)) == 0);
     zim_close(m);
 }
 
@@ -933,6 +962,7 @@ int main(void) {
         return 1;
     }
     RUN_TEST(dit_matches_reference);
+    RUN_TEST(dit_sdcpp_compat);
     RUN_TEST(dit_tap);
     RUN_TEST(vae_matches_reference);
     RUN_TEST(encoder_matches_reference);

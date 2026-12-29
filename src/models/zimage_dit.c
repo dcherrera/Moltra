@@ -18,6 +18,15 @@
 
 #include "../diffusion/pn_dit_host.h"
 
+/* f32 rounded to bf16 (nearest even) and widened back: ggml's input rounding for a bf16 weight (sdcpp_compat) */
+static float round_bf16(float v) {
+    uint32_t u;
+    memcpy(&u, &v, sizeof(u));
+    u = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+    memcpy(&v, &u, sizeof(v));
+    return v;
+}
+
 /* Per-forward buffers, sized for the longest row count. */
 typedef struct {
     const pn_dit_ops *o;
@@ -131,6 +140,12 @@ static int timestep(const zim_model *m, float sigma, pn_dit_buf **adaln, pn_dit_
     rc = rc ? rc : o->gemm(o->backend, *adaln, hid, &m->t_mlp2, 1);
     rc = rc ? rc : o->copy(o->backend, tmp, 0, *adaln, 0, 256);
     rc = rc ? rc : o->silu(o->backend, tmp, 256);
+    if (rc == 0 && m->sdcpp_compat) {
+        rc = o->download(o->backend, emb, tmp, 0, 256);
+        for (int i = 0; i < 256; i++)
+            emb[i] = round_bf16(emb[i]);
+        rc = rc ? rc : o->upload(o->backend, tmp, 0, emb, 256);
+    }
     rc = rc ? rc : o->gemm(o->backend, *fscale, tmp, &m->final_ada, 1);
     pn_dit_buf *tmpf[] = { e, hid, tmp };
     for (int i = 0; i < 3; i++)
@@ -145,6 +160,11 @@ void zim_dit_set_tap(zim_model *m, int (*fn)(void *user, const char *name, const
                      void *user) {
     if (m)
         m->tap = fn, m->tap_user = user;
+}
+
+void zim_dit_set_sdcpp_compat(zim_model *m, int on) {
+    if (m)
+        m->sdcpp_compat = on != 0;
 }
 
 /* The block tap (zim_dit_set_tap): rows [0, rows) of b to the host, then the tap. 0, or -1 (stopped or failed). */
@@ -184,6 +204,9 @@ int zim_dit_forward(zim_model *m, const float *x, int lh, int lw, float sigma, c
                     for (int c = 0; c < C; c++)
                         patches[((size_t)(ty * tw + tx)) * pin + (py * p + px) * C + c] =
                             x[((size_t)c * lh + ty * p + py) * lw + tx * p + px];
+    if (m->sdcpp_compat)
+        for (size_t i = 0; i < (size_t)n_img * pin; i++)
+            patches[i] = round_bf16(patches[i]);
     for (int i = 0; i < capP; i++)
         pos[i * 3] = i + 1;
     for (int i = 0; i < n_img; i++) {
