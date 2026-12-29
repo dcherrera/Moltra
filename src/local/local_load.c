@@ -134,7 +134,7 @@ static int check_units(const pn_hw_report *hw, const pn_unit_request *r, const i
     }
     for (int i = 0; i < n; i++) {
         const pn_hw_unit *u = find_unit(hw, units[i]);
-        if (!u || strcmp(u->type, r->unit_type) != 0 || !pn_hw_unit_available(u) ||
+        if (!u || strcmp(u->type, r->unit_type) != 0 || !pn_hw_unit_takes(u, r->share_die) ||
             u->mem_free < r->min_mem_per_unit) {
             snprintf(err, errlen, "unit %d is not a free %s with enough memory", units[i],
                      r->unit_type);

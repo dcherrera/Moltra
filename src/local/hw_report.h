@@ -65,6 +65,8 @@ typedef struct {
     bool     in_use_other;               /* mostly held by another program */
     char     model[MR_MAX_NAME];         /* first model on the unit, "" = free */
     int      n_models;                   /* models touching this unit */
+    int      n_llm;                      /* ... of which are not speech, transcription,
+                                          * music or frames models (they never share) */
     int      temperature_c;              /* -1 = not available */
 } pn_hw_unit;
 
@@ -135,6 +137,21 @@ int pn_hw_report_read_device(pn_hw_family family, int die, pn_hw_dev_mem *out);
 static inline bool pn_hw_unit_available(const pn_hw_unit *u)
 {
     return (u->n_models == 0 || strcmp(u->type, "mac-cpu") == 0) && !u->in_use_other;
+}
+
+/**
+ * pn_hw_unit_available, or (`share`, a small model) a unit holding exactly one model that is not
+ * an LLM and not held by another program: two small models, or a small one beside speech, never
+ * a coding/LLM model on either side.
+ *
+ * Thread-safe: yes
+ * Reentrant:   yes
+ * Signal-safe: yes
+ */
+static inline bool pn_hw_unit_takes(const pn_hw_unit *u, bool share)
+{
+    return pn_hw_unit_available(u) ||
+           (share && u->n_models == 1 && u->n_llm == 0 && !u->in_use_other);
 }
 
 /**

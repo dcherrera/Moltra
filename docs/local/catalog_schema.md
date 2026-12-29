@@ -68,6 +68,7 @@ same parser.
 | `hardware.unit_type` | `k80-gpu`, `p150`, `cpu`, or `mac-cpu` (a Mac in desktop mode; see [README.md](README.md#desktop-mode)) |
 | `hardware.count` | 1–8 units; `same_card` puts them on one card |
 | `hardware.per_card` | optional: whole cards, this many units on each (`count` 4, `per_card` 2 = two K80 boards, both GPUs of each; idle boards first, units in card order). Must divide `count`; not with `same_card`. |
+| `hardware.share_die` | optional, default false: a small model (`count` 1, `min_mem_per_unit` set and at most 2 GiB). With no free unit it may join one that holds a single speech, transcription, music or frames model, if it fits; it takes a free unit first. A unit holding an LLM never takes a second model, and no unit holds three. |
 | `hardware.min_mem_per_unit`, `min_host_ram` | bytes, 0 = no minimum |
 | `load.*` | as `moltra serve` `--ctx-cap`, `--max-sessions`, `--max-concurrent`, `--reasoning-budget`, `--mtp`. On a p150, `mtp: false` loads with no MTP head (`PN_TT_SPEC=0` for that load); `mtp: true` keeps the TT default |
 | `load.reasoning_reserve` | optional: tokens of `max_tokens` kept for the answer after a forced close (`--reasoning-reserve`). Absent = the serve default, 3072. Older boxes ignore it |

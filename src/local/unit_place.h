@@ -31,6 +31,9 @@ extern "C" {
 
 #define PN_UNIT_PLACE_MAX 8
 
+/** Largest min_mem_per_unit a share_die profile may declare: the bound that makes a model small. */
+#define PN_SHARE_DIE_MEM_MAX (2ULL << 30)
+
 typedef struct {
     char     unit_type[PN_HW_TYPE_MAX];  /* "k80-gpu", "p150", "cpu" */
     int      count;                      /* units wanted (>= 1) */
@@ -39,6 +42,10 @@ typedef struct {
                                           * (count 4, per_card 2 = two K80 boards, both
                                           * GPUs of each); 0 = no rule */
     uint64_t min_mem_per_unit;           /* bytes; 0 = no minimum */
+    bool     share_die;                  /* a small model: when no unit is free it may join one
+                                          * unit that holds a single non-LLM model
+                                          * (catalog hardware.share_die; its min_mem_per_unit
+                                          * is at most PN_SHARE_DIE_MEM_MAX) */
 } pn_unit_request;
 
 /**
@@ -49,6 +56,9 @@ typedef struct {
  * Signal-safe: yes
  */
 int pn_unit_count_free(const pn_hw_report *hw, const char *type, uint64_t min_mem);
+
+/** pn_unit_count_free, counting the units a share_die request may join too when `share`. */
+int pn_unit_count_free_for(const pn_hw_report *hw, const char *type, uint64_t min_mem, bool share);
 
 /** The host CPU: "cpu", or "mac-cpu" (desktop mode). CPU-resident loads take no dies. */
 bool pn_unit_type_is_cpu(const char *type);
