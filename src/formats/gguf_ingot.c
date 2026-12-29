@@ -9,6 +9,7 @@
  * @todo   None
  */
 #include "gguf_ingot.h"
+#include "gguf_dequant.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -162,6 +163,40 @@ void pn_gguf_set_decoder(pn_gguf_file *file, pn_gguf_decode_fn fn, void *ctx, in
 
 static bool picked(pn_gguf_tensor_pick pick, void *ctx, const char *name) {
     return !pick || pick(name, ctx);
+}
+
+/* A plain GGUF's released tensors leave this process's memory: the file pages wholly inside each
+ * (an edge page may hold a neighbour still in use) are dropped, out of the page cache as well, and
+ * fault back from the file if read again (the mapping is private and read-only: the same bytes). */
+#if defined(PN_GGUF_PLAIN_RED) && PN_GGUF_PLAIN_RED == 1
+#define PLAIN_KEEP 1   /* red: the pages stay */
+#else
+#define PLAIN_KEEP 0
+#endif
+static void release_plain(pn_gguf_file *file, pn_gguf_tensor_pick pick, void *ctx) {
+    const long sp = sysconf(_SC_PAGESIZE);
+    const uintptr_t page = sp > 0 ? (uintptr_t)sp : 4096, data = (uintptr_t)file->data;
+    if (PLAIN_KEEP || !file->data || file->overlay_base)   /* an overlay's tensors live in its own mapping */
+        return;
+    for (uint64_t i = 0; i < file->n_tensors; i++) {
+        const pn_gguf_tensor_info *t = &file->tensors[i];
+        if (!picked(pick, ctx, t->name.data))
+            continue;
+        uint64_t numel = 1;
+        for (uint32_t d = 0; d < t->n_dims && d < 4; d++)
+            numel *= t->dims[d];
+        const size_t bytes = pn_gguf_type_size(t->type, (size_t)numel);
+        if (t->offset > file->data_size || bytes > file->data_size - t->offset)
+            continue;
+        const uintptr_t lo = (data + (uintptr_t)t->offset + page - 1) / page * page;
+        const uintptr_t hi = (data + (uintptr_t)t->offset + bytes) / page * page;
+        if (hi <= lo)
+            continue;
+#ifdef MADV_PAGEOUT
+        madvise((void *)lo, (size_t)(hi - lo), MADV_PAGEOUT);
+#endif
+        madvise((void *)lo, (size_t)(hi - lo), MADV_DONTNEED);
+    }
 }
 
 /* One acquire's tensors to decode (indices into file->tensors), shared by the lanes. */
@@ -326,8 +361,11 @@ static void drop_payload(const coded_gguf *c, size_t entry) {
 
 void pn_gguf_release(pn_gguf_file *file, pn_gguf_tensor_pick pick, void *ctx) {
     coded_gguf *c = file ? file->coded : NULL;
-    if (!c)
+    if (!c) {
+        if (file)
+            release_plain(file, pick, ctx);
         return;
+    }
     uint8_t *base = file->mmap_base;
     for (uint64_t i = 0; i < file->n_tensors; i++) {
         if (!c->held[i] || !picked(pick, ctx, file->tensors[i].name.data))
