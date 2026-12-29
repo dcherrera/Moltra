@@ -913,7 +913,19 @@ LIB_DEPS   = $(LIB_OBJS:.o=.d)
 # Host tests link these objects (the same ones libmoltra.a is made of) instead of recompiling the
 # engine's sources in every test: the .c files become build/lib objects, anything else (the
 # strict-FP archives, Metal units) is passed through unchanged, in the same order as before.
-lib_obj = $(foreach s,$(1),$(if $(filter %.c,$(s)),$(LIB_OBJDIR)/$(s).o,$(s)))
+#
+# A red build (a -D<NAME>_RED or _MUT define in CC or CFLAGS: make CC="cc -DPN_X_RED=1" tests/t) must reach the
+# units that read the macro, so those units, and only those, are compiled from source into their own object
+# dir, build/lib-red-<hash of the defines>/. Every other unit stays the shared object. Without such a define
+# RED_DEFS is empty and nothing here costs anything. tests/red_guard.sh proves every red macro lands.
+red_empty :=
+red_space := $(red_empty) $(red_empty)
+red_def_name = $(firstword $(subst =, ,$(patsubst -D%,%,$(1))))
+RED_DEFS := $(sort $(foreach d,$(filter -D%,$(CC) $(CFLAGS)),$(if $(or $(filter %_RED %_MUT,$(call red_def_name,$(d))),$(findstring _RED_,$(call red_def_name,$(d))),$(findstring _MUT_,$(call red_def_name,$(d)))),$(d))))
+RED_PAT = $(subst $(red_space),|,$(strip $(foreach d,$(RED_DEFS),$(call red_def_name,$(d)))))
+RED_UNITS := $(if $(RED_DEFS),$(shell FOUNDRY='$(FOUNDRY)' sh tests/red_units.sh '$(RED_PAT)' $(LIB_C_ONLY)))
+RED_OBJDIR := $(if $(RED_DEFS),build/lib-red-$(word 1,$(shell echo '$(RED_DEFS)' | cksum)))
+lib_obj = $(foreach s,$(1),$(if $(filter %.c,$(s)),$(if $(filter $(s),$(RED_UNITS)),$(RED_OBJDIR),$(LIB_OBJDIR))/$(s).o,$(s)))
 PN_OBJ      = $(call lib_obj,$(PN_SRC))
 SERVE_OBJ   = $(call lib_obj,$(SERVE_SRC))
 FOUNDRY_OBJ = $(call lib_obj,$(FOUNDRY_SRC))
@@ -925,6 +937,17 @@ FOUNDRY_OBJ = $(call lib_obj,$(FOUNDRY_SRC))
 $(LIB_OBJDIR)/%.c.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
+.PHONY: red-info lib-c-only
+red-info:
+	@echo $(RED_OBJDIR) $(RED_UNITS)
+lib-c-only:
+	@echo $(LIB_C_ONLY)
+ifneq ($(RED_UNITS),)
+$(RED_OBJDIR)/%.c.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
+-include $(patsubst %,$(RED_OBJDIR)/%.d,$(RED_UNITS))
+endif
 
 # Same mechanism for the Objective-C Metal units.  A pattern rule, not one rule
 # per file, so a new kernel family unit needs no Makefile edit.
@@ -3486,6 +3509,10 @@ tests/test_qwen3_asr_stream: tests/test_qwen3_asr_stream.c $(QWEN3_ASR_TINY_SRC)
 # The live re-decode cache: kept mel frames, encoder windows and decoder rows equal a full re-feed (tiny model, CPU).
 tests/test_qwen3_asr_cache: tests/test_qwen3_asr_cache.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_cache.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# No host f32 embedding table: rows decoded on lookup (CPU), or read from the tied head on the die (CUDA).
+tests/test_llama_embd_rows: tests/test_llama_embd_rows.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_llama_embd_rows.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # The Metal units link as objects built with OBJCFLAGS (the rest of Foundry as usual).
 METAL_LIB_OBJ = $(patsubst %,$(LIB_OBJDIR)/%.o,$(METAL_SRC))

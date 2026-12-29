@@ -32,6 +32,7 @@
 #include "../models/tts.h"
 #include "../models/zimage.h"
 #include "../models/rife_model.h"
+#include "../models/vocoder_ops_cuda.h"
 #include "../models/qwen4exp.h"
 #include "../models/qwen4exp_serve.h"
 #include "../models/inkling2_engine.h"
@@ -585,6 +586,12 @@ bool pn_model_on_accelerator(const pn_model *model) {
     if (model && model->config.arch == PN_ARCH_RIFE && model->weights &&
         pn_rife_model_on_die((const pn_rife_model *)model->weights))
         return true;
+    /* Kokoro: the same, through the speech engine's op table. */
+    if (model && model->config.arch == PN_ARCH_KOKORO && model->weights) {
+        const pn_tts_backend *b = pn_tts_backend_of((pn_tts *)model->weights);
+        if (b && b->on_die)
+            return true;
+    }
     /* Qwen4: the engine handle says whether its forward is on the K80 dies. */
     if (model && model->forward == pn_qwen4exp_forward && model->weights &&
         pn_qwen4exp_engine_on_cuda((const pn_qwen4exp_engine *)model->weights))
@@ -1286,14 +1293,27 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         pn_logf("engine: no architecture detected, trying llama\n");
         arch = PN_ARCH_LLAMA;
     }
-    /* Kokoro: its own loader reads the file (plain GGUF or a kept .ingot) on the CPU (tts.h). */
+    /* Kokoro: its own loader reads the file (plain GGUF or a kept .ingot): on the placement's first die in a CUDA
+     * build (its vocoder ops, one die per process), else on the CPU (tts.h). */
     if (arch == PN_ARCH_KOKORO) {
         char why[256] = "out of memory";
         pn_model *model = calloc(1, sizeof(pn_model));
         pn_tts *t = NULL;
+        const struct pn_voc_ops *ops = NULL;
+        bool ops_ok = true;
 
+#ifdef USE_CUDA
+        if (!(opts && opts->cpu_only) && dies && n_dies > 0) {
+            int on = pn_voc_cuda_device();
+            if (on >= 0 && on != dies[0])
+                ops_ok = false, snprintf(why, sizeof(why), "speech is on die %d already; one die per process", on);
+            else
+                ops_ok = (ops = pn_voc_ops_cuda(dies[0], why, sizeof(why))) != NULL;
+        }
+#endif
         pn_gguf_close(gguf);
-        if (!model || !(model->path = strdup(path)) || !(t = pn_tts_open(path, why, sizeof(why)))) {
+        if (!model || !ops_ok || !(model->path = strdup(path)) ||
+            !(t = pn_tts_open_ops(path, ops, why, sizeof(why)))) {
             pn_load_guard_refuse(path, why);
             if (model) free(model->path);
             free(model);

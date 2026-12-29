@@ -73,6 +73,11 @@ jobs:
       - name: Host tests (shard ${{ matrix.shard }} of ${{ env.TEST_SHARDS }})
         run: make -j4 PORTABLE=1 USE_BLAS=1 TEST_SHARDS=${{ env.TEST_SHARDS }} TEST_SHARD=${{ matrix.shard }} test
 
+      # A red build (CC="cc -D..._RED") must reach the engine unit it changes: a red that passes fails the build.
+      - name: Red builds reach the engine and fail
+        if: matrix.shard == 4
+        run: sh tests/red_guard.sh && JOBS=-j4 sh tests/red_proofs.sh
+
       - name: Library and header names (libmoltra.a, moltra.h + the old names)
         if: matrix.shard == 4
         run: make -j4 PORTABLE=1 USE_BLAS=1 libmoltra.a >build/lib_build.log 2>&1 && sh tests/lib_names.sh || { tail -50 build/lib_build.log; exit 1; }
@@ -126,3 +131,6 @@ jobs:
 
       - name: Library and header names (libmoltra.a, moltra.h + the old names)
         run: make -j4 PORTABLE=1 USE_BLAS=1 libmoltra.a >build/lib_build.log 2>&1 && sh tests/lib_names.sh || { tail -50 build/lib_build.log; exit 1; }
+
+      - name: Red builds reach the engine and fail
+        run: sh tests/red_guard.sh && JOBS=-j4 sh tests/red_proofs.sh

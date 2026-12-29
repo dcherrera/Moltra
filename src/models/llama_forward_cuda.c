@@ -117,6 +117,52 @@ static void llama_gpu_drop_weight_pages(const pn_model *model)
                 "(errno %d); host cache not dropped\n", errno);
 }
 
+/* qw->embd_row: token's row of the tied head on the die, which holds token_embd's values as stored. */
+static int gpu_embd_row(void *ctx, uint32_t token, float *out)
+{
+    pn_llama_gpu *g = ctx;
+#if defined(PN_LLAMA_EMBD_RED) && PN_LLAMA_EMBD_RED == 1   /* red: the next token's row */
+    token = (token + 1) % (uint32_t)g->output.rows;
+#endif
+    return llama_gpu_weight_row_f32(&g->output, (int)token, g->h_embd_raw, out);
+}
+
+/* Whether the embedding lookups read token_embd's GGUF bytes (llama.c's rows: no table, not the die). */
+static bool rows_read_gguf(const pn_llama_qweights *qw)
+{
+    return !qw->tok_embd && qw->embd_row && qw->embd_row_ctx == qw;
+}
+
+/* A tied head on the die in its stored values (F32, F16, BF16) holds every embedding row exactly: the
+ * lookups read a row there (n_embd values a token), and the host keeps neither an f32 table nor
+ * token_embd's bytes. 1 when it switched. PN_LLAMA_EMBD_HOST=1 (the comparison arm) keeps the host's. */
+static int embd_rows_to_die(pn_model *model, pn_llama_gpu *g)
+{
+    pn_llama_qweights *qw = (pn_llama_qweights *)model->weights;
+    const pn_gguf_tensor_info *embd = pn_gguf_find_tensor(qw->gguf, "token_embd.weight");
+    const char *host = getenv("PN_LLAMA_EMBD_HOST");
+    if ((host && host[0] == '1') || (!qw->tok_embd && !rows_read_gguf(qw)) || !embd ||
+        qw->output.data != (const char *)qw->gguf->data + embd->offset || !llama_gpu_weight_row_exact(&g->output) ||
+        g->output.rows != qw->n_vocab || g->output.cols != qw->n_embd)
+        return 0;
+    const size_t table = qw->tok_embd ? (size_t)qw->n_vocab * (size_t)qw->n_embd * sizeof(float) : 0;
+    qw->embd_row = gpu_embd_row;
+    qw->embd_row_ctx = g;
+    free(qw->tok_embd);
+    qw->tok_embd = NULL;
+    fprintf(stderr, "llama: embedding rows read from the head on the die (host table freed: %zu MiB)\n", table >> 20);
+    return 1;
+}
+
+/* Token's embedding row on the host: tok_embd's, or one read on the die into g->h_embd. */
+static const float *embd_of(const pn_llama_qweights *qw, pn_llama_gpu *g, uint32_t token)
+{
+    if (qw->tok_embd)
+        return qw->tok_embd + (size_t)token * g->n_embd;
+    pn_llama_embd_row(qw, token, g->h_embd);
+    return g->h_embd;
+}
+
 /* A coded GGUF (.ingot) uploads layer by layer: decode a layer's tensors, upload them,
  * give the decoded bytes back, so the host holds one layer. A plain GGUF: no-ops. */
 static bool pick_layer(const char *name, void *ctx)
@@ -136,6 +182,13 @@ static bool pick_embd(const char *name, void *ctx)
 {
     (void)ctx;
     return strcmp(name, "token_embd.weight") == 0;
+}
+
+/* The head's tensors to give back after its upload: token_embd stays while the lookups read it. */
+static bool pick_head_done(const char *name, void *ctx)
+{
+    return strcmp(name, "output.weight") == 0 ||
+           (strcmp(name, "token_embd.weight") == 0 && !rows_read_gguf((const pn_llama_qweights *)ctx));
 }
 
 int pn_llama_gpu_upload(pn_model *model)
@@ -216,10 +269,11 @@ int pn_llama_gpu_upload_fmt(pn_model *model, pn_llama_gpu_format fmt)
 #endif
     }
 
-    /* The head: token_embd's bytes are only the head's when tied (the lookup reads the
-     * f32 copy), so an untied head's file gives them back before decoding output.weight. */
+    /* The head: token_embd's bytes are only the head's when tied (the lookup reads the f32 copy, or its
+     * rows from these bytes, which then stay), so an untied head's file gives them back before decoding
+     * output.weight. */
     pn_gguf_tensor_info *embd = pn_gguf_find_tensor(qw->gguf, "token_embd.weight");
-    if (embd && qw->output.data != (const char *)qw->gguf->data + embd->offset)
+    if (embd && qw->output.data != (const char *)qw->gguf->data + embd->offset && !rows_read_gguf(qw))
         pn_gguf_release(qw->gguf, pick_embd, NULL);
     if (pn_gguf_acquire(qw->gguf, pick_head, NULL, 0) != 0)
         goto fail;
@@ -230,7 +284,7 @@ int pn_llama_gpu_upload_fmt(pn_model *model, pn_llama_gpu_format fmt)
         fprintf(stderr, "llama: LM head not GPU-resident; aborting GPU upload\n");
         goto fail;
     }
-    pn_gguf_release(qw->gguf, pick_head, NULL);
+    pn_gguf_release(qw->gguf, pick_head_done, qw);
 
     /* Persistent per-token scratch. */
     g->q_rows = q_rows;
@@ -251,10 +305,12 @@ int pn_llama_gpu_upload_fmt(pn_model *model, pn_llama_gpu_format fmt)
     g->h_k    = malloc((size_t)kv_rows * sizeof(float));
     g->h_v    = malloc((size_t)kv_rows * sizeof(float));
     g->h_attn = malloc((size_t)q_rows * sizeof(float));
+    g->h_embd = malloc((size_t)cfg->n_embd * sizeof(float));
+    g->h_embd_raw = malloc((size_t)cfg->n_embd * sizeof(uint16_t));
     if (!g->d_hidden || !g->d_normed || !g->d_q || !g->d_k || !g->d_v ||
         !g->d_attn || !g->d_attn_proj || !g->d_gate || !g->d_up ||
         !g->d_ffn_out || !g->d_logits || !g->h_q || !g->h_k || !g->h_v ||
-        !g->h_attn)
+        !g->h_attn || !g->h_embd || !g->h_embd_raw)
         goto fail;
 
     g->format = fmt;
@@ -267,6 +323,8 @@ int pn_llama_gpu_upload_fmt(pn_model *model, pn_llama_gpu_format fmt)
 
     g->loaded = 1;
     model->gpu = g;
+    if (embd_rows_to_die(model, g))
+        pn_gguf_release(qw->gguf, pick_embd, NULL);   /* the die gives the rows: token_embd's bytes go */
     /* Weights are fully device-resident now — drop the host mmap page cache
      * (gated on QWEN35_DROP_WEIGHTS until validated on a K80 host). */
     llama_gpu_drop_weight_pages(model);
@@ -304,6 +362,11 @@ void pn_llama_gpu_free(pn_model *model)
     if (!model || !model->gpu)
         return;
     pn_llama_gpu *g = (pn_llama_gpu *)model->gpu;
+    pn_llama_qweights *qw = (pn_llama_qweights *)model->weights;
+    if (qw && qw->embd_row_ctx == g) {   /* only freed with the model: its rows go with the die */
+        qw->embd_row = NULL;
+        qw->embd_row_ctx = NULL;
+    }
     llama_cuda_kv_release(model, g);   /* the bound sequence's KV back to its host tensors */
     llama_cuda_on_die_free(g);
     if (g->layers) {
@@ -338,6 +401,8 @@ void pn_llama_gpu_free(pn_model *model)
     free(g->h_k);
     free(g->h_v);
     free(g->h_attn);
+    free(g->h_embd);
+    free(g->h_embd_raw);
     if (g->ctx)
         fc_cuda_ctx_free(g->ctx);
     free(g);
@@ -466,8 +531,7 @@ static tm_tensor *forward_on_die(pn_model *model, pn_llama_gpu *g, uint32_t toke
         llama_cuda_kv_release(model, g);
         return NULL;
     }
-    const float *row = state->embd_override ? state->embd_override
-                                            : qw->tok_embd + (size_t)token * g->n_embd;
+    const float *row = state->embd_override ? state->embd_override : embd_of(qw, g, token);
     fc_buffer_from_cpu(g->d_hidden, row);
     int32_t pos32 = pos;
     fc_buffer_from_cpu_n(g->d_pos, &pos32, sizeof pos32);
@@ -511,8 +575,7 @@ tm_tensor *pn_llama_forward_cuda(pn_model *model, uint32_t token, pn_state *stat
     if (state->embd_override)
         fc_buffer_from_cpu(g->d_hidden, state->embd_override);
     else
-        fc_buffer_from_cpu(g->d_hidden,
-                           qw->tok_embd + (size_t)token * n_embd);
+        fc_buffer_from_cpu(g->d_hidden, embd_of(qw, g, token));
 
     float *scores = malloc((size_t)max_seq * sizeof(float));
     if (!scores)

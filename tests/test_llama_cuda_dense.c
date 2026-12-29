@@ -288,8 +288,12 @@ static void run_gpu(pn_model *m, const cpu_ref *ref, int strict)
     tm_tensor *lc = per_token(m, m->forward, sc, prompt, n);
     const pn_llama_qweights *qw = (const pn_llama_qweights *)m->weights;
     const float **rows = calloc((size_t)n, sizeof *rows);
-    for (int i = 0; i < n; i += 2)   /* every other row through the override path */
-        rows[i] = qw->tok_embd + (size_t)prompt[i] * m->config.n_embd;
+    float *row_buf = malloc((size_t)n * (size_t)m->config.n_embd * sizeof(float));
+    for (int i = 0; rows && row_buf && i < n; i += 2) {   /* every other row through the override path */
+        float *r = row_buf + (size_t)i * (size_t)m->config.n_embd;
+        pn_llama_embd_row(qw, prompt[i], r);   /* the die holds the rows once the host table is gone */
+        rows[i] = r;
+    }
     tm_tensor *ld = prefill_rows(m, sd, prompt, rows, n);
     CHECK(lb && lc && ld, "B-D: every run produced logits");
     if (!lb || !lc || !ld)
@@ -309,6 +313,7 @@ static void run_gpu(pn_model *m, const cpu_ref *ref, int strict)
     same_tokens("D: override-row prefill vs B", gb, go, n_gen, 1);
     check_snapshot_roundtrip(m, sb, gb[n_gen - 1], 8);
     free(rows);
+    free(row_buf);
     pn_state_free(sb); pn_state_free(sc); pn_state_free(sd);
 }
 

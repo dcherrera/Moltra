@@ -43,7 +43,7 @@ arm() {  # arm <name> <file> <perl substitution> <expect PASS|FAIL>
         if cmp -s "$work/pristine/$file" "$dir/$file"; then
             echo "$name: mutation did not apply: BROKEN"; return 1
         fi
-        rm -f "$dir/${file%.c}.o" "$dir/tests/qwen4exp_slots_k80"   # make 3.81: same-second edits
+        rm -f "$dir/${file%.c}.o" "$dir/build/lib/$file.o" "$dir/tests/qwen4exp_slots_k80"   # make 3.81: same-second edits
         if ! build "$dir"; then echo "$name: build failed (see $dir/build.log): BROKEN"; return 1; fi
     else
         dir="$work/pristine"

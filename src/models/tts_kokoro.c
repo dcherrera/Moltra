@@ -126,7 +126,8 @@ pn_tts_backend *pn_tts_kokoro_backend(const char *path, const struct pn_voc_ops 
     for (int i = 0; i < nv; i++)
         k->names[i] = pn_kokoro_voice_name(k->m, i);
     *b = (pn_tts_backend){ .self = k, .rate = PN_KOKORO_RATE, .max_phonemes = PN_KOKORO_MAX_IDS - 2,
-                           .normalize_default = 1, .begin = kk_begin, .phonemize = kk_phonemize,
+                           .normalize_default = 1, .on_die = ops && strcmp(ops->name, "cpu") != 0,
+                           .begin = kk_begin, .phonemize = kk_phonemize,
                            .synth = kk_synth, .close = kk_close, .voices = kk_voices };
     return b;
 fail:
