@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version": 15,
+  "version": 16,
   "published": "2026-12-28",
   "models": [
     {
@@ -1061,8 +1061,47 @@
       ],
       "profiles": [
         {
-          "id": "mac-cpu-bf16",
+          "id": "mac-metal-bf16",
           "rank": 1,
+          "hardware": {
+            "unit_type": "mac-cpu",
+            "count": 1,
+            "min_mem_per_unit": 7420000000,
+            "min_host_ram": 0
+          },
+          "load": {
+            "ctx_cap": 5311,
+            "max_sessions": 1,
+            "max_concurrent": 0,
+            "reasoning_budget": 0,
+            "mtp": false
+          },
+          "options": {
+            "kv_type": "fp32",
+            "ctx_min": 2048,
+            "ctx_max": 17011,
+            "sessions_max": 1,
+            "mem": {
+              "fixed": 6200000000,
+              "ctx_per_token": 0,
+              "per_session": 0,
+              "kv_per_token": 229376
+            }
+          },
+          "measured": {
+            "rtf": {
+              "p50": 0.32,
+              "p95": 0.57
+            },
+            "wer": {
+              "clean": 1.6,
+              "other": 3.6
+            }
+          }
+        },
+        {
+          "id": "mac-cpu-bf16",
+          "rank": 2,
           "hardware": {
             "unit_type": "mac-cpu",
             "count": 1,
@@ -1101,7 +1140,7 @@
         },
         {
           "id": "k80-bf16",
-          "rank": 2,
+          "rank": 3,
           "hardware": {
             "unit_type": "k80-gpu",
             "count": 1,
