@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 #include "engine.h"
+#include "pn_fbits.h"
 #include "../models/qwen3_asr_load.h"
 #include "../models/qwen3_asr_ops_metal.h"
 #include "../models/llama_metal.h"
@@ -2377,8 +2378,7 @@ static int sampler_cmp_desc(const void *pa, const void *pb) {
  * a dense row by definition. Kept local so engine.c still builds without CUDA. */
 #define PN_SURV_MAX 256
 
-/* Bit pattern of -INFINITY as written by the sparse-logits producer. */
-#define PN_NEG_INF_BITS 0xff800000u
+/* PN_NEG_INF_BITS (pn_fbits.h): the -inf bit pattern the sparse-logits producers write. */
 
 _Static_assert(sizeof(float) == sizeof(uint32_t),
                "sparse-survivor detection punnes float through uint32_t");
@@ -3475,7 +3475,7 @@ static void sampler_dist_check(const float *logits, int n_vocab, const pn_sampli
             }
         }
     }
-    for (i = 0; i < n_vocab; i++) sparse[i] = -INFINITY;
+    for (i = 0; i < n_vocab; i++) sparse[i] = pn_f32_neg_inf();
     for (i = 0; i < n; i++) sparse[top[i]] = logits[top[i]];
     g_dist.draws++;
     if (!score_all && pn_sampler_topn_row_verdict(sparse, n_vocab, &p, recent, n_recent,
@@ -5516,7 +5516,7 @@ uint32_t pn_spec_sample_choose(void *opaque, const uint32_t *index, const float 
     const int row = c->row_index++;
 
     for (i = 0; i < (uint32_t)c->n_vocab; i++)
-        c->row[i] = -INFINITY;
+        c->row[i] = pn_f32_neg_inf();
     for (i = 0; i < count; i++)
         if (index[i] < (uint32_t)c->n_vocab)
             c->row[index[i]] = value[i];

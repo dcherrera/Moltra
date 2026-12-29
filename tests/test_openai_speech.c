@@ -388,6 +388,8 @@ static void test_errors(fake_target *t)
     expect_refused(t, "{\"input\":\"\"}", "HTTP/1.1 400", "must not be empty", "E: empty input");
     expect_refused(t, "{\"voice\":\"af_heart\"}", "HTTP/1.1 400", "missing_required_parameter", "E: no input");
     expect_refused(t, "{\"input\":\"x\",\"speed\":3}", "HTTP/1.1 400", "\"param\":\"speed\"", "E: speed range");
+    expect_refused(t, "{\"input\":\"x\",\"exaggeration\":\"x\"}", "HTTP/1.1 400", "\"param\":\"exaggeration\"",
+                   "E: a number field given a string");
     expect_refused(t, "{\"input\":\"x\",\"stream\":true,\"stream_format\":\"audio\"}", "HTTP/1.1 400",
                    "\"param\":\"stream\"", "E: stream true with an audio stream");
     expect_refused(t, "{\"input\":\"x\",\"lang\":\"fr\"}", "HTTP/1.1 400", "\"param\":\"lang\"", "E: lang");

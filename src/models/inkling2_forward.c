@@ -21,6 +21,7 @@
 #include "inkling2.h"
 #include "inkling2_sumorder.h"
 #include "inkling2_attnprobe.h"
+#include "../core/pn_fbits.h"
 #include "tt/tests/ft_tt_ikres_model.h"
 
 #define MAX_BLOCKS 16
@@ -420,7 +421,7 @@ static void shadow_attn(const pn_ik_model *m, const pn_ik_layer *L, int il, cons
         long ns = 0;
 
         if (V->kind >= 4) { /* a mix variant: its attention is ref64's or fixcard's (shadow_route) */
-            g_sh_err[vi][0] = g_sh_err[vi][1] = g_sh_err[vi][2] = NAN;
+            g_sh_err[vi][0] = g_sh_err[vi][1] = g_sh_err[vi][2] = pn_f32_nan();
             continue;
         }
         for (int h = 0; h < H && V->kind < 2; h++) {
@@ -463,8 +464,8 @@ static void shadow_attn(const pn_ik_model *m, const pn_ik_layer *L, int il, cons
             memcpy(o0, ov, (size_t)QD * sizeof(float));
         for (int i = 0; i < QD; i++)
             eo += (double)(ov[i] - o0[i]) * (double)(ov[i] - o0[i]), no += (double)o0[i] * (double)o0[i];
-        g_sh_err[vi][0] = V->kind == 0 && ns ? (float)sqrt(es / (double)ns) : (V->kind == 0 ? 0.0f : NAN);
-        g_sh_err[vi][1] = V->kind == 0 ? (float)(ew / (double)H) : NAN;
+        g_sh_err[vi][0] = V->kind == 0 && ns ? (float)sqrt(es / (double)ns) : (V->kind == 0 ? 0.0f : pn_f32_nan());
+        g_sh_err[vi][1] = V->kind == 0 ? (float)(ew / (double)H) : pn_f32_nan();
         g_sh_err[vi][2] = no > 0.0 ? (float)sqrt(eo / no) : 0.0f;
         for (int i = 0; i < QD; i++)
             ov[i] *= sigmoidf(gate[i]);
@@ -1132,7 +1133,7 @@ head:
                 g_mv_failed = 1;
             } else {
                 for (int i = 0; i < hp->vocab; i++)
-                    logits[i] = -INFINITY;
+                    logits[i] = pn_f32_neg_inf();
                 for (int t = 0; t < m->head_topn; t++)
                     if (ids[t] >= 0 && ids[t] < hp->vocab)
                         logits[ids[t]] = softcap(hp, vals[t]);
