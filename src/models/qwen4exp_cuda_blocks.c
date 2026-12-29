@@ -41,6 +41,30 @@ int pn_q4c_gdn_proj(pn_q4c *g, fc_cuda_ctx *c, const pn_q4c_gdn *d, pn_q4c_scrat
     return rc ? -1 : 0;
 }
 
+/* The one-token recurrence: fc_ssm_recurrence_seq at one position is fc_ssm_recurrence's op order,
+ * and its warp kernels keep the tree (foundry ssm_gated_delta.cu) in a fraction of the block
+ * kernel's time. The megakernel registers only fc_ssm_recurrence, so it keeps that one.
+ * PN_Q4_GDN_RED (test-only red proof, never set in a shipped build): 1 nudges the scale one ulp. */
+#ifndef PN_Q4_GDN_RED
+#define PN_Q4_GDN_RED 0
+#endif
+void pn_q4c_gdn_recurrence(pn_q4c *g, fc_cuda_ctx *c, fc_buffer *state, fc_buffer *q, fc_buffer *k,
+                           fc_buffer *v, fc_buffer *gdec, fc_buffer *beta, fc_buffer *y, int nv,
+                           int S) {
+    static int warp = -1;
+    if (warp < 0) {
+        const char *e = getenv("PN_QWEN4_GDN_WARP");
+        warp = !(e && e[0] == '0');
+    }
+    float scale = 1.0f / sqrtf((float)S);
+    if (PN_Q4_GDN_RED == 1)
+        scale = nextafterf(scale, 1.0f);
+    if (warp && !pn_q4c_mk_on(g))
+        fc_ssm_recurrence_seq_ctx(c, state, q, k, v, gdec, beta, y, nv, S, 1, scale, NULL);
+    else
+        fc_ssm_recurrence_ctx(c, state, q, k, v, gdec, beta, y, nv, S, scale);
+}
+
 /* Gated DeltaNet on m -> core_l over the rank's k- and v-heads; n tokens scan the
  * conv and recurrent state in order. */
 int pn_q4c_gdn_core(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
@@ -63,8 +87,8 @@ int pn_q4c_gdn_core(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
         pn_q4c_mk_group_end(g, c);
         fc_ssm_qknorm_gqa_ctx(c, s->conv_out, s->qg, s->kg, s->vg, nk, nv / nk, S, S * nk, S * nv,
                               hp->rms_eps);
-        fc_ssm_recurrence_ctx(c, st->ssm_state, s->qg, s->kg, s->vg, s->gdec, s->beta, s->ys, nv,
-                              S, 1.0f / sqrtf((float)S));
+        pn_q4c_gdn_recurrence(g, c, st->ssm_state, s->qg, s->kg, s->vg, s->gdec, s->beta, s->ys,
+                              nv, S);
     } else {
         fc_sigmoid_ctx(c, s->beta, n * nv);
         fc_ssm_decay_gate_nx_ctx(c, s->alpha, d->dt, d->a, s->gdec, nv, n);

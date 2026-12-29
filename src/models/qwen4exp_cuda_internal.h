@@ -554,6 +554,12 @@ int pn_q4c_xchg_zero(struct pn_qwen4exp_cuda *g);
 int pn_q4c_gdn_proj(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *c, const pn_q4c_gdn *d,
                     pn_q4c_scratch *s, int n);
 
+/** One token's GDN recurrence on state: the one-position scan (warp kernels, the same bits as
+ * fc_ssm_recurrence), or fc_ssm_recurrence itself with megakernels on or PN_QWEN4_GDN_WARP=0. */
+void pn_q4c_gdn_recurrence(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *c, fc_buffer *state,
+                           fc_buffer *q, fc_buffer *k, fc_buffer *v, fc_buffer *gdec,
+                           fc_buffer *beta, fc_buffer *y, int nv, int S);
+
 /** Free every device weight. NULL-safe pieces. */
 void pn_q4c_weights_free(struct pn_qwen4exp_cuda *g);
 
