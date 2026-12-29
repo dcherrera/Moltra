@@ -2533,6 +2533,11 @@ tests/test_gguf_ingot: tests/test_gguf_ingot.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(
 	$(CC) $(CFLAGS) -o $@ tests/test_gguf_ingot.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# A plain GGUF's released tensors leave the process's memory and read back the same (tiny).
+tests/test_gguf_release_plain: tests/test_gguf_release_plain.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_gguf_release_plain.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # Batched-prefill causality (reference-free) on every qwen35 batched path the build has:
 # CUDA forward_batch + 9b/9c, TT prefill. SKIPs without PN_QWEN35_MODEL or such a path.
 # Red proof: tests/causality_red/run_red.sh.

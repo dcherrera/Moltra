@@ -604,6 +604,7 @@ int pn_q4c_trunk_acquire(pn_q4c *g) {
 
 void pn_q4c_trunk_release(pn_q4c *g) {
     pn_gguf_release(g->m->trunk_file, NULL, NULL);
+    pn_gguf_release(g->m->engram_file, NULL, NULL);   /* a GGUF engram shard: its rows are on the dies */
     struct pn_q4c_ingot *d = g->ingot;
     if (!d)
         return;
