@@ -2,6 +2,8 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 #include "engine.h"
 #include "../models/qwen3_asr_load.h"
+#include "../models/qwen3_asr_ops_metal.h"
+#include "../models/llama_metal.h"
 #include "../models/qwen3tts_model.h"
 #include "../models/qwen3tts_cp_dev.h"
 #include "../models/llama_q8_load.h"
@@ -1665,6 +1667,13 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         }
         /* The KV ring is eager f32: size it to one piece, not the session default. */
         model->config.ctx_cap = pn_asr_ring_cap(model->config.ctx_cap, &((pn_qwen3_asr_model *)model->asr)->hp);
+        /* mac-metal-*: decoder and encoder on the Apple GPU, both or neither; else the CPU, the reason in the status. */
+        if (opts && opts->metal && (pn_llama_metal_upload(model, asr_err, sizeof(asr_err)) != 0 ||
+                                    pn_qwen3_asr_metal_attach(model, model->asr, asr_err, sizeof(asr_err)) != 0)) {
+            pn_llama_metal_unload(model);
+            snprintf(model->backend_note, sizeof(model->backend_note), "Metal unavailable (%s); on the CPU", asr_err);
+            pn_logf("engine: qwen3asr: %s\n", model->backend_note);
+        }
 #if defined(USE_CUDA) && defined(PN_HAVE_ASR_CUDA)
         if (pn_qwen3_asr_cuda_attach(model, model->asr, asr_err, sizeof(asr_err)) != 0) {
             pn_logf("engine: qwen3asr: %s", asr_err);
@@ -1766,6 +1775,7 @@ void pn_model_free(pn_model *model) {
 
     if (model->vision) pn_vision_free((pn_vision_model *)model->vision);
     if (model->asr) pn_qwen3_asr_free(model->asr);
+    pn_llama_metal_unload(model);   /* before the weights it binds */
     if (model->tts) pn_q3tts_free(model->tts);
 
 #ifdef USE_TT
@@ -2014,6 +2024,7 @@ void pn_state_free(pn_state *state) {
         return;
     }
     if (state->kv_cache) {
+        pn_llama_metal_kv_forget(state->kv_cache);   /* no Metal view outlives the ring */
         pn_llama_kv_cache_free((pn_llama_kv_cache *)state->kv_cache);
     }
     if (state->arena) {
