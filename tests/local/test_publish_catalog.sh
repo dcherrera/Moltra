@@ -19,6 +19,11 @@ pass=0; fail=0
 check() { if "${@:2}"; then echo "PASS $1"; pass=$((pass + 1)); else echo "FAIL $1"; fail=$((fail + 1)); fi; }
 has() { grep -q -- "$2" "$1"; }
 
+# Both scripts start with their shebang: lines above it ran before $here was set (make -C "").
+for s in tools/local/publish_catalog.sh tools/local/sign_catalog.sh; do
+    check "$s starts with #!/bin/bash" [ "$(head -1 "$s")" = "#!/bin/bash" ]
+done
+
 # hf upload <repo> <dir> . --commit-message M --quiet: copy <dir> into the file:// repo and log
 # the call; FAKE_HF_DROP=1 says it uploaded but lands nothing.
 cat > "$out/bin/hf" <<'EOF'
