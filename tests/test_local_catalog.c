@@ -595,6 +595,11 @@ static void test_transcription_measured(void)
                   a->files[0].ingot.keep && mp && mp->measured.rtf_p95 > 0 && mp->measured.wer_other > 0 &&
                   pn_load_option_need(&mp->options, mp->ctx_cap, 1) > 7000000000ull,
               "catalog.json: qwen3-asr-1.7b, a kept .ingot, mac-cpu-bf16 with RTF, WER and its memory need");
+        const pn_cat_profile *gp = a ? pn_cat_find_profile(a, "mac-metal-bf16") : NULL;
+        CHECK(gp && mp && strcmp(gp->hardware.unit_type, "mac-cpu") == 0 && gp->rank < mp->rank &&
+                  gp->measured.rtf_p95 > 0 && gp->measured.rtf_p95 < mp->measured.rtf_p95 && gp->measured.wer_other > 0 &&
+                  pn_load_option_need(&gp->options, gp->ctx_cap, 1) > pn_load_option_need(&mp->options, mp->ctx_cap, 1),
+              "catalog.json: mac-metal-bf16 on the mac-cpu unit, ranked before mac-cpu-bf16, faster, a little more memory");
         const pn_cat_profile *kp = a ? pn_cat_find_profile(a, "k80-bf16") : NULL;
         uint64_t kneed = kp ? pn_load_option_need(&kp->options, kp->ctx_cap, 1) : 0;
         CHECK(kp && strcmp(kp->hardware.unit_type, "k80-gpu") == 0 && kp->hardware.count == 1 &&
