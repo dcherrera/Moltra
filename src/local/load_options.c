@@ -141,7 +141,7 @@ static uint64_t best_free_device(const pn_cat_profile *p, const pn_hw_report *hw
 
     for (int i = 0; i < hw->n_units; i++) {
         const pn_hw_unit *u = &hw->units[i];
-        if (strcmp(u->type, p->hardware.unit_type) == 0 && pn_hw_unit_available(u) &&
+        if (strcmp(u->type, p->hardware.unit_type) == 0 && pn_hw_unit_takes(u, p->hardware.share_die) &&
             u->mem_free + reserve > best)
             best = u->mem_free + reserve;
     }
