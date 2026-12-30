@@ -27,7 +27,12 @@
  * The reference feeds streaming audio as given, so the re-decodes do not normalise. A dictation's re-decodes share a
  * cache (qwen3_asr_cache.h): each recomputes only the mel frames, encoder windows and decoder rows the new audio
  * changes, with the same result.
- * Wake: every interval_s of new audio one re-decode of the last window_s seconds, no prefix; older audio is dropped.
+ * Wake: every interval_s of new audio one re-decode of the last window_s seconds from its last pause (WAKE_PAUSE_S of
+ * quiet, the 100 ms measure the split uses; or the session's start, where listening began), no prefix; older audio is
+ * dropped. A window with no such start (speech runs across its start: its first word is a fragment) or no sound after
+ * it is not decoded, and the text is cleared: the wake word must follow a pause, and a cut word or silence never reads
+ * as it. A wake pass writes at most WAKE_MAX_TOKENS (the wake word is in the first words). A dictate starts no
+ * earlier than the last wake pass's start, so no speech before the wake word joins it.
  * pn_asr_stream_append + pn_asr_stream_update split a push for a caller that decodes off the push (the serve's
  * background sessions): append only buffers; update runs at most one re-decode, to the latest whole chunk, so a
  * decode that fell behind catches up in one pass (the chunks it skipped still count for the prefix rule).
@@ -54,6 +59,8 @@
 #define UNFIXED_TOKENS 5   /* the reference unfixed_token_num */
 #define ASR_RATE 16000
 #define QUIET_PASS_S 0.3   /* a dictation skips a pass over quiet audio once the last pass ended on this much quiet */
+#define WAKE_PAUSE_S 0.3   /* wake: a pass starts after this much quiet (keeping 0.1 s of it before the sound) */
+#define WAKE_MAX_TOKENS 12 /* wake: tokens a pass writes (the language header, then the first words) */
 
 static double trailing_silence(const pn_asr_stream *s);
 static int exact_from_live(const pn_asr_stream *s);
@@ -83,6 +90,7 @@ struct pn_asr_stream {
     pn_resampler *rs;         /* dictation: the audio at 16 kHz so far (each pass resamples only the new samples) */
     pn_asr_result pre;        /* the exact finish: the finish of aud[0, pre_end), made during the quiet after it */
     size_t pre_end;           /* 0 = none */
+    size_t wake_from;         /* wake: absolute sample where the last wake pass started */
 };
 
 static double now_ms(void)
@@ -214,7 +222,10 @@ static int redecode(pn_asr_stream *s, size_t from, size_t len, const char *prefi
     char *raw = NULL;
     pn_asr_cache *cache = s->mode == PN_ASR_STREAM_DICTATE ? s->cache : NULL;
     int dict = s->mode == PN_ASR_STREAM_DICTATE;   /* the last pass's ids: a draft of this one's text */
-    int rc = pn_asr_pass_draft(s->model, s->state, x ? x : y, m, &s->opts, prefix, cache, dict ? s->ids : NULL,
+    pn_asr_opts o = s->opts;
+    if (!dict && (o.max_new_tokens <= 0 || o.max_new_tokens > WAKE_MAX_TOKENS))
+        o.max_new_tokens = WAKE_MAX_TOKENS;   /* a wake pass needs only the first words */
+    int rc = pn_asr_pass_draft(s->model, s->state, x ? x : y, m, &o, prefix, cache, dict ? s->ids : NULL,
                                dict ? s->n_ids : 0, dict && finish_mode() == FINISH_EXACT, &r, &raw);
     free(x);
     if (rc != 0)
@@ -324,6 +335,36 @@ int pn_asr_stream_append(pn_asr_stream *s, const float *pcm, size_t n)
     return 0;
 }
 
+/* Wake: where the pass over the kept audio starts: 0.1 s before the first sound that follows WAKE_PAUSE_S of quiet
+ * (100 ms windows under 10 % of the loudest and 1e-3, as trailing_silence), the session's start counting as quiet
+ * before it; s->n when there is none (speech across the window's start, or no sound). */
+static size_t wake_start(const pn_asr_stream *s)
+{
+    size_t win = (size_t)(s->rate / 10), nw = win ? s->n / win : 0;
+    double loudest = 0;
+    for (size_t w = 0; w < nw; w++) {
+        double sum = 0;
+        for (size_t i = 0; i < win; i++)
+            sum += fabsf(s->aud[w * win + i]);
+        loudest = sum / win > loudest ? sum / win : loudest;
+    }
+    double floor = loudest * 0.1 > 1e-3 ? loudest * 0.1 : 1e-3;
+    size_t need = (size_t)llround(WAKE_PAUSE_S * 10), quiet = s->base == 0 ? need : 0;
+    for (size_t w = 0; w < nw; w++) {
+        double sum = 0;
+        for (size_t i = 0; i < win; i++)
+            sum += fabsf(s->aud[w * win + i]);
+        if (sum / win < floor) {
+            quiet++;
+        } else if (quiet >= need) {
+            return w > 0 ? (w - 1) * win : 0;
+        } else {
+            quiet = 0;
+        }
+    }
+    return s->n;
+}
+
 /* The re-decodes due: the reference's one per whole chunk, or (catch_up) one to the latest whole chunk. */
 static int run(pn_asr_stream *s, int catch_up)
 {
@@ -332,8 +373,19 @@ static int run(pn_asr_stream *s, int catch_up)
     if (s->mode == PN_ASR_STREAM_WAKE) {
         if (s->done >= s->chunk) {
             s->done = 0;
-            size_t len = s->n < s->window ? s->n : s->window;
-            rc = redecode(s, s->n - len, len, "");
+            size_t from = wake_start(s);   /* the kept audio is at most the window */
+            if (from < s->n) {
+                rc = redecode(s, from, s->n - from, "");
+                s->wake_from = s->base + from;
+            } else {   /* nothing here can be the wake word: heard, and no text */
+                char *none = strdup("");
+                rc = none ? 0 : -1;
+                if (none) {
+                    free(s->text);
+                    s->text = none;
+                }
+                s->decoded_end = s->base + s->n;
+            }
             s->stable = 0;
         }
     } else {
@@ -431,6 +483,8 @@ int pn_asr_stream_dictate(pn_asr_stream *s, double start_s)
     double at = start_s * s->rate;
     if (at < (double)s->base || at > (double)(s->base + s->n))
         return -1;
+    if (at < (double)s->wake_from)
+        at = (double)s->wake_from;   /* not the speech before the pause the wake word followed */
     size_t from = (size_t)llround(at) - s->base;
     from = from > s->n ? s->n : from;
     memmove(s->aud, s->aud + from, (s->n - from) * sizeof(float));
