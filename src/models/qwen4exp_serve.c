@@ -116,6 +116,14 @@ int pn_qwen4exp_k80_kernels_check(bool hc_q80_weights, bool hc_q80_kernels, bool
     return -1;
 }
 
+/* PN_QWEN4_LAYOUT=tp6: every trunk layer over the six dies (one stage of six ranks, each board's dies
+ * as ranks 2b, 2b + 1; the engram table, embedding and lm_head split over them; no MTP). Otherwise the
+ * D1 layout. */
+static int layout_tp6(void) {
+    const char *e = getenv("PN_QWEN4_LAYOUT");
+    return e && strcmp(e, "tp6") == 0;
+}
+
 #ifdef USE_CUDA
 /* The kernels the trunk's Q8_0 HC mixers and experts need, probed on `die` with a bare context
  * (freed again before the forward opens its own). 0, or -1 with stderr naming what is missing. */
@@ -135,14 +143,6 @@ static int k80_kernels_ok(const pn_qwen4exp_model *m, int die) {
     fprintf(stderr, "qwen4exp: REFUSED on the K80: %s\n", why);
     pn_accel_refusal_note("%s", why);
     return -1;
-}
-
-/* PN_QWEN4_LAYOUT=tp6: every trunk layer over the six dies (one stage of six ranks, each board's dies
- * as ranks 2b, 2b + 1; the engram table, embedding and lm_head split over them; no MTP). Otherwise the
- * D1 layout. */
-static int layout_tp6(void) {
-    const char *e = getenv("PN_QWEN4_LAYOUT");
-    return e && strcmp(e, "tp6") == 0;
 }
 
 /* The D1 layout on six dies: stage s rank p = dies[2 s + p], then the two engram dies; or TP6. */
