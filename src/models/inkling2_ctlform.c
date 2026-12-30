@@ -1,6 +1,12 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
-/* The FFN controller under a card form (inkling2_ctlform.h). */
+/**
+ * @file   inkling2_ctlform.c
+ * @brief  The FFN loop controller and norm under a card form (inkling2_ctlform.h).
+ * @status New 2026-12-30.
+ * @issues None
+ * @todo   None
+ */
 #include "inkling2_ctlform.h"
 
 #include <math.h>
