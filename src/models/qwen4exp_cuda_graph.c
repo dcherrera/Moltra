@@ -411,12 +411,25 @@ static int mk_replay(pn_q4c *g, int s, gr_entry *e, int k) {
     return launch(g, s, gr);
 }
 
-/* End the open segment of stage s: a capture becomes its graph and it runs; a failed capture
- * ran nothing, so its pieces are issued direct from the log. 0 or -1. */
-int pn_q4c_gr_break(pn_q4c *g, int s) {
+/* A failed capture or recording ran nothing: its pieces issued direct from the log, each on its row
+ * group's lane (lane 1 first after lane 0's work so far, as the capture's fork had it). 0 or -1. */
+static int reissue(pn_q4c *g, int s) {
     struct pn_q4c_graphs *G = g->graphs;
-    if (!G || !G->cur[s] || !G->open || G->open_stage != s)
-        return 0;
+    const int lane = g->lane;
+    int rc = pn_q4c_lanes_fork(g, s);
+    for (int i = 0; i < G->n_log && rc == 0; i++) {
+        pn_q4c_lane_enter(g, G->log_arg[i].lane);
+        rc = G->log_fn[i](g, &G->log_arg[i]);
+    }
+    pn_q4c_lane_enter(g, lane);
+    pn_q4c_lanes_hold(g, s);
+    return rc;
+}
+
+/* End the open segment of stage s (lane 0 held): a capture becomes its graph and it runs; a failed
+ * capture ran nothing, so its pieces are issued direct from the log. 0 or -1. */
+static int gr_break_l(pn_q4c *g, int s) {
+    struct pn_q4c_graphs *G = g->graphs;
     const int k = G->seg[s], was = G->open;
     gr_entry *e = G->cur[s];
     G->open = 0;
@@ -433,14 +446,12 @@ int pn_q4c_gr_break(pn_q4c *g, int s) {
             e->mkbad[s][k]++;
         fprintf(stderr, "qwen4exp cuda megakernel: stage %d segment %d not recordable (%d rows, "
                 "try %d; FC_MEGAK_VERBOSE=1 says why)\n", s, k, e->key.n, e->mkbad[s][k]);
-        int rc = 0;
-        for (int i = 0; i < G->n_log && rc == 0; i++)
-            rc = G->log_fn[i](g, &G->log_arg[i]);
-        return rc;
+        return reissue(g, s);
     }
     if (was != 1)
         return 0;
-    const int joined = fan_in(g, s) == 0;   /* the other ranks rejoin rank 0's capture */
+    /* lane 1 rejoins each die's lane 0, the other ranks rank 0's capture */
+    const int joined = pn_q4c_lanes_join(g, s) == 0 && fan_in(g, s) == 0;
     fc_graph *gr = fc_graph_end_ctx(g->die[s][0].ctx);
     size_t post[PN_Q4C_MAX_RANK];
     const int measured = stage_free(g, s, post) == 0;
@@ -460,9 +471,18 @@ int pn_q4c_gr_break(pn_q4c *g, int s) {
     fprintf(stderr, "qwen4exp cuda graphs: stage %d segment %d capture failed (%d rows, try %d; "
             "%zu / %zu MiB free, largest capture %zu MiB)\n", s, k, e->key.n, e->bad[s][k],
             measured ? post[0] >> 20 : 0, measured && g->n_rank > 1 ? post[1] >> 20 : 0, G->cost >> 20);
-    int rc = 0;
-    for (int i = 0; i < G->n_log && rc == 0; i++)
-        rc = G->log_fn[i](g, &G->log_arg[i]);
+    return reissue(g, s);
+}
+
+/* The segment's fences, captures and launches are on lane 0 of the stage's dies, whichever row
+ * group's lane is current (qwen4exp_cuda_lanes.c). */
+int pn_q4c_gr_break(pn_q4c *g, int s) {
+    struct pn_q4c_graphs *G = g->graphs;
+    if (!G || !G->cur[s] || !G->open || G->open_stage != s)
+        return 0;
+    const int lane = pn_q4c_lanes_hold(g, s);
+    const int rc = gr_break_l(g, s);
+    pn_q4c_lanes_streams(g, s, lane);
     return rc;
 }
 
@@ -471,8 +491,11 @@ void pn_q4c_gr_abort(pn_q4c *g) {
     if (!G)
         return;
     if (G->open == 1) {
+        const int lane = pn_q4c_lanes_hold(g, G->open_stage);
+        pn_q4c_lanes_join(g, G->open_stage);
         fan_in(g, G->open_stage);
         fc_graph_free(fc_graph_end_ctx(g->die[G->open_stage][0].ctx));
+        pn_q4c_lanes_streams(g, G->open_stage, lane);
     }
     if (G->open == 4)
         fc_megak_tab_free(fc_megak_record_end_set());
@@ -482,9 +505,9 @@ void pn_q4c_gr_abort(pn_q4c *g) {
 
 int pn_q4c_gr_active(const pn_q4c *g, int s) { return g->graphs && g->graphs->cur[s]; }
 
-/* Open stage s's next segment: replay its table or graph (1), or record / capture it or run
- * direct (0). */
-static int seg_open(pn_q4c *g, int s) {
+/* Open stage s's next segment (lane 0 held): replay its table or graph (1), or record / capture it
+ * or run direct (0). */
+static int seg_open_l(pn_q4c *g, int s) {
     struct pn_q4c_graphs *G = g->graphs;
     gr_entry *e = G->cur[s];
     const int k = G->seg[s];
@@ -535,6 +558,17 @@ static int seg_open(pn_q4c *g, int s) {
     }
     G->open = 1;
     return 0;
+}
+
+/* As seg_open_l, on lane 0 of the stage's dies after lane 1's work so far; then lane 1 starts after
+ * the segment's start (inside a capture, after a replay). */
+static int seg_open(pn_q4c *g, int s) {
+    const int lane = pn_q4c_lanes_hold(g, s);
+    int rc = pn_q4c_lanes_join(g, s) == 0 ? seg_open_l(g, s) : -1;
+    if (rc >= 0 && g->graphs->open != 4 && pn_q4c_lanes_fork(g, s) != 0)
+        rc = -1;
+    pn_q4c_lanes_streams(g, s, lane);
+    return rc;
 }
 
 /* Every mode counts the segment's pieces, so a segment cut at GR_LOG pieces is cut at the same

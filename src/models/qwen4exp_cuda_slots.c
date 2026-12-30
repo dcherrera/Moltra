@@ -515,12 +515,14 @@ int pn_qwen4exp_cuda_step_slots(pn_qwen4exp_cuda *g, const int *seqs, const uint
     if (g->side && pn_q4c_embed_rows(g, tokens, n, cur) != 0)
         goto fail;
     pn_q4c_slog_lap(g, PN_Q4L_EMBED);
-    if (hp->ple_layer >= 0 && pn_q4c_engram_issue(g, tokens, n) != 0)
+    /* two row groups on the dies' lanes: each group's engram rows with its own */
+    const int lanes = pn_q4c_lanes_take(g, n);
+    if (!lanes && hp->ple_layer >= 0 && pn_q4c_engram_issue(g, tokens, n) != 0)
         goto fail;
     pn_q4c_slog_lap(g, PN_Q4L_ENGRAM);
     g->mtp_h_want = g->mtp != 0;
-    if (pn_q4c_trunk(g, tokens, n, 0, &cur, 0) != 0 || pn_q4c_slots_finish(g, cur, n, logits, 1) != 0 ||
-        pn_q4c_mk_check(g) != 0)
+    if ((lanes ? pn_q4c_lanes_trunk(g, tokens, n, &cur) : pn_q4c_trunk(g, tokens, n, 0, &cur, 0)) != 0 ||
+        pn_q4c_slots_finish(g, cur, n, logits, 1) != 0 || pn_q4c_mk_check(g) != 0)
         goto fail;
     pn_q4c_slog_end(g);
     pn_q4c_gr_pass_end(g);
@@ -633,7 +635,7 @@ int pn_qwen4exp_cuda_step_pipe(pn_qwen4exp_cuda *g, const int *seqs, const uint3
     int ys[PN_Q4C_MAX_SEQ];
     if (n > 0)
         memcpy(ys, seqs, (size_t)n * sizeof(int));
-    pn_q4c_tcur y = { 0, g->layer_lo[last], n, 0, 0, 0, 0, ys };
+    pn_q4c_tcur y = { 0, g->layer_lo[last], n, 0, 0, 0, 0, ys, 0 };
     const int xl = nx > 0 && x->il < x->end;   /* X still has last-stage layers to issue */
     const int full = pipe_full(g) && !xl && logits && (nx == 0 || n == 0 || nx == n);
     pn_q4c_slog_begin(g, "pipe", nx + n, n > 0 ? g->seq[ys[0]].n : g->seq[g->pipe_seqs[0]].n);

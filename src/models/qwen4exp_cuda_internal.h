@@ -214,6 +214,7 @@ typedef struct {
 typedef struct {
     int il, end, n, pos, cur, pending, stage_pos;
     const int *seqs;
+    int grouped;   /* a row group of pn_q4c_lanes_trunk: it fetched the PLE inputs and breaks the stage's end */
 } pn_q4c_tcur;
 
 struct pn_qwen4exp_cuda {
@@ -301,6 +302,8 @@ struct pn_qwen4exp_cuda {
     struct pn_q4c_graphs *graphs;           /* decode graphs (qwen4exp_cuda_graph.c) */
     struct pn_q4c_megak *megak;             /* megakernel segments (qwen4exp_cuda_megak.c) */
     struct pn_q4c_dx *dx;                   /* stream-ordered cross-die copies (devxfer.c) */
+    struct pn_q4c_lanes *lanes;             /* row-group lanes (lanes.c), or NULL */
+    int lane;                               /* the current lane (0 without lanes) */
 };
 
 /** The stage that runs trunk layer il. */
@@ -508,6 +511,7 @@ void pn_q4c_slog_end(struct pn_qwen4exp_cuda *g);
  * under a replayed graph, recorded (and logged for a direct re-issue) while capturing. */
 typedef struct {
     int il, s, cur, pending, pos, n;
+    int lane;   /* logged pieces: the row group's lane (qwen4exp_cuda_lanes.c) */
 } pn_q4c_piece_arg;
 typedef int (*pn_q4c_piece_fn)(struct pn_qwen4exp_cuda *g, const pn_q4c_piece_arg *a);
 struct pn_q4c_graphs;
@@ -533,6 +537,42 @@ int pn_q4c_gr_break(struct pn_qwen4exp_cuda *g, int s);
 void pn_q4c_gr_abort(struct pn_qwen4exp_cuda *g);
 void pn_q4c_gr_stats(const struct pn_qwen4exp_cuda *g, unsigned long long *captures,
                      unsigned long long *replays, unsigned long long *fails);
+
+/* Row-group lanes (qwen4exp_cuda_lanes.c, PN_QWEN4_LANES=1): a one-stage layout of more than two
+ * ranks runs a batched step of 2.. rows as two row groups, the second on each die's lane 1 with its
+ * own scratch, so one group's exchanges wait under the other's kernels. */
+struct pn_q4c_lanes;
+/** Lane 1's buffers (after the trunk dies' scratch), when the layout and env take lanes. 0 or -1. */
+int pn_q4c_lanes_alloc(struct pn_qwen4exp_cuda *g);
+/** Lane 1's cross-board group and exchange counters (after stage 0's). 0 or -1. */
+int pn_q4c_lanes_tp_init(struct pn_qwen4exp_cuda *g);
+/** Zero lane 1's counters and group (every die idle). 0 or -1. */
+int pn_q4c_lanes_xchg_zero(struct pn_qwen4exp_cuda *g);
+void pn_q4c_lanes_free(struct pn_qwen4exp_cuda *g);
+/** 1 when a batched step of n rows runs as two row groups. */
+int pn_q4c_lanes_take(const struct pn_qwen4exp_cuda *g, int n);
+/** Make lane `lane` current: stage 0's dies, cross-board group and engram buffers are its own, and
+ * every die queues on its stream. */
+void pn_q4c_lane_enter(struct pn_qwen4exp_cuda *g, int lane);
+/** Stage s's dies queue on lane 0 with the current lane's buffers kept (graph fences, captures):
+ * returns the lane to give back to pn_q4c_lanes_streams. */
+int pn_q4c_lanes_hold(struct pn_qwen4exp_cuda *g, int s);
+void pn_q4c_lanes_streams(struct pn_qwen4exp_cuda *g, int s, int lane);
+/** Stage s's dies: lane 1 waits for lane 0's work so far (fork), lane 0 for lane 1's (join). No-ops
+ * without lanes. 0 or -1. */
+int pn_q4c_lanes_fork(struct pn_qwen4exp_cuda *g, int s);
+int pn_q4c_lanes_join(struct pn_qwen4exp_cuda *g, int s);
+/** The batched step's embed, engram and trunk of n rows as two row groups (seqs: the rows'
+ * sequences), interleaved layer by layer; afterwards every row is in lane 0's scratch at cur. */
+int pn_q4c_lanes_trunk(struct pn_qwen4exp_cuda *g, const uint32_t *tokens, int n, int *cur);
+
+/** Scratch of one trunk die for passes of `rows` rows (qwen4exp_forward_cuda.c), and its free. */
+int pn_q4c_scratch_alloc(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, int rows);
+void pn_q4c_scratch_free(pn_q4c_scratch *s, int n_rank);
+/** Bytes one rank contributes to one exchange of a pass of `rows` rows, at most (qwen4exp_cuda_tp.c). */
+size_t pn_q4c_xb_part_bytes(const struct pn_qwen4exp_cuda *g, int rows);
+/** zero_buffer: zeros over the whole of b (qwen4exp_forward_cuda.c). 0 or -1. */
+int pn_q4c_zero_buffer(fc_buffer *b);
 
 /** Every held megakernel table's counts into out (tables, bytes, ops, barriers, launches, runs). */
 void pn_q4c_gr_mk_tables(const struct pn_qwen4exp_cuda *g, pn_qwen4exp_megak_stats *out);

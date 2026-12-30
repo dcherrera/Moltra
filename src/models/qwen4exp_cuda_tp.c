@@ -116,10 +116,10 @@ static int link_moves_bytes(fc_cuda_ctx *from, fc_cuda_ctx *to) {
     return ok;
 }
 
-/* Bytes one rank contributes to one exchange of a pass of g->rows rows, at most (the group's slot size). */
-static size_t xb_part_bytes(const pn_q4c *g) {
+/* Bytes one rank contributes to one exchange of a pass of `rows` rows, at most (a group's slot size). */
+size_t pn_q4c_xb_part_bytes(const pn_q4c *g, int rows) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
-    const size_t n = (size_t)g->rows, rr = (size_t)(hp->ssm_dt_rank / hp->ssm_n_group);
+    const size_t n = (size_t)rows, rr = (size_t)(hp->ssm_dt_rank / hp->ssm_n_group);
     size_t b = n * rr * (size_t)g->lmax.nk * (size_t)hp->ssm_state;                  /* E1 GDN */
     const size_t q = n * (size_t)g->qloc.n_head * (size_t)hp->head_dim_k;             /* E1 QSA */
     const size_t e2 = 2 * n * (size_t)g->lmax.out;                                    /* E2, E4 */
@@ -136,7 +136,7 @@ static int xb_init(pn_q4c *g, int s) {
     fc_cuda_ctx *ctx[PN_Q4C_MAX_RANK];
     for (int p = 0; p < g->n_rank; p++)
         ctx[p] = g->die[s][p].ctx;
-    g->xb[s] = fc_xb_group_new(ctx, g->n_rank, PN_Q4C_N_XCHG, xb_part_bytes(g));
+    g->xb[s] = fc_xb_group_new(ctx, g->n_rank, PN_Q4C_N_XCHG, pn_q4c_xb_part_bytes(g, g->rows));
     if (!g->xb[s]) {
         fprintf(stderr, "qwen4exp cuda: stage %d: no cross-board exchange group (foundry PTX too old, or "
                 "a board pair's peer link does not move bytes)\n", s);
@@ -158,6 +158,7 @@ int pn_q4c_tp_reset(pn_q4c *g) {
     for (int s = 0; s < PN_Q4C_MAX_STAGES; s++)
         if (g->xb[s])
             rc |= fc_xb_reset(g->xb[s]);
+    rc |= pn_q4c_lanes_xchg_zero(g);
     return rc ? -1 : 0;
 }
 
@@ -190,7 +191,7 @@ int pn_q4c_tp_init(pn_q4c *g) {
                 return -1;
         }
     }
-    return 0;
+    return pn_q4c_lanes_tp_init(g);
 }
 
 #endif /* USE_CUDA */
