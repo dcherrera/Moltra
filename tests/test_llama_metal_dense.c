@@ -6,7 +6,8 @@
  *         model's decoder (2 layers, 128 wide, 2 heads x 64, 1 KV head, qk-norm, BF16): a prefill of mixed token and
  *         embedding rows then greedy steps (same tokens; logits within 1e-4 of the RMS at every step), a prefill
  *         longer than one Metal block, a rewind (state->pos back, the rest prefilled again) equal to the straight
- *         run, a state switched between the two forwards mid-sequence (the KV ring is shared), unload restoring
+ *         run, a state switched between the two forwards mid-sequence (the KV ring is shared), the greedy rows pass
+ *         (pn_llama_prefill_argmax) giving each step's next token, unload restoring
  *         the CPU forward, and a refused upload leaving the model on the CPU.
  *
  * Without USE_METAL only the refusal runs.
@@ -160,6 +161,21 @@ static void test_metal_vs_cpu(pn_model *cpu, pn_model *mt)
     run(cpu, s0, N_PROMPT, l0, ids0);
     check(l2 && memcmp(ids0, ids2, sizeof ids0) == 0 && rel_err(l2, l0, (size_t)(N_STEPS + 1) * v) <= TOL,
           "Metal prefill + CPU steps on one state = the CPU run (one shared KV ring)");
+
+    /* Greedy rows: the prompt, then the steps' tokens in one batched pass: each row's greedy token is the next step's
+     * (the straight run's ids1), and pos moves by the rows. */
+    make_prompt(N_PROMPT);
+    run(mt, s1, N_PROMPT, l1, ids1);
+    pn_state_reset(s1);
+    t = pn_llama_prefill(mt, g_tok, g_rows, N_PROMPT, s1);
+    tm_free(t);
+    uint32_t steps[N_STEPS];
+    int am[N_STEPS];
+    for (int k = 0; k < N_STEPS; k++)
+        steps[k] = (uint32_t)ids1[k];
+    int vrc = pn_llama_prefill_argmax(mt, steps, N_STEPS, s1, am);
+    check(vrc == 0 && s1->pos == N_PROMPT + N_STEPS && memcmp(am, ids1 + 1, sizeof am) == 0,
+          "greedy rows on Metal: every row's greedy token is the next step's");
 
     pn_state_free(s0);
     pn_state_free(s1);
