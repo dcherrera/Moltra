@@ -23,6 +23,7 @@
 #include "inkling2_attnprobe.h"
 #include "../core/pn_fbits.h"
 #include "tt/tests/ft_tt_ikres_model.h"
+#include "../oracle/inkling2_mix_model.h"
 
 #define MAX_BLOCKS 16
 
@@ -795,7 +796,8 @@ static float tree_sum(const float *x, int n) {
 }
 
 /* The shadow's FFN depth mix (one query) of rows (oldest block first, then cur) under PN_IK_MIX_* `flags`, with
- * the FFN norm after it when `gamma` (no loop controller). PN_IK_MIX_CARD is depth_mix's card arithmetic; the fp32
+ * the FFN norm after it when `gamma` (no loop controller). PN_IK_MIX_CARD is depth_mix's card arithmetic (the
+ * strict-FP copy, src/oracle/inkling2_mix_model.c: the card replays' reference); the fp32
  * forms are pn_ik_mix with one association changed; F64 is the reference. */
 static void shadow_mix(const float *const *rows, int nr, const float *query, int E, unsigned flags, const float *gamma,
                        float eps, float *out) {
@@ -805,7 +807,7 @@ static void shadow_mix(const float *const *rows, int nr, const float *query, int
     if (!sd)
         abort();
     if (flags & PN_IK_MIX_CARD) {
-        ft_ikr_mix_x(rows, nr, query, 1, E, gamma, eps, (flags >> PN_IK_MIX_X_SHIFT) & FT_IKR_X_ALL, out);
+        pn_ik_mix_model(rows, nr, query, 1, E, gamma, eps, (flags >> PN_IK_MIX_X_SHIFT) & FT_IKR_X_ALL, out);
         free(st), free(t), free(sd);
         return;
     }

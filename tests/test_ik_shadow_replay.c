@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /*
  * The shadow's card replays (kind 7, inkling2_attnprobe.h) on the tiny inkling2_loop model, with CPU stand-ins for
- * the card: the mix hook is foundry's ikres model (ft_ikr_mix_x, hi / lo or FT_IKR_X_ALL) packed bf16 nearest-even,
+ * the card: the mix hook is foundry's ikres model (pn_ik_mix_model, hi / lo or FT_IKR_X_ALL) packed bf16 nearest-even,
  * the route hook the CPU router (sigmoid + bias, top-k) on the hook's bf16 input. So every replay must equal its model:
  *   - every kind-7 variant ran on every record; rmix's set == mixcard's, rmix32's == mixc32's, rrt's == ref64's,
  *     rmix32rt's == rmix32's on every record;
@@ -23,6 +23,7 @@
 #include "../src/models/inkling2.h"
 #include "../src/models/inkling2_attnprobe.h"
 #include "inkling2_tiny.h"
+#include "../src/oracle/inkling2_mix_model.h"
 #include "tt/tests/ft_tt_ikres_model.h"
 
 #define DIR "build/test_ik_shadow_replay"
@@ -55,7 +56,7 @@ static int fake_mix(void *user, int layer, const float *const *rows, int nr, int
 
     if (g_red == 1)
         mix32 = !mix32;
-    ft_ikr_mix_x(rows, nr, L->ffn_query, 1, E, norm ? L->ffn_norm : NULL, m->hp.eps, mix32 ? FT_IKR_X_ALL : 0u, out);
+    pn_ik_mix_model(rows, nr, L->ffn_query, 1, E, norm ? L->ffn_norm : NULL, m->hp.eps, mix32 ? FT_IKR_X_ALL : 0u, out);
     for (int i = 0; i < E; i++)
         out[i] = bf16_rne(out[i]);
     if (g_red == 2) {
