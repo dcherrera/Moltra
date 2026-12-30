@@ -276,6 +276,32 @@ static int draft_sync(const int *draft, int nd, const uint32_t *out, int n, int 
 
 #define VERIFY_MAX 256   /* draft rows per verify pass */
 
+/* qwen3_asr_pass.h. The prefix is the last pass's text re-encoded, so its ids may split the bytes otherwise. */
+int pn_asr_draft_after_prefix(pn_model *m, const int *draft, int nd, const uint32_t *pre, int np)
+{
+    raw_text a = { 0 }, b = { 0 };
+    int at = -1, bad = 0;
+    for (int i = 0; !bad && i < np; i++) {
+        char *piece = pn_asr_token_bytes(m->tokenizer, (int)pre[i]);
+        bad = !piece || append_raw(&a, piece) != 0;
+        free(piece);
+    }
+    for (int p = 0; !bad && p <= nd && b.len <= a.len; p++) {
+        if (b.len == a.len) {
+            at = memcmp(a.raw ? a.raw : "", b.raw ? b.raw : "", a.len) == 0 ? p : -1;
+            break;
+        }
+        if (p == nd)
+            break;
+        char *piece = pn_asr_token_bytes(m->tokenizer, draft[p]);
+        bad = !piece || append_raw(&b, piece) != 0;
+        free(piece);
+    }
+    free(a.raw);
+    free(b.raw);
+    return bad ? -1 : at;
+}
+
 /* Prefill the prompt (audio rows from emb) and decode greedily. With keep > 0 the state's first keep rows are this
  * prompt's (qwen3_asr_cache.h): the state rewinds to them and only the rest is prefilled. With a draft (token ids
  * the text likely reads, from its start) the decode checks the draft in batched passes (the decoder's verify):
@@ -312,12 +338,11 @@ static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok
     int split = t->n - n_prefix - 1;   /* the row before the prefix */
     int check = check_prefix && n_prefix > 0 && dec.verify && split > keep && split >= audio_at + n_audio &&
                 !(dump && dump[0]);
-    int nc = 0;   /* the draft's rows after the prefix, checked in the prefill's pass */
-    if (dec.verify && out && draft && nd > n_prefix && !(dump && dump[0])) {
-        int same = 1;
-        for (int i = 0; same && i < n_prefix; i++)
-            same = (uint32_t)draft[i] == t->v[t->n - n_prefix + i];
-        nc = !same ? 0 : nd - n_prefix < max_new - 1 ? nd - n_prefix : max_new - 1;
+    int nc = 0, dp = -1;   /* the draft's rows after the prefix (from draft[dp]), checked in the prefill's pass */
+    if (dec.verify && out && draft && nd > 0 && !(dump && dump[0]))
+        dp = pn_asr_draft_after_prefix(m, draft, nd, t->v + t->n - n_prefix, n_prefix);
+    if (dp >= 0 && dp < nd) {
+        nc = nd - dp < max_new - 1 ? nd - dp : max_new - 1;
         nc = nc < VERIFY_MAX ? nc : VERIFY_MAX;
     }
     *agreed = -1;
@@ -330,7 +355,7 @@ static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok
     if (ok && g) {
         memcpy(pv, t->v + keep, (size_t)(t->n - keep) * sizeof(uint32_t));
         for (int i = 0; i < nc; i++)
-            pv[t->n - keep + i] = (uint32_t)draft[n_prefix + i];
+            pv[t->n - keep + i] = (uint32_t)draft[dp + i];
         memcpy(pu, use + keep, (size_t)(t->n - keep));
         int p0 = st->pos;
         if (dec.verify(dec.ctx, pv, emb_k, pu, rows_n, from, g) == 0) {
@@ -341,8 +366,7 @@ static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok
                     a++;
                 *agreed = a;
             }
-            while (ahead < nc && g[last + ahead] == draft[n_prefix + ahead] &&
-                   !is_stop(hp, (uint32_t)draft[n_prefix + ahead]))
+            while (ahead < nc && g[last + ahead] == draft[dp + ahead] && !is_stop(hp, (uint32_t)draft[dp + ahead]))
                 ahead++;
             tok0 = g[last];
             st->pos = t->n + ahead;   /* the prompt's rows and the kept draft rows */
@@ -380,11 +404,10 @@ static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok
             break;
         if (known < ahead) {   /* the prefill's pass kept this token's row: the next one is known too */
             tok = g[++known];
-            j = n_prefix + known;
             continue;
         }
         if (ahead > 0 && known == ahead) {   /* the draft index expected for out[n - 1] */
-            j = n_prefix + ahead;
+            j = dp + ahead;
             known++;
         }
         j = with_draft ? draft_sync(draft, nd, out, n, j) : -1;

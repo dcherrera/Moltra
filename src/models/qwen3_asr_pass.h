@@ -58,6 +58,10 @@ int pn_asr_finish(pn_model *model, pn_state *state, const float *pcm, size_t n, 
 /** Tokens the last pass on this thread took from its draft (0 without one): tests and the trace. */
 int pn_asr_last_drafted(void);
 
+/** Where a draft goes on after a prefix: the index p whose draft[0, p) reads the same bytes as the prefix's np ids
+ * (0 for no prefix), or -1 when no draft token ends there. Thread-safe: yes. */
+int pn_asr_draft_after_prefix(pn_model *m, const int *draft, int nd, const uint32_t *pre, int np);
+
 /** Batched draft passes the last pass on this thread ran after its prefill's own (0 when the prefill's pass took the
  * whole draft): tests and the trace. */
 int pn_asr_last_verify_passes(void);

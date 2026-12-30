@@ -598,6 +598,39 @@ static void test_finish_live_default(const float *x)
     free(a);
 }
 
+/* The draft is found after a prefix by its bytes: a token and the two it was merged from read the same, either way
+ * round; a draft that reads otherwise is not found. */
+static void test_draft_align(void)
+{
+    int a = -1, b = -1, c = -1, nv = g_m->config.n_vocab;
+    for (int i = 0; i < nv && c < 0; i++) {
+        char *ci = pn_asr_token_bytes(g_m->tokenizer, i);
+        size_t len = ci ? strlen(ci) : 0;
+        for (int j = 0; len >= 2 && j < nv && c < 0; j++) {
+            char *cj = pn_asr_token_bytes(g_m->tokenizer, j);
+            size_t lj = cj ? strlen(cj) : 0;
+            if (lj > 0 && lj < len && memcmp(ci, cj, lj) == 0)
+                for (int k = 0; k < nv && c < 0; k++) {
+                    char *ck = pn_asr_token_bytes(g_m->tokenizer, k);
+                    if (ck && strcmp(ck, ci + lj) == 0)
+                        c = i, a = j, b = k;
+                    free(ck);
+                }
+            free(cj);
+        }
+        free(ci);
+    }
+    check(c >= 0, "align: the vocabulary has a token made of two others");
+    if (c < 0)
+        return;
+    const uint32_t pre_c[1] = { (uint32_t)c }, pre_ab[2] = { (uint32_t)a, (uint32_t)b };
+    const int d_ab[3] = { a, b, c }, d_c[2] = { c, a }, d_bad[2] = { b, a };
+    check(pn_asr_draft_after_prefix(g_m, d_ab, 3, pre_c, 1) == 2, "align: a prefix token = two draft tokens");
+    check(pn_asr_draft_after_prefix(g_m, d_c, 2, pre_ab, 2) == 1, "align: two prefix tokens = one draft token");
+    check(pn_asr_draft_after_prefix(g_m, d_bad, 2, pre_c, 1) == -1, "align: other bytes: no draft");
+    check(pn_asr_draft_after_prefix(g_m, d_c, 2, pre_c, 0) == 0, "align: no prefix: the draft from its start");
+}
+
 int main(void)
 {
     char path[256];
@@ -621,6 +654,7 @@ int main(void)
         test_prefix_check(x, 4 * SR);
         test_finish_live(x);
         test_finish_live_default(x);
+        test_draft_align();
     }
     free(x);
     pn_state_free(g_st);
