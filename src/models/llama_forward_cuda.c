@@ -222,8 +222,8 @@ static int gpu_upload(pn_model *model, pn_llama_gpu_format fmt, int rows_only, f
         pn_accel_refusal_note("this build has no GPU forward for a MoE llama-family model");
         return -1;
     }
-    if (!fc_available())
-        return 0;                      /* graceful skip (no GPU) */
+    if (!borrow && !fc_available())
+        return 0;                      /* graceful skip (no GPU); a borrowed context is its die */
     if (model->gpu)
         return 0;                      /* idempotent */
 
