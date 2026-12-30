@@ -575,9 +575,11 @@ ZIMAGE_CFLAGS = $(filter-out -ffast-math -Ofast -O3,$(CFLAGS)) -O2 -fno-fast-mat
 # ACE-Step 1.5 (src/models/acestep*.c): the song model's CPU oracle, planner and CLI, with the same strict FP flags.
 ACESTEP_OBJDIR  = build/acestep
 ACESTEP_LIB     = $(ACESTEP_OBJDIR)/libpn_acestep.a
-ACESTEP_LIB_SRC = $(filter-out %_cuda.c %_metal.c,$(wildcard src/models/acestep*.c))
+ACESTEP_LIB_SRC = $(filter-out %_cuda.c %_metal.c src/models/acestep_backend.c,$(wildcard src/models/acestep*.c))
 ACESTEP_OBJS    = $(addprefix $(ACESTEP_OBJDIR)/,$(notdir $(ACESTEP_LIB_SRC:.c=.o)))
-PN_SRC += $(ACESTEP_LIB)
+# The serve's music backend is a plain object ahead of the archive: serve_command.c (linked after PN_SRC) calls
+# it, and GNU ld reads an archive once, in order.
+PN_SRC += src/models/acestep_backend.c $(ACESTEP_LIB)
 # The DiT op table and Z-Image's VAE ops on a CUDA die (stubs without USE_CUDA); fc_cuda through FOUNDRY_SRC.
 ZIMAGE_CUDA_SRC = src/diffusion/pn_dit_ops_cuda.c src/models/zimage_ops_cuda.c
 PN_SRC += $(ZIMAGE_CUDA_SRC)
