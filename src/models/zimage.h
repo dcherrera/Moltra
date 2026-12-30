@@ -180,6 +180,11 @@ zim_model *zim_open_q8(const char *path);
  */
 zim_model *zim_open_ops(const char *path, int dit_q8, zim_te_format te_format, const pn_dit_ops *ops,
                         const zim_vae_ops *vops);
+/** zim_open_ops over an open GGUF (owns_gguf as zim_from_gguf). */
+zim_model *zim_from_gguf_ops(pn_gguf_file *gguf, int dit_q8, zim_te_format te_format, const pn_dit_ops *ops,
+                             const zim_vae_ops *vops, int owns_gguf);
+/** 1 when the model runs on the CUDA tables (its DiT and VAE on a die). */
+int zim_on_die(const zim_model *m);
 void zim_close(zim_model *m);
 
 /** Tokenize `prompt` through the model's template: prefix + prompt + suffix, specials as single ids. */
