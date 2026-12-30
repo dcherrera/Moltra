@@ -235,8 +235,8 @@ tm_tensor *pn_llama_prefill_cuda(pn_model *model, const uint32_t *tokens,
  *
  * Thread-safe: no  Reentrant: no  Signal-safe: no
  */
-int pn_llama_prefill_argmax_cuda(pn_model *model, const uint32_t *tokens, int n_tokens, pn_state *state,
-                                 int *argmax);
+int pn_llama_prefill_argmax_cuda(pn_model *model, const uint32_t *tokens, const float *const *embd_rows,
+                                 int n_tokens, int from, pn_state *state, int *argmax);
 #endif /* USE_CUDA */
 
 #ifdef USE_TT
@@ -457,15 +457,16 @@ int pn_llama_verify(pn_model *model, const uint32_t *tokens,
                     const float *const *embd_rows, int n_tokens,
                     pn_state *state, float *out_logits);
 
-/* Greedy rows: n_tokens token rows appended at state->pos in one batched forward (as pn_llama_prefill), with
- * argmax[i] = the greedy token after row i (the first largest logit) for EVERY row; state->pos advances by
- * n_tokens. A drafted continuation is checked in one pass: the caller keeps the rows whose next row matches
+/* Greedy rows: n_tokens rows appended at state->pos in one batched forward (as pn_llama_prefill; row i is
+ * embd_rows[i] when embd_rows and it are non-NULL, else tokens[i]'s embedding), with argmax[i - from] = the
+ * greedy token after row i (the first largest logit) for every row i in [from, n_tokens); state->pos advances by
+ * n_tokens. So one pass both prefills a prompt and checks a draft appended to it. A drafted continuation is checked in one pass: the caller keeps the rows whose next row matches
  * argmax and sets state->pos back to the last kept row (the rows past it are overwritten later and never read).
  * The batched rows are the prefill's arithmetic, not the step's, so a near tie may come out the other way.
  * The Metal and CUDA dense forwards run it on the GPU, the quantized CPU path in blocks of 16 rows.
  * Returns 0, or -1 when the forward has no such pass (state->pos may have moved: the caller sets it back). */
-int pn_llama_prefill_argmax(pn_model *model, const uint32_t *tokens, int n_tokens, pn_state *state,
-                            int *argmax);
+int pn_llama_prefill_argmax(pn_model *model, const uint32_t *tokens, const float *const *embd_rows, int n_tokens,
+                            int from, pn_state *state, int *argmax);
 
 /* ============================================================
  * Weight loading

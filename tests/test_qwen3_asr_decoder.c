@@ -298,14 +298,39 @@ int main(void)
             want[i] = ls[v] > ls[want[i]] ? v : want[i];
     }
     CHECK(dec.reset(dec.ctx) == 0 && dec.prefill(dec.ctx, toks, NULL, NULL, 3, ls, NULL) == 0);
-    CHECK(dec.verify(dec.ctx, draft, 5, am) == 0 && st->pos == 8);
+    CHECK(dec.verify(dec.ctx, draft, NULL, NULL, 5, 0, am) == 0 && st->pos == 8);
     CHECK(memcmp(am, want, sizeof(am)) == 0);
+
     st->pos = 5;   /* keep rows 4, 6; reject 5, 2, 7 */
     CHECK(dec.step(dec.ctx, 1, lr, NULL) == 0);
     CHECK(dec.reset(dec.ctx) == 0 && dec.prefill(dec.ctx, toks, NULL, NULL, 3, ls, NULL) == 0 &&
           dec.step(dec.ctx, 4, ls, NULL) == 0 && dec.step(dec.ctx, 6, ls, NULL) == 0 &&
           dec.step(dec.ctx, 1, lw, NULL) == 0);
     CHECK(max_diff(lr, lw, V) < 1e-5f);
+
+    /* The prefill's own pass checks a draft: prompt rows (one an embedding row) and the draft in ONE verify from the
+     * last prompt row on = the plain prefill's greedy token, then each stepped row's. */
+    {
+        float *row = noise(D, 7, 0.5f), lp[V];
+        uint32_t all[8] = { holes[0], holes[1], holes[2] };
+        unsigned char use8[8] = { 0 };
+        memcpy(use8, use, 3);
+        memcpy(all + 3, draft, 5 * sizeof(uint32_t));
+        int g[6], w6[6];
+        CHECK(dec.reset(dec.ctx) == 0 && dec.prefill(dec.ctx, holes, row, use, 3, lp, NULL) == 0);
+        w6[0] = 0;
+        for (int v = 1; v < V; v++)
+            w6[0] = lp[v] > lp[w6[0]] ? v : w6[0];
+        for (int i = 0; i < 5; i++) {
+            CHECK(dec.step(dec.ctx, draft[i], lp, NULL) == 0);
+            w6[1 + i] = 0;
+            for (int v = 1; v < V; v++)
+                w6[1 + i] = lp[v] > lp[w6[1 + i]] ? v : w6[1 + i];
+        }
+        CHECK(dec.reset(dec.ctx) == 0 && dec.verify(dec.ctx, all, row, use8, 8, 2, g) == 0 && st->pos == 8);
+        CHECK(memcmp(g, w6, sizeof(g)) == 0);
+        free(row);
+    }
 
     /* The KV ring of a speech-recognition model holds the longest piece, far below the 40k session default, and
      * an operator's smaller cap stays. */

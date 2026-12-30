@@ -257,9 +257,9 @@ tm_tensor *pn_llama_prefill_cuda(pn_model *model, const uint32_t *tokens,
 
 #define HEAD_ROWS 32   /* rows per LM-head batch in pn_llama_prefill_argmax_cuda */
 
-/* b->normed's n final-normed rows through the head, HEAD_ROWS at a time (the batched matvec: each row is the
- * step's matvec, bit for bit): each row's first largest logit, the one argmax over the row picks. 0, or -1. */
-static int head_argmax(pn_llama_gpu *g, int n, int *argmax)
+/* b->normed's n final-normed rows from row lo through the head, HEAD_ROWS at a time (the batched matvec: each row
+ * is the step's matvec, bit for bit): each row's first largest logit, the one argmax over the row picks. 0, or -1. */
+static int head_argmax(pn_llama_gpu *g, int lo, int n, int *argmax)
 {
     llama_gpu_batch *b = &g->batch;
     size_t row = (size_t)g->n_embd * sizeof(float), vrow = (size_t)g->n_vocab * sizeof(float);
@@ -275,7 +275,7 @@ static int head_argmax(pn_llama_gpu *g, int n, int *argmax)
     }
     for (int r0 = 0; r0 < n; r0 += HEAD_ROWS) {
         int k = n - r0 < HEAD_ROWS ? n - r0 : HEAD_ROWS;
-        fc_buffer_copy_d2d_ctx(g->ctx, b->head_x, 0, b->normed, (size_t)r0 * row, (size_t)k * row);
+        fc_buffer_copy_d2d_ctx(g->ctx, b->head_x, 0, b->normed, (size_t)(lo + r0) * row, (size_t)k * row);
         if (llama_gpu_matvec_nx(g->ctx, &g->output, b->head_x, b->head_y, k) != 0)
             return -1;
         fc_sync_ctx(g->ctx);
@@ -292,12 +292,12 @@ static int head_argmax(pn_llama_gpu *g, int n, int *argmax)
     return 0;
 }
 
-int pn_llama_prefill_argmax_cuda(pn_model *model, const uint32_t *tokens, int n_tokens, pn_state *state,
-                                 int *argmax)
+int pn_llama_prefill_argmax_cuda(pn_model *model, const uint32_t *tokens, const float *const *embd_rows,
+                                 int n_tokens, int from, pn_state *state, int *argmax)
 {
     pn_llama_gpu *g = (pn_llama_gpu *)model->gpu;
-    if (!g || !g->on_die || !state || !tokens || !argmax || n_tokens <= 0 || !all_have_nx(g) ||
-        !llama_gpu_weight_has_nx(&g->output))
+    if (!g || !g->on_die || !state || !tokens || !argmax || n_tokens <= 0 || from < 0 || from >= n_tokens ||
+        !all_have_nx(g) || !llama_gpu_weight_has_nx(&g->output))
         return -1;
     int chunk = prefill_chunk_rows(), gemm_rows = prefill_gemm_rows(), pos0 = state->pos;
     if (chunk > n_tokens)
@@ -306,16 +306,19 @@ int pn_llama_prefill_argmax_cuda(pn_model *model, const uint32_t *tokens, int n_
         return -1;
     for (int i0 = 0; i0 < n_tokens; i0 += chunk) {
         int n = n_tokens - i0 < chunk ? n_tokens - i0 : chunk;
-        stage_rows(model, g, tokens, NULL, i0, n);
+        stage_rows(model, g, tokens, embd_rows, i0, n);
         int gemm = gemm_rows > 0 && n >= gemm_rows && gemm_ready(g);
         for (int layer = 0; layer < g->n_layers; layer++)
             if (prefill_layer(model, g, layer, pos0 + i0, n, gemm) != 0)
                 return -1;
         g->kv_valid = pos0 + i0 + n;
         state->pos = pos0 + i0 + n;
+        int lo = from > i0 ? from - i0 : 0;   /* the chunk's first row that wants its greedy token */
+        if (lo >= n)
+            continue;
         fc_rms_norm_nx_ctx(g->ctx, g->batch.x, g->output_norm, g->batch.normed, g->n_embd,
                            model->config.rms_norm_eps, n);
-        if (head_argmax(g, n, argmax + i0) != 0)
+        if (head_argmax(g, lo, n - lo, argmax + i0 + lo - from) != 0)
             return -1;
     }
     return 0;

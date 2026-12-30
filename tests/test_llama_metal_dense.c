@@ -173,7 +173,7 @@ static void test_metal_vs_cpu(pn_model *cpu, pn_model *mt)
     int am[N_STEPS];
     for (int k = 0; k < N_STEPS; k++)
         steps[k] = (uint32_t)ids1[k];
-    int vrc = pn_llama_prefill_argmax(mt, steps, N_STEPS, s1, am);
+    int vrc = pn_llama_prefill_argmax(mt, steps, NULL, N_STEPS, 0, s1, am);
     check(vrc == 0 && s1->pos == N_PROMPT + N_STEPS && memcmp(am, ids1 + 1, sizeof am) == 0,
           "greedy rows on Metal: every row's greedy token is the next step's");
 

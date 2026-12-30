@@ -90,10 +90,19 @@ static int dec_step(void *ctx, uint32_t token, float *logits, float *hidden_out)
     return take_logits(t, c->m->config.n_vocab, logits);
 }
 
-static int dec_verify(void *ctx, const uint32_t *tokens, int n, int *argmax)
+static int dec_verify(void *ctx, const uint32_t *tokens, const float *embd, const unsigned char *use_embd, int n,
+                      int from, int *argmax)
 {
     cpu_dec *c = ctx;
-    return pn_llama_prefill_argmax(c->m, tokens, n, c->st, argmax);
+    int d = c->m->config.n_embd, rc = -1;
+    const float **rows = n > 0 ? calloc((size_t)n, sizeof(float *)) : NULL;
+    if (!rows)
+        return -1;
+    for (int i = 0, k = 0; embd && use_embd && i < n; i++)
+        rows[i] = use_embd[i] ? embd + (size_t)k++ * (size_t)d : NULL;
+    rc = pn_llama_prefill_argmax(c->m, tokens, rows, n, from, c->st, argmax);
+    free(rows);
+    return rc;
 }
 
 int pn_asr_decoder_cpu(pn_asr_decoder *d, pn_model *model, pn_state *state)

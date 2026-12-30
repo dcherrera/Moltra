@@ -414,10 +414,12 @@ static void test_finish_draft(const float *x, size_t n)
     check(direct && o == 0 && strcmp(direct, off.text) == 0 && ids && nt == off.n_tokens && nt > 8,
           "draft: the one-piece pass is the offline decode, its ids kept");
     int f = pn_asr_finish(g_m, g_st, x, n, SR, &g_opts, NULL, ids, nt, &fin);
-    int took = pn_asr_last_drafted();
-    printf("  exact draft: %d of %d tokens drafted\n", took, f == 0 ? fin.n_tokens : -1);
+    int took = pn_asr_last_drafted(), more = pn_asr_last_verify_passes();
+    printf("  exact draft: %d of %d tokens drafted, %d passes after the prefill's\n", took,
+           f == 0 ? fin.n_tokens : -1, more);
     check(f == 0 && o == 0 && strcmp(fin.text, off.text) == 0 && took == fin.n_tokens - 1,
           "draft: the offline ids are taken whole, same text");
+    check(more == 0, "draft: the prefill's own pass checks the whole draft");
     if (f == 0)
         pn_asr_result_free(&fin);
     if (ids && nt > 8) {
