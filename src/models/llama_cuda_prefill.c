@@ -214,7 +214,7 @@ tm_tensor *pn_llama_prefill_cuda(pn_model *model, const uint32_t *tokens,
                                  const float *const *embd_rows, int n_tokens, pn_state *state)
 {
     pn_llama_gpu *g = (pn_llama_gpu *)model->gpu;
-    if (!g || !g->on_die || n_tokens <= 0 || !all_have_nx(g))
+    if (!g || !g->on_die || g->rows_only || n_tokens <= 0 || !all_have_nx(g))
         return NULL;
     if (n_tokens == 1) {   /* one row: the decode step (one captured graph) does it in far fewer launches */
         const float *had = state->embd_override;
@@ -254,6 +254,45 @@ tm_tensor *pn_llama_prefill_cuda(pn_model *model, const uint32_t *tokens,
     return logits;
 }
 
+#if defined(PN_LLAMA_CUDA_RED) && PN_LLAMA_CUDA_RED == 7   /* red: the exit layer ignored (every layer runs) */
+#define LLAMA_CUDA_EXIT(n, all) (all)
+#else
+#define LLAMA_CUDA_EXIT(n, all) ((n) > 0 && (n) < (all) ? (n) : (all))
+#endif
+#if defined(PN_LLAMA_CUDA_RED) && PN_LLAMA_CUDA_RED == 8   /* red: every chunk's rows written at row 0 */
+#define LLAMA_CUDA_ROWS_AT(i0) 0
+#else
+#define LLAMA_CUDA_ROWS_AT(i0) (i0)
+#endif
+
+int pn_llama_hidden_rows_cuda(pn_model *model, const uint32_t *tokens, int n_tokens, int n_layers,
+                              pn_state *state, float *out_rows)
+{
+    pn_llama_gpu *g = model ? (pn_llama_gpu *)model->gpu : NULL;
+    if (!g || !g->loaded || !g->on_die || !state || !tokens || !out_rows || n_tokens <= 0 || !all_have_nx(g))
+        return -1;
+    int layers = LLAMA_CUDA_EXIT(n_layers, g->n_layers);
+    int chunk = prefill_chunk_rows(), gemm_rows = prefill_gemm_rows(), pos0 = state->pos;
+    if (chunk > n_tokens)
+        chunk = n_tokens;
+    if (batch_reserve(g, chunk) != 0 || llama_cuda_kv_bind(model, g, state, pos0 + n_tokens) != 0)
+        return -1;
+    const size_t row = (size_t)g->n_embd * sizeof(float);
+    for (int i0 = 0; i0 < n_tokens; i0 += chunk) {
+        int n = n_tokens - i0 < chunk ? n_tokens - i0 : chunk;
+        stage_rows(model, g, tokens, NULL, i0, n);
+        int gemm = gemm_rows > 0 && n >= gemm_rows && gemm_ready(g);
+        for (int layer = 0; layer < layers; layer++)
+            if (prefill_layer(model, g, layer, pos0 + i0, n, gemm) != 0) {
+                fprintf(stderr, "llama: flash prefill refused (pos %d, %d rows)\n", pos0 + i0, n);
+                return -1;
+            }
+        g->kv_valid = pos0 + i0 + n;   /* layers past the exit hold no rows for these positions (as the CPU) */
+        fc_buffer_to_cpu_n(g->batch.x, out_rows + (size_t)LLAMA_CUDA_ROWS_AT(i0) * g->n_embd, (size_t)n * row);
+    }
+    state->pos = pos0 + n_tokens;
+    return 0;
+}
 
 #define HEAD_ROWS 32   /* rows per LM-head batch in pn_llama_prefill_argmax_cuda */
 
