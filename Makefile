@@ -3706,9 +3706,10 @@ tests/test_http_cloexec: tests/test_http_cloexec.c $(PN_OBJ) $(SERVE_OBJ) $(FOUN
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # Z-Image on one CUDA die vs the CPU, op by op and stage by stage on a tiny model (needs one die and
 # USE_CUDA=1; SKIP without CUDA; not in `test`). Links libmoltra.a, so a red build (ZC_RED=N) recompiles only
-# the two CUDA files.
+# the two CUDA files; ZE_RED=N also compiles the engine with PN_ZIMAGE_ENGINE_RED=N ahead of the archive.
 tests/test_zimage_cuda: tests/test_zimage_cuda.c tests/zimage_tiny.h libmoltra.a $(ZIMAGE_CUDA_SRC) $(ALL_HDR)
-	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off $(if $(ZC_RED),-DZC_RED=$(ZC_RED)) -o $@ $< \
+	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off $(if $(ZC_RED),-DZC_RED=$(ZC_RED)) \
+		$(if $(ZE_RED),-DPN_ZIMAGE_ENGINE_RED=$(ZE_RED) src/core/engine.c) -o $@ $< \
 		$(ZIMAGE_CUDA_SRC) $(FOUNDRY)/tt/convert/ft_gguf_write.c libmoltra.a -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Moltra Local desktop mode over a unix socket (curl --unix-socket).
