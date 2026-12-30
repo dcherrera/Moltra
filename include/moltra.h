@@ -976,6 +976,10 @@ int pn_image_generate(pn_model *model, const pn_image_opts *opts, pn_image_step_
 /** Free what pn_image_generate put in r. NULL-safe. */
 void pn_image_result_free(pn_image_result *r);
 
+/** The most pixels one image may have on this model (the die profile's measured fit), or 0 for no limit of its own
+ *  (the CPU, or not an image model). */
+long pn_image_max_pixels(const pn_model *model);
+
 #ifdef __cplusplus
 }
 #endif

@@ -77,6 +77,7 @@
 #include "openai_embeddings.h"
 #include "openai_frames.h"
 #include "openai_images.h"
+#include "zimage_stage.h"
 #include "openai_music.h"
 #include "openai_speech.h"
 #include "http_server.h"
@@ -491,6 +492,18 @@ static int dispatch(int cfd, serve_ctx *ctx, const hs_request *req)
             return 0;
         }
         oai_handle_voice_encode(cfd, ctx->reg, req);
+        pn_serve_generation_leave();
+        return 0;
+    }
+    if (strcmp(req->method, "POST") == 0 && oai_zimage_stage_path(req->path)) {
+        /* k80-stage: a DiT process's encode / decode, over localhost (not in the gateway allow-list). */
+        if (pn_serve_generation_enter() != 0) {
+            hs_send_error_ex(cfd, 503, "server_shutting_down",
+                             "the server is shutting down; retry shortly",
+                             "Retry-After: 1\r\n");
+            return 0;
+        }
+        oai_handle_zimage_stage(cfd, ctx->reg, req);
         pn_serve_generation_leave();
         return 0;
     }
@@ -1294,6 +1307,17 @@ int pn_serve_main(int argc, char **argv)
     /* In-betweens: the engine interpolates with any frame model pn_load opened (openai_frames.h). */
     oai_frames_set_backend(oai_frames_engine_backend());
     oai_images_set_backend(oai_images_engine_backend());
+    /* k80-stage: a DiT-role Z-Image sends its prompts, inits and latents to the stage at PN_ZIMAGE_STAGE. */
+    const char *stage_ep = getenv("PN_ZIMAGE_STAGE");
+    if (stage_ep && stage_ep[0]) {
+        const zim_stage *st = oai_zimage_stage_http(stage_ep);
+        if (!st) {
+            fprintf(stderr, "serve: PN_ZIMAGE_STAGE must be http://host:port\n");
+            mr_free(&reg);
+            return 1;
+        }
+        zim_set_default_stage(st);
+    }
     serve_ctx ctx = { .reg = &reg, .watch = watch };
     oai_audio_set_backend(pn_asr_audio_backend());   /* POST /v1/audio/transcriptions */
 

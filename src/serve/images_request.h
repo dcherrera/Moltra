@@ -14,7 +14,7 @@
  * `response_format` ("b64_json", the default and the only one; "url" is refused), `output_format` ("png" only),
  * extensions `seed` (0 .. 2^53-1; absent = random, echoed back) and `steps` (the model's own only).
  * Edits (multipart/form-data): `image` (a PNG, required), `mask` (a PNG of the image's size: alpha 0 or white =
- * repaint), `prompt` (required), `model`, `n`, `size` (default: the image's own, floored to 16), `strength`
+ * repaint), `prompt` (required), `model`, `n`, `size` (default: the image's own, scaled down to fit the model, floored to 16), `strength`
  * (extension, (0, 1]; default 0.6, 1.0 with a mask), `seed`, `response_format`, `output_format`. No mask =
  * image-to-image; a mask = inpaint. Sizes: multiples of 16, 256..1536 per side, at most the model's pixels.
  * Unknown fields are ignored. Refusals are 400 with the field named.
@@ -92,8 +92,9 @@ int pn_im_inputs_load(const pn_im_request *req, pn_im_inputs *out, pn_im_refusal
 void pn_im_inputs_free(pn_im_inputs *in);
 
 /**
- * The size a request runs at: its own, else (edits) the image's floored to 16, else the default; then checked:
- * multiples of 16, PN_IM_SIDE_MIN..PN_IM_SIDE_MAX per side, at most max_pixels (<= 0: PN_IM_PIXELS_MAX).
+ * The size a request runs at: its own, else (edits) the image's, scaled down to fit max_pixels and the side limit
+ * (aspect kept) and floored to 16, else the default; then checked: multiples of 16, PN_IM_SIDE_MIN..PN_IM_SIDE_MAX
+ * per side, at most max_pixels (<= 0: PN_IM_PIXELS_MAX).
  * 0 with *w, *h, or -1 with *why.
  */
 int pn_im_size_resolve(const pn_im_request *req, const pn_im_inputs *in, long max_pixels, int *w, int *h,

@@ -5,7 +5,11 @@
  * @brief  Z-Image on one CUDA die vs the CPU: every DiT and VAE op of the CUDA tables against the
  *         CPU tables on the same inputs, then a tiny Z-Image (head dim 128, as the real model) stage
  *         by stage on the same Q8_0 weights: DiT forward, VAE decode (whole and row-chunked), VAE
- *         encode, the 8-step sample, the CLI; the die's memory after close; a coded file decoded on the die.
+ *         encode, the 8-step sample, image-to-image and inpaint (the init encoded on each backend), the CLI
+ *         (text-to-image, --init, --mask); the die's memory after close; a coded file decoded on the die;
+ *         the text encoder on the die (rows only, a lazy view) vs the CPU's: all layers, an early exit, chunks.
+ *         pn_load on the die; pn_image_generate keeps the encoder there (PN_ZIMAGE_TE_RESIDENT=0 unloads it) and
+ *         holds the die profile's size limit (ZA_RED=1, the die unloading it too, fails that test).
  *
  * @status None
  * @issues None
@@ -28,11 +32,15 @@
 
 #include "lib/test.h"
 
+#include "../include/moltra.h"
+#include "../src/core/engine.h"
 #include "../src/diffusion/pn_dit_host.h"
 #include "../src/diffusion/pn_dit_ops_cuda.h"
 #include "../src/formats/gguf_encode.h"
 #include "../src/formats/gguf_ingot.h"
 #include "../src/image/png.h"
+#include "../src/models/llama.h"
+#include "../src/models/llama_view.h"
 #include "../src/models/zimage.h"
 #include "ingot/container/ingot_writer.h"
 #include "zimage_tiny.h"
@@ -336,7 +344,175 @@ static void test_model_stages(void) {
     zim_close(c), zim_close(g);
 }
 
-/* moltra image --backend cuda vs the CPU q8 run, same prompt and seed (the text encoder on the CPU in both). */
+/* Image-to-image (strength 0.3 and 0.6) and inpaint (the right half, strength 1.0) on the die vs the CPU: the same
+ * Q8_0 weights, caption features, seed and init image, each backend encoding the init itself. */
+static void test_modes_on_die(void) {
+    zim_model *c = zim_open_q8(ZPATH), *g = open_gpu();
+    ASSERT_TRUE(c && g);
+    if (!c || !g) {
+        zim_close(c), zim_close(g);
+        return;
+    }
+    enum { LH = 8, LW = 12, W = 8 * LW, H = 8 * LH, NC = 7, NL = TZ_IN * LH * LW, NP = 3 * W * H };
+    static float cap[NC * TZ_CAP], img[NP], ic[NL], ig[NL], lc[NL], lg[NL], mask[LH * LW];
+    static uint8_t pc[NP], pg[NP];
+    fill(cap, sizeof(cap) / 4, 71), fill(img, NP, 72);
+    ASSERT_INT_EQ(0, zim_vae_encode(c, img, H, W, ic));
+    ASSERT_INT_EQ(0, zim_vae_encode(g, img, H, W, ig));
+    double e = rel_err(ig, ic, NL);
+    printf("    init latent rel err %.3g\n", e);
+    ASSERT_TRUE(e < 1e-4);
+    for (int i = 0; i < LH * LW; i++)
+        mask[i] = (i % LW) >= LW / 2;
+    const struct { double strength; int inpaint; } cases[] = { { 0.3, 0 }, { 0.6, 0 }, { 1.0, 1 } };
+    for (size_t k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
+        zim_sample_req req = { .cap = cap, .n_cap = NC, .width = W, .height = H, .seed = 43,
+                               .strength = cases[k].strength, .mask = cases[k].inpaint ? mask : NULL };
+        req.init = ic;
+        ASSERT_INT_EQ(0, zim_sample(c, &req, lc, pc));
+        req.init = ig;
+        ASSERT_INT_EQ(0, zim_sample(g, &req, lg, pg));
+        e = rel_err(lg, lc, NL);
+        const double p = psnr_u8(pg, pc, NP);
+        printf("    %s strength %.1f: final latent rel err %.3g, image PSNR %.1f dB\n",
+               cases[k].inpaint ? "inpaint" : "img2img", cases[k].strength, e, p);
+        ASSERT_TRUE(e < 1e-3);
+        ASSERT_TRUE(p >= 40.0);
+        int kept = 1;   /* inpaint: kept latents end as the die's own init, exactly */
+        for (int i = 0; cases[k].inpaint && i < NL; i++)
+            kept &= mask[i % (LH * LW)] != 0.0f || lg[i] == ig[i];
+        ASSERT_TRUE(kept);
+    }
+    char why[256];
+    ASSERT_FALSE(pn_dit_cuda_take_error(why, sizeof(why)));
+    zim_close(c), zim_close(g);
+}
+
+/* ---- the text encoder on the die vs the CPU's (same Q8_0 weights) ---- */
+
+static void te_rows(pn_model *te, const uint32_t *ids, int n, int layers, float *out) {
+    pn_state *st = pn_state_new(te);
+    ASSERT_TRUE(st && pn_llama_hidden_rows(te, ids, n, layers, st, out) == 0);
+    pn_state_free(st);
+}
+
+static void test_te_on_die(void) {
+    zim_model *c = zim_open_q8(ZPATH), *g = open_gpu();
+    ASSERT_TRUE(c && g);
+    if (!c || !g) {
+        zim_close(c), zim_close(g);
+        return;
+    }
+    size_t free0 = 0, free1 = 0, total = 0;
+    pn_dit_cuda_mem(&free0, &total);
+    const char *prompt = "a red cube on a blue table in studio light";
+    float *fc = NULL, *fg = NULL;
+    int nc = 0, ng = 0;
+    ASSERT_INT_EQ(0, zim_te_encode(c, prompt, &fc, &nc));
+    ASSERT_INT_EQ(0, zim_te_encode(g, prompt, &fg, &ng));
+    ASSERT_TRUE(nc == ng && nc > 8 && fc && fg);
+    double e = fc && fg ? rel_err(fg, fc, (size_t)nc * TZ_CAP) : 1.0;
+    printf("    text encoder (%d rows) on the die vs the CPU: rel err %.3g\n", nc, e);
+    ASSERT_TRUE(e < 1e-5);
+    /* on the die, rows only: no forward or prefill (no head); the host holds the vectors and the table only */
+    pn_model *te = g->te;
+    ASSERT_TRUE(te && te->forward != c->te->forward);
+#ifdef USE_CUDA
+    ASSERT_TRUE(pn_llama_model_gpu_loaded(te) && pn_llama_cuda_attention_on_die(te));
+#endif
+    const pn_gguf_file *v = ((pn_llama_qweights *)te->weights)->gguf;
+    /* each layer was written, uploaded and given back: only the tensors outside the layers stay (the embedding
+     * table the lookups read, the final norm) */
+    long outside = 0;
+    for (uint64_t i = 0; i < v->n_tensors; i++)
+        outside += strncmp(v->tensors[i].name.data, "blk.", 4) != 0;
+    printf("    host view: %ld of %llu tensors written (%ld outside the layers)\n", pn_llama_view_written(v),
+           (unsigned long long)v->n_tensors, outside);
+    ASSERT_TRUE(outside > 0 && outside < (long)v->n_tensors && pn_llama_view_written(v) == outside);
+    uint32_t *ids = NULL;
+    int n = 0;
+    ASSERT_INT_EQ(0, zim_te_tokenize(g, prompt, &ids, &n));
+    pn_state *st = pn_state_new(te);
+    ASSERT_TRUE(st && pn_llama_prefill(te, ids, NULL, n, st) == NULL);
+    pn_state_free(st);
+    /* an early exit (layer 1 of 2), and short chunks (3 rows) give the CPU's rows */
+    const size_t nr = (size_t)n * TZ_CAP;
+    float *a = malloc(nr * 4), *b = malloc(nr * 4), *full = malloc(nr * 4);
+    te_rows(c->te, ids, n, 1, a);
+    te_rows(te, ids, n, 1, b);
+    te_rows(te, ids, n, 0, full);
+    e = rel_err(b, a, nr);
+    printf("    exit after layer 1: rel err %.3g (vs all layers %.3g)\n", e, rel_err(full, a, nr));
+    ASSERT_TRUE(e < 1e-5 && rel_err(full, a, nr) > 1e-2);
+    setenv("PN_LLAMA_CUDA_PREFILL_CHUNK", "3", 1);
+    te_rows(te, ids, n, 0, b);
+    unsetenv("PN_LLAMA_CUDA_PREFILL_CHUNK");
+    e = rel_err(b, fc, nr);
+    printf("    3-row chunks: rel err %.3g\n", e);
+    ASSERT_TRUE(e < 1e-5);
+    /* unloaded: the die gets its memory back */
+    zim_te_unload(g);
+    pn_dit_cuda_mem(&free1, &total);
+    printf("    die free %.1f MiB before the encoder, %.1f MiB after unloading it\n", (double)free0 / 1048576.0,
+           (double)free1 / 1048576.0);
+    ASSERT_TRUE(free1 + ((size_t)8 << 20) >= free0);
+    char why[256];
+    ASSERT_FALSE(pn_dit_cuda_take_error(why, sizeof(why)));
+    free(ids), free(a), free(b), free(full), free(fc), free(fg);
+    zim_close(c), zim_close(g);
+}
+
+/* pn_load on a CUDA build lands Z-Image on the die (the k80-die-q8 profile: Q8_0 DiT, f32 VAE there) and samples
+ * exactly as the model opened on the CUDA tables directly. */
+static void test_engine_on_die(void) {
+    pn_model *pm = pn_load(ZPATH);
+    ASSERT_NOT_NULL(pm);
+    if (!pm)
+        return;
+    ASSERT_TRUE(pn_model_on_accelerator(pm));
+    zim_model *e = (zim_model *)pm->weights, *g = open_gpu();
+    ASSERT_TRUE(e && g && zim_on_die(e) && e->dit_q8 && e->te_format == ZIM_TE_Q8_0);
+    ASSERT_TRUE(zim_on_die(g));
+    enum { LH = 8, LW = 8, NC = 5, NL = TZ_IN * LH * LW };
+    static float cap[NC * TZ_CAP], a[NL], b[NL];
+    fill(cap, sizeof(cap) / 4, 99);
+    zim_sample_req req = { .cap = cap, .n_cap = NC, .width = 8 * LW, .height = 8 * LH, .seed = 5 };
+    ASSERT_INT_EQ(0, zim_sample(e, &req, a, NULL));
+    ASSERT_INT_EQ(0, zim_sample(g, &req, b, NULL));
+    ASSERT_TRUE(memcmp(a, b, sizeof(a)) == 0);
+    zim_close(g);
+    pn_model_free(pm);
+}
+
+/* k80-die-q8 through pn_image_generate: the text encoder stays on the die between prompts and the size limit is
+ * 512x512; PN_ZIMAGE_TE_RESIDENT=0 unloads it after each prompt and lifts the limit to 1024x1024. */
+static void test_resident_on_die(void) {
+    pn_model *pm = pn_load(ZPATH);
+    ASSERT_NOT_NULL(pm);
+    if (!pm)
+        return;
+    zim_model *e = (zim_model *)pm->weights;
+    pn_image_opts o = { "a red cube", 64, 48, 3, 0, NULL, 0, 0, 0.0, NULL };
+    pn_image_result r = {0};
+    char err[160] = "";
+    ASSERT_INT_EQ(0, pn_image_generate(pm, &o, NULL, NULL, &r, err, sizeof(err)));
+    ASSERT_TRUE(e->te != NULL);   /* resident */
+    ASSERT_TRUE(pn_image_max_pixels(pm) == 512L * 512);
+    pn_image_result_free(&r);
+    o.width = 528, o.height = 512;
+    ASSERT_INT_EQ(-1, pn_image_generate(pm, &o, NULL, NULL, &r, err, sizeof(err)));
+    ASSERT_TRUE(strstr(err, "at most") != NULL);
+    setenv("PN_ZIMAGE_TE_RESIDENT", "0", 1);
+    o.width = 64, o.height = 48;
+    ASSERT_INT_EQ(0, pn_image_generate(pm, &o, NULL, NULL, &r, err, sizeof(err)));
+    ASSERT_TRUE(e->te == NULL);   /* unloaded after the prompt */
+    ASSERT_TRUE(pn_image_max_pixels(pm) == 1024L * 1024);
+    unsetenv("PN_ZIMAGE_TE_RESIDENT");
+    pn_image_result_free(&r);
+    pn_model_free(pm);
+}
+
+/* moltra image --backend cuda vs the CPU q8 run, same prompt and seed (the text encoder on the die vs the CPU). */
 static uint8_t *read_png(const char *path, int *w, int *h) {
     FILE *f = fopen(path, "rb");
     static unsigned char buf[1 << 20];
@@ -367,6 +543,58 @@ static void test_cli(void) {
     free(a), free(b);
 }
 
+/* moltra image --init / --mask: cuda vs cpu from the same init PNG (test_cli's), and the paste-back keeps
+ * every pixel outside the mask byte for byte on both. */
+static int write_file_png(const char *path, const uint8_t *rgb, int w, int h) {
+    unsigned char *png = NULL;
+    size_t n = 0;
+    FILE *f = pn_png_encode(rgb, w, h, &png, &n) == 0 ? fopen(path, "wb") : NULL;
+    int ok = f && fwrite(png, 1, n, f) == n;
+    if (f)
+        fclose(f);
+    free(png);
+    return ok ? 0 : -1;
+}
+
+static void test_cli_modes(void) {
+    enum { W = 64, H = 48 };
+    static uint8_t mk[W * H * 3];
+    for (int i = 0; i < W * H; i++)
+        memset(mk + 3 * i, (i % W) >= 16 && (i % W) < 48 && (i / W) >= 8 && (i / W) < 40 ? 255 : 0, 3);
+    ASSERT_INT_EQ(0, write_file_png(DIR "/mask.png", mk, W, H));
+    char *cpu1[] = { "image", "--model", ZPATH, "--prompt", "a blue cube", "--seed", "9", "--profile", "q8",
+                     "--init", DIR "/cpu.png", "--strength", "0.6", "-o", DIR "/i2i_cpu.png" };
+    char *gpu1[] = { "image", "--model", ZPATH, "--prompt", "a blue cube", "--seed", "9", "--profile", "q8",
+                     "--init", DIR "/cpu.png", "--strength", "0.6", "--backend", "cuda", "-o", DIR "/i2i_cuda.png" };
+    char *cpu2[] = { "image", "--model", ZPATH, "--prompt", "a blue cube", "--seed", "9", "--profile", "q8",
+                     "--init", DIR "/cpu.png", "--mask", DIR "/mask.png", "-o", DIR "/inp_cpu.png" };
+    char *gpu2[] = { "image", "--model", ZPATH, "--prompt", "a blue cube", "--seed", "9", "--profile", "q8",
+                     "--init", DIR "/cpu.png", "--mask", DIR "/mask.png", "--backend", "cuda", "-o", DIR "/inp_cuda.png" };
+    ASSERT_INT_EQ(0, pn_zimage_cli_main((int)(sizeof(cpu1) / sizeof(cpu1[0])), cpu1));
+    ASSERT_INT_EQ(0, pn_zimage_cli_main((int)(sizeof(gpu1) / sizeof(gpu1[0])), gpu1));
+    ASSERT_INT_EQ(0, pn_zimage_cli_main((int)(sizeof(cpu2) / sizeof(cpu2[0])), cpu2));
+    ASSERT_INT_EQ(0, pn_zimage_cli_main((int)(sizeof(gpu2) / sizeof(gpu2[0])), gpu2));
+    int w = 0, h = 0;
+    uint8_t *init = read_png(DIR "/cpu.png", &w, &h), *a = read_png(DIR "/i2i_cpu.png", &w, &h),
+            *b = read_png(DIR "/i2i_cuda.png", &w, &h), *c = read_png(DIR "/inp_cpu.png", &w, &h),
+            *d = read_png(DIR "/inp_cuda.png", &w, &h);
+    ASSERT_TRUE(init && a && b && c && d && w == W && h == H);
+    if (init && a && b && c && d) {
+        const double p1 = psnr_u8(b, a, (size_t)W * H * 3), p2 = psnr_u8(d, c, (size_t)W * H * 3);
+        printf("    CLI img2img cuda vs cpu PSNR %.1f dB, inpaint %.1f dB\n", p1, p2);
+        ASSERT_TRUE(p1 >= 40.0 && p2 >= 40.0);
+        int kept = 1, changed = 0;
+        for (int i = 0; i < W * H; i++) {
+            if (!mk[3 * i])
+                kept &= memcmp(c + 3 * i, init + 3 * i, 3) == 0 && memcmp(d + 3 * i, init + 3 * i, 3) == 0;
+            else
+                changed |= memcmp(d + 3 * i, init + 3 * i, 3) != 0;
+        }
+        ASSERT_TRUE(kept && changed);
+    }
+    free(init), free(a), free(b), free(c), free(d);
+}
+
 /* Every weight and buffer comes back: a second open + close leaves the die where the first left it. */
 static void test_memory_returns(void) {
     zim_model *g = open_gpu();
@@ -383,7 +611,7 @@ static void test_memory_returns(void) {
 }
 
 /* A coded file: its plain tensors decode on the die, the model is the plain file's bit for bit, and
- * the text encoder (loaded after, on the CPU) reads the same bytes. */
+ * the text encoder (loaded after, on the die) reads the same bytes. */
 static void test_coded_file(void) {
     ingot_encode_options opt = { .threads = 2, .policy = INGOT_POLICY_PLAIN };
     ingot_encode_stats st;
@@ -436,7 +664,12 @@ int main(void) {
     RUN_TEST(attention);
     RUN_TEST(vae_ops);
     RUN_TEST(model_stages);
+    RUN_TEST(modes_on_die);
+    RUN_TEST(te_on_die);
+    RUN_TEST(engine_on_die);
+    RUN_TEST(resident_on_die);
     RUN_TEST(cli);
+    RUN_TEST(cli_modes);
     RUN_TEST(memory_returns);
     RUN_TEST(coded_file);
     if (pn_dit_cuda_take_error(why, sizeof(why))) {

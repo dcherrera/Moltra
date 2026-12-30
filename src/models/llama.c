@@ -2524,6 +2524,11 @@ int pn_llama_last_hidden(pn_model *model, const uint32_t *tokens, int n_tokens,
 int pn_llama_hidden_rows(pn_model *model, const uint32_t *tokens, int n_tokens, int n_layers,
                          pn_state *state, float *out_rows) {
     if (!out_rows) return -1;
+#ifdef USE_CUDA
+    /* The CUDA dense forward runs them on the die. */
+    if (model && model->forward == pn_llama_forward_cuda)
+        return state ? pn_llama_hidden_rows_cuda(model, tokens, n_tokens, n_layers, state, out_rows) : -1;
+#endif
     return llama_batch_forward_seq(model, tokens, NULL, n_tokens, state,
                                    NULL, NULL, NULL, /*commit_pos=*/1, n_layers, out_rows);
 }

@@ -31,6 +31,7 @@
 #include "spec_sampling_chooser.h"
 #include "../models/bonsai.h"
 #include "../models/tts.h"
+#include "../diffusion/pn_dit_ops_cuda.h"
 #include "../models/zimage.h"
 #include "../models/rife_model.h"
 #include "../models/vocoder_ops_cuda.h"
@@ -583,6 +584,10 @@ bool pn_model_on_accelerator(const pn_model *model) {
                   model->forward == pn_llama_forward_cuda))
         return true;
 #endif
+    /* Z-Image: on a die when it loaded on the CUDA tables (the k80-die-q8 profile). */
+    if (model && model->config.arch == PN_ARCH_ZIMAGE && model->weights &&
+        zim_on_die((const zim_model *)model->weights))
+        return true;
     /* RIFE: its weights and net are on a die when the model runs the CUDA op table. */
     if (model && model->config.arch == PN_ARCH_RIFE && model->weights &&
         pn_rife_model_on_die((const pn_rife_model *)model->weights))
@@ -1650,8 +1655,36 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
             model->forward = pn_llama_forward_f32;
         }
     } else if (arch == PN_ARCH_ZIMAGE) {
-        /* Z-Image: an image model (zimage.h); `moltra image` and the image API drive it. */
-        zim_model *zm = zim_from_gguf(gguf, ZIM_TE_F32, 0);
+        /* Z-Image: an image model (zimage.h); `moltra image` and the image API drive it. A CUDA build with an
+         * accelerator placement loads the k80-die-q8 profile on the model's die (the DiT as Q8_0 and the VAE in
+         * f32 there, nothing of either kept on the host) or refuses: the host never takes the DiT. Otherwise the
+         * CPU: the q8 profile with q8_weights, else the f32 oracle. */
+        zim_model *zm = NULL;
+        const zim_role role = zim_role_from_env();
+#if defined(USE_CUDA) && !(defined(PN_ZIMAGE_ENGINE_RED) && PN_ZIMAGE_ENGINE_RED == 1)   /* red: the host's */
+        if (accel_ok) {
+            engine_cuda_bind(model);
+            char why[256] = "";
+            const pn_dit_ops *ops = fc_available() ? pn_dit_ops_cuda(model_primary_die(model), why, sizeof(why)) : NULL;
+            zm = ops ? zim_from_gguf_role(gguf, 1, ZIM_TE_Q8_0, ops, zim_vae_ops_cuda(), 0, role) : NULL;
+            if (!zm) {
+                if (!why[0])
+                    pn_dit_cuda_take_error(why, sizeof(why));
+                pn_accel_refusal_note("Z-Image did not load on die %d%s%s", model_primary_die(model),
+                                      why[0] ? ": " : "", why);
+                pn_load_guard_refuse(path, "Z-Image did not load on its die");
+                pn_model_free(model);
+                pn_gguf_close(gguf);
+                return NULL;
+            }
+            pn_logf("engine: Z-Image on GPU (die %d, %s)\n", model_primary_die(model),
+                    role == ZIM_ROLE_STAGE ? "k80-stage: text encoder + VAE" : role == ZIM_ROLE_DIT ? "k80-stage: DiT"
+                                                                                                  : "k80-die-q8");
+        }
+#endif
+        if (!zm)
+            zm = opts && opts->q8_weights ? zim_from_gguf_role(gguf, 1, ZIM_TE_Q8_0, NULL, NULL, 0, role)
+                                          : zim_from_gguf_role(gguf, 0, ZIM_TE_F32, NULL, NULL, 0, role);
         if (!zm) {
             pn_model_free(model);
             pn_gguf_close(gguf);

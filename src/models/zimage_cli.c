@@ -276,7 +276,8 @@ int pn_zimage_cli_main(int argc, char **argv) {
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);   /* threads started from here inherit it */
 #endif
     zim_model *m = NULL;
-    if (cuda) {   /* the DiT (Q8_0) and the VAE (f32) on one die; nothing of either kept on the host */
+    if (cuda) {   /* the DiT (Q8_0) and the VAE (f32) on one die, nothing of either kept on the host; the text
+                   * encoder (Q8_0) joins them for the prompt (PN_ZIMAGE_TE=cpu: on the CPU) */
         char why[256] = "";
         const pn_dit_ops *ops = pn_dit_ops_cuda(device, why, sizeof(why));
         if (!ops)

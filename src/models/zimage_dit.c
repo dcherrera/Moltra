@@ -181,7 +181,7 @@ static int tap(const zim_model *m, const char *name, const pn_dit_buf *b, int ro
 
 int zim_dit_forward(zim_model *m, const float *x, int lh, int lw, float sigma, const float *cap, int n_cap,
                     float *out) {
-    if (!m)
+    if (!m || m->role == ZIM_ROLE_STAGE)   /* a stage holds no DiT */
         return -1;
     const int p = m->patch, C = m->in_ch, d = m->dim, pin = p * p * C;
     if (!x || !cap || !out || n_cap < 1 || lh < p || lw < p || lh % p || lw % p)

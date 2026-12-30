@@ -68,6 +68,8 @@ typedef struct {
     int n_embd;
     int n_vocab;
     int loaded;             /* 1 once every required weight is device-resident */
+    int rows_only;          /* pn_llama_gpu_upload_rows: the layers only (hidden rows; no head, no logits) */
+    int ctx_borrowed;       /* ctx is another part's on the same die: not freed with this */
     pn_llama_gpu_format format;
     /* Persistent per-token scratch. */
     fc_buffer *d_hidden;    /* [n_embd] running residual stream */

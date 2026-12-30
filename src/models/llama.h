@@ -230,6 +230,30 @@ tm_tensor *pn_llama_prefill_cuda(pn_model *model, const uint32_t *tokens,
                                  const float *const *embd_rows, int n_tokens, pn_state *state);
 
 /**
+ * Upload for hidden rows only (an encoder use of a decoder, e.g. a text encoder): every layer and
+ * its norms on the die, no LM head and no final norm; the lookups read token_embd on the host. The
+ * model's forward and prefill then refuse (no logits); pn_llama_hidden_rows runs on the die. ctx:
+ * an fc_cuda_ctx another part of the model owns on the same die (shared, not freed here), or NULL
+ * for the model's own on its die. Each layer's tensors are acquired, uploaded and released, so a
+ * coded file or a lazy view holds one layer on the host. Needs the on-die attention arm.
+ * @return 0, or -1 (nothing attached)
+ *
+ * Thread-safe: no  Reentrant: no  Signal-safe: no
+ */
+int pn_llama_gpu_upload_rows(pn_model *model, pn_llama_gpu_format fmt, void *ctx);
+
+/**
+ * pn_llama_hidden_rows on the die (pn_llama_hidden_rows routes here for a model on the CUDA
+ * forward): the batched on-die prefill through layers [0, n_layers), every row's residual stream
+ * out, before the final norm. Commits state->pos.
+ * @return 0, or -1 (state untouched) without the on-die arm
+ *
+ * Thread-safe: no  Reentrant: no  Signal-safe: no
+ */
+int pn_llama_hidden_rows_cuda(pn_model *model, const uint32_t *tokens, int n_tokens, int n_layers,
+                              pn_state *state, float *out_rows);
+
+/**
  * n token rows on the die (the contract of pn_llama_prefill_argmax), or -1 when this model does not run
  * attention on the die.
  *

@@ -28,14 +28,23 @@
 #endif
 
 #define VIEW_ALIGN 64
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0
+#endif
 
-/* Bytes of a converted tensor: vectors and the embedding table F32, matrices F32 or Q8_0. */
-static size_t conv_bytes(const pn_gguf_tensor_info *t, pn_llama_view_format fmt, pn_gguf_quant *type) {
+static int is_embd(const char *name) { return strcmp(name, "token_embd.weight") == 0; }
+
+/* Bytes of a converted tensor: vectors and the embedding table F32 (a lazy view's table as stored), matrices F32
+ * or Q8_0. */
+static size_t conv_bytes(const pn_gguf_tensor_info *t, const pn_llama_view_opts *o, pn_gguf_quant *type) {
     uint64_t n = 1;
     for (uint32_t d = 0; d < t->n_dims; d++)
         n *= t->dims[d];
-    const int q8 = fmt == PN_LLAMA_VIEW_Q8_0 && t->n_dims == 2 && t->dims[0] % 32 == 0 &&
-                   strcmp(t->name.data, "token_embd.weight") != 0;
+    if (o->lazy && is_embd(t->name.data) && t->type == GGUF_QUANT_BF16) {
+        *type = GGUF_QUANT_BF16;
+        return (size_t)n * 2;
+    }
+    const int q8 = o->format == PN_LLAMA_VIEW_Q8_0 && t->n_dims == 2 && t->dims[0] % 32 == 0 && !is_embd(t->name.data);
     *type = q8 ? GGUF_QUANT_Q8_0 : GGUF_QUANT_F32;
     return q8 ? (size_t)(n / 32) * PN_Q8_0_BLOCK_BYTES : (size_t)n * sizeof(float);
 }
@@ -59,6 +68,10 @@ static int convert_data(const void *data, const pn_gguf_tensor_info *t, pn_gguf_
     uint64_t n = 1;
     for (uint32_t d = 0; d < t->n_dims; d++)
         n *= t->dims[d];
+    if (type == GGUF_QUANT_BF16) {   /* kept as stored */
+        memcpy(dst, data, (size_t)n * 2);
+        return 0;
+    }
     if (type == GGUF_QUANT_F32) {
         bf16_rows(data, t->type, 0, (size_t)n, dst);
         return 0;
@@ -83,6 +96,62 @@ static int convert(pn_gguf_file *src, const pn_llama_view_opts *o, const pn_gguf
     if (data && o->release)
         o->release(t->name.data, o->io_ctx);
     return rc;
+}
+
+/* A lazy view's state: which tensors are written now, and where their bytes come from. */
+typedef struct {
+    pn_gguf_file *src, *view;
+    pn_llama_view_opts o;
+    uint8_t *written;   /* [view->n_tensors] */
+} view_lazy;
+
+static bool lz_picked(bool (*pick)(const char *, void *), void *ctx, const char *name) {
+    return !pick || pick(name, ctx);
+}
+
+/* Write the view's tensor i from the source. */
+static int lz_write(view_lazy *z, uint64_t i) {
+    const pn_gguf_tensor_info *d = &z->view->tensors[i];
+    const pn_gguf_tensor_info *t = pn_gguf_find_tensor(z->src, d->name.data);
+    if (!t || convert(z->src, &z->o, t, d->type, (char *)z->view->data + d->offset) != 0)
+        return -1;
+    z->written[i] = 1;
+    return 0;
+}
+
+static int lz_acquire(void *lazy, bool (*pick)(const char *, void *), void *ctx) {
+    view_lazy *z = lazy;
+    for (uint64_t i = 0; i < z->view->n_tensors; i++)
+        if (!z->written[i] && lz_picked(pick, ctx, z->view->tensors[i].name.data) && lz_write(z, i) != 0) {
+            fprintf(stderr, "llama view: cannot write '%s'\n", z->view->tensors[i].name.data);
+            return -1;
+        }
+    return 0;
+}
+
+/* pn_gguf_release dropped the pages wholly inside each picked tensor: the next acquire writes it again. */
+static void lz_release(void *lazy, bool (*pick)(const char *, void *), void *ctx) {
+    view_lazy *z = lazy;
+    for (uint64_t i = 0; i < z->view->n_tensors; i++)
+        if (lz_picked(pick, ctx, z->view->tensors[i].name.data))
+            z->written[i] = 0;
+}
+
+static void lz_close(void *lazy) {
+    view_lazy *z = lazy;
+    if (z)
+        free(z->written);
+    free(z);
+}
+
+long pn_llama_view_written(const pn_gguf_file *view) {
+    if (!view || view->lazy_close != lz_close)
+        return -1;
+    const view_lazy *z = view->lazy;
+    long n = 0;
+    for (uint64_t i = 0; i < view->n_tensors; i++)
+        n += z->written[i];
+    return n;
 }
 
 static char *dupn(const char *s, uint64_t *len) {
@@ -146,20 +215,30 @@ pn_gguf_file *pn_llama_view(pn_gguf_file *src, const pn_llama_view_opts *o) {
         ok = (d->name.data = dupn(t->name.data, &d->name.len)) != NULL;
         total = (total + VIEW_ALIGN - 1) / VIEW_ALIGN * VIEW_ALIGN;
         d->offset = total;
-        total += conv_bytes(t, o->format, &d->type);
+        total += conv_bytes(t, o, &d->type);
     }
     if (ok) {
         v->mmap_size = total ? total : 1;
-        v->mmap_base = mmap(NULL, v->mmap_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        v->mmap_base = mmap(NULL, v->mmap_size, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANON | (o->lazy ? MAP_NORESERVE : 0), -1, 0);
         ok = v->mmap_base != MAP_FAILED;
         if (!ok)
             v->mmap_base = NULL;
         v->data = v->mmap_base;
         v->data_size = total;
     }
+    view_lazy *z = ok && o->lazy ? calloc(1, sizeof(*z)) : NULL;
+    if (z) {   /* the close frees it from here on */
+        *z = (view_lazy){ src, v, *o, calloc(v->n_tensors ? v->n_tensors : 1, 1) };
+        v->lazy = z, v->lazy_acquire = lz_acquire, v->lazy_release = lz_release, v->lazy_close = lz_close;
+    }
+    ok = ok && (!o->lazy || (z && z->written));
     for (uint64_t i = 0; ok && i < v->n_tensors; i++) {
         const pn_gguf_tensor_info *t = pn_gguf_find_tensor(src, v->tensors[i].name.data);
-        ok = t && convert(src, o, t, v->tensors[i].type, (char *)v->data + v->tensors[i].offset) == 0;
+        if (z && t && t->n_dims == 2 && !is_embd(t->name.data))
+            continue;   /* a lazy view's matrix: written when acquired */
+        ok = z ? lz_write(z, i) == 0
+               : t && convert(src, o, t, v->tensors[i].type, (char *)v->data + v->tensors[i].offset) == 0;
     }
     if (!ok) {
         fprintf(stderr, "llama view: cannot build the %s view\n", o->arch);
