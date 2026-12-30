@@ -39,6 +39,12 @@ typedef struct {
     pn_tt_weight w;
 } ik_tt_dense;
 
+/* The census's roles (PN_IK_TT_CENSUS), each up to ik_cen_cap cores. */
+enum { IK_CEN_IKRES, IK_CEN_IKATTN, IK_CEN_DENSE, IK_CEN_REDUCE, IK_CEN_ELTWISE, IK_CEN_ROUTER, IK_CEN_MOE, IK_CEN_ROLES };
+#define IK_CEN_CORES (1 + 16 + 64 + 8 + 16 + 1 + 96)
+static const uint32_t ik_cen_cap[IK_CEN_ROLES] = {1u, 16u, 64u, 8u, 16u, 1u, 96u};
+static const char *const ik_cen_name[IK_CEN_ROLES] = {"ikres", "ikattn", "dense", "reduce", "eltw", "router", "moe"};
+
 struct pn_ik_tt {
     pn_ik_model *m;
     pn_tt_device *device;
@@ -114,8 +120,8 @@ struct pn_ik_tt {
     /* PN_IK_TT_CENSUS=1: after every stream step, each role's busy clock (control words 12-15) read and
      * its delta charged to the step: per role the busiest core's busy (cycles >> 4) and the descriptors finished. */
     int census;
-    uint32_t cen_last[1 + 16 + 64][3];           /* ikres, the ikattn members, the dense group: busy, idle, count */
-    uint64_t cen_busy[12][3], cen_desc[12][3];   /* [step][role]: ikres, ikattn, dense */
+    uint32_t cen_last[IK_CEN_CORES][3];                      /* every role's cores: busy, idle, count */
+    uint64_t cen_busy[12][IK_CEN_ROLES], cen_desc[12][IK_CEN_ROLES]; /* [step][role] (ik_cen_role) */
     /* PN_IK_TT_BRIDGE=1: the attention mix is not awaited by the host; the visit's first norm waits for it on the
      * card (pn_tt_ikres_hand_off), and its completion proves the mix's. 2: also the visit chain (projections + the
      * fused gate -> ikattn_pre -> W_o) with no await between them: ikattn gated on the dense chain's member 0, W_o on
@@ -725,14 +731,24 @@ typedef struct {
     uint32_t n;
 } ik_tt_rows;
 
-/* The census read: every role's cores, the deltas since the last read charged to step k (k < 0: the baseline). */
+/* The census read: every role's cores, the deltas since the last read charged to step k (k < 0: the baseline). The
+ * head's top-N (the sample residency) keeps no busy clock and is not read. */
 static void ik_tt_census(pn_ik_tt *t, int k) {
-    uint32_t w[1 + 16 + 64][4], n[3], base[3] = {0u, 1u, 17u};
+    uint32_t w[IK_CEN_CORES][4], n[IK_CEN_ROLES], base[IK_CEN_ROLES];
+    int have_router = 0;
 
-    n[0] = pn_tt_ikres_busy(t->ikr, w[0]) == 0 ? 1u : 0u;
-    n[1] = pn_tt_ikattn_busy(t->attn, w + 1, 16u);
-    n[2] = pn_tt_device_group_busy(t->device, w + 17, 64u);
-    for (int role = 0; role < 3; role++) {
+    base[0] = 0u;
+    for (int role = 1; role < IK_CEN_ROLES; role++)
+        base[role] = base[role - 1] + ik_cen_cap[role - 1];
+    n[IK_CEN_IKRES] = pn_tt_ikres_busy(t->ikr, w[base[IK_CEN_IKRES]]) == 0 ? 1u : 0u;
+    n[IK_CEN_IKATTN] = pn_tt_ikattn_busy(t->attn, w + base[IK_CEN_IKATTN], ik_cen_cap[IK_CEN_IKATTN]);
+    n[IK_CEN_DENSE] = pn_tt_device_group_busy(t->device, w + base[IK_CEN_DENSE], ik_cen_cap[IK_CEN_DENSE]);
+    n[IK_CEN_REDUCE] = pn_tt_device_reduce_busy(t->device, w + base[IK_CEN_REDUCE], ik_cen_cap[IK_CEN_REDUCE]);
+    n[IK_CEN_ELTWISE] = pn_tt_device_eltwise_busy(t->device, w + base[IK_CEN_ELTWISE], ik_cen_cap[IK_CEN_ELTWISE]);
+    n[IK_CEN_MOE] = pn_tt_moe_busy(t->device, w + base[IK_CEN_MOE], ik_cen_cap[IK_CEN_MOE], w[base[IK_CEN_ROUTER]],
+                                   &have_router);
+    n[IK_CEN_ROUTER] = have_router ? 1u : 0u;
+    for (int role = 0; role < IK_CEN_ROLES; role++) {
         uint32_t busy_max = 0u, desc = 0u;
 
         for (uint32_t c = 0; c < n[role]; c++) {
@@ -1548,12 +1564,13 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
             const double ms = 16.0 / 1.35e9 * 1e3 / tokens;
 
             fprintf(stderr, "inkling2_tt: census, ms/token (busiest core of each role; descriptors / token):\n");
-            for (int k = 0; k < IK_ST_N; k++)
-                fprintf(stderr, "inkling2_tt:   %-28s host %8.2f  ikres %7.2f (%5.1f)  ikattn %7.2f (%5.1f)  dense %7.2f "
-                                "(%5.1f)\n", ik_st_name[k], 1e3 * t->st_s[k] / tokens, ms * (double)t->cen_busy[k][0],
-                        (double)t->cen_desc[k][0] / tokens, ms * (double)t->cen_busy[k][1],
-                        (double)t->cen_desc[k][1] / tokens, ms * (double)t->cen_busy[k][2],
-                        (double)t->cen_desc[k][2] / tokens);
+            for (int k = 0; k < IK_ST_N; k++) {
+                fprintf(stderr, "inkling2_tt:   %-28s host %8.2f", ik_st_name[k], 1e3 * t->st_s[k] / tokens);
+                for (int role = 0; role < IK_CEN_ROLES; role++)
+                    fprintf(stderr, "  %s %6.2f (%5.1f)", ik_cen_name[role], ms * (double)t->cen_busy[k][role],
+                            (double)t->cen_desc[k][role] / tokens);
+                fprintf(stderr, "\n");
+            }
         }
     }
     pn_tt_ikattn_report(t->attn, tokens);
