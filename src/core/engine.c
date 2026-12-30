@@ -1660,12 +1660,13 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
          * f32 there, nothing of either kept on the host) or refuses: the host never takes the DiT. Otherwise the
          * CPU: the q8 profile with q8_weights, else the f32 oracle. */
         zim_model *zm = NULL;
+        const zim_role role = zim_role_from_env();
 #if defined(USE_CUDA) && !(defined(PN_ZIMAGE_ENGINE_RED) && PN_ZIMAGE_ENGINE_RED == 1)   /* red: the host's */
         if (accel_ok) {
             engine_cuda_bind(model);
             char why[256] = "";
             const pn_dit_ops *ops = fc_available() ? pn_dit_ops_cuda(model_primary_die(model), why, sizeof(why)) : NULL;
-            zm = ops ? zim_from_gguf_ops(gguf, 1, ZIM_TE_Q8_0, ops, zim_vae_ops_cuda(), 0) : NULL;
+            zm = ops ? zim_from_gguf_role(gguf, 1, ZIM_TE_Q8_0, ops, zim_vae_ops_cuda(), 0, role) : NULL;
             if (!zm) {
                 if (!why[0])
                     pn_dit_cuda_take_error(why, sizeof(why));
@@ -1676,12 +1677,14 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
                 pn_gguf_close(gguf);
                 return NULL;
             }
-            pn_logf("engine: Z-Image on GPU (die %d, k80-die-q8)\n", model_primary_die(model));
+            pn_logf("engine: Z-Image on GPU (die %d, %s)\n", model_primary_die(model),
+                    role == ZIM_ROLE_STAGE ? "k80-stage: text encoder + VAE" : role == ZIM_ROLE_DIT ? "k80-stage: DiT"
+                                                                                                  : "k80-die-q8");
         }
 #endif
         if (!zm)
-            zm = opts && opts->q8_weights ? zim_from_gguf_ops(gguf, 1, ZIM_TE_Q8_0, NULL, NULL, 0)
-                                          : zim_from_gguf(gguf, ZIM_TE_F32, 0);
+            zm = opts && opts->q8_weights ? zim_from_gguf_role(gguf, 1, ZIM_TE_Q8_0, NULL, NULL, 0, role)
+                                          : zim_from_gguf_role(gguf, 0, ZIM_TE_F32, NULL, NULL, 0, role);
         if (!zm) {
             pn_model_free(model);
             pn_gguf_close(gguf);

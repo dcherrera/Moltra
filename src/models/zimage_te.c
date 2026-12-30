@@ -80,7 +80,7 @@ static int te_on_die(const zim_model *m) {
 }
 
 int zim_te_load(zim_model *m) {
-    if (!m)
+    if (!m || m->role == ZIM_ROLE_DIT)   /* a DiT role's prompts go to its stage */
         return -1;
     if (m->te)
         return 0;

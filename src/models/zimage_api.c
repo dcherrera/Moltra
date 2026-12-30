@@ -10,7 +10,8 @@
  * @issues None
  * @todo   None
  *
- * One image at a time in the process (a K80 die or a Mac runs one model): the requests wait on one lock.
+ * One image at a time in the process (a K80 die or a Mac runs one model): the requests wait on one lock. A DiT-role
+ * model (the k80-stage layout) sends its prompt, init image and final latent to its stage (zim_set_stage).
  * The text encoder is unloaded after each prompt (its memory goes back for the steps); PN_ZIMAGE_TE_RESIDENT=1
  * keeps it loaded.
  */
@@ -101,10 +102,12 @@ static int run(zim_model *m, const pn_image_opts *o, step_ctx *sc, pn_image_resu
     uint8_t *init_rgb = NULL, *mask_full = NULL, *rgb = malloc(np * 3);
     int n_cap = 0, rc = lat && img && rgb ? 0 : fail(err, cap, "out of memory");
     double t0 = now_s();
-    if (rc == 0 && zim_te_encode(m, o->prompt, &cap_rows, &n_cap) != 0)
-        rc = fail(err, cap, "the prompt could not be encoded (too long, or the text encoder failed)");
+    const zim_stage *st = zim_stage_of(m);
+    if (rc == 0 && (st ? st->encode(st->ctx, o->prompt, &cap_rows, &n_cap) : zim_te_encode(m, o->prompt, &cap_rows, &n_cap)) != 0)
+        rc = fail(err, cap, st ? "the stage did not encode the prompt" :
+                                 "the prompt could not be encoded (too long, or the text encoder failed)");
     const char *keep = getenv("PN_ZIMAGE_TE_RESIDENT");
-    if (!(keep && keep[0] == '1'))
+    if (!st && !(keep && keep[0] == '1'))
         zim_te_unload(m);
     out->te_s = now_s() - t0;
     t0 = now_s();
@@ -114,7 +117,7 @@ static int run(zim_model *m, const pn_image_opts *o, step_ctx *sc, pn_image_resu
         rc = planar && init_lat && prepare_init(o, w, h, &init_rgb, &mask_full) == 0 ? 0 : fail(err, cap, "out of memory");
         if (rc == 0) {
             pn_rgb_to_planar(init_rgb, w, h, planar);
-            if (zim_vae_encode(m, planar, h, w, init_lat) != 0)
+            if ((st ? st->vae_encode(st->ctx, planar, h, w, m->in_ch, init_lat) : zim_vae_encode(m, planar, h, w, init_lat)) != 0)
                 rc = fail(err, cap, "the init image could not be encoded (the model needs its VAE encoder)");
         }
         free(planar);
@@ -135,8 +138,8 @@ static int run(zim_model *m, const pn_image_opts *o, step_ctx *sc, pn_image_resu
     }
     out->dit_s = now_s() - t0;
     t0 = now_s();
-    if (rc == 0 && zim_vae_decode(m, lat, lh, lw, img) != 0)
-        rc = fail(err, cap, "the decode failed");
+    if (rc == 0 && (st ? st->vae_decode(st->ctx, lat, m->in_ch, lh, lw, img) : zim_vae_decode(m, lat, lh, lw, img)) != 0)
+        rc = fail(err, cap, st ? "the stage did not decode the image" : "the decode failed");
     if (rc == 0) {
         pn_rgb_from_planar(img, w, h, rgb);
         if (mask_full)
@@ -160,6 +163,10 @@ int pn_image_generate(pn_model *model, const pn_image_opts *opts, pn_image_step_
     if (!model || model->config.arch != PN_ARCH_ZIMAGE || !model->weights)
         return fail(err, err_cap, "not an image model");
     zim_model *m = model->weights;
+    if (m->role == ZIM_ROLE_STAGE)
+        return fail(err, err_cap, "this is a stage: it encodes and decodes for a DiT process, it makes no images");
+    if (m->role == ZIM_ROLE_DIT && !zim_stage_of(m))
+        return fail(err, err_cap, "this DiT has no stage to encode and decode for it");
     if (bad_opts(m, opts, err, err_cap))
         return -1;
     step_ctx sc = { on_step_fn, user, 0, 0 };

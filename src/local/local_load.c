@@ -172,6 +172,7 @@ static void fill_entry(const pn_cat_model *m, const pn_cat_profile *p, const cha
     out->reasoning_reserve = p->reasoning_reserve;
     out->mtp = p->mtp;
     out->mtp_drafts = p->mtp_drafts;
+    snprintf(out->stage_role, sizeof(out->stage_role), "%s", p->stage_role);
     if (p->options.present) {
         snprintf(out->kv_type, sizeof(out->kv_type), "%s", p->options.kv_type);
         snprintf(out->kv_long, sizeof(out->kv_long), "%s", p->options.kv_long);
@@ -366,6 +367,7 @@ static int load_entry_locked(pn_local_ctx *ctx, const pn_loaded_entry *e, char *
     lr.tt_kv_long = pn_local_tt_kv_type_of(e->hardware.unit_type, e->kv_long);
     lr.tt_spec = pn_local_tt_spec_of(e->hardware.unit_type, e->mtp, e->mtp_drafts, tt_spec,
                                      sizeof(tt_spec));
+    lr.zimage_role = e->stage_role[0] ? e->stage_role : NULL;
     lr.sampling = e->sampling;
     lr.replica = e->replica;   /* the registry numbers the copy as the loaded list does */
     fprintf(stderr, "local: loading %s replica %d (profile %s, %d tokens x %d user(s), KV %s%s%s) "

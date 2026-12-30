@@ -702,7 +702,8 @@ FRAMES_ENGINE_SRC ?= src/serve/frames_engine.c
 VIDEO_SERVE_SRC = src/serve/frames_backend.c $(FRAMES_ENGINE_SRC) $(FRAMES_REQUEST_SRC) $(FRAMES_ROUTE_SRC)
 SERVE_SRC += $(VIDEO_SERVE_SRC)
 # POST /v1/images/generations and /v1/images/edits (Z-Image): request / reply pieces, the route, the engine's backend.
-IMAGES_SERVE_SRC = src/serve/images_backend.c src/serve/images_engine.c src/serve/images_request.c src/serve/openai_images.c
+IMAGES_SERVE_SRC = src/serve/images_backend.c src/serve/images_engine.c src/serve/images_request.c src/serve/openai_images.c \
+	src/serve/zimage_stage.c
 SERVE_SRC += $(IMAGES_SERVE_SRC)
 SERVE_SRC += $(ACESTEP_SERVE_SRC)
 SERVE_SRC += $(LOCAL_SRC) $(MONOCYPHER_SRC) $(INGOT_LIB)
@@ -2712,6 +2713,11 @@ tests/test_openai_speech: tests/test_openai_speech.c $(PN_OBJ) $(SERVE_OBJ) $(FO
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # POST /v1/frames/interpolations through the real handler with a fake frames backend (no model).
+# The k80-stage layout (roles, a loopback stage, the HTTP stage on localhost) on a tiny Z-Image, the CPU.
+tests/test_zimage_stage: tests/test_zimage_stage.c tests/zimage_tiny.h $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -iquote src/serve -o $@ tests/test_zimage_stage.c $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) \
+		$(FOUNDRY)/tt/convert/ft_gguf_write.c -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # The engine's image path (pn_image_generate, the route's engine backend) on a tiny Z-Image, the CPU.
 tests/test_images_serve_zimage: tests/test_images_serve_zimage.c tests/zimage_tiny.h $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -iquote src/serve -o $@ tests/test_images_serve_zimage.c $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) \
