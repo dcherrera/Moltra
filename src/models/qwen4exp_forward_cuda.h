@@ -318,7 +318,7 @@ int pn_qwen4exp_cuda_step_pipe(pn_qwen4exp_cuda *g, const int *seqs, const uint3
  * top_k <= k with no penalty, bias or mask). k = 0 (the default): full rows. A row with fewer
  * than k finite logits is read in full.
  *
- * @return  0, or -1 (stderr: k outside 0..FC_TOPK_MAX, or the head not on the engram dies)
+ * @return  0, or -1 (stderr: k outside 0..FC_TOPK_MAX)
  *
  * Thread-safe: no. Reentrant: no. Signal-safe: no
  */
@@ -326,7 +326,7 @@ int pn_qwen4exp_cuda_set_topk(pn_qwen4exp_cuda *g, int k);
 
 /**
  * The full logits row of sequence seq from the last call that returned top-k rows (its row is
- * still on the engram dies until the next step, prefill or pipelined call): the sampler's dense
+ * still on the lm_head dies until the next step, prefill or pipelined call): the sampler's dense
  * refill (pn_sampling_params.dense_row) for a row its top-k cannot decide.
  *
  * @param out  out [n_vocab]
