@@ -108,24 +108,69 @@ static void fill_normal(float *x, size_t n, uint64_t seed)
     }
 }
 
+static void *noise_main(void *arg)
+{
+    kk_scratch *s = arg;
+
+    fill_normal(s->noise, s->noise_n, s->noise_seed);
+    return NULL;
+}
+
+/* Start drawing the n normals of seed on a host thread (on the 2-core K80 host the draw was ~13 ms per second of
+ * audio, serial before the harmonic source); harmonic_spec takes them. Without a thread it draws them there. */
+static void noise_start(kk_scratch *s, size_t n, uint64_t seed)
+{
+    if (!(s->noise = malloc(sizeof(float) * n)))
+        return;
+    s->noise_n = n;
+    s->noise_seed = seed;
+    s->noise_live = pthread_create(&s->noise_th, NULL, noise_main, s) == 0;
+    if (!s->noise_live) {
+        free(s->noise);
+        s->noise = NULL;
+    }
+}
+
+/* The drawn normals when they are the n of seed (malloc'd; the caller frees), else NULL. */
+static float *noise_take(kk_scratch *s, size_t n, uint64_t seed)
+{
+    float *x = NULL;
+
+    if (s->noise_live) {
+        pthread_join(s->noise_th, NULL);
+        s->noise_live = 0;
+    }
+    if (s->noise && s->noise_n == n && s->noise_seed == seed)
+        x = s->noise;
+    else
+        free(s->noise);
+    s->noise = NULL;
+    return x;
+}
+
 /* Harmonic source -> har [22][frames 120 L + 1] (magnitude rows, then phase rows). */
 static pn_vbuf *harmonic_spec(pn_kokoro *m, kk_scratch *s, pn_vbuf *f0, int f0_len, uint64_t seed, int *har_t)
 {
     size_t samples = (size_t)f0_len * 300;
     pn_voc_sinegen p = { .mode = PN_VOC_SINEGEN_KOKORO, .frames = f0_len, .upsample = 300, .harmonics = 9,
                          .sample_rate = 24000.0f, .sine_amp = 0.1f, .noise_std = 0.003f, .voiced_threshold = 10.0f };
-    float *noise_host = malloc(sizeof(float) * 9 * samples), lw[9], lb;
+    float *noise_host = noise_take(s, 9 * samples, seed), lw[9], lb;
     pn_vbuf *noise = kk_new(s, 9 * samples), *src = kk_new(s, samples), *mag, *ph, *har, *w;
     const kk_tensor *lin_w = kk_find(m, "decoder.generator.m_source.l_linear.weight");
     const kk_tensor *lin_b = kk_find(m, "decoder.generator.m_source.l_linear.bias");
     int frames = (int)(samples / 5) + 1;
 
+    int drawn = noise_host != NULL;
+
+    if (!drawn)
+        noise_host = malloc(sizeof(float) * 9 * samples);
     if (!noise_host || !noise || !src || !lin_w || !lin_b) {
         free(noise_host);
         s->failed = 1;
         return NULL;
     }
-    fill_normal(noise_host, 9 * samples, seed);
+    if (!drawn)
+        fill_normal(noise_host, 9 * samples, seed);
     m->ops->upload(noise, noise_host, 9 * samples);
     free(noise_host);
     m->ops->download(lw, &lin_w->buf, 9);
@@ -342,6 +387,7 @@ int pn_kokoro_synth(pn_kokoro *m, const int *ids, int n, const float *style_row,
     memcpy(padded + 1, ids, sizeof(int) * (size_t)n);
     if (kk_text_forward(m, s, padded, t, style_row, speed, &text) != 0)
         goto fail;
+    noise_start(s, (size_t)9 * PN_KOKORO_SAMPLES_PER_FRAME * (size_t)text.frames, noise_seed);
     if (p0)
         p1 = prof_now();
     en = expand(m, s, text.d, 640, t, text.dur, text.frames);
@@ -388,8 +434,10 @@ fail:
 done:
     free(text.dur);
     free(text.dur_raw);
-    if (s)
+    if (s) {
+        free(noise_take(s, 0, 0));   /* a forward that failed before the harmonic source: join the draw */
         kk_scratch_free(s);
+    }
     free(s);
     free(padded);
     return rc;
