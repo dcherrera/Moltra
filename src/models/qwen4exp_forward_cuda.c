@@ -472,6 +472,33 @@ static void dpos_init(pn_q4c *g) {
         g->ple_piece &= fc_ple_dpos_available_ctx(g->die[g->ple_stage][p].ctx);
 }
 
+/* What a trunk die keeps free beyond the engram and its sequences: the sequences' launch-time
+ * reserve and the decode graphs' (64 MiB each). */
+#define Q4C_TRUNK_RESERVE ((uint64_t)128 << 20)
+
+/* Bytes per engram row on a die: raw Q8_0, or a coded table's mean (rounded up); *rpb the rows
+ * per coded block (1 raw). */
+static uint64_t engram_row_bytes(const pn_q4c *g, uint64_t *rpb) {
+    *rpb = 1;
+    if (!g->m->engram.coded)
+        return pn_gguf_type_size(g->m->engram.type, (size_t)g->m->hp.ple_head_dim);
+    uint64_t blocks = 0;
+    const uint8_t *area = ingot_qrow_reader_area(g->m->engram.coded, &blocks);
+    const uint64_t bytes = 8 * (blocks + 1) + ingot_load_u64(area + 8 * blocks);
+    *rpb = ingot_qrow_reader_rows_per_block(g->m->engram.coded);
+    return (bytes + g->m->engram.ne[1] - 1) / g->m->engram.ne[1];
+}
+
+/* The shards' row ranges from a plan; a coded shard starts at a coded block. */
+static void shards_set(pn_q4c *g, uint64_t *begin, uint64_t rpb) {
+    for (int i = 1; i < g->n_shard; i++)
+        begin[i] = begin[i] / rpb * rpb;
+    for (int i = 0; i < g->n_shard; i++) {
+        g->shard[i].row_begin = begin[i];
+        g->shard[i].row_end = begin[i + 1];
+    }
+}
+
 static int dies_init(pn_q4c *g, const pn_qwen4exp_cuda_opts *o) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     g->n_stage = o->n_stage;
@@ -504,17 +531,8 @@ static int dies_init(pn_q4c *g, const pn_qwen4exp_cuda_opts *o) {
         return 0;
     g->ple_stage = pn_q4c_stage_of(g, hp->ple_layer);
     g->n_shard = o->n_engram ? o->n_engram : o->engram_ranks ? g->n_rank : 1;
-    uint64_t cap[FC_PLE_MAX_SHARDS], begin[FC_PLE_MAX_SHARDS + 1];
-    /* bytes per row on a die: raw Q8_0, or a coded table's mean (rounded up) */
-    uint64_t row_bytes = pn_gguf_type_size(g->m->engram.type, (size_t)hp->ple_head_dim);
-    uint64_t rpb = 1;
-    if (g->m->engram.coded) {
-        uint64_t blocks = 0;
-        const uint8_t *area = ingot_qrow_reader_area(g->m->engram.coded, &blocks);
-        const uint64_t bytes = 8 * (blocks + 1) + ingot_load_u64(area + 8 * blocks);
-        row_bytes = (bytes + g->m->engram.ne[1] - 1) / g->m->engram.ne[1];
-        rpb = ingot_qrow_reader_rows_per_block(g->m->engram.coded);
-    }
+    uint64_t cap[FC_PLE_MAX_SHARDS], begin[FC_PLE_MAX_SHARDS + 1], rpb = 1;
+    const uint64_t row_bytes = engram_row_bytes(g, &rpb);
     for (int i = 0; i < g->n_shard; i++) {
         pn_q4c_shard *sh = &g->shard[i];
         size_t free_b = 0, total_b = 0;
@@ -530,13 +548,36 @@ static int dies_init(pn_q4c *g, const pn_qwen4exp_cuda_opts *o) {
     }
     if (pn_qwen4exp_engram_plan(g->m->engram.ne[1], g->n_shard, cap, begin) != 0)
         return -1;
-    for (int i = 1; i < g->n_shard; i++)   /* a coded shard starts at a coded block */
-        begin[i] = begin[i] / rpb * rpb;
-    for (int i = 0; i < g->n_shard; i++) {
-        g->shard[i].row_begin = begin[i];
-        g->shard[i].row_end = begin[i + 1];
-    }
+    shards_set(g, begin, rpb);
     return 0;
+}
+
+int pn_q4c_engram_on_trunk(const pn_q4c *g) {
+    return g->m->hp.ple_layer >= 0 && g->n_shard > 1 && !g->shard[0].own_ctx;
+}
+
+int pn_q4c_engram_trunk_upload(pn_q4c *g) {
+    uint64_t room[FC_PLE_MAX_SHARDS], cost[FC_PLE_MAX_SHARDS], begin[FC_PLE_MAX_SHARDS + 1], rpb = 1;
+    const uint64_t row_bytes = engram_row_bytes(g, &rpb);
+    const int s = g->ple_stage;
+    for (int i = 0; i < g->n_shard; i++) {
+        size_t free_b = 0, total_b = 0;
+        if (fc_mem_info_ctx(g->shard[i].ctx, &free_b, &total_b) != 0)
+            return -1;
+        const uint64_t pad = state_pad(g, s) + Q4C_TRUNK_RESERVE;
+        room[i] = (free_b > pad ? free_b - pad : 0) / row_bytes;
+        cost[i] = ((uint64_t)pn_q4c_seq_bytes_die(g, s, i) + row_bytes - 1) / row_bytes;
+    }
+    if (pn_qwen4exp_engram_fill(g->m->engram.ne[1], g->n_shard, room, cost, begin) != 0)
+        return -1;
+    shards_set(g, begin, rpb);
+    for (int i = 0; i < g->n_shard; i++)
+        fprintf(stderr, "qwen4exp cuda: engram shard %d on die %d: %llu rows (%llu MiB), room for "
+                "%.2f sequences after it\n", i, g->shard[i].device,
+                (unsigned long long)(begin[i + 1] - begin[i]),
+                (unsigned long long)((begin[i + 1] - begin[i]) * row_bytes >> 20),
+                cost[i] ? ((double)room[i] - (double)(begin[i + 1] - begin[i])) / (double)cost[i] : 0.0);
+    return pn_q4c_shards_upload(g);
 }
 
 /* Scratch on every trunk die; shard outputs; landing buffers on the PLE stage's dies. */
@@ -674,7 +715,8 @@ pn_qwen4exp_cuda *pn_qwen4exp_cuda_new(const pn_qwen4exp_model *m, const pn_qwen
     const int uploaded = pn_q4c_trunk_acquire(g) == 0 && pn_q4c_weights_upload(g) == 0 &&
                          pn_q4c_side_upload(g) == 0;
     pn_q4c_trunk_release(g);   /* a coded trunk's bytes now live on the dies only */
-    if (!uploaded || (g->mtp && pn_q4c_mtp_upload(g) != 0) || buffers_alloc(g) != 0)
+    if (!uploaded || (g->mtp && pn_q4c_mtp_upload(g) != 0) || buffers_alloc(g) != 0 ||
+        (pn_q4c_engram_on_trunk(g) && pn_q4c_engram_trunk_upload(g) != 0))
         goto fail;
     if (state_fit(g) != 0 || pn_q4c_seq_alloc(g, &g->seq[0]) != 0) {
         pn_q4c_ledger_print(g);

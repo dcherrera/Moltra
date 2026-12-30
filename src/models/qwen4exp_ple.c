@@ -93,6 +93,60 @@ int pn_qwen4exp_engram_plan(uint64_t n_rows, int n_shards, const uint64_t *capac
     return 0;
 }
 
+/* Rows the shards take at level L: room - L * cost, at least 0. */
+static long double fill_rows(int n, const uint64_t *room, const uint64_t *cost, long double L) {
+    long double t = 0;
+    for (int s = 0; s < n; s++) {
+        const long double r = (long double)room[s] - L * (long double)cost[s];
+        t += r > 0 ? r : 0;
+    }
+    return t;
+}
+
+int pn_qwen4exp_engram_fill(uint64_t n_rows, int n_shards, const uint64_t *room,
+                            const uint64_t *cost, uint64_t *row_begin) {
+    if (n_shards < 1 || n_shards > PN_QWEN4EXP_MAX_LAYERS || !room || !cost || !row_begin)
+        return -1;
+    if (fill_rows(n_shards, room, cost, 0) < (long double)n_rows) {
+        fprintf(stderr, "qwen4exp: engram fill: %d shards hold fewer than %llu rows\n", n_shards,
+                (unsigned long long)n_rows);
+        return -1;
+    }
+    /* the rows taken fall as L grows: the largest L that still places n_rows, by bisection */
+    long double lo = 0, hi = 0;
+    for (int s = 0; s < n_shards; s++)
+        if (cost[s] && (long double)room[s] / (long double)cost[s] > hi)
+            hi = (long double)room[s] / (long double)cost[s];
+    for (int i = 0; i < 200 && hi > lo; i++) {
+        const long double mid = (lo + hi) / 2;
+        if (fill_rows(n_shards, room, cost, mid) >= (long double)n_rows)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    uint64_t take[PN_QWEN4EXP_MAX_LAYERS], given = 0;
+    for (int s = 0; s < n_shards; s++) {
+        const long double r = (long double)room[s] - lo * (long double)cost[s];
+        take[s] = r > 0 ? (uint64_t)r : 0;
+        if (take[s] > room[s])
+            take[s] = room[s];
+        if (given + take[s] > n_rows)
+            take[s] = n_rows - given;
+        given += take[s];
+    }
+    /* rounding leftovers go to the shards with spare room, last first */
+    for (int s = n_shards - 1; given < n_rows && s >= 0; s--) {
+        const uint64_t spare = room[s] - take[s];
+        const uint64_t add = spare < n_rows - given ? spare : n_rows - given;
+        take[s] += add;
+        given += add;
+    }
+    row_begin[0] = 0;
+    for (int s = 0; s < n_shards; s++)
+        row_begin[s + 1] = row_begin[s] + take[s];
+    return 0;
+}
+
 uint64_t pn_qwen4exp_engram_gather(const pn_qwen4exp_hparams *hp, const pn_qwen4exp_tensor *table,
                                    const uint64_t *rows, uint64_t row_begin, uint64_t row_end,
                                    float *out) {
