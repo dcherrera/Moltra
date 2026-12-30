@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static const int RES_KERNELS[3] = { 3, 7, 11 };
 static const int RES_DILATIONS[3] = { 1, 3, 5 };
@@ -295,6 +296,32 @@ static pn_vbuf *expand(pn_kokoro *m, kk_scratch *s, pn_vbuf *x, int c, int t, co
     return y;
 }
 
+/* PN_TTS_PROFILE=1: each chunk's stages on stderr (each stage ends on a download, so a device has finished it). */
+static double prof_now(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
+static int prof_on(void)
+{
+    static int on = -1;
+
+    if (on < 0)
+        on = getenv("PN_TTS_PROFILE") && atoi(getenv("PN_TTS_PROFILE")) > 0;
+    return on;
+}
+
+static void prof_sync(const pn_kokoro *m, const pn_vbuf *b)
+{
+    float one;
+
+    if (b)
+        m->ops->download(&one, b, 1);
+}
+
 int pn_kokoro_synth(pn_kokoro *m, const int *ids, int n, const float *style_row, float speed, uint64_t noise_seed,
                     pn_kokoro_out *out, char *err, size_t err_cap)
 {
@@ -302,6 +329,7 @@ int pn_kokoro_synth(pn_kokoro *m, const int *ids, int n, const float *style_row,
     int t = n + 2, *padded = malloc(sizeof(int) * (size_t)(n + 2)), rc = -1;
     kk_text_out text = { 0 };
     pn_vbuf *en, *asr, *f0 = NULL, *nn = NULL, *pcm = NULL, *style_pred, *style_dec;
+    double p0 = prof_on() ? prof_now() : 0, p1 = 0, p2 = 0, p3 = 0;
 
     memset(out, 0, sizeof(*out));
     if (!s || !padded || n < 1 || n > PN_KOKORO_MAX_IDS - 2 || speed <= 0.0f) {
@@ -314,6 +342,8 @@ int pn_kokoro_synth(pn_kokoro *m, const int *ids, int n, const float *style_row,
     memcpy(padded + 1, ids, sizeof(int) * (size_t)n);
     if (kk_text_forward(m, s, padded, t, style_row, speed, &text) != 0)
         goto fail;
+    if (p0)
+        p1 = prof_now();
     en = expand(m, s, text.d, 640, t, text.dur, text.frames);
     asr = expand(m, s, text.t_en, 512, t, text.dur, text.frames);
     style_pred = kk_new(s, 128);
@@ -326,14 +356,26 @@ int pn_kokoro_synth(pn_kokoro *m, const int *ids, int n, const float *style_row,
     kk_drop(s, text.t_en);
     if (kk_f0n_forward(m, s, en, text.frames, style_pred, &f0, &nn) != 0)
         goto fail;
+    if (p0) {
+        prof_sync(m, nn);
+        p2 = prof_now();
+    }
     kk_drop(s, en);
     if (kk_decoder_forward(m, s, asr, f0, nn, text.frames, style_dec, noise_seed, &pcm) != 0)
         goto fail;
+    if (p0) {
+        prof_sync(m, pcm);
+        p3 = prof_now();
+    }
     out->samples = (size_t)text.frames * PN_KOKORO_SAMPLES_PER_FRAME;
     out->pcm = malloc(sizeof(float) * out->samples);
     if (!out->pcm)
         goto fail;
     m->ops->download(out->pcm, pcm, out->samples);
+    if (p0)
+        fprintf(stderr, "kokoro profile: phonemes %d frames %d audio %.2f s: text %.1f f0n %.1f decoder %.1f out %.1f ms\n",
+                n, text.frames, (double)out->samples / PN_KOKORO_RATE, (p1 - p0) * 1e3, (p2 - p1) * 1e3, (p3 - p2) * 1e3,
+                (prof_now() - p3) * 1e3);
     out->durations = text.dur;
     out->n_durations = t;
     text.dur = NULL;

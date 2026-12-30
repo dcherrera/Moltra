@@ -558,6 +558,8 @@ typedef struct {
     int pause_sentence_ms, pause_paragraph_ms;    /* 0 = defaults (300 / 700); < 0 = no pause */
     int normalize_text;         /* PN_TTS_NORM_*: numbers etc. to words */
     const char *lang;           /* "en-us" (default), "en-gb" */
+    int low_latency;            /* 1: a short first chunk and growing chunks after it (speech starts at once), on
+                                   a model that has one (Kokoro); 0 = whole sentences packed to the model's limit */
 } pn_tts_opts;
 
 typedef struct {

@@ -17,6 +17,10 @@
  * it (sentence 300 ms, paragraph 700 ms, a cut inside a sentence 120 ms), a 10 ms
  * raised-cosine fade at every chunk edge. The audio handed to on_chunk, in order, is exactly
  * the result's pcm.
+ * Low latency (opts low_latency, a backend with first_chunk): the first chunk takes at most
+ * first_chunk phonemes (the same waterfall cut; a cut between words adds no pause beyond the
+ * kept quiet) and each next chunk at most twice the last, up to the model's limit, so speech
+ * starts after a short chunk and every next chunk renders while the one before plays.
  */
 #ifndef PN_MODELS_TTS_H
 #define PN_MODELS_TTS_H
@@ -29,6 +33,7 @@
 #define PN_TTS_PAUSE_SENTENCE_MS 300
 #define PN_TTS_PAUSE_PARAGRAPH_MS 700
 #define PN_TTS_PAUSE_SPLIT_MS 120
+#define PN_TTS_PAUSE_WORD_MS 0       /* a short first chunk cut between words: only the kept quiet */
 #define PN_TTS_KEEP_MS 30.0
 #define PN_TTS_FADE_MS 10.0
 #define PN_TTS_SILENCE_DBFS (-50.0)
@@ -45,6 +50,7 @@ struct pn_tts_backend {
     int rate;
     int max_phonemes;    /* per chunk, in phoneme symbols (code points) */
     int normalize_default;
+    int first_chunk;     /* phonemes of a low-latency request's first chunk; 0 = it plans as any other */
     int on_die;          /* the weights and the net run on an accelerator (a device op table) */
     /** Prepare a request (voice, language). 0, or -1 with a reason. */
     int (*begin)(void *self, const pn_tts_opts *o, char *err, size_t cap);

@@ -18,6 +18,9 @@
 #include "kokoro.h"
 #include "tts.h"
 
+/* A low-latency request's first chunk: ~1.4 s of speech (Kokoro reads ~17 phonemes a second). */
+#define KK_FIRST_CHUNK 24
+
 typedef struct {
     pn_kokoro *m;
     char *path;
@@ -126,7 +129,8 @@ pn_tts_backend *pn_tts_kokoro_backend(const char *path, const struct pn_voc_ops 
     for (int i = 0; i < nv; i++)
         k->names[i] = pn_kokoro_voice_name(k->m, i);
     *b = (pn_tts_backend){ .self = k, .rate = PN_KOKORO_RATE, .max_phonemes = PN_KOKORO_MAX_IDS - 2,
-                           .normalize_default = 1, .on_die = ops && strcmp(ops->name, "cpu") != 0,
+                           .normalize_default = 1, .first_chunk = KK_FIRST_CHUNK,
+                           .on_die = ops && strcmp(ops->name, "cpu") != 0,
                            .begin = kk_begin, .phonemize = kk_phonemize,
                            .synth = kk_synth, .close = kk_close, .voices = kk_voices };
     return b;

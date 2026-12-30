@@ -76,8 +76,9 @@ static size_t sym_in(const char *s, size_t i, const char *const *cls)
 }
 
 /* The reference's waterfall: the byte cut (after a mark, plus a closing ) or ”) within the
- * first `fit` bytes, by class priority; else the last space; else fit (hard). */
-static size_t waterfall_cut(const char *s, size_t fit)
+ * first `fit` bytes, by class priority; else the last space; else fit (hard). *bare = 1 when
+ * no mark was found (a cut between words). */
+static size_t waterfall_cut(const char *s, size_t fit, int *bare)
 {
     static const char *const ends[] = { "!", ".", "?", "\xE2\x80\xA6", NULL };
     static const char *const mids[] = { ":", ";", NULL };
@@ -99,6 +100,7 @@ static size_t waterfall_cut(const char *s, size_t fit)
         if (best)
             return best;
     }
+    *bare = 1;
     for (size_t i = fit; i > 0; i--)
         if (s[i - 1] == ' ')
             return i - 1 > 0 ? i - 1 : fit;
@@ -108,6 +110,7 @@ static size_t waterfall_cut(const char *s, size_t fit)
 typedef struct {
     pn_tts_chunk *c;
     int n, cap;
+    int budget, max;   /* phonemes the open chunk may take; it doubles per chunk up to max (low latency) */
 } chunk_list;
 
 static int push_chunk(chunk_list *l, const char *ps, size_t len, int pause_ms)
@@ -130,6 +133,7 @@ static int push_chunk(chunk_list *l, const char *ps, size_t len, int pause_ms)
         return -1;
     l->c[l->n].pause_ms = l->n ? pause_ms : 0;
     l->n++;
+    l->budget = l->budget * 2 < l->max ? l->budget * 2 : l->max;
     return 0;
 }
 
@@ -171,24 +175,26 @@ static int pause_of(int set, int def)
     return set < 0 ? 0 : set ? set : def;
 }
 
-/* One sentence's phonemes into the chunk list: packed with the open chunk if it fits, else a
- * new chunk; an overlong one cut by the waterfall (later pieces get the split pause). */
-static int add_sentence(chunk_list *l, pack_buf *p, const char *ps, int max, int pause_ms)
+/* One sentence's phonemes into the chunk list: packed with the open chunk if it fits the
+ * budget, else a new chunk; one over the budget cut by the waterfall (later pieces get the split
+ * pause; a cut between words in a short first chunk gets none beyond the kept quiet). */
+static int add_sentence(chunk_list *l, pack_buf *p, const char *ps, int pause_ms)
 {
     int n = cp_count(ps, strlen(ps));
 
     if (n == 0)
         return 0;
-    if (p->len && cp_count(p->buf, p->len) + 1 + n <= max)
+    if (p->len && cp_count(p->buf, p->len) + 1 + n <= l->budget)
         return pack_add(p, ps);
     if (pack_flush(l, p) != 0)
         return -1;
     p->pause_ms = pause_ms;
-    while (cp_count(ps, strlen(ps)) > max) {
-        size_t cut = waterfall_cut(ps, cp_prefix(ps, max));
+    while (cp_count(ps, strlen(ps)) > l->budget) {
+        int bare = 0, short_cut = l->budget < l->max;
+        size_t cut = waterfall_cut(ps, cp_prefix(ps, l->budget), &bare);
         if (push_chunk(l, ps, cut, p->pause_ms) != 0)
             return -1;
-        p->pause_ms = PN_TTS_PAUSE_SPLIT_MS;
+        p->pause_ms = bare && short_cut ? PN_TTS_PAUSE_WORD_MS : PN_TTS_PAUSE_SPLIT_MS;
         ps += cut;
         while (*ps == ' ')
             ps++;
@@ -206,7 +212,7 @@ void pn_tts_chunks_free(pn_tts_chunk *c, int n)
 int pn_tts_plan(const pn_tts_backend *b, const char *text, const pn_tts_opts *o, pn_tts_chunk **out,
                 int *oov_words, char *err, size_t cap)
 {
-    chunk_list l = { 0 };
+    chunk_list l = { .max = b->max_phonemes };
     pack_buf p = { 0 };
     pn_sentence *s = NULL;
     long ns;
@@ -219,6 +225,7 @@ int pn_tts_plan(const pn_tts_backend *b, const char *text, const pn_tts_opts *o,
         return snprintf(err, cap, "no text"), -1;
     if (strlen(text) > PN_TTS_MAX_CHARS)
         return snprintf(err, cap, "text is over %d characters", PN_TTS_MAX_CHARS), -1;
+    l.budget = o->low_latency && b->first_chunk > 0 && b->first_chunk < l.max ? b->first_chunk : l.max;
     if ((ns = pn_split_sentences(text, &s)) < 0)
         return snprintf(err, cap, "out of memory"), -1;
     for (long i = 0; i < ns; i++) {
@@ -233,7 +240,7 @@ int pn_tts_plan(const pn_tts_backend *b, const char *text, const pn_tts_opts *o,
         if (s[i].paragraph != para && pack_flush(&l, &p) != 0)
             ps = (free(ps), NULL);
         para = s[i].paragraph;
-        rc = ps ? add_sentence(&l, &p, ps, b->max_phonemes, pause) : -1;
+        rc = ps ? add_sentence(&l, &p, ps, pause) : -1;
         if (t != raw)
             free(t);
         free(raw);
@@ -326,8 +333,13 @@ int pn_tts_drive(const pn_tts_backend *b, const char *text, const pn_tts_opts *o
             rc = -1;
             break;
         }
-        out->synth_s += now_s() - ts;
+        double tj = now_s();
+        out->synth_s += tj - ts;
         rc = join_chunk(&all, pcm, np, b->rate, c[k].pause_ms, &tail, &pr, on_chunk, user, &stopped);
+        if (getenv("PN_TTS_PROFILE") && atoi(getenv("PN_TTS_PROFILE")) > 0)
+            fprintf(stderr, "tts profile: chunk %d of %d (%zu B phonemes): text %.1f ms, synth %.1f ms, join + hand-out "
+                    "%.1f ms, audio %.2f s\n", k + 1, n, strlen(c[k].phonemes), k ? 0.0 : out->text_s * 1e3,
+                    (tj - ts) * 1e3, (now_s() - tj) * 1e3, (double)np / b->rate);
         free(pcm);
         out->chunks++;
         if (rc != 0) {
