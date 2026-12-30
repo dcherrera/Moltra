@@ -122,16 +122,16 @@ int pn_q4c_gr_init(pn_q4c *g) {
     int on = g->dpos && !g->taps && !pn_qwen4exp_idx_dump_on() &&
              !pn_qwen4exp_router_dump_on() && !(gl && gl[0] == '1');
     for (int s = 0; on && s < g->n_stage; s++)
-        on = g->n_rank == 1 || g->peer[s];
+        on = g->n_rank == 1 || g->peer[s] || g->xb[s];
     for (int p = 0; on && p < g->n_rank; p++)
         for (int il = 0; on && il < g->m->hp.n_layer; il++)
             on = g->layers[p][il].moe.grouped;
-    for (int s = 0; on && g->n_rank == 2 && s < g->n_stage; s++)
+    for (int s = 0; on && g->n_rank >= 2 && s < g->n_stage; s++)
         for (int p = 0; on && p < g->n_rank; p++)
             on = (g->graphs->fence[s][p] = fc_event_create_ctx(g->die[s][p].ctx)) != NULL;
     g->graphs->eligible = on;
     g->graphs->on = on && !(env && env[0] == '0');
-    return pn_q4c_mk_init(g, on);
+    return pn_q4c_mk_init(g, on && g->n_rank <= 2);   /* the megakernel runs no cross-board exchange */
 }
 
 int pn_qwen4exp_cuda_set_graphs(pn_q4c *g, int on) {
@@ -269,6 +269,22 @@ static int fence(pn_q4c *g, int s, int from, int to) {
                : -1;
 }
 
+/* Every other rank's stream waits for rank 0's work so far (rank 0 forks to them). */
+static int fan_out(pn_q4c *g, int s) {
+    for (int p = 1; p < g->n_rank; p++)
+        if (fence(g, s, 0, p) != 0)
+            return -1;
+    return 0;
+}
+
+/* Rank 0's stream waits for every other rank's work so far (they join rank 0). */
+static int fan_in(pn_q4c *g, int s) {
+    for (int p = 1; p < g->n_rank; p++)
+        if (fence(g, s, p, 0) != 0)
+            return -1;
+    return 0;
+}
+
 /* Free bytes of stage s's dies, per rank. 0 or -1. */
 static int stage_free(pn_q4c *g, int s, size_t fr[PN_Q4C_MAX_RANK]) {
     for (int p = 0; p < PN_Q4C_MAX_RANK; p++)
@@ -356,9 +372,9 @@ void pn_q4c_gr_mk_tables(const pn_q4c *g, pn_qwen4exp_megak_stats *out) {
             }
 }
 
-/* Launch stage s's segment graph on rank 0's stream, fenced on both sides by rank 1's. */
+/* Launch stage s's segment graph on rank 0's stream, fenced on both sides by the other ranks'. */
 static int launch(pn_q4c *g, int s, fc_graph *gr) {
-    return fence(g, s, 1, 0) != 0 || fc_graph_launch(gr) != 0 || fence(g, s, 0, 1) != 0 ? -1 : 0;
+    return fan_in(g, s) != 0 || fc_graph_launch(gr) != 0 || fan_out(g, s) != 0 ? -1 : 0;
 }
 
 /* Replay stage s's segment k table: through its graph when graph_items has captured one (or
@@ -374,7 +390,7 @@ static int mk_replay(pn_q4c *g, int s, gr_entry *e, int k) {
     if (fc_graph_begin_ctx(g->die[s][0].ctx) != 0)
         return pn_q4c_mk_launch(g, e->mk[s][k]);
     fc_graph *gr = NULL;
-    if (fence(g, s, 0, 1) == 0 && fc_megak_launch(e->mk[s][k]) == 0 && fence(g, s, 1, 0) == 0)
+    if (fan_out(g, s) == 0 && fc_megak_launch(e->mk[s][k]) == 0 && fan_in(g, s) == 0)
         gr = fc_graph_end_ctx(g->die[s][0].ctx);
     else
         fc_graph_free(fc_graph_end_ctx(g->die[s][0].ctx));
@@ -424,7 +440,7 @@ int pn_q4c_gr_break(pn_q4c *g, int s) {
     }
     if (was != 1)
         return 0;
-    const int joined = fence(g, s, 1, 0) == 0;   /* rank 1 rejoins rank 0's capture */
+    const int joined = fan_in(g, s) == 0;   /* the other ranks rejoin rank 0's capture */
     fc_graph *gr = fc_graph_end_ctx(g->die[s][0].ctx);
     size_t post[PN_Q4C_MAX_RANK];
     const int measured = stage_free(g, s, post) == 0;
@@ -455,7 +471,7 @@ void pn_q4c_gr_abort(pn_q4c *g) {
     if (!G)
         return;
     if (G->open == 1) {
-        fence(g, G->open_stage, 1, 0);
+        fan_in(g, G->open_stage);
         fc_graph_free(fc_graph_end_ctx(g->die[G->open_stage][0].ctx));
     }
     if (G->open == 4)
@@ -513,7 +529,7 @@ static int seg_open(pn_q4c *g, int s) {
     }
     if (fc_graph_begin_ctx(g->die[s][0].ctx) != 0)
         return 0;
-    if (fence(g, s, 0, 1) != 0) {   /* rank 1 joins the capture */
+    if (fan_out(g, s) != 0) {   /* the other ranks join the capture */
         fc_graph_free(fc_graph_end_ctx(g->die[s][0].ctx));
         return 0;
     }

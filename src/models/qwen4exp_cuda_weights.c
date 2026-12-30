@@ -493,7 +493,7 @@ static int shard_upload_coded(pn_q4c_shard *sh, const struct ingot_qrow_reader *
 
 /* Each shard's rows of the engram table on the shard's die: raw Q8_0 rows, or (an .ingot
  * engram) its coded blocks, decoded per gathered row. */
-static int shards_upload(pn_q4c *g) {
+int pn_q4c_shards_upload(pn_q4c *g) {
     const pn_qwen4exp_tensor *t = &g->m->engram;
     const size_t rb = raw_row_bytes(t);
     uint8_t *image = t->coded ? malloc(INGOT_Q8_ROW_IMAGE_BYTES) : NULL;
@@ -590,8 +590,8 @@ int pn_q4c_weights_upload(pn_q4c *g) {
             return -1;
         pn_q4c_ledger_add(g, c, PN_Q4C_MEM_PLE, mark);
     }
-    if (hp->ple_layer >= 0 && shards_upload(g) != 0)
-        return -1;
+    if (hp->ple_layer >= 0 && !pn_q4c_engram_on_trunk(g) && pn_q4c_shards_upload(g) != 0)
+        return -1;   /* on the trunk dies: pn_q4c_engram_trunk_upload, after the scratch */
     /* Layer by layer, every rank's share of it: a coded trunk decodes each layer once and
      * holds one layer in host memory (each die still receives its layers in order). */
     for (int il = 0; il < hp->n_layer; il++) {
