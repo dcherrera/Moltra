@@ -9,6 +9,7 @@
  *         --dump-blocks DIR writes the first DiT forward's block outputs (zim_dit_set_tap) as DIR/NAME.npy
  *         [1][rows][cols], named as stable-diffusion.cpp's graph cuts, and stops after the last layer.
  *         --compat sdcpp rounds the DiT as stable-diffusion.cpp does (zim_dit_set_sdcpp_compat), for G1a compares only.
+ *         --stop-after te writes DIR/te.npy (with --dump) and stops: the caption features only, no DiT or VAE.
  *         Step latents are named by schedule index: lat_K is the latent after step K of 8, so image-to-image
  *         from start index S writes lat_{S+1}..lat_8, as the reference does.
  *
@@ -199,19 +200,20 @@ static uint8_t *load_png(const char *path, int *w, int *h, int mask) {
 static void usage(void) {
     fprintf(stderr, "usage: moltra image --model Z.gguf --prompt TEXT [--size WxH] [--seed N] [-o out.png]\n"
                     "                    [--profile oracle|q8] [--te f32|q8] [--threads N] [--dump DIR] [--cap te.npy] [--noise noise.npy]\n"
-                    "                    [--dump-blocks DIR] [--compat exact|sdcpp]\n"
+                    "                    [--dump-blocks DIR] [--compat exact|sdcpp] [--stop-after te]\n"
                     "                    [--backend cpu|cuda] [--device N]\n"
                     "                    [--init base.png [--strength S] [--mask repaint.png]]\n"
                     "  --init / --mask are resized to --size (Lanczos); without --size, the init image's size floored to 16\n"
                     "  --backend cuda: the DiT and VAE on one CUDA die (the q8 profile); the text encoder stays on the CPU\n"
                     "  --dump-blocks: the first DiT forward's block outputs as .npy, then stop (per-block compares)\n"
-                    "  --compat sdcpp: round as stable-diffusion.cpp does (G1a compares against its references only)\n");
+                    "  --compat sdcpp: round as stable-diffusion.cpp does (G1a compares against its references only)\n"
+                    "  --stop-after te: write the --dump DIR te.npy, then stop (no DiT or VAE)\n");
 }
 
 int pn_zimage_cli_main(int argc, char **argv) {
     const char *model = NULL, *prompt = NULL, *out = "out.png", *dump = NULL, *cap_in = NULL, *noise_in = NULL, *blocks = NULL;
     const char *init_in = NULL, *mask_in = NULL;
-    int q8 = 0, cuda = 0, device = 0, sdcpp = 0;
+    int q8 = 0, cuda = 0, device = 0, sdcpp = 0, te_only = 0;
     double strength = -1.0;
     int w = 512, h = 512, threads = 0, size_set = 0;
     unsigned long long seed = 42;
@@ -241,6 +243,7 @@ int pn_zimage_cli_main(int argc, char **argv) {
         else if (strcmp(a, "--device") == 0 && v) device = atoi(v);
         else if (strcmp(a, "--compat") == 0 && v && (strcmp(v, "exact") == 0 || strcmp(v, "sdcpp") == 0))
             sdcpp = strcmp(v, "sdcpp") == 0;
+        else if (strcmp(a, "--stop-after") == 0 && v && strcmp(v, "te") == 0) te_only = 1;
         else used = 0;
         if (!used) {
             usage();
@@ -248,7 +251,7 @@ int pn_zimage_cli_main(int argc, char **argv) {
         }
     }
     if (!model || (!prompt && !cap_in) || w < 16 || h < 16 || w % 16 || h % 16 || (mask_in && !init_in) ||
-        (strength != -1.0 && !(strength > 0.0 && strength <= 1.0))) {
+        (te_only && !dump) || (strength != -1.0 && !(strength > 0.0 && strength <= 1.0))) {
         usage();
         return 2;
     }
@@ -344,6 +347,11 @@ int pn_zimage_cli_main(int argc, char **argv) {
         snprintf(p, sizeof(p), "%s/te.npy", dump);
         if (npy_save(p, cap, sh, 3) != 0)
             goto done;
+    }
+    if (te_only) {
+        fprintf(stderr, "zimage: %s  te %.1f s\n", p, te_s);
+        rc = 0;
+        goto done;
     }
     /* image-to-image / inpaint: the init image encoded, the mask (white or alpha 0 = repaint) at latent size */
     if (init_in) {
