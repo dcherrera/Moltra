@@ -116,6 +116,14 @@ int pn_qwen4exp_k80_kernels_check(bool hc_q80_weights, bool hc_q80_kernels, bool
     return -1;
 }
 
+/* PN_QWEN4_LAYOUT=tp6: every trunk layer over the six dies (one stage of six ranks, each board's dies
+ * as ranks 2b, 2b + 1; the engram table, embedding and lm_head split over them; no MTP). Otherwise the
+ * D1 layout. */
+static int layout_tp6(void) {
+    const char *e = getenv("PN_QWEN4_LAYOUT");
+    return e && strcmp(e, "tp6") == 0;
+}
+
 #ifdef USE_CUDA
 /* The kernels the trunk's Q8_0 HC mixers and experts need, probed on `die` with a bare context
  * (freed again before the forward opens its own). 0, or -1 with stderr naming what is missing. */
@@ -137,18 +145,31 @@ static int k80_kernels_ok(const pn_qwen4exp_model *m, int die) {
     return -1;
 }
 
-/* The D1 layout on six dies: stage s rank p = dies[2 s + p], then the two engram dies. */
+/* The D1 layout on six dies: stage s rank p = dies[2 s + p], then the two engram dies; or TP6. */
 static pn_qwen4exp_cuda *open_k80(const pn_qwen4exp_model *m, int cap, int kv_type,
                                   const int *dies, int n_dies, int mtp) {
     if (!dies || n_dies != Q4S_K80_DIES) {
         fprintf(stderr, "qwen4exp: the K80 layout needs exactly %d dies (2 TP2 stages + 2 engram "
-                "dies), got %d\n", Q4S_K80_DIES, n_dies);
+                "dies, or TP6), got %d\n", Q4S_K80_DIES, n_dies);
         return NULL;
     }
     if (k80_kernels_ok(m, dies[0]) != 0)
         return NULL;
     pn_qwen4exp_cuda_opts o;
     memset(&o, 0, sizeof(o));
+    if (layout_tp6()) {
+        if (mtp)
+            fprintf(stderr, "qwen4exp: the TP6 layout runs without the MTP head\n");
+        o.n_stage = 1;
+        o.n_rank = Q4S_K80_DIES;
+        for (int i = 0; i < Q4S_K80_DIES; i++)
+            o.stage_device[i] = dies[i];
+        o.engram_ranks = 1;
+        o.cap = cap;
+        o.idx_f16 = 1;
+        o.kv_type = kv_type;
+        return pn_qwen4exp_cuda_new(m, &o);
+    }
     o.n_stage = Q4S_STAGES;
     o.n_rank = Q4S_RANKS;
     for (int i = 0; i < Q4S_STAGES * Q4S_RANKS; i++)
@@ -187,9 +208,12 @@ int pn_qwen4exp_kv_type_of(int kv_format) {
 uint64_t pn_qwen4exp_die_state_bytes(pn_gguf_file *gguf, int kv_type, int cap, int die,
                                      int n_dies) {
     pn_qwen4exp_hparams hp;
-    if (!gguf || n_dies != Q4S_K80_DIES || die < 0 || die >= Q4S_STAGES * Q4S_RANKS ||
+    const int tp6 = layout_tp6();
+    if (!gguf || n_dies != Q4S_K80_DIES || die < 0 || die >= (tp6 ? Q4S_K80_DIES : Q4S_STAGES * Q4S_RANKS) ||
         pn_qwen4exp_read_hparams(gguf, &hp) != 0)
         return 0;
+    if (tp6)   /* the heaviest board pair's (every die is sized for it) */
+        return pn_qwen4exp_stage_state_bytes(&hp, 1, Q4S_K80_DIES, 0, kv_type, 1, cap);
     return pn_qwen4exp_stage_state_bytes(&hp, Q4S_STAGES, Q4S_RANKS, die / Q4S_RANKS, kv_type, 1,
                                          cap);
 }

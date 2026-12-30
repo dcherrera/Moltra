@@ -1102,6 +1102,7 @@ TESTS_NOT_IN_SUITE = \
 	test_qmv_threads \
 	test_qwen35_slots_fused \
 	test_qwen4exp_forward_cuda \
+	test_qwen4exp_forward_cuda_wide \
 	test_qwen4exp_hc_cuda \
 	test_qwen4exp_mtp_cuda \
 	test_qwen4exp_ple_cuda \
@@ -2354,6 +2355,12 @@ tests/test_qwen4exp_hc_cuda: tests/test_qwen4exp_hc_cuda.c $(QWEN4EXP_TINY_SRC) 
 tests/test_qwen4exp_forward_cuda: tests/test_qwen4exp_forward_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_forward_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The same gate on the wide tiny model (six GDN k-heads), with a six-rank layout over three boards when
+# QWEN4EXP_G3_DEVICES lists six dies (each board's two dies in pairs).
+tests/test_qwen4exp_forward_cuda_wide: tests/test_qwen4exp_forward_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -DQWEN4EXP_TINY_WIDE -o $@ tests/test_qwen4exp_forward_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) \
+		$(FOUNDRY_OBJ) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # The CPU reference forward on the tiny model's two layouts (merged / split pairs): identical.
 # The CPU reference's f16 indexer keys (the K80's idx_f16 = 1) on the tiny model.

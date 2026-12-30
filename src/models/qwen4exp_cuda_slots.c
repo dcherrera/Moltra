@@ -290,13 +290,12 @@ int pn_qwen4exp_cuda_select(pn_qwen4exp_cuda *g, int i) {
     return 0;
 }
 
-/* Bytes of one die's share of a sequence: rank p of stage s. */
-static size_t seq_bytes_die(const pn_q4c *g, int s, int p) {
+size_t pn_q4c_seq_bytes_die(const pn_q4c *g, int s, int p) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     const size_t F = sizeof(float), S = (size_t)hp->ssm_state;
     /* the QSA caches in g->kv_type's format (+ the Q4 / Q8W fp16 sink / window), as cuda_new
      * checks the first sequence */
-    size_t b = (size_t)pn_qwen4exp_stage_state_bytes(hp, g->n_stage, g->n_rank, s, g->kv_type,
+    size_t b = (size_t)pn_qwen4exp_rank_state_bytes(hp, g->n_stage, g->n_rank, s, p, g->kv_type,
                                                      g->idx_f16, g->cap);
     for (int il = g->layer_lo[s]; il < g->layer_lo[s + 1]; il++)
         if (hp->is_recurrent[il])
@@ -310,7 +309,7 @@ size_t pn_qwen4exp_cuda_seq_bytes(const pn_qwen4exp_cuda *g) {
     size_t most = 0;
     for (int s = 0; g && s < g->n_stage; s++)
         for (int p = 0; p < g->n_rank; p++) {
-            const size_t b = seq_bytes_die(g, s, p);
+            const size_t b = pn_q4c_seq_bytes_die(g, s, p);
             most = b > most ? b : most;
         }
     return most;

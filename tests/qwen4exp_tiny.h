@@ -31,9 +31,15 @@
 #define TINY_SHARED_FF     32
 #define TINY_SSM_CONV      4
 #define TINY_SSM_STATE     16
+#ifdef QWEN4EXP_TINY_WIDE   /* six GDN k-heads: tensor-parallel layouts over up to six ranks */
+#define TINY_SSM_GROUP     6
+#define TINY_SSM_DT_RANK   12
+#define TINY_SSM_INNER     192
+#else
 #define TINY_SSM_GROUP     2
 #define TINY_SSM_DT_RANK   4
 #define TINY_SSM_INNER     64
+#endif
 #define TINY_HC            4
 #define TINY_HC_LR         8
 #define TINY_IDX_HEADS     2

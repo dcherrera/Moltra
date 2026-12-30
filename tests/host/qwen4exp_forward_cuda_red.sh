@@ -25,8 +25,12 @@
 #   side_rank1     with the embedding on the engram dies, only stage 0 rank 0 gets the streams
 #   side_vocab     each engram die's logits land in the next die's vocab rows
 #   coded_table    the coded engram's table image starts every code lookup one symbol high
+#   xb_offset      a cross-board exchange writes each rank's runs at the previous rank's offset
+#   xb_skip        a cross-board exchange is never issued
+# The xb arms need RED_TEST=test_qwen4exp_forward_cuda_wide (its 1 x 4 / 1 x 6 layouts) and dies of two or
+# three boards in pairs in QWEN4EXP_G3_DEVICES (e.g. "0,1,2,3").
 #
-# usage: [ONLY="arm ..."] tests/host/qwen4exp_forward_cuda_red.sh <foundry dir>
+# usage: [ONLY="arm ..."] [RED_TEST=test] tests/host/qwen4exp_forward_cuda_red.sh <foundry dir>
 set -u
 foundry="$(cd "${1:?foundry dir}" && pwd)"
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -37,6 +41,7 @@ lwt=src/models/qwen4exp_cuda_layer_weights.c
 tp=src/models/qwen4exp_cuda_tp.c
 sde=src/models/qwen4exp_cuda_side.c
 wts=src/models/qwen4exp_cuda_weights.c
+test=${RED_TEST:-test_qwen4exp_forward_cuda}
 
 # The sources under test: HEAD of a git checkout, else the tree as it is (a job's tarball),
 # without build products.
@@ -60,11 +65,11 @@ arm() {  # arm <name> <file> <perl substitution> <expect PASS|FAIL>
             echo "$name: mutation did not apply: BROKEN"; return 1
         fi
     fi
-    if ! make -C "$dir" FOUNDRY="$foundry" USE_CUDA=1 tests/test_qwen4exp_forward_cuda -j"${JOBS:-4}" \
+    if ! make -C "$dir" FOUNDRY="$foundry" USE_CUDA=1 "tests/$test" -j"${JOBS:-4}" \
             > "$dir/build.log" 2>&1; then
         echo "$name: build failed (see $dir/build.log): BROKEN"; return 1
     fi
-    (cd "$dir" && ./tests/test_qwen4exp_forward_cuda) > "$dir/test.log" 2>&1
+    (cd "$dir" && "./tests/$test") > "$dir/test.log" 2>&1
     local verdict
     verdict=$(grep -o 'test_qwen4exp_forward_cuda: [A-Z]* ([0-9]* failing checks)' "$dir/test.log")
     case "$verdict" in
@@ -91,5 +96,7 @@ arm xchg_swap $tp 's{\(size_t\)p \* wb, \(size_t\)\(1 - p\) \* wb, pitch}{(size_
 arm side_rank1 $sde 's{for \(int p = 0; p < g->n_rank; p\+\+\)\n        fc_buffer_from_cpu_n\(g->die\[0\]\[p\]}{for (int p = 0; p < 1; p++)\n        fc_buffer_from_cpu_n(g->die[0][p]}' FAIL || fail=1
 arm side_vocab $sde 's{logits \+ sh->vocab_begin,}{logits + g->shard[(i + 1) % g->n_shard].vocab_begin,}' FAIL || fail=1
 arm coded_table $wts 's{(\n    int rc = 0;\n    for \(int s = 0; !rc && s < g->n_shard; s\+\+\) \{)}{\n    for (int c = 4; image && c < 12; c++)\n        for (int k = 0; k < 1024; k++)\n            image[c * INGOT_Q8_ROW_CTX_BYTES + k] += image[c * INGOT_Q8_ROW_CTX_BYTES + k] < 255;$1}' FAIL || fail=1
+arm xb_offset $tp 's{ob\[p\] = \(size_t\)off\[p\] \* sizeof\(float\);}{ob[p] = (size_t)off[p ? p - 1 : 0] * sizeof(float);}' FAIL || fail=1
+arm xb_skip $tp 's{for \(int p = 0; p < g->n_rank; p\+\+\)\n        if \(fc_xb_gather_async}{for (int p = 0; p < 0; p++)\n        if (fc_xb_gather_async}' FAIL || fail=1
 echo "qwen4exp_forward_cuda_red: $([ $fail -eq 0 ] && echo PASS || echo FAIL)"
 exit $fail

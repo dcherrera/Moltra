@@ -118,12 +118,19 @@ void pn_qwen4exp_kv_round_row(int kv_type, float *x, int n) {
 
 uint64_t pn_qwen4exp_stage_state_bytes(const pn_qwen4exp_hparams *hp, int n_stage, int n_rank,
                                        int stage, int kv_type, int idx_f16, int cap) {
+    return pn_qwen4exp_rank_state_bytes(hp, n_stage, n_rank, stage, 0, kv_type, idx_f16, cap);
+}
+
+uint64_t pn_qwen4exp_rank_state_bytes(const pn_qwen4exp_hparams *hp, int n_stage, int n_rank,
+                                      int stage, int rank, int kv_type, int idx_f16, int cap) {
     const size_t row = pn_qwen4exp_kv_row_bytes(kv_type, hp ? hp->head_dim_k : 0);
+    const int qr = n_rank <= 2 ? n_rank : 2;   /* more ranks: each QSA layer on one board pair */
     if (!hp || n_stage < 1 || n_rank < 1 || stage < 0 || stage >= n_stage || cap < 1 || !row ||
-        hp->n_head_kv % n_rank != 0 || hp->compress_ratio < 1)
+        rank < 0 || rank >= n_rank || hp->n_head_kv % qr != 0 || hp->compress_ratio < 1 ||
+        (n_rank > 2 && n_rank % 2))
         return 0;
     const uint64_t ie = idx_f16 ? 2 : sizeof(float), id = (uint64_t)hp->idx_head_dim;
-    const uint64_t kvh = (uint64_t)(hp->n_head_kv / n_rank);
+    const uint64_t kvh = (uint64_t)(hp->n_head_kv / qr);
     const uint64_t shadow = pn_qwen4exp_kv_shadowed(kv_type)   /* fp16 sink + window ring, K and V */
                                 ? 2 * kvh * (PN_KVQ4_SINKMAX + PN_KVQ4_WMAX) * (uint64_t)hp->head_dim_k * 2
                                 : 0;
@@ -131,9 +138,10 @@ uint64_t pn_qwen4exp_stage_state_bytes(const pn_qwen4exp_hparams *hp, int n_stag
                                (uint64_t)hp->compress_ratio * id * ie +
                                ((uint64_t)cap / (uint64_t)hp->compress_ratio + 1) * id * ie;
     uint64_t total = 0;
+    int q = 0;   /* QSA layers before il; with more than two ranks board pair b holds q % pairs == b */
     for (int il = stage * hp->n_layer / n_stage; il < (stage + 1) * hp->n_layer / n_stage; il++)
         if (!hp->is_recurrent[il])
-            total += per_layer;
+            total += n_rank <= 2 || q++ % (n_rank / 2) == rank / 2 ? per_layer : 0;
     return total;
 }
 
