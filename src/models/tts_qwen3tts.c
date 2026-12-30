@@ -117,9 +117,10 @@ static const char *lang_of(const pn_tts_opts *o)
     return !o->lang || strncmp(o->lang, "en", 2) == 0 ? "english" : o->lang;
 }
 
-static int q3_synth(void *self, const char *text, const pn_tts_opts *o, uint64_t seed, float **pcm, size_t *n,
-                    char *err, size_t cap)
+static int q3_synth(void *self, const char *text, int style_n, const pn_tts_opts *o, uint64_t seed, float **pcm,
+                    size_t *n, char *err, size_t cap)
 {
+    (void)style_n;   /* one voice prompt for every chunk */
     q3t_tts *s = self;
     const pn_q3tts_model *tm = s->tm;
     int *codes = NULL, frames = 0, cap_frames = Q3T_TTS_FRAMES_FLOOR + Q3T_TTS_FRAMES_PER_CHAR * (int)strlen(text);
