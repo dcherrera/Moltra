@@ -46,6 +46,11 @@ int pn_asr_finish(pn_model *model, pn_state *state, const float *pcm, size_t n, 
 /** Tokens the last pass on this thread took from its draft (0 without one): tests and the trace. */
 int pn_asr_last_drafted(void);
 
+/** The last pass on this thread: 1 when its raw text is what the plain greedy decode of its audio writes (no
+ * prefix, or every prefix token the greedy one after the rows before it), 0 when a prefix token is not, -1 when
+ * that was not checked. */
+int pn_asr_last_greedy(void);
+
 /** The last pass's raw text as token ids on this thread (the prefix it was fed, then what it generated): *n of
  * them, valid until the next pass on this thread. */
 const int *pn_asr_last_ids(int *n);

@@ -30,6 +30,7 @@
 #include "../src/audio/resample.h"
 #include "../src/core/bpe_specials.h"
 #include "../src/core/engine.h"
+#include "../src/models/qwen3_asr_cache.h"
 #include "../src/models/qwen3_asr_load.h"
 #include "../src/models/qwen3_asr_pass.h"
 #include "qwen3_asr_tiny.h"
@@ -355,6 +356,26 @@ static void test_limits(const float *x)
     free(z);
 }
 
+/* The text of token ids (byte-level BPE pieces joined). */
+static char *ids_text(const int *ids, int n)
+{
+    size_t len = 0;
+    char *s = calloc(1, 1);
+    for (int i = 0; s && i < n; i++) {
+        char *p = pn_asr_token_bytes(g_m->tokenizer, ids[i]);
+        size_t k = p ? strlen(p) : 0;
+        char *g = realloc(s, len + k + 1);
+        if (g)
+            memcpy(g + len, p ? p : "", k + 1);
+        else
+            free(s);
+        s = g;
+        len += k;
+        free(p);
+    }
+    return s;
+}
+
 /* pn_asr_finish = pn_asr_transcribe whatever the draft: the offline raw ids are taken whole (every token after the
  * first from the batched check), one wrong id in them costs a few steps and the rest is still taken, an unrelated
  * draft only costs its misses. */
@@ -401,6 +422,100 @@ static void test_finish_draft(const float *x, size_t n)
     free(direct);
 }
 
+/* A live pass checks its prefix: with a prefix the offline decode would write itself (the offline ids, cut where
+ * their text encodes back to the same ids), the pass says greedy and writes the offline raw text; one wrong word
+ * appended to it, and the pass says not greedy. */
+static void test_prefix_check(const float *x, size_t n)
+{
+    char *raw = NULL;
+    char *direct = pass_text(x, n, "", &raw);
+    int nt = 0;
+    const int *last = pn_asr_last_ids(&nt);
+    int *ids = nt > 0 ? malloc((size_t)nt * sizeof(int)) : NULL;
+    if (ids)
+        memcpy(ids, last, (size_t)nt * sizeof(int));
+    int cut = 0;
+    char *prefix = NULL;
+    for (int k = nt - 1; ids && k >= 1 && !cut; k--) {   /* the longest leading ids whose text encodes back to them */
+        char *p = ids_text(ids, k);
+        int m = 0, *re = p ? pn_bpe_encode_specials(g_m->tokenizer, p, &m) : NULL;
+        if (re && m == k && memcmp(re, ids, (size_t)k * sizeof(int)) == 0) {
+            cut = k;
+            prefix = p;
+            p = NULL;
+        }
+        free(re);
+        free(p);
+    }
+    printf("  prefix check: %d of %d offline ids as the prefix\n", cut, nt);
+    pn_asr_cache *c = pn_asr_cache_new();
+    pn_asr_result r;
+    char *raw2 = NULL;
+    int ok = c && prefix && pn_asr_pass(g_m, g_st, x, n, &g_opts, prefix, c, &r, &raw2) == 0;
+    int g1 = pn_asr_last_greedy();   /* max_new counts after the prefix: the pass writes the offline text and more */
+    check(ok && g1 == 1 && raw && raw2 && strncmp(raw, raw2, strlen(raw)) == 0,
+          "prefix check: the offline decode's own prefix is greedy, the pass writes the offline raw text");
+    if (ok)
+        pn_asr_result_free(&r);
+    free(raw2);
+    raw2 = NULL;
+    size_t pl = prefix ? strlen(prefix) : 0;
+    char *bent = prefix ? malloc(pl + 16) : NULL;
+    if (bent)
+        snprintf(bent, pl + 16, "%s zebra", prefix);
+    ok = c && bent && pn_asr_pass(g_m, g_st, x, n, &g_opts, bent, c, &r, &raw2) == 0;
+    check(ok && pn_asr_last_greedy() == 0, "prefix check: a word the decode would not write is not greedy");
+    if (ok)
+        pn_asr_result_free(&r);
+    free(raw2);
+    free(bent);
+    pn_asr_cache_free(c);
+    free(prefix);
+    free(ids);
+    free(raw);
+    free(direct);
+}
+
+/* Finish from the live pass: 2 s of sound then 2.5 s of quiet in 2 s chunks: the last pass (chunk 1, no prefix) is
+ * the plain decode of 4 s and the 0.5 s after it is quiet, so the finish is that pass's text with no decode; sound
+ * in the tail instead, and the finish decodes everything. */
+static void test_finish_live(const float *x)
+{
+    size_t n = (size_t)(4.5 * SR);
+    float *a = calloc(n, sizeof(float));
+    if (!a)
+        return;
+    memcpy(a, x, 2 * SR * sizeof(float));
+    pn_asr_stream *s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
+    int u = s ? pn_asr_stream_push(s, a, n) : -1;
+    int greedy = pn_asr_last_greedy();
+    pn_asr_result fin, want;
+    int f = s ? pn_asr_stream_finish(s, &fin) : -1;
+    int w = pn_asr_transcribe(g_m, g_st, a, 4 * SR, SR, &g_opts, NULL, NULL, &want);
+    check(u == 2 && greedy == 1 && f == 0 && w == 0 && strcmp(fin.text, want.text) == 0 && fin.encode_s == 0 &&
+              fin.prefill_s == 0,
+          "finish: a greedy last pass and a quiet tail: its text, no decode");
+    if (f == 0)
+        pn_asr_result_free(&fin);
+    if (w == 0)
+        pn_asr_result_free(&want);
+    pn_asr_stream_close(s);
+
+    memcpy(a + 4 * SR, x + 4 * SR, (n - 4 * SR) * sizeof(float));   /* sound in the last 0.5 s */
+    s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
+    u = s ? pn_asr_stream_push(s, a, n) : -1;
+    f = s ? pn_asr_stream_finish(s, &fin) : -1;
+    w = pn_asr_transcribe(g_m, g_st, a, n, SR, &g_opts, NULL, NULL, &want);
+    check(u == 2 && f == 0 && w == 0 && strcmp(fin.text, want.text) == 0 && fin.encode_s > 0,
+          "finish: sound after the last pass: everything decoded, the offline text");
+    if (f == 0)
+        pn_asr_result_free(&fin);
+    if (w == 0)
+        pn_asr_result_free(&want);
+    pn_asr_stream_close(s);
+    free(a);
+}
+
 int main(void)
 {
     char path[256];
@@ -421,6 +536,8 @@ int main(void)
         test_limits(x);
         test_catch_up(x, n);
         test_finish_draft(x, n);
+        test_prefix_check(x, 4 * SR);
+        test_finish_live(x);
     }
     free(x);
     pn_state_free(g_st);

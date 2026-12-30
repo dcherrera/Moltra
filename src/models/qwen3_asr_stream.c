@@ -66,6 +66,7 @@ struct pn_asr_stream {
     double decode_ms;
     pn_asr_cache *cache;      /* dictation: what the last re-decode computed (qwen3_asr_cache.h) */
     int *ids, n_ids;          /* the last re-decode's raw text as token ids (the finish's draft) */
+    int greedy;               /* the last re-decode wrote what the plain decode of its audio writes */
 };
 
 static double now_ms(void)
@@ -199,6 +200,7 @@ static int redecode(pn_asr_stream *s, size_t from, size_t len, const char *prefi
         memcpy(s->ids, ids, (size_t)k * sizeof(int));
     }
     s->n_ids = g ? k : 0;
+    s->greedy = pn_asr_last_greedy() == 1;
     s->updates++;
     s->decoded_end = s->base + from + len;
     return 0;
@@ -399,10 +401,25 @@ int pn_asr_stream_dictate(pn_asr_stream *s, double start_s)
     free(s->raw);
     s->raw = NULL;
     s->n_ids = 0;
+    s->greedy = 0;
     free(s->text);
     s->text = strdup("");
     s->stable = 0;
     return s->text ? 0 : -1;
+}
+
+/* The last re-decode already is the finish: it was the plain decode of its audio (greedy), what came after it is
+ * quiet, and nothing is past full scale (the offline decode would normalise). Then the finish is its text. */
+static int finish_from_live(const pn_asr_stream *s)
+{
+    if (s->mode != PN_ASR_STREAM_DICTATE || !s->greedy || !s->raw || s->done == 0 || s->done > s->n)
+        return 0;
+    if (trailing_silence(s) * s->rate + 0.5 < (double)(s->n - s->done))
+        return 0;
+    for (size_t i = 0; i < s->n; i++)
+        if (fabsf(s->aud[i]) > 1.0f)
+            return 0;
+    return 1;
 }
 
 int pn_asr_stream_finish(pn_asr_stream *s, pn_asr_result *out)
@@ -411,7 +428,24 @@ int pn_asr_stream_finish(pn_asr_stream *s, pn_asr_result *out)
     if (!s || s->n == 0)
         return -1;
     const char *how = getenv("PN_ASR_FINISH");
-    if (s->mode == PN_ASR_STREAM_DICTATE && !(how && strcmp(how, "offline") == 0))
+    int offline = how && strcmp(how, "offline") == 0;
+    if (!offline && finish_from_live(s)) {
+        const char *forced = s->opts.language && s->opts.language[0] ? s->opts.language : NULL;
+        if (s->opts.no_repetition_fix) {
+            out->text = strdup(s->raw);
+            if (forced)
+                snprintf(out->language, sizeof(out->language), "%s", forced);
+        } else {
+            out->text = pn_asr_parse_output(s->raw, forced, out->language, sizeof(out->language), &out->no_speech);
+        }
+        out->audio_s = (double)s->n / s->rate;
+        out->n_tokens = s->n_ids;
+        if (getenv("PN_ASR_TRACE"))
+            pn_logf("qwen3-asr stream: finish from the live pass (%.2f s decoded, %.2f s quiet after)\n",
+                    (double)s->done / s->rate, (double)(s->n - s->done) / s->rate);
+        return out->text ? 0 : -1;
+    }
+    if (s->mode == PN_ASR_STREAM_DICTATE && !offline)
         return pn_asr_finish(s->model, s->state, s->aud, s->n, s->rate, &s->opts, s->cache, s->ids, s->n_ids, out);
     return pn_asr_transcribe(s->model, s->state, s->aud, s->n, s->rate, &s->opts, NULL, NULL, out);
 }
