@@ -95,7 +95,12 @@ int pn_q4c_reduce(pn_q4c *g, int s, int slot, fc_buffer *const *part, fc_buffer 
         fprintf(stderr, "qwen4exp cuda: stage %d reduce of %d x %d refused\n", s, n, width);
         return -1;
     }
-    if (g->n_rank != 2 || !g->peer[s])
+    static int host = -1;   /* PN_QWEN4_TP_AR_HOST=1: every reduce through the host (a probe) */
+    if (host < 0) {
+        const char *e = getenv("PN_QWEN4_TP_AR_HOST");
+        host = e && e[0] == '1';
+    }
+    if (g->n_rank != 2 || !g->peer[s] || host)
         return reduce_host(g, s, part, out, width, n);
     /* both ranks' partials into red as [rank][n rows][width] (rank p's block at p * 2 rows *
      * n_embd), then out = rank 0's + rank 1's on each die: the same order, the same bits */
