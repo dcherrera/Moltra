@@ -392,11 +392,23 @@ static int g_sh_pos = -1, g_sh_visit;
 static int g_sh_fixcard = -1;            /* the card attention's variant (kind 5 mixes on it) */
 static int g_sh_c3s = -1;                /* the three-piece card attention's (kind 6 mixes on it) */
 static float *g_sh_x;                    /* [NV][E] each variant's router input */
+static float *g_sh_m;                    /* [NV][E] a mix variant's mix output (+ norm), before a loop controller */
+static int g_sh_mixonly;                 /* PN_IK_SHADOW_MIXONLY */
 
 void pn_ik_set_shadow(FILE *f) {
+    const char *env = getenv("PN_IK_SHADOW_MIXONLY");
+
     g_shadow = f;
     g_sh_pos = -1;
     g_sh_visit = 0;
+    g_sh_mixonly = env && strcmp(env, "0") != 0;
+}
+
+/* Mix-only: every attention variant but ref64 and base, and the card-attention mixes, are not run (ids -1). */
+static int shadow_skip(int vi) {
+    const int kind = pn_ik_probe_variants[vi].kind;
+
+    return g_sh_mixonly && vi > 0 && kind != 3 && kind != 4 && kind != 7;
 }
 
 static void shadow_attn(const pn_ik_model *m, const pn_ik_layer *L, int il, const pn_ik_slot *sl, int pos,
@@ -421,7 +433,7 @@ static void shadow_attn(const pn_ik_model *m, const pn_ik_layer *L, int il, cons
         double es = 0.0, ew = 0.0, eo = 0.0, no = 0.0;
         long ns = 0;
 
-        if (V->kind >= 4) { /* a mix variant: its attention is ref64's or fixcard's (shadow_route) */
+        if (V->kind >= 4 || shadow_skip(vi)) { /* a mix variant: its attention is ref64's or fixcard's (shadow_route) */
             g_sh_err[vi][0] = g_sh_err[vi][1] = g_sh_err[vi][2] = pn_f32_nan();
             continue;
         }
@@ -928,9 +940,96 @@ static void shadow_select(const pn_ik_model *m, const pn_ik_layer *L, const floa
     free(x), free(taken);
 }
 
+static int shadow_vindex(const char *name) {
+    for (int vi = 0; vi < PN_IK_PROBE_NV; vi++)
+        if (strcmp(pn_ik_probe_variants[vi].name, name) == 0)
+            return vi;
+    abort();
+}
+
+static int shadow_same_set(const int16_t *a, const int16_t *b, int k) {
+    for (int t = 0; t < k; t++) {
+        int in = 0;
+
+        for (int u = 0; u < k; u++)
+            in |= a[t] == b[u];
+        if (!in)
+            return 0;
+    }
+    return 1;
+}
+
+/* A kind-7 variant at the visit: the FFN mix of `rows` on the card (or ref64's router input), then the loop
+ * controller and norm on the CPU, then the CPU's router and, with PN_IK_RP_ROUTE, the card's (its ids recorded).
+ * g_sh_err[vi]: the mix output's share equal to its model's packed bf16 nearest-even (the card's packing), its share
+ * within one bf16 ulp of it, 1 / 0 for the card router's set == the CPU's. A failed replay fails the step. */
+static void shadow_replay(const pn_ik_model *m, const pn_ik_layer *L, int il, int vi, const float *const *rows, int nr,
+                          const float *msgs, float *x, int16_t *ids, float *sel) {
+    const pn_ik_probe_variant *V = &pn_ik_probe_variants[vi];
+    const int E = m->hp.n_embd, k = m->hp.n_expert_used;
+    float *y = zalloc((size_t)E);
+    int ok = 1, cid[64];
+
+    g_sh_err[vi][0] = g_sh_err[vi][1] = g_sh_err[vi][2] = pn_f32_nan();
+    if (!m->replay_mix || !m->replay_route) { /* no card (a CPU-only shadow): not run */
+        for (int t = 0; t < k; t++)
+            ids[t] = -1;
+        free(y);
+        return;
+    }
+    if (V->flags & (PN_IK_RP_MIX | PN_IK_RP_MIX32)) {
+        const float *mo = g_sh_m + (size_t)shadow_vindex(V->flags & PN_IK_RP_MIX32 ? "mixc32" : "mixcard") * (size_t)E;
+        long equal = 0, within = 0;
+
+        ok = m->replay_mix(m->replay_user, il, rows, nr, !msgs, (V->flags & PN_IK_RP_MIX32) != 0, x) == 0;
+        for (int i = 0; ok && i < E; i++) {
+            const float b = bf16f(mo[i]);
+            int ex;
+
+            (void)frexpf(b, &ex);
+            equal += x[i] == b;
+            within += fabsf(x[i] - b) <= (b == 0.0f ? 0.0f : ldexpf(1.0f, ex - 8));
+        }
+        if (ok) {
+            g_sh_err[vi][0] = (float)equal / (float)E;
+            g_sh_err[vi][1] = (float)within / (float)E;
+        }
+        memcpy(g_sh_m + (size_t)vi * (size_t)E, x, (size_t)E * sizeof(float));
+        if (msgs) {
+            control(m, L, 3, x, msgs + 3 * E, y);
+            pn_ik_rmsnorm(y, L->ffn_norm, E, m->hp.eps, x);
+        }
+    } else {
+        memcpy(x, g_sh_x, (size_t)E * sizeof(float));
+    }
+    memcpy(g_sh_x + (size_t)vi * (size_t)E, x, (size_t)E * sizeof(float));
+    shadow_select(m, L, x, ids, sel);
+    if (ok && (V->flags & PN_IK_RP_ROUTE)) {
+        int16_t cpu[16];
+
+        memcpy(cpu, ids, (size_t)k * sizeof(int16_t));
+        memcpy(y, x, (size_t)E * sizeof(float));
+        bf16_all(y, E);
+        ok = m->replay_route(m->replay_user, il, y, cid) == 0;
+        for (int t = 0; ok && t < k; t++) {
+            ok = cid[t] >= 0 && cid[t] < m->hp.n_expert;
+            ids[t] = (int16_t)cid[t];
+        }
+        if (ok)
+            g_sh_err[vi][2] = (float)shadow_same_set(ids, cpu, k);
+    }
+    if (!ok) {
+        for (int t = 0; t < k; t++)
+            ids[t] = -1;
+        g_mv_failed = 1;
+    }
+    free(y);
+}
+
 /* The rest of the visit to the router for every shadow variant; one record a visit:
  * int32 position, visit, layer, ip; then per variant int16 ids[k], float k-th key, best unchosen key,
- * score RMS, weight L1, output error, attention-contribution error, key RMS (the last five vs variant 0). */
+ * score RMS, weight L1, output error, attention-contribution error, key RMS (the last five vs variant 0; a kind-7
+ * variant's three error slots as shadow_replay's). A variant not run (shadow_skip) or a failed replay: ids -1, NaN. */
 static void shadow_route(const pn_ik_model *m, const pn_ik_layer *L, int il, int ip, int pos, const float *cur,
                          const block_list *blocks, const float *msgs) {
     const int E = m->hp.n_embd, n = m->hp.n_expert, k = m->hp.n_expert_used;
@@ -953,22 +1052,31 @@ static void shadow_route(const pn_ik_model *m, const pn_ik_layer *L, int il, int
                 g_sh_c3s = vi;
         }
     if (!g_sh_x)
-        g_sh_x = zalloc((size_t)PN_IK_PROBE_NV * (size_t)E);
+        g_sh_x = zalloc((size_t)PN_IK_PROBE_NV * (size_t)E), g_sh_m = zalloc((size_t)PN_IK_PROBE_NV * (size_t)E);
     for (int vi = 0; vi < PN_IK_PROBE_NV; vi++) {
         const pn_ik_probe_variant *V = &pn_ik_probe_variants[vi];
         const pn_ik_model *mm = V->kind == 2 ? &plain : m;
-        const int src = V->kind == 4 ? 0 : V->kind == 5 ? g_sh_fixcard : V->kind == 6 ? g_sh_c3s : vi;
+        const int src = V->kind == 4 || V->kind == 7 ? 0 : V->kind == 5 ? g_sh_fixcard : V->kind == 6 ? g_sh_c3s : vi;
         const float *av = g_sh_a + (size_t)src * (size_t)E;
+        const float *rows[MAX_BLOCKS + 1];
 
+        if (shadow_skip(vi)) {
+            for (int t = 0; t < k; t++)
+                ids[vi][t] = -1;
+            continue;
+        }
         for (int i = 0; i < E; i++)
             a2[i] = ip % m->hp.block == 0 ? av[i] : cur[i] + av[i];
+        for (int r = 0; r < blocks->n; r++)
+            rows[r] = blocks->v[r];
+        rows[blocks->n] = a2;
+        if (V->kind == 7) {
+            shadow_replay(m, L, il, vi, rows, blocks->n + 1, msgs, x, ids[vi], sel + (size_t)vi * (size_t)n);
+            continue;
+        }
         if (V->kind >= 4) {
-            const float *rows[MAX_BLOCKS + 1];
-
-            for (int r = 0; r < blocks->n; r++)
-                rows[r] = blocks->v[r];
-            rows[blocks->n] = a2;
             shadow_mix(rows, blocks->n + 1, L->ffn_query, E, V->flags, msgs ? NULL : L->ffn_norm, m->hp.eps, x);
+            memcpy(g_sh_m + (size_t)vi * (size_t)E, x, (size_t)E * sizeof(float));
         } else {
             pn_ik_mix((const float *const *)blocks->v, blocks->n, a2, L->ffn_query, 1, E, x);
         }
@@ -987,6 +1095,13 @@ static void shadow_route(const pn_ik_model *m, const pn_ik_layer *L, int il, int
         float rec[7], next = -FLT_MAX;
         double da = 0.0, na = 0.0, dk = 0.0;
 
+        if (ids[vi][0] < 0) {
+            for (int i = 0; i < 7; i++)
+                rec[i] = pn_f32_nan();
+            fwrite(ids[vi], sizeof(int16_t), (size_t)k, g_shadow);
+            fwrite(rec, sizeof rec, 1, g_shadow);
+            continue;
+        }
         for (int e = 0; e < n; e++) {
             int in = 0;
 

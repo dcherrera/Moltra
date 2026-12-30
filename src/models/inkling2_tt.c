@@ -116,6 +116,10 @@ struct pn_ik_tt {
     int keep_out;                                             /* the MoE leaves its output on the card */
     int head_in_ready;                                        /* the head's input is on the card (head_in) */
     float *host_e;                                            /* [n_embd] */
+    /* pn_ik_tt_replay: the shadow's card replays (the forward stays the CPU's) */
+    pn_tt_activation rp_out;                                  /* the replayed mix's output */
+    int replay_red;                                           /* PN_IK_TT_REPLAY_RED=1: each mix in the other form */
+    uint64_t replay_mixes, replay_routes;
     double st_s[12];
     /* PN_IK_TT_CENSUS=1: after every stream step, each role's busy clock (control words 12-15) read and
      * its delta charged to the step: per role the busiest core's busy (cycles >> 4) and the descriptors finished. */
@@ -969,6 +973,83 @@ static void ik_tt_prefetch_embed(const pn_ik_model *m) {
             ik_now() - t0);
 }
 
+/* The shadow's FFN mix replay: rows (oldest block first, then cur) into pool vectors 0.., the mix in the card's order
+ * (newest block first, then cur) into rp_out, its bf16 values down. */
+static int ik_tt_replay_mix(void *user, int il, const float *const *rows, int nr, int norm, int mix32, float *out) {
+    pn_ik_tt *t = user;
+    const int E = t->m->hp.n_embd;
+    uint32_t r[16], n = 0;
+
+    if (nr < 1 || nr > 16)
+        return -1;
+    for (int i = 0; i < nr; i++)
+        if (pn_tt_ikres_put(t->ikr, (uint32_t)i, rows[i]) != 0)
+            return -1;
+    for (int i = nr - 2; i >= 0; i--)
+        r[n++] = (uint32_t)i;
+    r[n++] = (uint32_t)(nr - 1);
+    pn_tt_ikres_set_mix32(t->ikr, t->replay_red ? !mix32 : mix32);
+    if (pn_tt_ikres_mix(t->ikr, r, n, 1u, &t->q_ffn[il], norm ? &t->g_ffn[il] : NULL, &t->rp_out) != 0 ||
+        pn_tt_activation_download(t->device, &t->rp_out, out, (uint32_t)E) != 0) {
+        fprintf(stderr, "inkling2_tt: layer %d: the mix replay failed\n", il);
+        return -1;
+    }
+    t->replay_mixes++;
+    return 0;
+}
+
+/* The shadow's router replay: x up as the MoE's input, the forward's route + gate/up + await, the slot's ids. */
+static int ik_tt_replay_route(void *user, int il, const float *x, int *ids) {
+    pn_ik_tt *t = user;
+    const pn_ik_hparams *hp = &t->m->hp;
+    uint32_t index[64];
+    float weight[64];
+
+    if (pn_tt_activation_upload(t->device, &t->normed, x, (uint32_t)hp->n_embd) != 0 ||
+        pn_tt_moe_route(t->device, &t->router[il], &t->normed) != 0 ||
+        pn_tt_moe_gate_up_act(t->device, &t->gate_up[il], &t->normed, &t->act) != 0 || pn_tt_moe_await(t->device) != 0 ||
+        pn_tt_moe_read_slot(t->device, index, weight) != 0) {
+        fprintf(stderr, "inkling2_tt: layer %d: the route replay failed\n", il);
+        return -1;
+    }
+    for (int k = 0; k < hp->n_expert_used; k++)
+        ids[k] = (int)index[k];
+    t->replay_routes++;
+    return 0;
+}
+
+int pn_ik_tt_replay(pn_ik_tt *t) {
+    const pn_ik_model *m = t ? t->m : NULL;
+    const pn_ik_hparams *hp = m ? &m->hp : NULL;
+    const uint32_t ET = hp ? (uint32_t)(hp->n_embd / IK_TT_TILE) : 0u;
+    const char *red = getenv("PN_IK_TT_REPLAY_RED");
+    int rc = 0;
+
+    if (!t || t->ikr || hp->n_embd % IK_TT_TILE) {
+        fprintf(stderr, "inkling2_tt: the replays need the card open with nothing else armed\n");
+        return -1;
+    }
+    t->ikr = pn_tt_ikres_arm(t->device, ET, IK_TT_POOL, hp->eps, 1.0f / sqrtf((float)(hp->conv + 1)));
+    if (!t->ikr)
+        return -1;
+    for (int il = 0; il < hp->n_layer && rc == 0; il++)
+        rc |= pn_tt_ikres_queries(t->ikr, m->layers[il].ffn_query, 1u, &t->q_ffn[il]) |
+              pn_tt_ikres_gamma(t->ikr, m->layers[il].ffn_norm, &t->g_ffn[il]);
+    if (rc != 0 || pn_tt_activation_alloc(t->device, ET, &t->rp_out) != 0) {
+        fprintf(stderr, "inkling2_tt: the replays' constants did not place\n");
+        return -1;
+    }
+    t->replay_red = red && strcmp(red, "0") != 0;
+    t->m->moe_fn = NULL; /* the forward stays the CPU's */
+    t->m->moe_user = NULL;
+    t->m->replay_mix = ik_tt_replay_mix;
+    t->m->replay_route = ik_tt_replay_route;
+    t->m->replay_user = t;
+    fprintf(stderr, "inkling2_tt: the shadow's card replays armed (FFN mix, router)%s\n",
+            t->replay_red ? "; RED PN_IK_TT_REPLAY_RED: each mix in the other form" : "");
+    return 0;
+}
+
 int pn_ik_tt_stream(pn_ik_tt *t, int mode) {
     const pn_ik_model *m = t ? t->m : NULL;
     const pn_ik_hparams *hp = m ? &m->hp : NULL;
@@ -1482,6 +1563,11 @@ void pn_ik_tt_close(pn_ik_tt *t) {
     if (t->m && t->m->token_user == t) {
         t->m->token_fn = NULL;
         t->m->token_user = NULL;
+    }
+    if (t->m && t->m->replay_user == t) {
+        t->m->replay_mix = NULL;
+        t->m->replay_route = NULL;
+        t->m->replay_user = NULL;
     }
     pn_tt_ikres_release(t->ikr);
     free(t->host_e);

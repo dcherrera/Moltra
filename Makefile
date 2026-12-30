@@ -2297,6 +2297,11 @@ tests/test_ik_attn_probe: tests/test_ik_attn_probe.c src/models/inkling2_attnpro
 		src/models/inkling2_sumorder.c src/models/inkling2_sumorder.h
 	$(CC) $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -ffp-contract=off -o $@ tests/test_ik_attn_probe.c \
 		src/models/inkling2_attnprobe.c src/models/inkling2_sumorder.c -lm
+# The shadow's card replays (kind 7) with CPU stand-ins for the card on the tiny model; `--red` must fail.
+tests/test_ik_shadow_replay: tests/test_ik_shadow_replay.c tests/inkling2_tiny.c tests/qwen4exp_tiny_meta.c $(PN_OBJ) \
+		$(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_ik_shadow_replay.c tests/inkling2_tiny.c tests/qwen4exp_tiny_meta.c \
+		$(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_OBJ) $(FOUNDRY_OBJ) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # The card stream's mix and conv (foundry tt/tests/ft_tt_ikres_model.h) against the CPU reference's.
 tests/test_ik_mix_card: tests/test_ik_mix_card.c src/models/inkling2_ops.c src/models/inkling2.h \
 		$(FOUNDRY)/tt/tests/ft_tt_ikres_model.h

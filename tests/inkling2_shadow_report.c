@@ -11,7 +11,9 @@
  * Per variant: local flips (top-k set != ref64's), at visit 0, and the median / p90 of the score RMS, the
  * weight L1, the attention output's and the attention contribution's relative errors, the key RMS (vs
  * ref64). Then the ensemble's spread (ord0-ord8), where the card model leaves it step by step, each point's
- * share of the card's flips, and flips by layer and by position.
+ * share of the card's flips, and flips by layer and by position. With --replay records, the card replays (kind 7):
+ * each one's agreement with its CPU model on the shadow's own states. A variant not run (ids -1: a mix-only shadow,
+ * or kind 7 without --replay) is left out of every count and reads "not run".
  * Exit 0 when the replay check holds, 1 when it does not, 2 on bad input.
  */
 #include <math.h>
@@ -91,7 +93,7 @@ static int flips(int v, int k, int layer, int pos_lo, int pos_hi, int visit0) {
 
         if ((layer >= 0 && R->layer != layer) || R->pos < pos_lo || R->pos > pos_hi || (visit0 && R->visit != 0))
             continue;
-        f += !same_set(R->ids[v], R->ids[0], k);
+        f += R->ids[v][0] >= 0 && R->ids[0][0] >= 0 && !same_set(R->ids[v], R->ids[0], k);
     }
     return f;
 }
@@ -101,8 +103,35 @@ static int flips_vs(int v, int ref, int k) {
     int f = 0;
 
     for (int i = 0; i < g_n; i++)
-        f += !same_set(g_rec[i].ids[v], g_rec[i].ids[ref], k);
+        f += g_rec[i].ids[v][0] >= 0 && g_rec[i].ids[ref][0] >= 0 && !same_set(g_rec[i].ids[v], g_rec[i].ids[ref], k);
     return f;
+}
+
+/* records where variant v ran */
+static int ran(int v) {
+    int c = 0;
+
+    for (int i = 0; i < g_n; i++)
+        c += g_rec[i].ids[v][0] >= 0;
+    return c;
+}
+
+/* the mean and the minimum of slot `slot` (rec[slot]) of variant v over the records that hold one */
+static double mean_rec(int v, int slot, double *min) {
+    double sum = 0.0;
+    int c = 0;
+
+    *min = NAN;
+    for (int i = 0; i < g_n; i++) {
+        const float x = g_rec[i].rec[v][slot];
+
+        if (isnan(x))
+            continue;
+        sum += x, c++;
+        if (isnan(*min) || x < *min)
+            *min = x;
+    }
+    return c ? sum / c : NAN;
 }
 
 static int count(int layer, int pos_lo, int pos_hi, int visit0) {
@@ -197,6 +226,10 @@ int main(int argc, char **argv) {
     for (int v = 1; v < NV; v++) {
         const int f = flips(v, k, -1, 0, MAX_POS, 0);
 
+        if (!ran(v)) {
+            printf("%-10s not run\n", pn_ik_probe_variants[v].name);
+            continue;
+        }
         printf("%-10s %7d %7.4f %6d", pn_ik_probe_variants[v].name, f, (double)f / g_n, flips(v, k, -1, 0, MAX_POS, 1));
         for (int m = 0; m < NM; m++)
             printf("  %9.3g/%-9.3g", quant(v, m, 0.5), quant(v, m, 0.9));
@@ -323,6 +356,33 @@ int main(int argc, char **argv) {
                flips(c3s, k, -1, 0, MAX_POS, 0), flips(vindex("stream3"), k, -1, 0, MAX_POS, 0),
                flips(vindex("stream32"), k, -1, 0, MAX_POS, 0));
         bad += flips_vs(a3, c3s, k);
+    }
+
+    /* build 18e: the card replays (kind 7) on the shadow's own states, against their CPU models */
+    {
+        static const char *const rp[4] = {"rrt", "rmix", "rmix32", "rmix32rt"};
+        static const char *const model[4] = {"ref64", "mixcard", "mixc32", "mixc32"};
+
+        printf("\nthe card replays on the shadow's states (flips vs ref64 and vs the CPU model; the mix output's share "
+               "equal to the model's bf16 and within 1 ulp; the card router's set == the CPU router's on the same "
+               "input):\n");
+        for (int i = 0; i < 4; i++) {
+            const int v = vindex(rp[i]), mv = vindex(model[i]);
+            double qmin, wmin, rmin;
+            const double q = mean_rec(v, 2, &qmin), w = mean_rec(v, 3, &wmin), r = mean_rec(v, 4, &rmin);
+
+            if (!ran(v)) {
+                printf("  %-9s not run\n", rp[i]);
+                continue;
+            }
+            printf("  %-9s %5d records  vs ref64 %5d  vs %-7s %5d (its own %5d)", rp[i], ran(v), flips(v, k, -1, 0, MAX_POS, 0),
+                   model[i], flips_vs(v, mv, k), flips(mv, k, -1, 0, MAX_POS, 0));
+            if (!isnan(q))
+                printf("  equal mean %.6f min %.4f  within-ulp mean %.6f min %.4f", q, qmin, w, wmin);
+            if (!isnan(r))
+                printf("  router sets equal %.6f (%d differ)", r, (int)lround((1.0 - r) * ran(v)));
+            printf("\n");
+        }
     }
 
     printf("\nflips by stored layer (records, ensemble max, nodense, card, fix):\n");

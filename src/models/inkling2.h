@@ -126,6 +126,16 @@ typedef int (*pn_ik_attn_fn)(void *user, const void *seq, int layer, int slot, i
                              const float *q, const float *r, const float *sink, const float *k, const float *v,
                              float *wo);
 
+/**
+ * The shadow's card replays (inkling2_fwd_dump --shadow --replay; the forward stays the CPU's): the FFN depth mix of
+ * `rows` [nr][n_embd] (oldest block first, then cur) under layer `layer`'s FFN query, normed by its FFN norm when
+ * `norm`, at three pieces throughout when `mix32`; out [n_embd] the card's output (bf16 values). 0, or -1.
+ */
+typedef int (*pn_ik_replay_mix_fn)(void *user, int layer, const float *const *rows, int nr, int norm, int mix32,
+                                   float *out);
+/** The card router's top-k (rank order) of x [n_embd] (bf16 values) under layer `layer`'s router. 0, or -1. */
+typedef int (*pn_ik_replay_route_fn)(void *user, int layer, const float *x, int *ids);
+
 typedef struct {
     pn_ik_hparams hp;
     pn_gguf_file *gguf;
@@ -171,6 +181,9 @@ typedef struct {
     void *visit_user;
     pn_ik_token_fn token_fn; /* non-NULL: every visit of the token there (pn_ik_step embeds and runs the head) */
     void *token_user;
+    pn_ik_replay_mix_fn replay_mix;     /* non-NULL: the shadow's kind-7 variants replay the FFN mix there */
+    pn_ik_replay_route_fn replay_route; /* non-NULL: and the router */
+    void *replay_user;
 } pn_ik_model;
 
 /** Emit one trace record through the hook pn_ik_set_trace installed (a token backend's "ffn_route"). */
@@ -215,7 +228,8 @@ void pn_ik_set_trace(pn_ik_trace_fn fn, void *user);
 /** Profile (tests, PN_IK_PROFILE): 1 resets and starts the host-wall accounting per op family of pn_ik_step, 0
  *  stops it. pn_ik_profile_report writes one line a family (ms a token, the dense-matmul share). Not thread-safe. */
 void pn_ik_set_profile(int on);
-/* CPU only: the shadow probe's records to f (inkling2_forward.c, inkling2_attnprobe.h); NULL off. */
+/* CPU only: the shadow probe's records to f (inkling2_forward.c, inkling2_attnprobe.h); NULL off.
+ * PN_IK_SHADOW_MIXONLY=1: only ref64, base and the mix variants (kinds 4, 7) run; the rest write ids -1. */
 void pn_ik_set_shadow(FILE *f);
 void pn_ik_profile_report(FILE *f, double tokens);
 
