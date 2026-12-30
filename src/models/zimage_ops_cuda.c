@@ -93,6 +93,10 @@ static int cu_conv2d(void *be, pn_dit_buf *y, const pn_dit_buf *x, const pn_dit_
         fc_im2col_ex_shape e = { 0 };
         e.in = (fc_im2col_shape){ 1, c, h, wd, c * h * wd, h * wd, wd, 1, 0 };
         e.stride = s, e.pad_t = pt, e.pad_b = pb, e.pad_l = pl, e.pad_r = pr;
+#if ZC_RED == 12
+        if (s == 2)
+            e.pad_t = pb, e.pad_b = pt;   /* red: the encoder's downsample padded at the top, not the bottom */
+#endif
         for (int oy0 = 0; rc == 0 && oy0 < ho; oy0 += rows_per) {
             const int nr = ho - oy0 < rows_per ? ho - oy0 : rows_per;
             e.ho0 = oy0, e.n_ho = nr;
