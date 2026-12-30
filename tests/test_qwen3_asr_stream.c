@@ -601,6 +601,36 @@ static void test_finish_live_default(const float *x)
     free(a);
 }
 
+/* Quiet after a pass that ended on quiet costs no pass: 2 s of sound then 4 s of quiet in 2 s chunks runs the passes
+ * at 2 and 4 s and skips the one at 6 s; the finish is the 4 s pass's text at once; sound again and the passes go on. */
+static void test_quiet_skip(const float *x)
+{
+    size_t n = 6 * SR;
+    float *a = calloc(n + 2 * SR, sizeof(float));
+    if (!a)
+        return;
+    memcpy(a, x, 2 * SR * sizeof(float));
+    pn_asr_stream *s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
+    int u = s ? pn_asr_stream_push(s, a, n) : -1;
+    pn_asr_stream_info info;
+    pn_asr_stream_get(s, &info);
+    char *want = pass_text(a, 4 * SR, "", NULL);
+    check(u == 2 && info.decoded_s == 4.0 && want && info.text && strcmp(info.text, want) == 0,
+          "quiet skip: no pass over quiet after a pass that ended on quiet");
+    pn_asr_stream_close(s);
+
+    memcpy(a + n, x + 2 * SR, 2 * SR * sizeof(float));   /* sound again at 6 s */
+    s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
+    u = 0;
+    for (size_t at = 0; s && at < n + 2 * SR; at += SR / 4)   /* as it comes: the pass at 6 s sees only quiet */
+        u += pn_asr_stream_push(s, a + at, SR / 4);
+    pn_asr_stream_get(s, &info);
+    check(u == 3 && info.decoded_s == 8.0, "quiet skip: sound after the quiet: the passes go on over all of it");
+    pn_asr_stream_close(s);
+    free(want);
+    free(a);
+}
+
 /* A live pass whose draft is what it writes (the same audio and prefix as the pass that wrote it): the prefill's own
  * pass takes the whole draft after the prefix, no more passes, the same text. */
 static void test_live_draft(const float *x, size_t n)
@@ -687,6 +717,7 @@ int main(void)
         test_finish_live_default(x);
         test_draft_align();
         test_live_draft(x, 4 * SR);
+        test_quiet_skip(x);
     }
     free(x);
     pn_state_free(g_st);

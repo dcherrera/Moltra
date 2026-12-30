@@ -20,6 +20,8 @@
  * cost steps; its live passes check their prefix, and a greedy last pass with a quiet tail is the finish. offline:
  * the plain offline decode.
  * A dictation resamples through one pn_resampler: each pass computes only the 16 kHz samples new audio changes.
+ * A dictation skips the pass of a chunk when everything after the last pass is quiet and that pass ended on at least
+ * QUIET_PASS_S of quiet (the live text would not change), so the end of speech never waits on a pass over silence.
  * The reference feeds streaming audio as given, so the re-decodes do not normalise. A dictation's re-decodes share a
  * cache (qwen3_asr_cache.h): each recomputes only the mel frames, encoder windows and decoder rows the new audio
  * changes, with the same result.
@@ -49,6 +51,9 @@
 #define UNFIXED_CHUNKS 2   /* the reference unfixed_chunk_num */
 #define UNFIXED_TOKENS 5   /* the reference unfixed_token_num */
 #define ASR_RATE 16000
+#define QUIET_PASS_S 0.3   /* a dictation skips a pass over quiet audio once the last pass ended on this much quiet */
+
+static double trailing_silence(const pn_asr_stream *s);
 
 struct pn_asr_stream {
     pn_model *model;
@@ -328,6 +333,13 @@ static int run(pn_asr_stream *s, int catch_up)
     } else {
         while (rc == 0 && s->n - s->done >= s->chunk) {
             size_t k = catch_up ? (s->n - s->done) / s->chunk : 1;
+            size_t end = s->decoded_end - s->base;   /* where the last pass's audio ends */
+            if (s->raw && end > 0 && end <= s->done &&
+                trailing_silence(s) * s->rate + 0.5 >= (double)(s->n - end) + QUIET_PASS_S * s->rate) {
+                s->done += k * s->chunk;   /* nothing but quiet since a pass that ended on quiet: no pass */
+                s->chunk_id += (int)k;
+                continue;
+            }
             char *prefix = next_prefix(s);
             s->done += k * s->chunk;
             rc = prefix ? redecode(s, 0, s->done, prefix) : -1;
@@ -433,8 +445,8 @@ int pn_asr_stream_dictate(pn_asr_stream *s, double start_s)
 /* The audio after the last re-decode is quiet (and there was one). */
 static int tail_quiet(const pn_asr_stream *s)
 {
-    return s->raw && s->done > 0 && s->done <= s->n &&
-           trailing_silence(s) * s->rate + 0.5 >= (double)(s->n - s->done);
+    size_t end = s->decoded_end - s->base;
+    return s->raw && end > 0 && end <= s->n && trailing_silence(s) * s->rate + 0.5 >= (double)(s->n - end);
 }
 
 /* The last re-decode already is the exact finish: it was the plain decode of its audio (greedy), what came after it
@@ -477,7 +489,7 @@ int pn_asr_stream_finish(pn_asr_stream *s, pn_asr_result *out)
     int how = s->mode == PN_ASR_STREAM_DICTATE ? finish_mode() : FINISH_OFFLINE;
     if (how == FINISH_LIVE) {
         if (tail_quiet(s))
-            return live_result(s, out, (double)(s->n - s->done) / s->rate);
+            return live_result(s, out, (double)(s->n - (s->decoded_end - s->base)) / s->rate);
         char *prefix = next_prefix(s);   /* only the tail is new: one more live pass over all the audio */
         int rc = prefix ? redecode(s, 0, s->n, prefix) : -1;
         free(prefix);
@@ -487,7 +499,7 @@ int pn_asr_stream_finish(pn_asr_stream *s, pn_asr_result *out)
         return live_result(s, out, 0);
     }
     if (how == FINISH_EXACT && exact_from_live(s))
-        return live_result(s, out, (double)(s->n - s->done) / s->rate);
+        return live_result(s, out, (double)(s->n - (s->decoded_end - s->base)) / s->rate);
     const float *y = NULL;
     size_t m = 0;
     if (how == FINISH_EXACT && pn_resampler_run(s->rs, s->aud, s->n, &y, &m) == 0)
