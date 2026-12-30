@@ -86,14 +86,14 @@ typedef struct {
 struct pn_q4c_graphs {
     int on, eligible;
     unsigned long long tick, captures, replays, fails;
-    fc_event *fence[PN_Q4C_MAX_STAGES][2];   /* rank p's fence event (on rank p's die) */
+    fc_event *fence[PN_Q4C_MAX_STAGES][PN_Q4C_MAX_RANK];   /* rank p's fence event (on rank p's die) */
     gr_entry e[GR_ENTRIES];
     gr_entry *cur[PN_Q4C_MAX_STAGES];     /* the group's entry on each stage, or NULL (direct) */
     int seg[PN_Q4C_MAX_STAGES];           /* the stage's next segment */
     int open;                             /* 0 none, 1 capturing, 2 replayed, 3 direct, 4 recording */
     int open_stage;                       /* the open segment's stage */
     int n_log;                            /* the capturing segment's pieces, for a re-issue */
-    size_t pre[2];                        /* the capturing stage's free bytes per rank at begin */
+    size_t pre[PN_Q4C_MAX_RANK];                        /* the capturing stage's free bytes per rank at begin */
     size_t cost;                          /* the largest capture's device bytes on one die */
     size_t mk_bytes;                      /* every held megakernel table's device bytes */
     pn_q4c_piece_fn log_fn[GR_LOG];
@@ -127,7 +127,7 @@ int pn_q4c_gr_init(pn_q4c *g) {
         for (int il = 0; on && il < g->m->hp.n_layer; il++)
             on = g->layers[p][il].moe.grouped;
     for (int s = 0; on && g->n_rank == 2 && s < g->n_stage; s++)
-        for (int p = 0; on && p < 2; p++)
+        for (int p = 0; on && p < g->n_rank; p++)
             on = (g->graphs->fence[s][p] = fc_event_create_ctx(g->die[s][p].ctx)) != NULL;
     g->graphs->eligible = on;
     g->graphs->on = on && !(env && env[0] == '0');
@@ -165,7 +165,7 @@ void pn_q4c_gr_free(pn_q4c *g) {
     pn_q4c_gr_flush(g);
     pn_q4c_mk_free(g);
     for (int s = 0; s < PN_Q4C_MAX_STAGES; s++)
-        for (int p = 0; p < 2; p++)
+        for (int p = 0; p < PN_Q4C_MAX_RANK; p++)
             if (g->graphs->fence[s][p])
                 fc_event_free(g->graphs->fence[s][p]);
     free(g->graphs);
@@ -270,8 +270,9 @@ static int fence(pn_q4c *g, int s, int from, int to) {
 }
 
 /* Free bytes of stage s's dies, per rank. 0 or -1. */
-static int stage_free(pn_q4c *g, int s, size_t fr[2]) {
-    fr[0] = fr[1] = (size_t)-1;
+static int stage_free(pn_q4c *g, int s, size_t fr[PN_Q4C_MAX_RANK]) {
+    for (int p = 0; p < PN_Q4C_MAX_RANK; p++)
+        fr[p] = (size_t)-1;
     for (int p = 0; p < g->n_rank; p++) {
         size_t total = 0;
         if (fc_mem_info_ctx(g->die[s][p].ctx, &fr[p], &total) != 0)
@@ -297,7 +298,10 @@ static int capture_room(pn_q4c *g, int s) {
         if (stage_free(g, s, G->pre) != 0)
             return 0;
         const size_t need = GR_RESERVE + G->cost;
-        if (G->pre[0] >= need && G->pre[1] >= need)
+        int room = 1;
+        for (int p = 0; p < g->n_rank; p++)
+            room &= G->pre[p] >= need;
+        if (room)
             return 1;
         gr_entry *lru = NULL;
         for (int i = 0; i < GR_ENTRIES; i++) {
@@ -374,7 +378,7 @@ static int mk_replay(pn_q4c *g, int s, gr_entry *e, int k) {
         gr = fc_graph_end_ctx(g->die[s][0].ctx);
     else
         fc_graph_free(fc_graph_end_ctx(g->die[s][0].ctx));
-    size_t post[2];
+    size_t post[PN_Q4C_MAX_RANK];
     if (gr && stage_free(g, s, post) == 0)
         for (int p = 0; p < g->n_rank; p++)
             if (G->pre[p] > post[p] && G->pre[p] - post[p] > G->cost)
@@ -422,7 +426,7 @@ int pn_q4c_gr_break(pn_q4c *g, int s) {
         return 0;
     const int joined = fence(g, s, 1, 0) == 0;   /* rank 1 rejoins rank 0's capture */
     fc_graph *gr = fc_graph_end_ctx(g->die[s][0].ctx);
-    size_t post[2];
+    size_t post[PN_Q4C_MAX_RANK];
     const int measured = stage_free(g, s, post) == 0;
     if (joined && gr) {
         for (int p = 0; measured && p < g->n_rank; p++)

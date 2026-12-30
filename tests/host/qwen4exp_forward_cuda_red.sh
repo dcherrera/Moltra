@@ -85,8 +85,8 @@ arm embed_stream $blk 's{for \(int st = 1; st < hp->hc_count; st\+\+\)}{for (int
 arm select_late $blk 's{if \(\(pos \+ 1\) / cr <= budget\)}{if ((pos + 1) / cr <= budget + 1)}' FAIL || fail=1
 arm handoff_y $fwd 's{if \(pending && \(pn_q4c_xfer\(g, a->ctx, a->sc.y,}{if (0 && (pn_q4c_xfer(g, a->ctx, a->sc.y,}' FAIL || fail=1
 arm shard_swap $blk 's{\(pn_q4c_xfer\(g, sh->ctx, sh->part, dv->ctx, parts\[i\], pb\)}{(pn_q4c_xfer(g, sh->ctx, sh->part, dv->ctx, dv->part[(i + 1) % g->n_shard], pb)}' FAIL || fail=1
-arm tp_out_rows $lwt 's{ro = one_run\(0, p, \(uint64_t\)g->loc.out\), rn}{ro = one_run(0, 0, (uint64_t)g->loc.out), rn}' FAIL || fail=1
-arm host_gather $tp 's{memcpy\(f \+ j \* stride \+ run, b \+ j \* run}{memcpy(f + j * stride + run, a + j * run}' FAIL || fail=1
+arm tp_out_rows $lwt 's{ro = one_run\(0, \(uint64_t\)g->loc\[p\].out0, \(uint64_t\)g->loc\[p\].out\), rn}{ro = one_run(0, 0, (uint64_t)g->loc[p].out), rn}' FAIL || fail=1
+arm host_gather $tp 's{memcpy\(f \+ j \* stride \+ \(size_t\)off\[p\], a}{memcpy(f + j * stride + (size_t)off[0], a}' FAIL || fail=1
 arm xchg_swap $tp 's{\(size_t\)p \* wb, \(size_t\)\(1 - p\) \* wb, pitch}{(size_t)(1 - p) * wb, (size_t)p * wb, pitch}' FAIL || fail=1
 arm side_rank1 $sde 's{for \(int p = 0; p < g->n_rank; p\+\+\)\n        fc_buffer_from_cpu_n\(g->die\[0\]\[p\]}{for (int p = 0; p < 1; p++)\n        fc_buffer_from_cpu_n(g->die[0][p]}' FAIL || fail=1
 arm side_vocab $sde 's{logits \+ sh->vocab_begin,}{logits + g->shard[(i + 1) % g->n_shard].vocab_begin,}' FAIL || fail=1

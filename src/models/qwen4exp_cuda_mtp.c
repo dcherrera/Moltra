@@ -114,6 +114,7 @@ int pn_q4c_mtp_dies(pn_q4c *g) {
         pn_q4c_die *dv = &g->die[ms][p];
         dv->ctx = shards ? g->shard[p].ctx : g->die[last][p].ctx;
         dv->device = shards ? g->shard[p].device : g->die[last][p].device;
+        dv->rank = p;
     }
     g->layer_lo[ms + 1] = hp->n_layer + 1;
     if (g->n_rank == 2)
@@ -208,8 +209,8 @@ static int mtp_topk(pn_q4c *g, int n, int nd, int k, int *ids, float *vals) {
         fc_cuda_ctx *c = g->side ? g->shard[i].ctx : dv->ctx;
         const pn_q4c_weight *w = g->side ? &g->shard[i].lm_head : &g->lm_head[i];
         fc_buffer *lg = g->side ? g->shard[i].slot_logits : dv->slot_logits;
-        v0[i] = g->side ? g->shard[i].vocab_begin : i * g->loc.vocab;
-        const int vn = g->side ? g->shard[i].vocab_end - v0[i] : g->loc.vocab;
+        v0[i] = g->side ? g->shard[i].vocab_begin : g->loc[i].vocab0;
+        const int vn = g->side ? g->shard[i].vocab_end - v0[i] : g->loc[i].vocab;
         fc_buffer *m = NULL;
         if (g->side && on_shards(g))   /* rank i's head output is on shard i's die */
             m = fc_buffer_offset_view(g->die[ms][i].sc.m, mo);
