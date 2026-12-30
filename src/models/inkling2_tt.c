@@ -118,7 +118,7 @@ struct pn_ik_tt {
     float *host_e;                                            /* [n_embd] */
     /* pn_ik_tt_replay: the shadow's card replays (the forward stays the CPU's) */
     pn_tt_activation rp_out;                                  /* the replayed mix's output */
-    int replay_red;                                           /* PN_IK_TT_REPLAY_RED=1: each mix in the other form */
+    int replay_red; /* PN_IK_TT_REPLAY_RED=1: each mix in the other form; 2: cur's element 0 moved before each mix */
     uint64_t replay_mixes, replay_routes;
     double st_s[12];
     /* PN_IK_TT_CENSUS=1: after every stream step, each role's busy clock (control words 12-15) read and
@@ -982,13 +982,25 @@ static int ik_tt_replay_mix(void *user, int il, const float *const *rows, int nr
 
     if (nr < 1 || nr > 16)
         return -1;
-    for (int i = 0; i < nr; i++)
-        if (pn_tt_ikres_put(t->ikr, (uint32_t)i, rows[i]) != 0)
+    for (int i = 0; i < nr; i++) {
+        float *moved = NULL;
+        int rc;
+
+        if (t->replay_red == 2 && i == nr - 1) { /* RED 2: cur's element 0 moved */
+            if (!(moved = malloc((size_t)E * sizeof(float))))
+                return -1;
+            memcpy(moved, rows[i], (size_t)E * sizeof(float));
+            moved[0] = 2.0f * moved[0] + 1.0f;
+        }
+        rc = pn_tt_ikres_put(t->ikr, (uint32_t)i, moved ? moved : rows[i]);
+        free(moved);
+        if (rc != 0)
             return -1;
+    }
     for (int i = nr - 2; i >= 0; i--)
         r[n++] = (uint32_t)i;
     r[n++] = (uint32_t)(nr - 1);
-    pn_tt_ikres_set_mix32(t->ikr, t->replay_red ? !mix32 : mix32);
+    pn_tt_ikres_set_mix32(t->ikr, t->replay_red == 1 ? !mix32 : mix32);
     if (pn_tt_ikres_mix(t->ikr, r, n, 1u, &t->q_ffn[il], norm ? &t->g_ffn[il] : NULL, &t->rp_out) != 0 ||
         pn_tt_activation_download(t->device, &t->rp_out, out, (uint32_t)E) != 0) {
         fprintf(stderr, "inkling2_tt: layer %d: the mix replay failed\n", il);
@@ -1039,14 +1051,16 @@ int pn_ik_tt_replay(pn_ik_tt *t) {
         fprintf(stderr, "inkling2_tt: the replays' constants did not place\n");
         return -1;
     }
-    t->replay_red = red && strcmp(red, "0") != 0;
+    t->replay_red = red ? atoi(red) : 0;
     t->m->moe_fn = NULL; /* the forward stays the CPU's */
     t->m->moe_user = NULL;
     t->m->replay_mix = ik_tt_replay_mix;
     t->m->replay_route = ik_tt_replay_route;
     t->m->replay_user = t;
     fprintf(stderr, "inkling2_tt: the shadow's card replays armed (FFN mix, router)%s\n",
-            t->replay_red ? "; RED PN_IK_TT_REPLAY_RED: each mix in the other form" : "");
+            t->replay_red == 1   ? "; RED PN_IK_TT_REPLAY_RED: each mix in the other form"
+            : t->replay_red == 2 ? "; RED PN_IK_TT_REPLAY_RED: cur's element 0 moved before each mix"
+                                 : "");
     return 0;
 }
 

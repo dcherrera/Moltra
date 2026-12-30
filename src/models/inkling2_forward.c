@@ -1079,6 +1079,8 @@ static void shadow_route(const pn_ik_model *m, const pn_ik_layer *L, int il, int
         }
         if (V->kind >= 4) {
             shadow_mix(rows, blocks->n + 1, L->ffn_query, E, V->flags, msgs ? NULL : L->ffn_norm, m->hp.eps, x);
+            if (V->flags & PN_IK_MIX_BF16)
+                bf16_all(x, E);
             memcpy(g_sh_m + (size_t)vi * (size_t)E, x, (size_t)E * sizeof(float));
         } else {
             pn_ik_mix((const float *const *)blocks->v, blocks->n, a2, L->ffn_query, 1, E, x);

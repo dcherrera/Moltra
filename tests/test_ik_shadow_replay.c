@@ -4,8 +4,8 @@
  * The shadow's card replays (kind 7, inkling2_attnprobe.h) on the tiny inkling2_loop model, with CPU stand-ins for
  * the card: the mix hook is foundry's ikres model (pn_ik_mix_model, hi / lo or FT_IKR_X_ALL) packed bf16 nearest-even,
  * the route hook the CPU router (sigmoid + bias, top-k) on the hook's bf16 input. So every replay must equal its model:
- *   - every kind-7 variant ran on every record; rmix's set == mixcard's, rmix32's == mixc32's, rrt's == ref64's,
- *     rmix32rt's == rmix32's on every record;
+ *   - every kind-7 variant ran on every record; rmix's set == mixcardb's, rmix32's == mixc32b's (the models with the
+ *     card's bf16 pack), rrt's == ref64's, rmix32rt's == rmix32's on every record;
  *   - the mix output equal to its model's bf16 (and within 1 ulp) on every record, the router sets equal on every one;
  *   - the trajectory's logits with the replays == without a shadow, byte for byte;
  *   - a CPU-only shadow (no hooks) writes the kind-7 variants ids -1; PN_IK_SHADOW_MIXONLY runs only ref64, base and
@@ -154,7 +154,8 @@ int main(int argc, char **argv) {
     static record rp[4096], cpu[4096], mo[4096];
     pn_ik_model *m;
     float *plain, *shadowed;
-    int k, n, nc, nm, ran = 1, sets = 1, equal = 1, within = 1, routes = 1, cpu_off = 1, mixonly = 1;
+    int k, n, nc, nm, ran = 1, sets = 1, equal = 1, within = 1, routes = 1, cpu_off = 1, mixonly = 1, packed = 0,
+        inputs = 1;
     char what[160];
 
     g_red = argc > 1 && strcmp(argv[1], "--red") == 0 ? 1 : argc > 1 && strcmp(argv[1], "--red-ulp") == 0 ? 2 : 0;
@@ -184,14 +185,18 @@ int main(int argc, char **argv) {
     check(n > 0 && n == nc && n == nm, what);
     {
         const int rrt = vindex("rrt"), rmix = vindex("rmix"), r32 = vindex("rmix32"), r32rt = vindex("rmix32rt");
+        const int mixcardb = vindex("mixcardb"), mixc32b = vindex("mixc32b");
+        const int pairs[4][2] = {{rrt, 0}, {rmix, mixcardb}, {r32, mixc32b}, {r32rt, r32}};
         const int mixcard = vindex("mixcard"), mixc32 = vindex("mixc32");
-        const int pairs[4][2] = {{rrt, 0}, {rmix, mixcard}, {r32, mixc32}, {r32rt, r32}};
 
         for (int i = 0; i < n && n == nc && n == nm; i++) {
+            /* rec[5]: the router input's error vs ref64 */
+            packed |= rp[i].rec[mixcardb][5] != rp[i].rec[mixcard][5] && rp[i].rec[mixc32b][5] != rp[i].rec[mixc32][5];
+            inputs &= rp[i].rec[rmix][5] == rp[i].rec[mixcardb][5] && rp[i].rec[r32][5] == rp[i].rec[mixc32b][5];
             for (int p = 0; p < 4; p++) {
                 const int v = pairs[p][0];
 
-                ran &= rp[i].ids[v][0] >= 0;
+                ran &= rp[i].ids[v][0] >= 0 && rp[i].ids[pairs[p][1]][0] >= 0;
                 sets &= same_set(rp[i].ids[v], rp[i].ids[pairs[p][1]], k);
                 cpu_off &= cpu[i].ids[v][0] == -1;
                 if (pn_ik_probe_variants[v].flags & (PN_IK_RP_MIX | PN_IK_RP_MIX32))
@@ -208,8 +213,10 @@ int main(int argc, char **argv) {
             }
         }
     }
-    check(ran, "every kind-7 variant ran on every record");
-    check(sets, "rrt == ref64, rmix == mixcard, rmix32 == mixc32, rmix32rt == rmix32 (sets) on every record");
+    check(ran, "every kind-7 variant and its model ran on every record");
+    check(sets, "rrt == ref64, rmix == mixcardb, rmix32 == mixc32b, rmix32rt == rmix32 (sets) on every record");
+    check(packed, "the bf16-pack models move the router input (mixcardb vs mixcard, mixc32b vs mixc32, some record)");
+    check(inputs, "rmix's and rmix32's router inputs == mixcardb's and mixc32b's on every record");
     check(equal, "the replayed mix == its model's bf16 on every element of every record");
     check(within, "the replayed mix within 1 bf16 ulp of its model's on every record");
     check(routes, "the replayed router's set == the CPU router's on every record");

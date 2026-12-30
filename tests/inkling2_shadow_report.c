@@ -391,6 +391,19 @@ int main(int argc, char **argv) {
                 printf("  router sets equal %.6f (%d differ)", r, (int)lround((1.0 - r) * ran(v)));
             printf("\n");
         }
+        if (ran(vindex("mixcardb")) && ran(vindex("mixc32b"))) { /* L1b: the pack alone, the card's arithmetic alone */
+            const int cb = vindex("mixcardb"), c32b = vindex("mixc32b");
+
+            printf("  the models with the card's bf16 pack (the pack alone): mixcardb vs mixcard %d (vs ref64 %d), "
+                   "mixc32b vs mixc32 %d (vs ref64 %d)\n",
+                   flips_vs(cb, vindex("mixcard"), k), flips(cb, k, -1, 0, MAX_POS, 0),
+                   flips_vs(c32b, vindex("mixc32"), k), flips(c32b, k, -1, 0, MAX_POS, 0));
+            if (ran(vindex("rmix")))
+                printf("  the card's arithmetic alone: rmix vs mixcardb %d, rmix32 vs mixc32b %d, "
+                       "rmix32rt vs mixc32b %d\n",
+                       flips_vs(vindex("rmix"), cb, k), flips_vs(vindex("rmix32"), c32b, k),
+                       flips_vs(vindex("rmix32rt"), c32b, k));
+        }
     }
 
     printf("\nflips by stored layer (records, ensemble max, nodense, card, fix):\n");

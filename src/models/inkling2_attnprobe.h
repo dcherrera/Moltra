@@ -88,7 +88,8 @@ enum {
     PN_IK_MIX_REV = 4u,    /* fp32, the rows oldest first (pn_ik_mix: newest block first, oldest, cur) */
     PN_IK_MIX_TREE = 8u,   /* fp32, the dots and the weighted sum's terms as balanced pairwise trees */
     PN_IK_MIX_BLK32 = 16u, /* fp32, the dots summed in 32-element blocks, then the blocks in order */
-    PN_IK_MIX_X_SHIFT = 5  /* with CARD: bits 5-8 = the FT_IKR_X_* points carried in fp32 (ft_ikr_mix_x) */
+    PN_IK_MIX_X_SHIFT = 5, /* with CARD: bits 5-8 = the FT_IKR_X_* points carried in fp32 (ft_ikr_mix_x) */
+    PN_IK_MIX_BF16 = 512u  /* the mix output packed bf16 nearest-even (the card's pack), then the controller / router */
 };
 #define PN_IK_MIX_X(b) ((unsigned)(b) << PN_IK_MIX_X_SHIFT)
 
@@ -167,6 +168,9 @@ static const pn_ik_probe_variant pn_ik_probe_variants[] = {
     {"rmix", 7, PN_IK_RP_MIX, 0},
     {"rmix32", 7, PN_IK_RP_MIX32, 0},
     {"rmix32rt", 7, PN_IK_RP_MIX32 | PN_IK_RP_ROUTE, 0},
+    /* build 18e (L1b): the replays' models with the card's bf16 pack of the mix output (the pack alone) */
+    {"mixcardb", 4, PN_IK_MIX_CARD | PN_IK_MIX_BF16, 0},
+    {"mixc32b", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_BF16, 0},
 };
 #define PN_IK_PROBE_NV ((int)(sizeof pn_ik_probe_variants / sizeof pn_ik_probe_variants[0]))
 
