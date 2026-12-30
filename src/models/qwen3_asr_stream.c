@@ -13,16 +13,16 @@
  * of interval_s; each chunk appends to the decoded audio and re-feeds ALL of it, with the prompt plus a prefix:
  * nothing for the first 2 chunks, then the previous raw output's tokens minus the last 5 (more while the decoded
  * prefix is not whole UTF-8). The raw output is prefix + generated text; the transcript is its parse. A tail
- * shorter than a chunk waits. The finish (PN_ASR_FINISH) is by default the live text: the last pass's when the audio
- * after it is quiet, else one more pass over all the audio with the next prefix (only the tail decoded). exact: the
- * offline text (pn_asr_transcribe's: peak normalised, split past the longest pass) through pn_asr_finish, the
- * cache's rows reused and the live raw text checked as a draft in batched passes, so only the tail and the misses
- * cost steps; its live passes check their prefix, and a greedy last pass with a quiet tail is the finish. offline:
- * the plain offline decode.
+ * shorter than a chunk waits. The finish (PN_ASR_FINISH) is by default exact: the offline text (pn_asr_transcribe's:
+ * peak normalised, split past the longest pass) through pn_asr_finish, the cache's rows reused and the live raw text
+ * checked as a draft in batched passes, so only the tail and the misses cost steps; its live passes check their
+ * prefix, and a greedy last pass with a quiet tail is the finish. live: the live text, the last pass's when the
+ * audio after it is quiet, else one more pass over all the audio with the next prefix (the streaming WER, not the
+ * offline one). offline: the plain offline decode.
  * A dictation resamples through one pn_resampler: each pass computes only the 16 kHz samples new audio changes.
  * A dictation skips the pass of a chunk when everything after the last pass is quiet and that pass ended on at least
  * QUIET_PASS_S of quiet (the live text would not change), so the end of speech never waits on a pass over silence.
- * With PN_ASR_FINISH=exact and a quiet end the finish is the offline text of the audio to the last pass (the quiet
+ * With the exact finish and a quiet end the finish is the offline text of the audio to the last pass (the quiet
  * left out), made in that skipped pass's time when the last pass was not already the plain decode.
  * The reference feeds streaming audio as given, so the re-decodes do not normalise. A dictation's re-decodes share a
  * cache (qwen3_asr_cache.h): each recomputes only the mel frames, encoder windows and decoder rows the new audio
@@ -81,7 +81,7 @@ struct pn_asr_stream {
     int *ids, n_ids;          /* the last re-decode's raw text as token ids (the finish's draft) */
     int greedy;               /* the last re-decode wrote what the plain decode of its audio writes */
     pn_resampler *rs;         /* dictation: the audio at 16 kHz so far (each pass resamples only the new samples) */
-    pn_asr_result pre;        /* PN_ASR_FINISH=exact: the finish of aud[0, pre_end), made during the quiet after it */
+    pn_asr_result pre;        /* the exact finish: the finish of aud[0, pre_end), made during the quiet after it */
     size_t pre_end;           /* 0 = none */
 };
 
@@ -186,15 +186,15 @@ static void set_stable(pn_asr_stream *s)
     free(p);
 }
 
-/* How a dictation finishes (PN_ASR_FINISH, the file comment): live (unset), exact or offline. */
+/* How a dictation finishes (PN_ASR_FINISH, the file comment): exact (unset), live or offline. */
 enum { FINISH_LIVE, FINISH_EXACT, FINISH_OFFLINE };
 
 static int finish_mode(void)
 {
     const char *how = getenv("PN_ASR_FINISH");
-    if (how && strcmp(how, "exact") == 0)
-        return FINISH_EXACT;
-    return how && strcmp(how, "offline") == 0 ? FINISH_OFFLINE : FINISH_LIVE;
+    if (how && strcmp(how, "live") == 0)
+        return FINISH_LIVE;
+    return how && strcmp(how, "offline") == 0 ? FINISH_OFFLINE : FINISH_EXACT;
 }
 
 /* One re-decode of aud[from, from + len) with `prefix`; the raw output and the transcript replace the old. */

@@ -544,7 +544,7 @@ static void test_finish_live(const float *x)
     unsetenv("PN_ASR_FINISH");
 }
 
-/* The default (live) finish: a quiet tail after the last pass gives that pass's text with no pass; sound in the
+/* PN_ASR_FINISH=live: a quiet tail after the last pass gives that pass's text with no pass; sound in the
  * tail gives one more pass over all the audio with the next prefix (the reference rule), never the offline decode. */
 static void test_finish_live_default(const float *x)
 {
@@ -552,6 +552,7 @@ static void test_finish_live_default(const float *x)
     float *a = calloc(n, sizeof(float));
     if (!a)
         return;
+    setenv("PN_ASR_FINISH", "live", 1);
     memcpy(a, x, 4 * SR * sizeof(float));   /* 4 s of sound, 2.5 s of quiet: passes at 2, 4 and 6 s */
     pn_asr_stream *s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
     int u = s ? pn_asr_stream_push(s, a, n) : -1;
@@ -599,6 +600,7 @@ static void test_finish_live_default(const float *x)
     free(raw);
     free(want);
     free(a);
+    unsetenv("PN_ASR_FINISH");
 }
 
 /* Quiet after a pass that ended on quiet costs no pass: 2 s of sound then 4 s of quiet in 2 s chunks runs the passes
@@ -631,7 +633,7 @@ static void test_quiet_skip(const float *x)
     free(a);
 }
 
-/* PN_ASR_FINISH=exact with a quiet end: the finish is the offline text of the audio up to the last pass (the quiet
+/* The default (exact) finish with a quiet end: the finish is the offline text of the audio up to the last pass (the quiet
  * after it left out), made in the quiet when that pass was not the plain decode, so the finish itself decodes nothing. */
 static void test_exact_in_quiet(const float *x, size_t n)
 {
@@ -641,7 +643,7 @@ static void test_exact_in_quiet(const float *x, size_t n)
         free(a);
         return;
     }
-    setenv("PN_ASR_FINISH", "exact", 1);
+    unsetenv("PN_ASR_FINISH");   /* the default is exact */
     memcpy(a, x, sound * sizeof(float));
     pn_asr_stream *s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
     int u = 0, greedy = -2;
