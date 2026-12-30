@@ -569,12 +569,15 @@ DIFFUSION_CFLAGS = $(ORACLE_CFLAGS) $(ARCH_FLAGS) $(filter -DUSE_BLAS -DACCELERA
 # DIFFUSION_LIB, whose symbols it uses.
 ZIMAGE_OBJDIR = build/zimage
 ZIMAGE_LIB    = $(ZIMAGE_OBJDIR)/libpn_zimage.a
-ZIMAGE_SRC    = $(filter-out %_cuda.c %_metal.c,$(wildcard src/models/zimage*.c))
+ZIMAGE_SRC    = $(filter-out %_cuda.c %_metal.c %zimage_api.c,$(wildcard src/models/zimage*.c))
 ZIMAGE_OBJS   = $(addprefix $(ZIMAGE_OBJDIR)/,$(notdir $(ZIMAGE_SRC:.c=.o)))
 ZIMAGE_CFLAGS = $(filter-out -ffast-math -Ofast -O3,$(CFLAGS)) -O2 -fno-fast-math -ffp-contract=off
 # The DiT op table and Z-Image's VAE ops on a CUDA die (stubs without USE_CUDA); fc_cuda through FOUNDRY_SRC.
 ZIMAGE_CUDA_SRC = src/diffusion/pn_dit_ops_cuda.c src/models/zimage_ops_cuda.c
 PN_SRC += $(ZIMAGE_CUDA_SRC)
+# pn_image_generate (the public API) is an engine object, not in the strict-FP archive: serve objects call it, and a
+# Linux link scans that archive before them.
+PN_SRC += src/models/zimage_api.c
 PN_SRC += $(ZIMAGE_LIB)
 # RIFE (src/models/rife*.c; rife_ops_cuda.c in a CUDA build): frame interpolation, with the strict FP
 # flags of its C reference (RIFE_CFLAGS below: products rounded before their adds) and the build's feature
