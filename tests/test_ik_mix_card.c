@@ -5,6 +5,8 @@
  * @brief  The card stream's depth mix (foundry tt/tests/ft_tt_ikres_model.h, the CPU forward's --mix-card) against
  *         the CPU reference's pn_ik_mix (+ its RMS norm): within 2^-14 of it on every value, not equal to it (it is a
  *         different arithmetic), and a red (the norm dropped) far off. The conv model equals pn_ik_conv bit for bit.
+ *         The fp32 card mix (ft_ikr_mix_x FT_IKR_X_ALL, build 18) is within 2^-19 of pn_ik_mix and at least 8x
+ *         nearer it than the hi / lo mix.
  * @status New 2026-12-24.
  * @issues None
  * @todo   None
@@ -37,7 +39,7 @@ static double rel(const float *a, const float *b, int n) {
 }
 
 int main(void) {
-    static float rows[7][E], q[NQ * E], gamma[E], ref[NQ * E], card[NQ * E], red[NQ * E];
+    static float rows[7][E], q[NQ * E], gamma[E], ref[NQ * E], card[NQ * E], red[NQ * E], c32[NQ * E];
     const float *rp[7];
     int failed = 0;
 
@@ -54,7 +56,7 @@ int main(void) {
         gamma[i] = 1.0f + 0.25f * uni();
     for (int nr = 1; nr <= 7; nr += 3)
         for (int norm = 0; norm < 2; norm++) {
-            double d, dr;
+            double d, dr, d32;
             int same = 1;
 
             pn_ik_mix(rp, nr - 1, rp[nr - 1], q, NQ, E, ref);
@@ -69,6 +71,11 @@ int main(void) {
             printf("rows %d norm %d: max rel %.3g (bar 2^-14), equal %d (must be 0), red (no norm) %.3g\n", nr, norm, d,
                    same, dr);
             failed |= d > 1.0 / 16384.0 || same || (norm && dr < 1e-2);
+            ft_ikr_mix_x(rp, nr, q, NQ, E, norm ? gamma : NULL, 1e-6f, FT_IKR_X_ALL, c32);
+            d32 = rel(c32, ref, NQ * E);
+            printf("rows %d norm %d: the fp32 card mix max rel %.3g (bar 2^-19), %.0fx nearer than hi / lo (bar 8x)\n", nr,
+                   norm, d32, d32 > 0.0 ? d / d32 : INFINITY);
+            failed |= d32 > 1.0 / 524288.0 || d32 * 8.0 > d;
         }
     {
         float hist[3 * E], h2[3 * E], w[E * 4], x[E], out[E], cur[E];

@@ -71,14 +71,17 @@ enum {
  * attention (its set must equal the trajectory's routing: the replayed post path is the forward's). ord0 and ord2-6 are
  * the flash orders' shapes in this probe (bit for bit, test_ik_attn_probe); ord8 is the --bf16-attn floor's form.
  * kind 4: ref64's attention, the FFN depth mix (+ the FFN norm) under PN_IK_MIX_* `flags` (only the mix moves);
- * kind 5: fixcard's attention (the card's) and the mix under `flags` (the card stream at the router). */
+ * kind 5: fixcard's attention (the card's) and the mix under `flags` (the card stream at the router); kind 6: c3s's
+ * attention (the three-piece card form, build 17) and the mix under `flags`. */
 enum {
     PN_IK_MIX_F64 = 1u,    /* rmsnorms, dots, softmax, the weighted sum and the FFN norm in double */
     PN_IK_MIX_CARD = 2u,   /* the card's ikres arithmetic (ft_tt_ikres_model.h ft_ikr_mix, the norm fused) */
     PN_IK_MIX_REV = 4u,    /* fp32, the rows oldest first (pn_ik_mix: newest block first, oldest, cur) */
     PN_IK_MIX_TREE = 8u,   /* fp32, the dots and the weighted sum's terms as balanced pairwise trees */
-    PN_IK_MIX_BLK32 = 16u  /* fp32, the dots summed in 32-element blocks, then the blocks in order */
+    PN_IK_MIX_BLK32 = 16u, /* fp32, the dots summed in 32-element blocks, then the blocks in order */
+    PN_IK_MIX_X_SHIFT = 5  /* with CARD: bits 5-8 = the FT_IKR_X_* points carried in fp32 (ft_ikr_mix_x) */
 };
+#define PN_IK_MIX_X(b) ((unsigned)(b) << PN_IK_MIX_X_SHIFT)
 
 typedef struct {
     const char *name;
@@ -139,6 +142,16 @@ static const pn_ik_probe_variant pn_ik_probe_variants[] = {
     {"mixblk32", 4, PN_IK_MIX_BLK32, 0},
     {"attncard", 5, 0, 0},
     {"stream", 5, PN_IK_MIX_CARD, 0},
+    /* build 18: the card mix's hi / lo points one at a time in fp32 (FT_IKR_X_*: 1 the rows in G and D, 2 the rows
+     * in O, 4 c, 8 O into the norm), all of them, and the three-piece attention with the card mix (C5's form) */
+    {"mixc-D", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(1), 0},
+    {"mixc-X", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(3), 0},
+    {"mixc-C", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(4), 0},
+    {"mixc-O", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(8), 0},
+    {"mixc32", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15), 0},
+    {"attnc3s", 6, 0, 0},
+    {"stream3", 6, PN_IK_MIX_CARD, 0},
+    {"stream32", 6, PN_IK_MIX_CARD | PN_IK_MIX_X(15), 0},
 };
 #define PN_IK_PROBE_NV ((int)(sizeof pn_ik_probe_variants / sizeof pn_ik_probe_variants[0]))
 

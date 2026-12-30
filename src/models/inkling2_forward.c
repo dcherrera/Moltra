@@ -390,6 +390,7 @@ static float *g_sh_a;                    /* [NV][E] each variant's attention con
 static float g_sh_err[PN_IK_PROBE_NV][3]; /* score RMS, weight L1, output relative error vs variant 0 */
 static int g_sh_pos = -1, g_sh_visit;
 static int g_sh_fixcard = -1;            /* the card attention's variant (kind 5 mixes on it) */
+static int g_sh_c3s = -1;                /* the three-piece card attention's (kind 6 mixes on it) */
 static float *g_sh_x;                    /* [NV][E] each variant's router input */
 
 void pn_ik_set_shadow(FILE *f) {
@@ -792,7 +793,7 @@ static void shadow_mix(const float *const *rows, int nr, const float *query, int
     if (!sd)
         abort();
     if (flags & PN_IK_MIX_CARD) {
-        ft_ikr_mix(rows, nr, query, 1, E, gamma, eps, out);
+        ft_ikr_mix_x(rows, nr, query, 1, E, gamma, eps, (flags >> PN_IK_MIX_X_SHIFT) & FT_IKR_X_ALL, out);
         free(st), free(t), free(sd);
         return;
     }
@@ -945,15 +946,18 @@ static void shadow_route(const pn_ik_model *m, const pn_ik_layer *L, int il, int
     head[0] = pos, head[1] = g_sh_visit++, head[2] = il, head[3] = ip;
     fwrite(head, sizeof head, 1, g_shadow);
     if (g_sh_fixcard < 0)
-        for (int vi = 0; vi < PN_IK_PROBE_NV; vi++)
+        for (int vi = 0; vi < PN_IK_PROBE_NV; vi++) {
             if (strcmp(pn_ik_probe_variants[vi].name, "fixcard") == 0)
                 g_sh_fixcard = vi;
+            if (strcmp(pn_ik_probe_variants[vi].name, "c3s") == 0)
+                g_sh_c3s = vi;
+        }
     if (!g_sh_x)
         g_sh_x = zalloc((size_t)PN_IK_PROBE_NV * (size_t)E);
     for (int vi = 0; vi < PN_IK_PROBE_NV; vi++) {
         const pn_ik_probe_variant *V = &pn_ik_probe_variants[vi];
         const pn_ik_model *mm = V->kind == 2 ? &plain : m;
-        const int src = V->kind == 4 ? 0 : V->kind == 5 ? g_sh_fixcard : vi;
+        const int src = V->kind == 4 ? 0 : V->kind == 5 ? g_sh_fixcard : V->kind == 6 ? g_sh_c3s : vi;
         const float *av = g_sh_a + (size_t)src * (size_t)E;
 
         for (int i = 0; i < E; i++)

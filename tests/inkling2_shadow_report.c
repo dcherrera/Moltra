@@ -303,6 +303,28 @@ int main(int argc, char **argv) {
         bad += flips_vs(self, 0, k) + flips_vs(ac, fc, k);
     }
 
+    /* build 18: the card mix's hi / lo points one at a time in fp32, all of them, and the three-piece attention
+     * (c3s) with the card mix (C5's form) and with the fp32 one */
+    {
+        static const char *const mx[] = {"mixcard", "mixc-D", "mixc-X", "mixc-C", "mixc-O", "mixc32"};
+        const int m64 = vindex("mix64"), c3s = vindex("c3s"), a3 = vindex("attnc3s");
+
+        printf("\nthe card mix with its hi / lo points in fp32 (ref64's attention): flips vs mix64 and vs ref64\n");
+        for (int i = 0; i < 6; i++) {
+            const int v = vindex(mx[i]);
+
+            printf("  %-8s vs mix64 %5d  vs ref64 %5d  router-input err p50 %9.3g p90 %9.3g\n", mx[i], flips_vs(v, m64, k),
+                   flips(v, k, -1, 0, MAX_POS, 0), quant(v, 3, 0.5), quant(v, 3, 0.9));
+        }
+        printf("  self-check: attnc3s == c3s on %d of %d records (%s)\n", g_n - flips_vs(a3, c3s, k), g_n,
+               flips_vs(a3, c3s, k) ? "FAIL" : "ok");
+        printf("the three-piece card stream at the router: attention (c3s) %d, + card mix (stream3) %d, + fp32 mix "
+               "(stream32) %d flips vs ref64\n",
+               flips(c3s, k, -1, 0, MAX_POS, 0), flips(vindex("stream3"), k, -1, 0, MAX_POS, 0),
+               flips(vindex("stream32"), k, -1, 0, MAX_POS, 0));
+        bad += flips_vs(a3, c3s, k);
+    }
+
     printf("\nflips by stored layer (records, ensemble max, nodense, card, fix):\n");
     for (int l = 0; l < nlayers && l < MAX_LAYERS; l++) {
         int em = 0;
