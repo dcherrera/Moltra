@@ -119,6 +119,8 @@ typedef struct {
     bool              mtp;
     int               mtp_drafts;       /* load.mtp_drafts: p150 MTP drafts a step (PN_TT_SPEC);
                                          * 0 = the build's default */
+    char              stage_role[8];    /* load.stage_role: an image model's part in the k80-stage layout
+                                         * ("stage" or "dit", PN_ZIMAGE_ROLE); "" = the whole model */
     pn_model_sampling sampling;
     pn_cat_measured   measured;
     pn_cat_load_options options;        /* the load's ctx_cap/max_sessions = recommended */

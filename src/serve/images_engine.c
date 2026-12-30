@@ -24,7 +24,12 @@ static int engine_generate(pn_model *model, const pn_image_opts *opts, pn_image_
     return rc == 0 ? PN_IMAGES_OK : rc == 1 ? PN_IMAGES_ESTOPPED : PN_IMAGES_ESERVER;
 }
 
-static const pn_images_backend k_engine = { engine_is_image_model, NULL, engine_generate };
+static long engine_max_pixels(const pn_model *model)
+{
+    return pn_image_max_pixels(model);
+}
+
+static const pn_images_backend k_engine = { engine_is_image_model, engine_max_pixels, engine_generate };
 
 const pn_images_backend *oai_images_engine_backend(void)
 {

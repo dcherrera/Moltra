@@ -71,6 +71,8 @@ static void write_entry(json_writer *jw, const pn_loaded_entry *e)
         jw_printf(jw, "\"mtp_drafts\":%d,", e->mtp_drafts);
     if (e->kv_long[0])       /* absent = none: older files stay byte for byte */
         jw_printf(jw, "\"kv_long\":\"%s\",", e->kv_long);
+    if (e->stage_role[0])    /* likewise */
+        jw_printf(jw, "\"stage_role\":\"%s\",", e->stage_role);
     if (e->reasoning_reserve > 0)   /* likewise */
         jw_printf(jw, "\"reasoning_reserve\":%d,", e->reasoning_reserve);
     if (e->bundle[0])        /* likewise */
@@ -125,6 +127,9 @@ static int read_entry(const jr_value *o, pn_loaded_entry *e)
     const char *kv_long = jr_as_string(jr_object_get(o, "kv_long"));   /* before: absent */
     if (kv_long && strlen(kv_long) < sizeof(e->kv_long))
         snprintf(e->kv_long, sizeof(e->kv_long), "%s", kv_long);
+    const char *role = jr_as_string(jr_object_get(o, "stage_role"));   /* before stage roles: absent */
+    if (role && (strcmp(role, "stage") == 0 || strcmp(role, "dit") == 0))
+        snprintf(e->stage_role, sizeof(e->stage_role), "%s", role);
     const char *bundle = jr_as_string(jr_object_get(o, "bundle"));   /* before bundles: absent */
     if (bundle && strlen(bundle) < sizeof(e->bundle))
         snprintf(e->bundle, sizeof(e->bundle), "%s", bundle);

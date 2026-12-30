@@ -465,7 +465,7 @@ zim_model *zim_open(const char *path, zim_te_format te_format) {
 }
 
 static zim_model *from_gguf(pn_gguf_file *gguf, zim_te_format te_format, int owns_gguf, int dit_q8, const pn_dit_ops *ops,
-                            const zim_vae_ops *vops);
+                            const zim_vae_ops *vops, zim_role role);
 
 zim_model *zim_open_q8(const char *path) { return zim_open_ops(path, 1, ZIM_TE_Q8_0, NULL, NULL); }
 
@@ -478,22 +478,47 @@ zim_model *zim_open_ops(const char *path, int dit_q8, zim_te_format te_format, c
             pn_gguf_close(g);
         return NULL;
     }
-    return from_gguf(g, te_format, 1, dit_q8, ops, vops);
+    return from_gguf(g, te_format, 1, dit_q8, ops, vops, ZIM_ROLE_FULL);
 }
 
 zim_model *zim_from_gguf(pn_gguf_file *gguf, zim_te_format te_format, int owns_gguf) {
-    return from_gguf(gguf, te_format, owns_gguf, 0, NULL, NULL);
+    return from_gguf(gguf, te_format, owns_gguf, 0, NULL, NULL, ZIM_ROLE_FULL);
 }
 
 zim_model *zim_from_gguf_ops(pn_gguf_file *gguf, int dit_q8, zim_te_format te_format, const pn_dit_ops *ops,
                              const zim_vae_ops *vops, int owns_gguf) {
-    return from_gguf(gguf, te_format, owns_gguf, dit_q8, ops, vops);
+    return from_gguf(gguf, te_format, owns_gguf, dit_q8, ops, vops, ZIM_ROLE_FULL);
+}
+
+zim_model *zim_from_gguf_role(pn_gguf_file *gguf, int dit_q8, zim_te_format te_format, const pn_dit_ops *ops,
+                              const zim_vae_ops *vops, int owns_gguf, zim_role role) {
+    return from_gguf(gguf, te_format, owns_gguf, dit_q8, ops, vops, role);
 }
 
 int zim_on_die(const zim_model *m) { return m && m->vops && m->vops == zim_vae_ops_cuda(); }
 
+zim_role zim_role_from_env(void) {
+    const char *r = getenv("PN_ZIMAGE_ROLE");
+    return r && strcmp(r, "stage") == 0 ? ZIM_ROLE_STAGE : r && strcmp(r, "dit") == 0 ? ZIM_ROLE_DIT : ZIM_ROLE_FULL;
+}
+
+static const zim_stage *g_default_stage;
+
+void zim_set_default_stage(const zim_stage *stage) { g_default_stage = stage; }
+
+const zim_stage *zim_stage_of(const zim_model *m) {
+    return m && m->role == ZIM_ROLE_DIT ? (m->stage ? m->stage : g_default_stage) : NULL;
+}
+
+int zim_set_stage(zim_model *m, const zim_stage *stage) {
+    if (!m || m->role != ZIM_ROLE_DIT)
+        return -1;
+    m->stage = stage;
+    return 0;
+}
+
 static zim_model *from_gguf(pn_gguf_file *gguf, zim_te_format te_format, int owns_gguf, int dit_q8, const pn_dit_ops *ops,
-                            const zim_vae_ops *vops) {
+                            const zim_vae_ops *vops, zim_role role) {
     zim_model *m = gguf ? calloc(1, sizeof(*m)) : NULL;
     if (!m) {
         if (gguf && owns_gguf)
@@ -506,9 +531,11 @@ static zim_model *from_gguf(pn_gguf_file *gguf, zim_te_format te_format, int own
     m->gguf = gguf;
     m->owns_gguf = owns_gguf;
     m->dit_q8 = dit_q8;
+    m->role = role;
     /* A coded file decodes in the backend where it can (the text encoder loads later, on the CPU). */
     const int attached = m->ops->file_attach && m->ops->file_attach(m->ops->backend, gguf) == 0;
-    const int bad = load_config(m) || load_dit(m) || load_vae(m) || load_vae_encoder(m);
+    const int bad = load_config(m) || (role != ZIM_ROLE_STAGE && load_dit(m)) ||
+                    (role != ZIM_ROLE_DIT && (load_vae(m) || load_vae_encoder(m)));
     if (attached)
         m->ops->file_detach(m->ops->backend, gguf);
     if (bad || !(m->tok = pn_tokenizer_from_gguf(m->gguf))) {

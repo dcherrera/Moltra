@@ -48,6 +48,8 @@ typedef struct {
                                              * the TT fit may switch to at long ctx) */
     const char          *tt_spec;           /* PN_TT_SPEC for this load (MTP drafts a
                                              * step, "0" = no MTP head); NULL = the process's */
+    const char          *zimage_role;       /* PN_ZIMAGE_ROLE for this load (the k80-stage layout's
+                                             * "stage" or "dit"); NULL = the process's */
     pn_model_sampling sampling;          /* per-model sampling defaults (A4) */
     int                  replica;           /* copy number (mr_load_replica); 0 =
                                              * the lowest the name does not use */

@@ -302,12 +302,20 @@ int pn_im_size_resolve(const pn_im_request *req, const pn_im_inputs *in, long ma
                        pn_im_refusal *why)
 {
     *w = req->width, *h = req->height;
-    if (*w == 0 && in && in->rgb)
-        *w = in->width - in->width % 16, *h = in->height - in->height % 16;
-    else if (*w == 0)
-        *w = *h = PN_IM_DEFAULT_SIDE;
     if (max_pixels <= 0)
         max_pixels = PN_IM_PIXELS_MAX;
+    if (*w == 0 && in && in->rgb) {   /* an edit without a size: the image's, scaled down to fit, floored to 16 */
+        const double px = (double)in->width * in->height;
+        double s = px > (double)max_pixels ? sqrt((double)max_pixels / px) : 1.0;
+        if (in->width * s > PN_IM_SIDE_MAX)
+            s = (double)PN_IM_SIDE_MAX / in->width;
+        if (in->height * s > PN_IM_SIDE_MAX)
+            s = (double)PN_IM_SIDE_MAX / in->height;
+        *w = (int)(in->width * s), *h = (int)(in->height * s);
+        *w -= *w % 16, *h -= *h % 16;
+    } else if (*w == 0) {
+        *w = *h = PN_IM_DEFAULT_SIDE;
+    }
     if (*w % 16 || *h % 16 || *w < PN_IM_SIDE_MIN || *h < PN_IM_SIDE_MIN || *w > PN_IM_SIDE_MAX ||
         *h > PN_IM_SIDE_MAX)
         return refuse(why, "invalid_size", "size", "size must be multiples of 16, 256 to 1536 per side");

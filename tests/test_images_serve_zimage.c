@@ -13,7 +13,7 @@
  *      pn_image_generate's image.
  *
  * Red proof (by hand): drop the paste-back in zimage_api.c and B fails; pass on_step's result through
- * unchecked and C's cancel fails.
+ * unchecked and C's cancel fails; keep the text encoder on the CPU (zim_te_resident) and A fails.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -115,6 +115,8 @@ static void test_engine(pn_model *m) {
     pn_image_result a = {0}, b = {0}, c = {0};
     char err[256];
     CHECK(pn_image_generate(m, &o, on_step, NULL, &a, err, sizeof err) == 0 && a.rgb && a.width == W, "A: t2i");
+    CHECK(!((zim_model *)m->weights)->te && pn_image_max_pixels(m) == 0,
+          "A: on the CPU the text encoder is unloaded after the prompt; no size limit of its own");
     const char *const t2i[] = { "--size", "256x256", NULL };
     uint8_t *ref = cli("t2i.png", t2i);
     CHECK(ref && a.rgb && memcmp(ref, a.rgb, (size_t)W * H * 3) == 0, "A: t2i equals moltra image byte for byte");
