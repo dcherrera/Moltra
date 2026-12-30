@@ -228,6 +228,15 @@ tm_tensor* pn_llama_forward_cuda(pn_model *model, uint32_t token,
  */
 tm_tensor *pn_llama_prefill_cuda(pn_model *model, const uint32_t *tokens,
                                  const float *const *embd_rows, int n_tokens, pn_state *state);
+
+/**
+ * n token rows on the die (the contract of pn_llama_prefill_argmax), or -1 when this model does not run
+ * attention on the die.
+ *
+ * Thread-safe: no  Reentrant: no  Signal-safe: no
+ */
+int pn_llama_prefill_argmax_cuda(pn_model *model, const uint32_t *tokens, int n_tokens, pn_state *state,
+                                 int *argmax);
 #endif /* USE_CUDA */
 
 #ifdef USE_TT
@@ -447,6 +456,16 @@ int pn_llama_verify_batch(pn_model *model, const uint32_t *tokens,
 int pn_llama_verify(pn_model *model, const uint32_t *tokens,
                     const float *const *embd_rows, int n_tokens,
                     pn_state *state, float *out_logits);
+
+/* Greedy rows: n_tokens token rows appended at state->pos in one batched forward (as pn_llama_prefill), with
+ * argmax[i] = the greedy token after row i (the first largest logit) for EVERY row; state->pos advances by
+ * n_tokens. A drafted continuation is checked in one pass: the caller keeps the rows whose next row matches
+ * argmax and sets state->pos back to the last kept row (the rows past it are overwritten later and never read).
+ * The batched rows are the prefill's arithmetic, not the step's, so a near tie may come out the other way.
+ * The Metal and CUDA dense forwards run it on the GPU, the quantized CPU path in blocks of 16 rows.
+ * Returns 0, or -1 when the forward has no such pass (state->pos may have moved: the caller sets it back). */
+int pn_llama_prefill_argmax(pn_model *model, const uint32_t *tokens, int n_tokens, pn_state *state,
+                            int *argmax);
 
 /* ============================================================
  * Weight loading

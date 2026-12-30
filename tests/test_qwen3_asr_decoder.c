@@ -7,7 +7,9 @@
  *         replays bit-identically; an embedding-override row equals the token it copies, and a row unlike every
  *         token changes the answer on the batched, per-token and all-F32 forwards alike; a Qwen3 model on the
  *         all-F32 forward is refused; state->hidden_out is cleared. BF16 layer matrices take the batched prefill.
- *         A speech-recognition model's KV ring holds one piece, not the session default.
+ *         verify's batched rows give each row's greedy token as stepping does, move pos by n, and a rewind to a kept
+ *         row steps as if the rest never ran. A speech-recognition model's KV ring holds one piece, not the session
+ *         default.
  *
  * @status Done.
  * @issues None
@@ -281,6 +283,29 @@ int main(void)
     }
     pn_state_free(st16);
     pn_model_free(m16);
+
+    /* verify: n rows in one batched pass, each row's greedy token equal to stepping the rows one by one; state->pos
+     * moves n; a rewind to a kept row then steps as if the rejected rows had never run. */
+    const uint32_t draft[5] = { 4, 6, 5, 2, 7 };
+    int am[5], want[5];
+    float ls[V], lw[V], lr[V];
+    CHECK(dec.verify != NULL);
+    CHECK(dec.reset(dec.ctx) == 0 && dec.prefill(dec.ctx, toks, NULL, NULL, 3, ls, NULL) == 0);
+    for (int i = 0; i < 5; i++) {
+        CHECK(dec.step(dec.ctx, draft[i], ls, NULL) == 0);
+        want[i] = 0;
+        for (int v = 1; v < V; v++)
+            want[i] = ls[v] > ls[want[i]] ? v : want[i];
+    }
+    CHECK(dec.reset(dec.ctx) == 0 && dec.prefill(dec.ctx, toks, NULL, NULL, 3, ls, NULL) == 0);
+    CHECK(dec.verify(dec.ctx, draft, 5, am) == 0 && st->pos == 8);
+    CHECK(memcmp(am, want, sizeof(am)) == 0);
+    st->pos = 5;   /* keep rows 4, 6; reject 5, 2, 7 */
+    CHECK(dec.step(dec.ctx, 1, lr, NULL) == 0);
+    CHECK(dec.reset(dec.ctx) == 0 && dec.prefill(dec.ctx, toks, NULL, NULL, 3, ls, NULL) == 0 &&
+          dec.step(dec.ctx, 4, ls, NULL) == 0 && dec.step(dec.ctx, 6, ls, NULL) == 0 &&
+          dec.step(dec.ctx, 1, lw, NULL) == 0);
+    CHECK(max_diff(lr, lw, V) < 1e-5f);
 
     /* The KV ring of a speech-recognition model holds the longest piece, far below the 40k session default, and
      * an operator's smaller cap stays. */

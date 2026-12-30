@@ -2476,6 +2476,37 @@ int pn_llama_verify(pn_model *model, const uint32_t *tokens,
                                    NULL, out_logits, NULL, /*commit_pos=*/0, 0, NULL);
 }
 
+/* Greedy rows (see header contract): the GPU forwards' own pass, else the CPU verify pass in blocks with pos
+ * committed per block. */
+int pn_llama_prefill_argmax(pn_model *model, const uint32_t *tokens, int n_tokens,
+                            pn_state *state, int *argmax) {
+    if (!model || !state || !tokens || !argmax || n_tokens <= 0) return -1;
+    if (model->forward == pn_llama_forward_metal)
+        return pn_llama_prefill_argmax_metal(model, tokens, n_tokens, state, argmax);
+#ifdef USE_CUDA
+    if (model->forward == pn_llama_forward_cuda)
+        return pn_llama_prefill_argmax_cuda(model, tokens, n_tokens, state, argmax);
+#endif
+    enum { BLOCK = 16 };
+    int n_vocab = model->config.n_vocab;
+    float *logits = malloc((size_t)BLOCK * (size_t)n_vocab * sizeof(float));
+    int rc = logits ? 0 : -1;
+    for (int r0 = 0; rc == 0 && r0 < n_tokens; r0 += BLOCK) {
+        int nb = n_tokens - r0 < BLOCK ? n_tokens - r0 : BLOCK;
+        rc = llama_batch_forward_seq(model, tokens + r0, NULL, nb, state, NULL, logits, NULL,
+                                     /*commit_pos=*/1, 0, NULL);
+        for (int r = 0; rc == 0 && r < nb; r++) {
+            const float *v = logits + (size_t)r * n_vocab;
+            int best = 0;
+            for (int i = 1; i < n_vocab; i++)
+                if (v[i] > v[best]) best = i;
+            argmax[r0 + r] = best;
+        }
+    }
+    free(logits);
+    return rc;
+}
+
 /* Embedding pass: the same batched forward, but the output is the last row's
  * final-RMSNorm hidden state and the LM head never runs (see header contract). */
 int pn_llama_last_hidden(pn_model *model, const uint32_t *tokens, int n_tokens,
