@@ -244,17 +244,22 @@ static void test_plain(fake_target *t)
 static void test_fields(fake_target *t)
 {
     reply r = speak(t, "{\"model\":\"m\",\"input\":\"x\",\"voice\":\"af_heart,bf_emma\",\"speed\":1.25,\"seed\":7,"
-                       "\"pause_sentence_ms\":200,\"pause_paragraph_ms\":-1,\"normalize\":false,\"lang\":\"en-gb\"}",
+                       "\"pause_sentence_ms\":200,\"pause_paragraph_ms\":-1,\"normalize\":false,\"lang\":\"en-gb\","
+                       "\"low_latency\":true}",
                     0);
 
     CHECK(strcmp(g_seen_voice, "af_heart,bf_emma") == 0 && g_seen.speed == 1.25f && g_seen.seed == 7 &&
           g_seen.pause_sentence_ms == 200 && g_seen.pause_paragraph_ms == -1 &&
-          g_seen.normalize_text == PN_TTS_NORM_OFF && strcmp(g_seen_lang, "en-gb") == 0,
+          g_seen.normalize_text == PN_TTS_NORM_OFF && strcmp(g_seen_lang, "en-gb") == 0 && g_seen.low_latency == 1,
           "B: the backend got every field");
     free(r.data);
     r = speak(t, "{\"input\":\"x\"}", 0);
     CHECK(g_seen.voice == NULL && g_seen.speed == 0.0f && g_seen.normalize_text == PN_TTS_NORM_DEFAULT &&
-          g_seen.lang == NULL, "B: absent fields stay the model's defaults");
+          g_seen.lang == NULL && g_seen.low_latency == 0, "B: absent fields stay the model's defaults");
+    free(r.data);
+    r = speak(t, "{\"input\":\"x\",\"low_latency\":1}", 0);
+    CHECK(strstr(r.data, " 400 ") && strstr(r.data, "'low_latency' must be true or false"),
+          "B: low_latency that is not a bool is a 400");
     free(r.data);
 }
 

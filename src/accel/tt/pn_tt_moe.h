@@ -326,5 +326,9 @@ const char *pn_tt_moe_core_holder(const pn_tt_device *device, uint32_t core,
 /** One line: routes, expert descriptors, host wall in each phase. */
 void pn_tt_moe_report(const pn_tt_device *device, double tokens);
 
+/** CENSUS: every expert member's busy words (control words 12-15) into w (how many were read), and the router's
+ *  into `router` (*have_router 1 when read). */
+uint32_t pn_tt_moe_busy(pn_tt_device *device, uint32_t (*w)[4], uint32_t max, uint32_t router[4], int *have_router);
+
 #endif /* USE_TT */
 #endif /* PN_TT_MOE_H */
