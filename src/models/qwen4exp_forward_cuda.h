@@ -63,6 +63,10 @@ typedef struct {
     int serial_prefill;     /* 1: every prefill pass drains before the next (the old schedule; also
                                PN_QWEN4_PREFILL_OVERLAP=0); 0: a pass's later stages run under the
                                next pass's earlier ones (same bits) */
+    int tp_allreduce;       /* 1 (or PN_QWEN4_TP_AR=1): with n_rank > 1 the output and down
+                               projections take each rank's columns, and one reduce of the ranks'
+                               partial sums replaces each layer half's two gathers. NOT the same
+                               bits (G3-gated); refused with megakernels */
     int mtp;                /* 1: the model's MTP block as a draft head (pn_qwen4exp_bind_mtp_file):
                                on the engram dies when they are n_rank of them (sharing their
                                embedding and lm_head), else on the last stage's dies */

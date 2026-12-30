@@ -283,6 +283,12 @@ int pn_q4c_qsa_core(pn_q4c *g, pn_q4c_die *dv, int p, int il, int pos, int n) {
 int pn_q4c_out_rows(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     const pn_q4c_layer *l = &g->layers[p][il];
     const pn_q4c_weight *w = g->m->hp.is_recurrent[il] ? &l->gdn.out : &l->qsa.o;
+    if (!w->buf) {   /* tp_ar, a rank without the layer's QSA heads: a zero partial */
+        for (int t = 0; t < n; t++)
+            fc_buffer_copy_d2d_ctx(dv->ctx, dv->sc.half, (size_t)t * (size_t)g->m->hp.n_embd * sizeof(float),
+                                   dv->sc.zero_e, 0, (size_t)g->m->hp.n_embd * sizeof(float));
+        return 0;
+    }
     return pn_q4c_matvec_n(dv->ctx, w, dv->sc.core_f, dv->sc.half, n);
 }
 
@@ -417,7 +423,9 @@ int pn_q4c_moe_down(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     const pn_q4c_moe *d = &g->layers[p][il].moe;
     pn_q4c_scratch *s = &dv->sc;
     fc_cuda_ctx *c = dv->ctx;
-    const int k = hp->n_expert_used, out = g->loc[dv->rank].out, ff = hp->expert_ff;
+    /* tp_ar: every output row from the rank's ff columns (hidf is hidl) */
+    const int k = hp->n_expert_used, out = g->tp_ar ? hp->n_embd : g->loc[dv->rank].out;
+    const int ff = g->tp_ar ? g->loc[dv->rank].ff : hp->expert_ff;
     if (d->grouped && n == 1) {
         fc_moe_down_accum_ctx(c, d->exp_type, d->down_all, s->hidf, s->top_idx, s->top_wt, s->mol,
                               k, out, ff, d->down_stride);

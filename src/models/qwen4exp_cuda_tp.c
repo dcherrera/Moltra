@@ -2,7 +2,8 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   qwen4exp_cuda_tp.c
- * @brief  Qwen4 K80 forward: the rank pair's exchanges (gathers) and the peer link setup.
+ * @brief  Qwen4 K80 forward: the rank pair's exchanges (gathers; reduces with tp_ar) and the
+ *         peer link setup.
  *
  * Each layer has four exchange sites, each with its own source buffers (core_l, half, hidl,
  * mol) and its own counter slot; rank p's run of each row is width[p] floats at off[p]. A rank
@@ -65,6 +66,51 @@ int pn_q4c_gather(pn_q4c *g, int s, int slot, fc_buffer *const *src, fc_buffer *
             fprintf(stderr, "qwen4exp cuda: stage %d exchange %d refused\n", s, slot);
             return -1;
         }
+    return 0;
+}
+
+/* Host fallback of pn_q4c_reduce: every rank's partials read back, added in rank order, the sum
+ * written to every rank. */
+static int reduce_host(pn_q4c *g, int s, fc_buffer *const *part, fc_buffer *const *out, int width, int n) {
+    const size_t len = (size_t)width * (size_t)n;
+    float *sum = g->xfer_host, *a = sum + len;
+    for (int p = 0; p < g->n_rank; p++)
+        fc_sync_ctx(g->die[s][p].ctx);
+    fc_buffer_to_cpu_n(part[0], sum, len * sizeof(float));
+    for (int p = 1; p < g->n_rank; p++) {
+        fc_buffer_to_cpu_n(part[p], a, len * sizeof(float));
+        for (size_t i = 0; i < len; i++)
+            sum[i] += a[i];
+    }
+    for (int p = 0; p < g->n_rank; p++)
+        fc_buffer_from_cpu_n(out[p], sum, len * sizeof(float));
+    return 0;
+}
+
+int pn_q4c_reduce(pn_q4c *g, int s, int slot, fc_buffer *const *part, fc_buffer *const *out, int width,
+                  int n) {
+    if (g->n_rank == 1)
+        return 0;
+    if (width > g->m->hp.n_embd || n > 2 * g->rows) {
+        fprintf(stderr, "qwen4exp cuda: stage %d reduce of %d x %d refused\n", s, n, width);
+        return -1;
+    }
+    if (g->n_rank != 2 || !g->peer[s])
+        return reduce_host(g, s, part, out, width, n);
+    /* both ranks' partials into red as [rank][n rows][width] (rank p's block at p * 2 rows *
+     * n_embd), then out = rank 0's + rank 1's on each die: the same order, the same bits */
+    const size_t wb = (size_t)width * sizeof(float);
+    const size_t blk = (size_t)2 * (size_t)g->rows * (size_t)g->m->hp.n_embd * sizeof(float);
+    for (int p = 0; p < 2; p++) {
+        pn_q4c_scratch *sc = &g->die[s][p].sc;
+        if (fc_xchg_2d_async(sc->red, (size_t)p * blk, (size_t)(1 - p) * blk, wb, part[p], part[1 - p], wb,
+                             wb, (size_t)n, sc->sync, g->die[s][1 - p].sc.sync, slot,
+                             g->die[s][p].ctx) != 0) {
+            fprintf(stderr, "qwen4exp cuda: stage %d reduce %d refused\n", s, slot);
+            return -1;
+        }
+        fc_add_ctx(g->die[s][p].ctx, sc->red, sc->red_hi, out[p], width * n);
+    }
     return 0;
 }
 

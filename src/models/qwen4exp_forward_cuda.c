@@ -89,7 +89,17 @@ static int scratch_views(pn_q4c *g, pn_q4c_die *dv) {
                                (size_t)hp->ssm_dt_rank * (size_t)hp->ssm_state);
     const size_t n = (size_t)g->rows;
     const pn_q4c_local *L = &g->loc[dv->rank];
-    if (g->n_rank > 1) {
+    const size_t ff = g->tp_ar ? (size_t)L->ff : (size_t)hp->expert_ff;
+    if (g->tp_ar) {   /* no gathers: the down / out inputs are the rank's own; partials, reduced */
+        s->core_f = s->core_l;
+        s->hidf = s->hidl;
+        s->half = fc_buffer_alloc_ctx(dv->ctx, n * e * F);
+        s->mof = fc_buffer_alloc_ctx(dv->ctx, n * 2 * e * F);
+        s->red = fc_buffer_alloc_ctx(dv->ctx, (size_t)g->n_rank * n * 2 * e * F);
+        s->red_hi = s->red ? fc_buffer_offset_view(s->red, n * 2 * e * F) : NULL;
+        if (!s->half || !s->mof || !s->red_hi)
+            return -1;
+    } else if (g->n_rank > 1) {
         s->core_f = fc_buffer_alloc_ctx(dv->ctx, n * core * F);
         s->half = fc_buffer_alloc_ctx(dv->ctx, n * (size_t)L->out * F);
         s->hidf = fc_buffer_alloc_ctx(dv->ctx, n * (k + 1) * (size_t)hp->expert_ff * F);
@@ -104,11 +114,11 @@ static int scratch_views(pn_q4c *g, pn_q4c_die *dv) {
     }
     for (size_t j = 0; j <= k; j++) {
         s->hidl_row[j] = fc_buffer_offset_view(s->hidl, j * (size_t)L->ff * F);
-        s->hidf_row[j] = fc_buffer_offset_view(s->hidf, j * (size_t)hp->expert_ff * F);
+        s->hidf_row[j] = fc_buffer_offset_view(s->hidf, j * ff * F);
         if (!s->hidl_row[j] || !s->hidf_row[j])
             return -1;
     }
-    s->mol_sh = fc_buffer_offset_view(s->mol, (size_t)L->out * F);
+    s->mol_sh = fc_buffer_offset_view(s->mol, (g->tp_ar ? e : (size_t)L->out) * F);
     s->mof_sh = fc_buffer_offset_view(s->mof, e * F);
     return s->mol_sh && s->mof_sh ? 0 : -1;
 }
@@ -126,6 +136,7 @@ static int scratch_alloc(pn_q4c *g, pn_q4c_die *dv) {
     const size_t sp = (size_t)g->qloc.n_head * (size_t)g->splits, ffl = (size_t)L->ff;
     const size_t n = (size_t)g->rows, ld = (size_t)g->cap / (size_t)hp->compress_ratio + 1;
     const size_t sr = n > 1 ? (size_t)g->score_rows : 1;
+    const size_t mo = g->tp_ar ? e : (size_t)L->out;   /* a down row: every row with tp_ar */
     const size_t bytes[Q4C_N_SCRATCH] = {
         n * hcd * F, n * hcd * F, n * e * F, n * e * F, n * 4 * F, n * 4 * F, n * hcd * F,
         n * (size_t)hp->hc_low_rank * F, n * (size_t)L->conv * F, n * vh * F,
@@ -136,10 +147,10 @@ static int scratch_alloc(pn_q4c *g, pn_q4c_die *dv) {
         sr * budget * sizeof(int), sizeof(int), sp * F, sp * F, sp * hd * F,
         n * (size_t)hp->n_expert * F, n * ku * sizeof(int), n * ku * F,
         n * max_sz(ffl, (size_t)L->sff) * F, n * max_sz(ffl, (size_t)L->sff) * F,
-        (size_t)L->out * F, n * e * F, sizeof(int),
+        mo * F, n * e * F, sizeof(int),
         fc_ple_scratch_bytes(hp->hc_count, hp->n_embd, (int)n), (size_t)L->vocab * F,
         n * sizeof(uint64_t), n * sizeof(uint64_t), n * max_sz(nq, vh) * F,
-        n * (ku + 1) * ffl * F, n * 2 * (size_t)L->out * F };
+        n * (ku + 1) * ffl * F, n * 2 * mo * F };
     fc_buffer **slot[Q4C_N_SCRATCH];
     scratch_list(s, slot);
     for (size_t i = 0; i < Q4C_N_SCRATCH; i++)
@@ -167,12 +178,16 @@ static void scratch_free(pn_q4c_scratch *s, int n_rank) {
     }
     fc_buffer_free_view(s->mol_sh);
     fc_buffer_free_view(s->mof_sh);
-    if (n_rank > 1) {
-        fc_buffer_free(s->core_f);
+    if (n_rank > 1) {   /* the gathered sides, unless aliases (tp_ar: core_f, hidf) */
+        if (s->core_f != s->core_l)
+            fc_buffer_free(s->core_f);
+        if (s->hidf != s->hidl)
+            fc_buffer_free(s->hidf);
         fc_buffer_free(s->half);
-        fc_buffer_free(s->hidf);
         fc_buffer_free(s->mof);
     }
+    fc_buffer_free_view(s->red_hi);
+    fc_buffer_free(s->red);
     fc_buffer **slot[Q4C_N_SCRATCH];
     scratch_list(s, slot);
     for (size_t i = 0; i < Q4C_N_SCRATCH; i++)
@@ -623,6 +638,17 @@ pn_qwen4exp_cuda *pn_qwen4exp_cuda_new(const pn_qwen4exp_model *m, const pn_qwen
     g->side = !o->trunk_head && o->n_engram > 0 && hp->ple_layer >= 0;
     g->hc_widen = o->hc_widen ? 1 : 0;
     g->moe_q80_wide = o->moe_q80_wide ? 1 : 0;
+    {   /* PN_QWEN4_TP_AR=1: the all-reduce form (not the same bits; not with megakernels) */
+        const char *e = getenv("PN_QWEN4_TP_AR"), *mk = getenv("PN_QWEN4_MEGAK");
+        g->tp_ar = o->n_rank > 1 && (o->tp_allreduce || (e && e[0] == '1'));
+        if (g->tp_ar && mk && mk[0] == '1') {
+            fprintf(stderr, "qwen4exp cuda: the TP all-reduce form does not run with megakernels\n");
+            goto fail;
+        }
+        if (g->tp_ar)
+            fprintf(stderr, "qwen4exp cuda: TP all-reduce form (column-split out / down, NOT the "
+                            "gather form's bits)\n");
+    }
     g->ctx_flags = o->keep_cublas ? 0 : FC_CTX_NO_CUBLAS;   /* the forward never calls cuBLAS */
     g->split_len = Q4C_SPLIT_LEN;
     g->score_grid = Q4C_SCORE_GRID;
@@ -870,10 +896,27 @@ static int pc_qsa(pn_q4c *g, const pn_q4c_piece_arg *a) {
     return 0;
 }
 
+/* tp_ar: every rank's output partial (its heads' columns) -> one reduce (y). */
+static int pc_attn_out_ar(pn_q4c *g, const pn_q4c_piece_arg *a) {
+    const int s = a->s, n = a->n;
+    fc_buffer *h_l[PN_Q4C_MAX_RANK], *y_f[PN_Q4C_MAX_RANK];
+    RANKS(s, half, h_l);
+    RANKS(s, y, y_f);
+    for (int p = 0; p < g->n_rank; p++)
+        if (pn_q4c_out_rows(g, &g->die[s][p], p, a->il, n) != 0)
+            return -1;
+    pn_q4c_slog_lap(g, PN_Q4L_OUT);
+    const int rc = pn_q4c_reduce(g, s, 1, h_l, y_f, g->m->hp.n_embd, n);
+    pn_q4c_slog_lap(g, PN_Q4L_XCHG);
+    return rc;
+}
+
 /* E1 -> output rows -> E2 (y). */
 static int pc_attn_out(pn_q4c *g, const pn_q4c_piece_arg *a) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     const int s = a->s, n = a->n, R = g->n_rank;
+    if (g->tp_ar)
+        return pc_attn_out_ar(g, a);
     fc_buffer *c_l[PN_Q4C_MAX_RANK], *c_f[PN_Q4C_MAX_RANK], *h_l[PN_Q4C_MAX_RANK], *y_f[PN_Q4C_MAX_RANK];
     int share[PN_Q4C_MAX_RANK], first[PN_Q4C_MAX_RANK], w[PN_Q4C_MAX_RANK], o[PN_Q4C_MAX_RANK];
     RANKS(s, core_l, c_l);
@@ -932,6 +975,16 @@ static int pc_moe(pn_q4c *g, const pn_q4c_piece_arg *a) {
     RANKS(s, hidf, hf);
     RANKS(s, mol, ml);
     RANKS(s, mof, mf);
+    if (g->tp_ar) {   /* each rank's down partials (its ff columns) -> one reduce */
+        for (int p = 0; p < R; p++)
+            if (pn_q4c_moe_down(g, &g->die[s][p], p, a->il, n) != 0)
+                return -1;
+        pn_q4c_slog_lap(g, PN_Q4L_MOE_DOWN);
+        if (pn_q4c_reduce(g, s, 3, ml, mf, hp->n_embd, 2 * n) != 0)
+            return -1;
+        pn_q4c_slog_lap(g, PN_Q4L_XCHG);
+        goto combine;
+    }
     for (int p = 0; p < R; p++) {
         share[p] = g->loc[p].ff;
         first[p] = g->loc[p].ff0;
@@ -952,6 +1005,7 @@ static int pc_moe(pn_q4c *g, const pn_q4c_piece_arg *a) {
     if (pn_q4c_gather(g, s, 3, ml, mf, w, o, 1, hp->n_embd, 2 * n) != 0)
         return -1;
     pn_q4c_slog_lap(g, PN_Q4L_XCHG);
+combine:
     for (int p = 0; p < R; p++)
         if (pn_q4c_moe_combine(g, &g->die[s][p], p, a->il, n) != 0)
             return -1;

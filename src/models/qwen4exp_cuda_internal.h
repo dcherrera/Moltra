@@ -183,6 +183,9 @@ typedef struct {
     fc_buffer *core_l, *half, *hidl, *mol;            /* this rank's rows */
     fc_buffer *core_f, *hidf, *mof;                   /* gathered (aliases with one rank) */
     fc_buffer *sync;                                  /* exchange counters (rank pairs) */
+    fc_buffer *red, *red_hi;                          /* tp_ar: every rank's partials, rank p's
+                                                         rows at p * 2 rows * n_embd; red_hi =
+                                                         rank 1's (a view) */
     fc_buffer *hidl_row[PN_Q4C_MAX_TOPK + 1], *hidf_row[PN_Q4C_MAX_TOPK + 1];  /* views */
     fc_buffer *mol_sh, *mof_sh;                       /* views: the shared expert's row */
     fc_buffer *rope_freq, *zero_e;                    /* initialised, not plain scratch */
@@ -252,6 +255,7 @@ struct pn_qwen4exp_cuda {
     int side;                               /* 1: token_embd + lm_head on the engram dies */
     int hc_widen;                           /* 1: Q8_0 HC mixers as F32 */
     int moe_q80_wide;                       /* 1: Q8_0 experts in the 288-B layout, not 272-B */
+    int tp_ar;                              /* 1: column-split out / down + one reduce per half */
     int ctx_flags;                          /* fc_cuda_init_device_flags of every die */
     struct pn_q4c_ingot *ingot;             /* a coded trunk decoding on the dies (load only) */
     pn_q4c_ledger mem_die[PN_Q4C_MAX_STAGES][PN_Q4C_MAX_RANK], mem_shard[FC_PLE_MAX_SHARDS];
@@ -318,6 +322,15 @@ int pn_q4c_xfer(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *src_ctx, fc_buffer *src
  */
 int pn_q4c_gather(struct pn_qwen4exp_cuda *g, int s, int slot, fc_buffer *const *src,
                   fc_buffer *const *dst, const int *width, const int *off, int chunks, int row, int n);
+
+/**
+ * tp_ar: every rank's out[] = the sum of the ranks' part[] (n rows of width floats each), added
+ * in rank order (so every rank holds the same bits). A rank pair with a device link: one
+ * counter-ordered fc_xchg_2d per rank into sc.red (slot as for pn_q4c_gather) and an add; else
+ * through the host. width <= n_embd and n <= 2 g->rows. No-op with one rank. 0 or -1.
+ */
+int pn_q4c_reduce(struct pn_qwen4exp_cuda *g, int s, int slot, fc_buffer *const *part,
+                  fc_buffer *const *out, int width, int n);
 
 /** Rank p's position in layer il's QSA rank set (its q / KV heads: slot x qloc counts), or -1 when
  * rank p holds none of the layer's QSA. */
@@ -410,6 +423,13 @@ void pn_q4c_runs_add(pn_q4c_runs *r, uint64_t r0, uint64_t len);
 /** The rows of runs as a matvec-ready weight on ctx. 0 or -1 (stderr names what). */
 int pn_q4c_weight_runs(fc_cuda_ctx *ctx, const pn_qwen4exp_tensor *t, const pn_q4c_runs *r,
                        pn_q4c_weight *w, const char *what);
+
+/** t's columns in cols' runs (runs of column indices, in order) as a tensor of the same rows,
+ * its data malloc'd into *out (free(out->data)). Q8_0 stays Q8_0 when every run is on its
+ * 32-column blocks, else is widened to F32 (the same values); BF16 and F32 as stored. 0 or -1
+ * (stderr names what). */
+int pn_q4c_tensor_cols(const pn_qwen4exp_tensor *t, const pn_q4c_runs *cols,
+                       pn_qwen4exp_tensor *out, const char *what);
 
 /** The rows of runs of an F32 tensor, as stored, on ctx; for a vector (one row) the runs
  * count elements. NULL on error (stderr). */

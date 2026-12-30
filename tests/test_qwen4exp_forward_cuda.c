@@ -17,7 +17,8 @@
  * the plan's 6-die layout. With engram dies the embedding and lm_head sit on them (the
  * default); 2 x 2 + 2 also runs with them on the trunk (opts.trunk_head). The engram given as
  * its .ingot (row access, decoded on the die) is bit-identical to its GGUF on 1, 2 x 2 + 2 and
- * 2 x 2 + 1.
+ * 2 x 2 + 1. The TP all-reduce form (not the same bits) holds logits and residual to G3_TOL of one
+ * die with the same greedy ids on 1 x 2 (one device and two), 2 x 2 + 2.
  *
  * Red proof: tests/host/qwen4exp_forward_cuda_red.sh (mutations of the forward must FAIL).
  * Build (CUDA host): make USE_CUDA=1 tests/test_qwen4exp_forward_cuda
@@ -273,6 +274,65 @@ static void test_layouts_bit_identical(void) {
     ASSERT_INT_EQ(bad, 0);
 }
 
+/* The TP all-reduce form (opts.tp_allreduce: column-split out / down, one reduce per half) is
+ * not the gather form's bits: its logits and pre-head residual stay within G3_TOL relative of
+ * one die at every step and its greedy ids match (prompts 2 and 4, then 16 greedy tokens of the
+ * one-die run). */
+static int allreduce_close(const pn_qwen4exp_model *m, int n_stage, int n_engram, int one_device) {
+    static float l1[TINY_N_VOCAB], ln[TINY_N_VOCAB], h1[HCD], hn[HCD];
+    float worst = 0.0f;
+    int bad = 0;
+    for (int k = 2; k <= 4 && !bad; k += 2) {
+        uint32_t ids[MAX_PROMPT];
+        const int n = prompt(k, ids), cap = n + 17;
+        const pn_qwen4exp_cuda_opts o1 = layout(1, 1, 0, cap, 1, 0);
+        pn_qwen4exp_cuda_opts on = layout(n_stage, 2, n_engram, cap, 1, 0);
+        on.tp_allreduce = 1;
+        for (int i = 0; one_device && i < n_stage * 2; i++)
+            on.stage_device[i] = g_dev[0];
+        pn_qwen4exp_cuda *a = pn_qwen4exp_cuda_new(m, &o1), *b = pn_qwen4exp_cuda_new(m, &on);
+        bad = !a || !b;
+        uint32_t tok = ids[0];
+        for (int p = 0; p < n + 16 && !bad; p++) {
+            if (pn_qwen4exp_cuda_step(a, tok, l1, h1) != 0 || pn_qwen4exp_cuda_step(b, tok, ln, hn) != 0) {
+                bad = 1;
+                break;
+            }
+            const float el = rel_err(ln, l1, TINY_N_VOCAB), eh = rel_err(hn, h1, HCD);
+            worst = el > worst ? el : worst;
+            worst = eh > worst ? eh : worst;
+            float g1, gn;
+            const int t1 = argmax(l1, TINY_N_VOCAB, &g1), tn = argmax(ln, TINY_N_VOCAB, &gn);
+            bad = el > G3_TOL || eh > G3_TOL || (p + 1 >= n && t1 != tn && g1 >= G3_TIE_GAP);
+            tok = p + 1 < n ? ids[p + 1] : (uint32_t)t1;
+        }
+        pn_qwen4exp_cuda_free(a);
+        pn_qwen4exp_cuda_free(b);
+    }
+    printf("    %d stage(s) x 2 ranks + %d engram die(s)%s, all-reduce form: max rel err %.2e -- %s\n",
+           n_stage, n_engram, one_device ? " (trunk on one device)" : "", (double)worst,
+           bad ? "FAIL" : "ok");
+    return !bad;
+}
+
+static void test_tp_allreduce_close(void) {
+    tiny_opts o = { 0 };
+    tiny_paths p;
+    ASSERT_INT_EQ(qwen4exp_tiny_write(DIR, "merged", &o, &p), 0);
+    pn_gguf_file *g = pn_gguf_open(p.trunk);
+    ASSERT_NOT_NULL(g);
+    pn_qwen4exp_model *m = pn_qwen4exp_load(g, NULL);
+    ASSERT_NOT_NULL(m);
+    static const int shapes[][3] = { { 1, 0, 1 }, { 1, 0, 0 }, { 2, 2, 0 } };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++)
+        bad += !allreduce_close(m, shapes[i][0], shapes[i][1], shapes[i][2]);
+    pn_qwen4exp_free(m);
+    pn_gguf_close(g);
+    g_failing += bad;
+    ASSERT_INT_EQ(bad, 0);
+}
+
 /* The engram as .ingot (row access, rows decoded on the die that holds them) against the same
  * table from its GGUF, on the same layout: logits and pre-head residual bit-identical at every
  * step (prompts 2 and 4, then 16 greedy tokens). */
@@ -344,6 +404,7 @@ int main(void) {
     RUN_TEST(split_f32);
     RUN_TEST(merged_f16_indexer);
     RUN_TEST(layouts_bit_identical);
+    RUN_TEST(tp_allreduce_close);
     RUN_TEST(engram_ingot_bit_identical);
     TEST_REPORT();
     printf("test_qwen4exp_forward_cuda: %s (%d failing checks)\n",

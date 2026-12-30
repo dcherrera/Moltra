@@ -161,6 +161,53 @@ static uint8_t *gather_rows(const pn_qwen4exp_tensor *t, const pn_q4c_runs *r, u
     return buf;
 }
 
+int pn_q4c_tensor_cols(const pn_qwen4exp_tensor *t, const pn_q4c_runs *cols,
+                       pn_qwen4exp_tensor *out, const char *what) {
+    uint64_t nc = 0;
+    int ok = t->data && cols->n <= PN_Q4C_MAX_RUNS &&
+             (t->type == GGUF_QUANT_Q8_0 || t->type == GGUF_QUANT_BF16 || t->type == GGUF_QUANT_F32);
+    int blocks = t->type == GGUF_QUANT_Q8_0;   /* Q8_0 kept only when every run is on its blocks */
+    for (int i = 0; ok && i < cols->n; i++) {
+        ok = cols->r0[i] + cols->len[i] <= t->ne[0];
+        blocks = blocks && cols->r0[i] % 32 == 0 && cols->len[i] % 32 == 0;
+        nc += cols->len[i];
+    }
+    /* bytes of one column unit: a Q8_0 block of 32 (34 B), a BF16, else an F32 (a Q8_0 split
+     * off its blocks is widened to F32: the same values) */
+    const uint64_t unit = blocks ? 32 : 1;
+    const size_t ub = blocks ? 34 : t->type == GGUF_QUANT_BF16 ? 2 : 4;
+    const int widen = t->type == GGUF_QUANT_Q8_0 && !blocks;
+    const uint64_t rows = ok ? tensor_rows(t) : 0;
+    const size_t rb = raw_row_bytes(t), ob = (size_t)(nc / unit) * ub;
+    uint8_t *buf = ok && nc ? malloc(ob * rows) : NULL;
+    float *row = widen && buf ? malloc((size_t)t->ne[0] * sizeof(float)) : NULL;
+    if (!buf || (widen && !row)) {
+        fprintf(stderr, "qwen4exp cuda: %s: bad column runs or out of memory\n", what);
+        free(buf);
+        return -1;
+    }
+    for (uint64_t r = 0; r < rows; r++) {
+        const uint8_t *src = (const uint8_t *)t->data + r * rb;
+        if (widen) {
+            pn_dequantize(src, row, (size_t)t->ne[0], t->type);
+            src = (const uint8_t *)row;
+        }
+        uint8_t *dst = buf + r * ob;
+        for (int i = 0; i < cols->n; i++) {
+            const size_t n = (size_t)(cols->len[i] / unit) * ub;
+            memcpy(dst, src + (size_t)(cols->r0[i] / unit) * ub, n);
+            dst += n;
+        }
+    }
+    free(row);
+    *out = *t;
+    out->type = widen ? GGUF_QUANT_F32 : t->type;
+    out->ne[0] = nc;
+    out->data = buf;
+    out->coded = NULL;
+    return 0;
+}
+
 int pn_q4c_weight_runs(fc_cuda_ctx *ctx, const pn_qwen4exp_tensor *t, const pn_q4c_runs *r,
                        pn_q4c_weight *w, const char *what) {
     uint64_t n = 0;
