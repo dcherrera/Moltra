@@ -391,7 +391,7 @@ int main(int argc, char **argv) {
                 printf("  router sets equal %.6f (%d differ)", r, (int)lround((1.0 - r) * ran(v)));
             printf("\n");
         }
-        if (ran(vindex("mixcardb")) && ran(vindex("mixc32b"))) { /* L1b: the pack alone, the card's arithmetic alone */
+        if (ran(vindex("mixcardb")) && ran(vindex("mixc32b"))) { /* the pack alone, the card's arithmetic alone */
             const int cb = vindex("mixcardb"), c32b = vindex("mixc32b");
 
             printf("  the models with the card's bf16 pack (the pack alone): mixcardb vs mixcard %d (vs ref64 %d), "

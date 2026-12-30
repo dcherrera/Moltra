@@ -168,7 +168,7 @@ static const pn_ik_probe_variant pn_ik_probe_variants[] = {
     {"rmix", 7, PN_IK_RP_MIX, 0},
     {"rmix32", 7, PN_IK_RP_MIX32, 0},
     {"rmix32rt", 7, PN_IK_RP_MIX32 | PN_IK_RP_ROUTE, 0},
-    /* build 18e (L1b): the replays' models with the card's bf16 pack of the mix output (the pack alone) */
+    /* build 18e: the replays' models with the card's bf16 pack of the mix output (the pack alone) */
     {"mixcardb", 4, PN_IK_MIX_CARD | PN_IK_MIX_BF16, 0},
     {"mixc32b", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_BF16, 0},
 };
