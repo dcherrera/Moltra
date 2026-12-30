@@ -38,9 +38,13 @@ typedef struct pn_qwen4exp_cuda pn_qwen4exp_cuda;
 /** Options of pn_qwen4exp_cuda_new. A device index may repeat (one context per entry). */
 typedef struct {
     int n_stage;            /* pipeline stages; stage s runs an even share of the layers in order */
-    int n_rank;             /* dies per stage: 1, or 2 (a rank pair, tensor parallel; one board) */
+    int n_rank;             /* dies per stage: 1, 2 (a rank pair, tensor parallel; one board), or an even
+                               count up to 6 over several boards in one stage (ranks 2b, 2b + 1 = one
+                               board's dies; each QSA layer on one board pair; no MTP) */
     int stage_device[2 * PN_QWEN4EXP_CUDA_MAX_STAGES];   /* stage s rank p: [s * n_rank + p] */
     int n_engram;           /* engram-only dies; 0 = the table on the PLE layer's die */
+    int engram_ranks;       /* 1 (with n_engram 0): the table split over the PLE stage's dies, one shard
+                               per rank */
     int engram_device[PN_QWEN4EXP_CUDA_MAX_SHARDS];
     int cap;                /* tokens the sequence can hold */
     int idx_f16;            /* 1: f16 indexer keys (llama.cpp's cache type); 0: f32 (the fp32 reference) */

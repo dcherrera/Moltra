@@ -235,6 +235,7 @@ struct pn_qwen4exp_cuda {
     int n_stage, n_rank, ple_stage;
     int layer_lo[PN_Q4C_MAX_STAGES + 1];    /* stage s runs layers [layer_lo[s], layer_lo[s+1]) */
     int peer[PN_Q4C_MAX_STAGES];            /* 1: the stage's rank pair exchanges on device */
+    fc_xb_group *xb[PN_Q4C_MAX_STAGES];     /* a stage of more than two ranks: its cross-board group */
     pn_q4c_local loc[PN_Q4C_MAX_RANK];      /* rank p's share */
     pn_q4c_local lmax;                      /* each field's largest share (scratch sizes) */
     pn_q4c_qloc qloc;
@@ -323,8 +324,13 @@ int pn_q4c_gather(struct pn_qwen4exp_cuda *g, int s, int slot, fc_buffer *const 
  * rank p holds none of the layer's QSA. */
 int pn_q4c_qsa_slot(const struct pn_qwen4exp_cuda *g, int il, int p);
 
-/** Enable the peer link of every rank pair and zero the exchange counters. 0 or -1. */
+/** Enable the peer link of every rank pair (or the cross-board group of a stage with more ranks) and
+ * zero the exchange counters. 0 or -1. */
 int pn_q4c_tp_init(struct pn_qwen4exp_cuda *g);
+/** Zero the cross-board groups' counters (every die idle). 0 or -1. */
+int pn_q4c_tp_reset(struct pn_qwen4exp_cuda *g);
+/** Free the cross-board groups. */
+void pn_q4c_tp_free(struct pn_qwen4exp_cuda *g);
 
 /* n tokens (positions pos .. pos + n - 1) through the phases of a block on die dv, rank p
  * (qwen4exp_cuda_blocks.c). n = 1 runs the step kernels (QSA decode, single matvecs); n > 1

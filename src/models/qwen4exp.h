@@ -315,8 +315,9 @@ void pn_qwen4exp_kv_round_row(int kv_type, float *x, int n);
  * Device bytes of the per-sequence QSA state (K and V caches, Q4 / Q8W's fp16 shadow, raw-key ring,
  * pooled keys) on
  * each die of stage `stage` of the K80 layout (n_stage stages, layers split evenly in order;
- * n_rank dies per stage, each holding n_head_kv / n_rank KV heads), for a sequence of cap
- * tokens. The allocation the K80 forward makes, byte for byte.
+ * n_rank dies per stage, each holding n_head_kv / n_rank KV heads; with more than two ranks each
+ * QSA layer on one board pair, n_head_kv / 2 heads a die, and the bytes are the heaviest pair's), for
+ * a sequence of cap tokens. The allocation the K80 forward makes, byte for byte.
  *
  * @return  Bytes, or 0 for a bad layout or KV type
  *

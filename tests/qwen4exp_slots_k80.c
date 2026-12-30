@@ -1127,13 +1127,23 @@ int main(int argc, char **argv) {
     }
     pn_qwen4exp_cuda_opts o;
     memset(&o, 0, sizeof(o));
-    o.n_stage = 2;
-    o.n_rank = 2;
-    o.n_engram = 2;
-    for (int i = 0; i < 4; i++)
-        o.stage_device[i] = dies[i];
-    o.engram_device[0] = dies[4];
-    o.engram_device[1] = dies[5];
+    const char *lay = getenv("PN_QWEN4_LAYOUT");
+    if (lay && strcmp(lay, "tp6") == 0) {   /* the serve's TP6: one stage of six ranks */
+        o.n_stage = 1;
+        o.n_rank = 6;
+        for (int i = 0; i < 6; i++)
+            o.stage_device[i] = dies[i];
+        o.engram_ranks = 1;
+        printf("LAYOUT tp6\n");
+    } else {
+        o.n_stage = 2;
+        o.n_rank = 2;
+        o.n_engram = 2;
+        for (int i = 0; i < 4; i++)
+            o.stage_device[i] = dies[i];
+        o.engram_device[0] = dies[4];
+        o.engram_device[1] = dies[5];
+    }
     o.idx_f16 = 1;
     o.kv_type = kv_type;
     o.chunk = chunk;

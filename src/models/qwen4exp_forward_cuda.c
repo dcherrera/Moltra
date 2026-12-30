@@ -410,7 +410,8 @@ static int shapes_ok(const pn_qwen4exp_hparams *hp, const pn_qwen4exp_cuda_opts 
         return 0;
     }
     if (o->n_stage < 1 || o->n_stage > PN_Q4C_MAX_STAGES || o->n_stage > hp->n_layer ||
-        (o->n_rank != 1 && o->n_rank != 2) || o->n_engram < 0 ||
+        (o->n_rank > 2 && (o->n_rank % 2 || o->n_stage != 1 || o->mtp || o->n_engram)) ||
+        o->n_rank < 1 || o->n_rank > PN_Q4C_MAX_RANK || o->n_engram < 0 ||
         o->n_engram > FC_PLE_MAX_SHARDS || o->cap < 1 || !local_dims(hp, o->n_rank, L, mx, Q)) {
         fprintf(stderr, "qwen4exp cuda: bad layout (%d stages x %d ranks, %d engram dies, cap %d)\n",
                 o->n_stage, o->n_rank, o->n_engram, o->cap);
@@ -502,7 +503,7 @@ static int dies_init(pn_q4c *g, const pn_qwen4exp_cuda_opts *o) {
     if (hp->ple_layer < 0)
         return 0;
     g->ple_stage = pn_q4c_stage_of(g, hp->ple_layer);
-    g->n_shard = o->n_engram ? o->n_engram : 1;
+    g->n_shard = o->n_engram ? o->n_engram : o->engram_ranks ? g->n_rank : 1;
     uint64_t cap[FC_PLE_MAX_SHARDS], begin[FC_PLE_MAX_SHARDS + 1];
     /* bytes per row on a die: raw Q8_0, or a coded table's mean (rounded up) */
     uint64_t row_bytes = pn_gguf_type_size(g->m->engram.type, (size_t)hp->ple_head_dim);
@@ -517,10 +518,11 @@ static int dies_init(pn_q4c *g, const pn_qwen4exp_cuda_opts *o) {
     for (int i = 0; i < g->n_shard; i++) {
         pn_q4c_shard *sh = &g->shard[i];
         size_t free_b = 0, total_b = 0;
+        const int r = o->n_engram == 0 && o->engram_ranks ? i : 0;   /* the PLE stage's die it sits on */
         sh->own_ctx = o->n_engram > 0;
-        sh->device = sh->own_ctx ? o->engram_device[i] : g->die[g->ple_stage][0].device;
+        sh->device = sh->own_ctx ? o->engram_device[i] : g->die[g->ple_stage][r].device;
         sh->ctx = sh->own_ctx ? fc_cuda_init_device_flags(sh->device, g->ctx_flags)
-                              : g->die[g->ple_stage][0].ctx;
+                              : g->die[g->ple_stage][r].ctx;
         if (!sh->ctx || fc_mem_info_ctx(sh->ctx, &free_b, &total_b) != 0)
             return -1;
         const uint64_t side = pn_q4c_side_bytes(g, i);   /* embedding / lm_head share */
@@ -703,6 +705,7 @@ void pn_qwen4exp_cuda_free(pn_qwen4exp_cuda *g) {
         for (int p = 0; p < g->n_rank; p++)
             if (g->die[s][p].ctx)
                 fc_sync_ctx(g->die[s][p].ctx);
+    pn_q4c_tp_free(g);
     pn_q4c_gr_free(g);            /* graphs and events live on the dies: before the contexts go */
     pn_q4c_dx_free(g);
     pn_q4c_slog_close(g->slog);
@@ -1133,6 +1136,7 @@ int pn_q4c_xchg_zero(pn_q4c *g) {
     for (int s = 0; s < pn_q4c_stages(g); s++)
         for (int p = 0; p < g->n_rank; p++)
             rc |= zero_buffer(g->die[s][p].sc.sync);
+    rc |= pn_q4c_tp_reset(g);
     pn_q4c_sync_all(g);
     return rc ? -1 : 0;
 }
@@ -1166,6 +1170,7 @@ int pn_qwen4exp_cuda_reset(pn_qwen4exp_cuda *g) {
         for (int p = 0; p < g->n_rank; p++)
             rc |= zero_buffer(g->die[s][p].sc.sync);
     pn_q4c_sync_all(g);
+    rc |= pn_q4c_tp_reset(g);
     if (rc != 0) {
         fprintf(stderr, "qwen4exp cuda: reset failed\n");
         q->broken = 1;

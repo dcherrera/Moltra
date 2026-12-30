@@ -10,6 +10,8 @@
  * per exchange: it copies its own rows and pulls the partner's once the partner's launch for the
  * slot has started, so the partner has finished writing them. A source is next rewritten only
  * after the rank has passed a later exchange, which the partner reaches only after its pull.
+ * A stage of more than two ranks (several boards) runs foundry's fc_xb_gather: peer writes inside
+ * a board, mapped host memory between boards (one kernel per rank, counter-ordered as the pair's).
  * Otherwise (two contexts on one device, dies on two boards, uneven runs) the exchange goes
  * through the host; the bits are the same.
  *
@@ -48,10 +50,29 @@ static int gather_host(pn_q4c *g, int s, fc_buffer *const *src, fc_buffer *const
     return 0;
 }
 
+/* A stage's cross-board group (more than two ranks): one fc_xb_gather kernel per rank. */
+static int gather_xb(pn_q4c *g, int s, int slot, fc_buffer *const *src, fc_buffer *const *dst, const int *width,
+                     const int *off, int chunks, int row, int n) {
+    size_t wb[PN_Q4C_MAX_RANK], ob[PN_Q4C_MAX_RANK];
+    for (int p = 0; p < g->n_rank; p++) {
+        wb[p] = (size_t)width[p] * sizeof(float);
+        ob[p] = (size_t)off[p] * sizeof(float);
+    }
+    const size_t pitch = (size_t)(row / chunks) * sizeof(float);
+    for (int p = 0; p < g->n_rank; p++)
+        if (fc_xb_gather_async(g->xb[s], p, slot, dst, src[p], wb[p], wb, ob, pitch, n * chunks) != 0) {
+            fprintf(stderr, "qwen4exp cuda: stage %d exchange %d refused on rank %d\n", s, slot, p);
+            return -1;
+        }
+    return 0;
+}
+
 int pn_q4c_gather(pn_q4c *g, int s, int slot, fc_buffer *const *src, fc_buffer *const *dst, const int *width,
                   const int *off, int chunks, int row, int n) {
     if (g->n_rank == 1)
         return 0;
+    if (g->xb[s])
+        return gather_xb(g, s, slot, src, dst, width, off, chunks, row, n);
     /* a board pair with even runs: the counter-ordered pair kernel */
     if (g->n_rank != 2 || !g->peer[s] || width[0] != width[1] || off[0] != 0 || off[1] != width[0])
         return gather_host(g, s, src, dst, width, off, chunks, row, n);
@@ -90,17 +111,72 @@ static int link_moves_bytes(fc_cuda_ctx *from, fc_cuda_ctx *to) {
     return ok;
 }
 
+/* Bytes one rank contributes to one exchange of a pass of g->rows rows, at most (the group's slot size). */
+static size_t xb_part_bytes(const pn_q4c *g) {
+    const pn_qwen4exp_hparams *hp = &g->m->hp;
+    const size_t n = (size_t)g->rows, rr = (size_t)(hp->ssm_dt_rank / hp->ssm_n_group);
+    size_t b = n * rr * (size_t)g->lmax.nk * (size_t)hp->ssm_state;                  /* E1 GDN */
+    const size_t q = n * (size_t)g->qloc.n_head * (size_t)hp->head_dim_k;             /* E1 QSA */
+    const size_t e2 = 2 * n * (size_t)g->lmax.out;                                    /* E2, E4 */
+    const size_t e3 = n * (size_t)(hp->n_expert_used + 1) * (size_t)g->lmax.ff;       /* E3 */
+    b = b > q ? b : q;
+    b = b > e2 ? b : e2;
+    b = b > e3 ? b : e3;
+    return (b * sizeof(float) + 15) / 16 * 16;
+}
+
+/* A stage of more than two ranks: its cross-board group, each board's dies as ranks 2b, 2b + 1 (the QSA
+ * layers' board pairs). 0 or -1. */
+static int xb_init(pn_q4c *g, int s) {
+    fc_cuda_ctx *ctx[PN_Q4C_MAX_RANK];
+    for (int p = 0; p < g->n_rank; p++)
+        ctx[p] = g->die[s][p].ctx;
+    g->xb[s] = fc_xb_group_new(ctx, g->n_rank, PN_Q4C_N_XCHG, xb_part_bytes(g));
+    if (!g->xb[s]) {
+        fprintf(stderr, "qwen4exp cuda: stage %d: no cross-board exchange group (foundry PTX too old, or "
+                "a board pair's peer link does not move bytes)\n", s);
+        return -1;
+    }
+    for (int p = 0; p < g->n_rank; p++)
+        if (fc_xb_group_partner(g->xb[s], p) != (p ^ 1)) {
+            fprintf(stderr, "qwen4exp cuda: stage %d: ranks %d and %d must be the two dies of one board\n",
+                    s, p & ~1, (p & ~1) + 1);
+            return -1;
+        }
+    fprintf(stderr, "qwen4exp cuda: stage %d: %d ranks over %d boards, exchanges through the host between "
+            "boards\n", s, g->n_rank, fc_xb_group_boards(g->xb[s]));
+    return 0;
+}
+
+int pn_q4c_tp_reset(pn_q4c *g) {
+    int rc = 0;
+    for (int s = 0; s < PN_Q4C_MAX_STAGES; s++)
+        if (g->xb[s])
+            rc |= fc_xb_reset(g->xb[s]);
+    return rc ? -1 : 0;
+}
+
+void pn_q4c_tp_free(pn_q4c *g) {
+    for (int s = 0; s < PN_Q4C_MAX_STAGES; s++) {
+        fc_xb_group_free(g->xb[s]);
+        g->xb[s] = NULL;
+    }
+}
+
 int pn_q4c_tp_init(pn_q4c *g) {
     static const uint8_t zero[PN_Q4C_N_XCHG * FC_XCHG_SYNC_BYTES];
     if (g->n_rank == 1)
         return 0;
+    for (int s = 0; g->n_rank > 2 && s < g->n_stage; s++)
+        if (xb_init(g, s) != 0)
+            return -1;
     for (int s = 0; s < pn_q4c_stages(g); s++) {
         pn_q4c_die *a = &g->die[s][0], *b = &g->die[s][1];
         g->peer[s] = g->n_rank == 2 && a->device != b->device &&
                      fc_cuda_devices_same_board(a->device, b->device) == 1 &&
                      fc_cuda_enable_peer(a->ctx, b->ctx) == 0 && link_moves_bytes(a->ctx, b->ctx) &&
                      link_moves_bytes(b->ctx, a->ctx);
-        if (!g->peer[s])
+        if (!g->peer[s] && !g->xb[s])
             fprintf(stderr, "qwen4exp cuda: stage %d (%d ranks, devices %d, %d, ...): no peer link, "
                     "exchanges go through the host\n", s, g->n_rank, a->device, b->device);
         for (int p = 0; p < g->n_rank; p++) {
