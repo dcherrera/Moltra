@@ -51,7 +51,8 @@ bool pn_gateway_route_allowed(const char *method, const char *path)
     if (!method || !path)
         return false;
     if (strcmp(method, "POST") == 0)
-        return path_is(path, "/v1/chat/completions") || path_is(path, "/v1/embeddings");
+        return path_is(path, "/v1/chat/completions") || path_is(path, "/v1/embeddings") ||
+               path_is(path, "/v1/images/generations") || path_is(path, "/v1/images/edits");
     if (strcmp(method, "GET") == 0)
         return path_is(path, "/v1/models") || path_is(path, "/health/live") ||
                path_is(path, "/health/ready");

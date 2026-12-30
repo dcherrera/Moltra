@@ -27,7 +27,7 @@ static const struct {
     const char *name;
     unsigned cap;
 } k_caps[] = { { "chat", PN_CAP_CHAT }, { "embeddings", PN_CAP_EMBED }, { "transcription", PN_CAP_TRANSCRIBE },
-               { "speech", PN_CAP_SPEECH }, { "interpolation", PN_CAP_INTERPOLATE } };
+               { "speech", PN_CAP_SPEECH }, { "interpolation", PN_CAP_INTERPOLATE }, { "image", PN_CAP_IMAGE } };
 #define N_CAPS ((int)(sizeof(k_caps) / sizeof(k_caps[0])))
 
 static pthread_mutex_t g_serving_lock = PTHREAD_MUTEX_INITIALIZER;

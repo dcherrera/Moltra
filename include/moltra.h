@@ -27,7 +27,7 @@ extern "C" {
  *
  * Text generation: pn_generate(), pn_stream(), pn_stream_tokens()
  * Multi-modal:    pn_infer(), pn_transcribe(), pn_synthesize(),
- *                 pn_describe(), pn_detect(), pn_embed(), pn_interp_frames()
+ *                 pn_describe(), pn_detect(), pn_embed(), pn_interp_frames(), pn_image_generate()
  */
 
 /* Opaque types */
@@ -558,6 +558,8 @@ typedef struct {
     int pause_sentence_ms, pause_paragraph_ms;    /* 0 = defaults (300 / 700); < 0 = no pause */
     int normalize_text;         /* PN_TTS_NORM_*: numbers etc. to words */
     const char *lang;           /* "en-us" (default), "en-gb" */
+    int low_latency;            /* 1: a short first chunk, each next a few times the last (speech starts at once),
+                                   on a model that has one (Kokoro); 0 = whole sentences packed to the model's limit */
 } pn_tts_opts;
 
 typedef struct {
@@ -889,6 +891,7 @@ pn_model *pn_open(const char *path, const pn_open_opts *opts, char *err, size_t 
 #define PN_CAP_EMBED      2u
 #define PN_CAP_TRANSCRIBE 4u
 #define PN_CAP_SPEECH     8u   /* text to speech (pn_tts_synthesize) */
+#define PN_CAP_IMAGE      16u   /* image generation: pn_image_generate (Z-Image) */
 #define PN_CAP_INTERPOLATE 32u  /* frame interpolation: pn_interp_frames (RIFE) */
 
 /** What a loaded model can do (PN_CAP_*). */
@@ -935,6 +938,43 @@ typedef int (*pn_interp_frame_fn)(int i, float t, const uint8_t *rgb, void *user
  */
 int pn_interp_frames(pn_model *model, const pn_interp_opts *opts, pn_interp_frame_fn on_frame, void *user,
                      char *err, size_t err_cap);
+
+/*
+ * Image generation (Z-Image-Turbo, arch "zimage"; PN_CAP_IMAGE): text-to-image, image-to-image, inpaint.
+ */
+typedef struct {
+    const char *prompt;
+    int width, height;            /* multiples of 16, 256 .. the model's largest side */
+    uint64_t seed;
+    int steps;                    /* 0 = the model's own (the only count v1 takes) */
+    const uint8_t *init_rgb;      /* image-to-image / inpaint: RGB8 interleaved, init_w * init_h * 3; NULL = t2i */
+    int init_w, init_h;           /* resized to width x height when they differ (Lanczos, as diffusers) */
+    double strength;              /* (0, 1]; 0 = the default (0.6 image-to-image, 1.0 inpaint) */
+    const uint8_t *mask;          /* init_w * init_h, nonzero = repaint (needs init_rgb); NULL = none */
+} pn_image_opts;
+
+typedef struct {
+    uint8_t *rgb;                 /* RGB8 interleaved, width * height * 3 (pn_image_result_free) */
+    int width, height;
+    uint64_t seed;
+    double te_s, enc_s, dit_s, vae_s;   /* seconds: prompt, init encode, the steps, decode */
+} pn_image_result;
+
+/** Step k of n done (1-based). Nonzero = cancel. */
+typedef int (*pn_image_step_fn)(int step, int n_steps, void *user);
+
+/**
+ * One image: the prompt's caption features, the steps (from the init when given), the decode; with a mask the
+ * pixels outside it are the init's, byte for byte. One request at a time per model.
+ * @return 0, 1 when on_step cancelled, or -1 with the reason in err (not an image model, size, strength, mask
+ *         without an init, a backend failure)
+ * Thread-safe: yes. Reentrant: no. Signal-safe: no
+ */
+int pn_image_generate(pn_model *model, const pn_image_opts *opts, pn_image_step_fn on_step, void *user,
+                      pn_image_result *out, char *err, size_t err_cap);
+
+/** Free what pn_image_generate put in r. NULL-safe. */
+void pn_image_result_free(pn_image_result *r);
 
 #ifdef __cplusplus
 }
