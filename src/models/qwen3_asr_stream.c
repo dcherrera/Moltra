@@ -188,7 +188,9 @@ static int redecode(pn_asr_stream *s, size_t from, size_t len, const char *prefi
     pn_asr_result r;
     char *raw = NULL;
     pn_asr_cache *cache = s->mode == PN_ASR_STREAM_DICTATE ? s->cache : NULL;
-    int rc = pn_asr_pass(s->model, s->state, x ? x : y, m, &s->opts, prefix, cache, &r, &raw);
+    int dict = s->mode == PN_ASR_STREAM_DICTATE;   /* the last pass's ids: a draft of this one's text */
+    int rc = pn_asr_pass_draft(s->model, s->state, x ? x : y, m, &s->opts, prefix, cache, dict ? s->ids : NULL,
+                               dict ? s->n_ids : 0, &r, &raw);
     free(x);
     if (rc != 0)
         return -1;

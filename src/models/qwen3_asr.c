@@ -522,6 +522,14 @@ static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr
     int head_n = t.n;   /* the prompt before the prefix */
     if (push_prefix(model, &t, prefix) != 0)
         goto out;
+    int np = t.n - head_n;   /* a draft reads from the prefix on: past the prefix ids when it starts with them */
+    if (draft && np > 0) {
+        int with = nd >= np;
+        for (int i = 0; with && i < np; i++)
+            with = draft[i] == (int)t.v[head_n + i];
+        draft = with ? draft + np : NULL;
+        nd = with ? nd - np : 0;
+    }
     int keep = cache ? pn_asr_cache_keep(cache, state, t.v, audio_at, stable) : 0;
     state->asr_tag = 0;   /* tagged again once this decode is whole */
     double t1 = now_s();
@@ -688,6 +696,13 @@ void pn_asr_result_free(pn_asr_result *r)
 int pn_asr_pass(pn_model *model, pn_state *state, const float *pcm16k, size_t n, const pn_asr_opts *opts,
                 const char *prefix, pn_asr_cache *cache, pn_asr_result *out, char **raw)
 {
+    return pn_asr_pass_draft(model, state, pcm16k, n, opts, prefix, cache, NULL, 0, out, raw);
+}
+
+int pn_asr_pass_draft(pn_model *model, pn_state *state, const float *pcm16k, size_t n, const pn_asr_opts *opts,
+                      const char *prefix, pn_asr_cache *cache, const int *draft, int nd, pn_asr_result *out,
+                      char **raw)
+{
     memset(out, 0, sizeof(*out));
     if (raw)
         *raw = NULL;
@@ -703,7 +718,7 @@ int pn_asr_pass(pn_model *model, pn_state *state, const float *pcm16k, size_t n,
     memcpy(x, pcm16k, n * sizeof(float));
     out->audio_s = (double)n / a->hp.sample_rate;
     double audio_s = out->audio_s;
-    int rc = transcribe_piece(model, state, a, x, len, opts, prefix, cache, NULL, 0, NULL, NULL, out, raw);
+    int rc = transcribe_piece(model, state, a, x, len, opts, prefix, cache, draft, nd, NULL, NULL, out, raw);
     out->audio_s = audio_s;
     free(x);
     if (rc != 0)

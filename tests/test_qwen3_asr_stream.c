@@ -8,7 +8,7 @@
  *         than a chunk waits; finish equals pn_asr_transcribe of all the audio (so does pn_asr_finish with the offline
  *         ids as its draft, one of them wrong, or an unrelated draft); push sizes and a 48 kHz open do not change the
  *         samples; wake mode decodes only the last window and keeps no more, and dictate starts inside it;
- *         the longest pass refuses more audio (-2); trailing silence is reported; bad options are refused.
+ *         live passes take the last pass's text as a draft; the longest pass refuses more audio (-2); trailing silence is reported; bad options are refused.
  *         append + update (the serve's background sessions): append only buffers; update runs ONE re-decode to the
  *         latest whole chunk (6 s of audio: one pass over 6 s, no prefix; the 3 chunks count, so the next pass has
  *         the reference prefix); decoded_s says how far the text reaches; wake: one pass over the last window.
@@ -121,10 +121,12 @@ static void test_dictation(const float *x, size_t n)
     pn_asr_stream_info info;
     size_t chunk = 2 * SR, step = SR / 4, pushed = 0;
     int updates = 0, match = 1, chunk_id = 0, buffered_ok = 1;
+    int drafted = 0;   /* tokens the live passes took from the last pass's text */
     char *raw = strdup(""), *want = NULL;
     for (; pushed + step <= n; pushed += step) {
         int u = pn_asr_stream_push(s, x + pushed, step);
         pn_asr_stream_get(s, &info);
+        drafted += u > 0 ? pn_asr_last_drafted() : 0;
         if (u < 0)
             match = 0;
         if (u == 0 && (pushed + step) / chunk == (size_t)updates && info.decode_ms != 0)
@@ -144,7 +146,9 @@ static void test_dictation(const float *x, size_t n)
     pn_asr_stream_get(s, &info);
     printf("  %d updates over %.2f s; last \"%.40s\"\n", updates, info.audio_s, info.text);
     check(updates == (int)(pushed / chunk) && updates >= 3, "one re-decode per whole 2 s chunk, the tail waits");
+    printf("  live passes took %d tokens from the last pass's text\n", drafted);
     check(match, "every update equals pn_asr_pass with the reference prefix");
+    check(drafted > 0, "live passes take the last pass's text as a draft");
     check(buffered_ok, "a push that only buffers reports no decode time");
     char *next = ref_prefix(raw, chunk_id);   /* raw text (no repetition fix): the next prefix as the text shows it */
     size_t want_stable = next && strncmp(info.text, next, strlen(next)) == 0 ? strlen(next) : 0;
