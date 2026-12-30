@@ -23,6 +23,9 @@
 /* Each next chunk at most 4x the last: the K80 renders ~13 s of speech, the Mac CPU ~9 s, in the 1.4 s the first plays
  * (fewer cuts than 2x: every cut costs prosody). */
 #define KK_GROW 4
+/* A piece of a cut sentence takes the voice pack row of the whole sentence: the plain render's style (G2 on the K80,
+ * 200 lines: chunk rows 2.26 % WER, sentence rows 1.69 %, plain 1.64 %). */
+#define KK_SENTENCE_STYLE 1
 
 typedef struct {
     pn_kokoro *m;
@@ -134,6 +137,7 @@ pn_tts_backend *pn_tts_kokoro_backend(const char *path, const struct pn_voc_ops 
         k->names[i] = pn_kokoro_voice_name(k->m, i);
     *b = (pn_tts_backend){ .self = k, .rate = PN_KOKORO_RATE, .max_phonemes = PN_KOKORO_MAX_IDS - 2,
                            .normalize_default = 1, .first_chunk = KK_FIRST_CHUNK, .grow = KK_GROW,
+                           .sentence_style = KK_SENTENCE_STYLE,
                            .on_die = ops && strcmp(ops->name, "cpu") != 0,
                            .begin = kk_begin, .phonemize = kk_phonemize,
                            .synth = kk_synth, .close = kk_close, .voices = kk_voices };
