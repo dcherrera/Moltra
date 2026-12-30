@@ -1121,6 +1121,7 @@ TESTS_NOT_IN_SUITE = \
 	test_topn_row_exact \
 	test_topn_tail_sampler \
 	test_tt_boot_guard_leftover \
+	test_tt_bridge_gate \
 	test_tt_family_guard \
 	test_tt_gdn_verify_slots \
 	test_tt_group_pull \
@@ -1681,6 +1682,12 @@ tests/test_gdn_layout: tests/test_gdn_layout.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HD
 # pattern), but it is not a model load and must never become one.
 tests/test_tt_boot_guard_leftover: tests/test_tt_boot_guard_leftover.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_tt_boot_guard_leftover.c $(PN_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The hand-off gate (pn_tt_residency_gate_next) against a fake card that honours the S2
+# sidecar; its RED child (PN_TT_RED=bridge_gate_stale) must fail. Needs USE_TT=1, not a card.
+tests/test_tt_bridge_gate: tests/test_tt_bridge_gate.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_tt_bridge_gate.c $(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # The qwen35 TT accessors against a NON-qwen35 model: none may read its weights as a
