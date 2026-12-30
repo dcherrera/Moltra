@@ -26,6 +26,7 @@ typedef struct {
 } pn_tt_ikres_buffer;
 
 /**
+ * PN_IK_TT_MIX32=1 runs every depth mix at three pieces throughout (foundry kIrFlagMix32).
  * Arm the program on one core (PN_IK_TT_STREAM_CORE, default 63), a pool of `vectors` stream vectors of
  * 32 * strip_tiles values, the constants (eps_mix 1e-6, `eps_norm`, `conv_scale`).
  * @return the handle, or NULL with the reason on stderr

@@ -24,12 +24,14 @@
 #define IKRES_PROGRAM "ikres"
 #define IKRES_CORE_ENV "PN_IK_TT_STREAM_CORE"
 #define IKRES_CORE_DEFAULT 63u /* beside the MoE (0-47), the eltwise split (48, 49, 58-62, 112), ikattn (50-57) */
+#define IKRES_MIX32_ENV "PN_IK_TT_MIX32" /* 1: every depth mix at three pieces throughout (kIrFlagMix32) */
 
 struct pn_tt_ikres {
     pn_tt_device *device;
     uint32_t strip_tiles, vector_tiles, vectors;
     pn_tt_residency member;
     uint32_t core;   /* the member's core (its re-arm) */
+    uint32_t mix32;  /* PN_IK_TT_MIX32 at arm */
     uint64_t rearms; /* re-arms after an idle retire */
     ft_tt_buffer pool, constants, vbuf; /* vbuf: ADD's uploaded v */
     uint16_t *host;                     /* one vector's (or the largest constant's) tiles */
@@ -71,6 +73,7 @@ static ft_tt_op_ikres_common ikr_common(const pn_tt_ikres *r) {
     /* RED PROOFS: ikres_lo the mix's rows at bf16 (their lo pieces zeroed); ikres_mask every mix over the pool's
      * stale rows too (the mask of eight rows whatever the row count) */
     c.red = (pn_tt_red("ikres_lo") ? 1u : 0u) | (pn_tt_red("ikres_mask") ? 4u : 0u);
+    c.mix32 = r->mix32;
     return c;
 }
 
@@ -159,6 +162,9 @@ pn_tt_ikres *pn_tt_ikres_arm(pn_tt_device *device, uint32_t strip_tiles, uint32_
         return NULL;
     r->device = device;
     r->strip_tiles = strip_tiles;
+    r->mix32 = getenv(IKRES_MIX32_ENV) && strcmp(getenv(IKRES_MIX32_ENV), "0") != 0 ? 1u : 0u;
+    if (r->mix32)
+        fprintf(stderr, "pn_tt: ikres: the depth mixes at three pieces (%s)\n", IKRES_MIX32_ENV);
     r->vector_tiles = ft_tt_op_ikres_vector_tiles(strip_tiles);
     r->vectors = vectors;
     r->host_values = (size_t)3u * strip_tiles * FT_TT_OP_IKRES_TILE_VALUES; /* >= the taps, queries, gamma */
