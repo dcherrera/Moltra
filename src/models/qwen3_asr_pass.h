@@ -33,13 +33,14 @@ int pn_asr_pass(pn_model *model, pn_state *state, const float *pcm16k, size_t n,
 /**
  * pn_asr_pass with a draft: the `nd` ids of `draft` (the raw text the pass likely writes from the prefix on, as
  * pn_asr_last_ids gives the last pass's) are checked in batched passes after the prefix when they start with the
- * prefix's ids (else no draft). The text is pn_asr_pass's up to the batched rows' arithmetic (a near tie).
+ * prefix's ids (else no draft). The text is pn_asr_pass's up to the batched rows' arithmetic (a near tie). check:
+ * nonzero checks the prefix as pn_asr_pass does (pn_asr_last_greedy); 0 skips that batched pass (-1 there).
  *
  * Thread-safe: no (one caller per state). Reentrant: no. Signal-safe: no
  */
 int pn_asr_pass_draft(pn_model *model, pn_state *state, const float *pcm16k, size_t n, const pn_asr_opts *opts,
-                      const char *prefix, struct pn_asr_cache *cache, const int *draft, int nd, pn_asr_result *out,
-                      char **raw);
+                      const char *prefix, struct pn_asr_cache *cache, const int *draft, int nd, int check,
+                      pn_asr_result *out, char **raw);
 
 /**
  * The live finish: pn_asr_transcribe's result on `n` samples at `sample_rate` (resampled, peak normalised, split

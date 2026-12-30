@@ -114,6 +114,7 @@ static pn_asr_stream *open16(int mode, double interval, double window)
 
 static void test_dictation(const float *x, size_t n)
 {
+    setenv("PN_ASR_FINISH", "exact", 1);   /* the live passes check their prefix, the finish is the offline text */
     pn_asr_stream *s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
     check(s != NULL, "a dictation stream opens");
     if (!s)
@@ -175,6 +176,7 @@ static void test_dictation(const float *x, size_t n)
     pn_asr_stream_close(s);
     free(raw);
     free(want);
+    unsetenv("PN_ASR_FINISH");
 }
 
 static void test_rate_48k(const float *x, size_t n)
@@ -495,15 +497,16 @@ static void test_prefix_check(const float *x, size_t n)
     free(direct);
 }
 
-/* Finish from the live pass: 2 s of sound then 2.5 s of quiet in 2 s chunks: the last pass (chunk 1, no prefix) is
- * the plain decode of 4 s and the 0.5 s after it is quiet, so the finish is that pass's text with no decode; sound
- * in the tail instead, and the finish decodes everything. */
+/* PN_ASR_FINISH=exact from the live pass: 2 s of sound then 2.5 s of quiet in 2 s chunks: the last pass (chunk 1, no
+ * prefix) is the plain decode of 4 s and the 0.5 s after it is quiet, so the finish is that pass's text with no
+ * decode; sound in the tail instead, and the finish decodes everything. */
 static void test_finish_live(const float *x)
 {
     size_t n = (size_t)(4.5 * SR);
     float *a = calloc(n, sizeof(float));
     if (!a)
         return;
+    setenv("PN_ASR_FINISH", "exact", 1);
     memcpy(a, x, 2 * SR * sizeof(float));
     pn_asr_stream *s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
     int u = s ? pn_asr_stream_push(s, a, n) : -1;
@@ -533,6 +536,64 @@ static void test_finish_live(const float *x)
         pn_asr_result_free(&want);
     pn_asr_stream_close(s);
     free(a);
+    unsetenv("PN_ASR_FINISH");
+}
+
+/* The default (live) finish: a quiet tail after the last pass gives that pass's text with no pass; sound in the
+ * tail gives one more pass over all the audio with the next prefix (the reference rule), never the offline decode. */
+static void test_finish_live_default(const float *x)
+{
+    size_t n = (size_t)(6.5 * SR);
+    float *a = calloc(n, sizeof(float));
+    if (!a)
+        return;
+    memcpy(a, x, 4 * SR * sizeof(float));   /* 4 s of sound, 2.5 s of quiet: passes at 2, 4 and 6 s */
+    pn_asr_stream *s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
+    int u = s ? pn_asr_stream_push(s, a, n) : -1;
+    pn_asr_stream_info info;
+    pn_asr_stream_get(s, &info);
+    char *last = info.text ? strdup(info.text) : NULL;
+    pn_asr_result fin;
+    int f = s ? pn_asr_stream_finish(s, &fin) : -1;
+    pn_asr_stream_get(s, &info);
+    check(u == 3 && f == 0 && last && strcmp(fin.text, last) == 0 && info.updates == 3,
+          "live finish: a quiet tail: the last pass's text, no pass");
+    if (f == 0)
+        pn_asr_result_free(&fin);
+    pn_asr_stream_close(s);
+    free(last);
+
+    memcpy(a, x, n * sizeof(float));   /* sound to the end: the 0.5 s after the pass at 6 s is new */
+    s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
+    u = s ? pn_asr_stream_push(s, a, n) : -1;
+    char *raw = NULL, *want = NULL;
+    for (int i = 0; i < 3; i++) {   /* the reference passes, to the raw text the finish's prefix comes from */
+        char *prefix = ref_prefix(raw ? raw : "", i), *nraw = NULL;
+        free(want);
+        want = pass_text(a, (size_t)(i + 1) * 2 * SR, prefix, &nraw);
+        free(prefix);
+        free(raw);
+        raw = nraw;
+    }
+    char *prefix = ref_prefix(raw ? raw : "", 3);
+    free(want);
+    want = pass_text(a, n, prefix, NULL);
+    free(prefix);
+    f = s ? pn_asr_stream_finish(s, &fin) : -1;
+    pn_asr_stream_get(s, &info);
+    pn_asr_result off;
+    int o = pn_asr_transcribe(g_m, g_st, a, n, SR, &g_opts, NULL, NULL, &off);
+    printf("  live finish \"%.40s\", offline \"%.40s\"\n", f == 0 ? fin.text : "", o == 0 ? off.text : "");
+    check(u == 3 && f == 0 && want && strcmp(fin.text, want) == 0 && info.updates == 4 && info.decoded_s == 6.5,
+          "live finish: sound in the tail: one more pass over all of it with the next prefix");
+    if (f == 0)
+        pn_asr_result_free(&fin);
+    if (o == 0)
+        pn_asr_result_free(&off);
+    pn_asr_stream_close(s);
+    free(raw);
+    free(want);
+    free(a);
 }
 
 int main(void)
@@ -557,6 +618,7 @@ int main(void)
         test_finish_draft(x, n);
         test_prefix_check(x, 4 * SR);
         test_finish_live(x);
+        test_finish_live_default(x);
     }
     free(x);
     pn_state_free(g_st);

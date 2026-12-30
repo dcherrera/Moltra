@@ -499,7 +499,7 @@ static int keep_ids(const uint32_t *prefix, int n_prefix, const uint32_t *gen, i
 
 static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr_model *a, const float *x, size_t m,
                             const pn_asr_opts *opts, const char *prefix, pn_asr_cache *cache, const int *draft,
-                            int nd, pn_asr_delta_fn on_delta, void *user, pn_asr_result *out, char **raw_out)
+                            int nd, int check, pn_asr_delta_fn on_delta, void *user, pn_asr_result *out, char **raw_out)
 {
     char *full = NULL;
     uint32_t *gen = NULL;
@@ -541,12 +541,12 @@ static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr
         goto out;
     }
     max_new = max_new < room ? max_new : room;
-    int drafted = 0, agreed = -1, n_check = cache && prefix && prefix[0] ? t.n - head_n : 0;
+    int drafted = 0, agreed = -1, n_check = check && cache && prefix && prefix[0] ? t.n - head_n : 0;
     if (!(gen = malloc((size_t)max_new * sizeof(uint32_t))))
         goto out;
     out->n_tokens = decode(model, state, hp, &t, audio_at, n_audio, emb, keep, max_new, on_delta, user, &raw, draft,
                            nd, n_check, gen, &out->prefill_s, &drafted, &agreed);
-    g_greedy = n_check == 0 ? 1 : agreed == n_check ? 1 : agreed < 0 ? -1 : 0;
+    g_greedy = t.n == head_n ? 1 : n_check == 0 || agreed < 0 ? -1 : agreed == n_check;   /* no prefix: greedy */
     out->decode_s = now_s() - t1 - out->prefill_s;
     g_drafted = drafted;
     if (getenv("PN_ASR_TRACE"))   /* where a pass's time goes (live passes and the finish alike) */
@@ -641,7 +641,7 @@ static int transcribe_all(pn_model *model, pn_state *state, const float *pcm, si
         if (rc == 0) {
             memcpy(piece, x + s, (e - s) * sizeof(float));
             rc = transcribe_piece(model, state, a, piece, len, opts, NULL, k == 1 ? cache : NULL, k == 1 ? draft : NULL,
-                                  k == 1 ? nd : 0, on_delta, user, &p, NULL) ||
+                                  k == 1 ? nd : 0, 0, on_delta, user, &p, NULL) ||
                  merge_piece(out, &p, i == 0);
         }
         free(p.text);
@@ -696,12 +696,12 @@ void pn_asr_result_free(pn_asr_result *r)
 int pn_asr_pass(pn_model *model, pn_state *state, const float *pcm16k, size_t n, const pn_asr_opts *opts,
                 const char *prefix, pn_asr_cache *cache, pn_asr_result *out, char **raw)
 {
-    return pn_asr_pass_draft(model, state, pcm16k, n, opts, prefix, cache, NULL, 0, out, raw);
+    return pn_asr_pass_draft(model, state, pcm16k, n, opts, prefix, cache, NULL, 0, 1, out, raw);
 }
 
 int pn_asr_pass_draft(pn_model *model, pn_state *state, const float *pcm16k, size_t n, const pn_asr_opts *opts,
-                      const char *prefix, pn_asr_cache *cache, const int *draft, int nd, pn_asr_result *out,
-                      char **raw)
+                      const char *prefix, pn_asr_cache *cache, const int *draft, int nd, int check,
+                      pn_asr_result *out, char **raw)
 {
     memset(out, 0, sizeof(*out));
     if (raw)
@@ -718,7 +718,7 @@ int pn_asr_pass_draft(pn_model *model, pn_state *state, const float *pcm16k, siz
     memcpy(x, pcm16k, n * sizeof(float));
     out->audio_s = (double)n / a->hp.sample_rate;
     double audio_s = out->audio_s;
-    int rc = transcribe_piece(model, state, a, x, len, opts, prefix, cache, draft, nd, NULL, NULL, out, raw);
+    int rc = transcribe_piece(model, state, a, x, len, opts, prefix, cache, draft, nd, check, NULL, NULL, out, raw);
     out->audio_s = audio_s;
     free(x);
     if (rc != 0)

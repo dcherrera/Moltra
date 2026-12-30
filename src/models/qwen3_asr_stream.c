@@ -13,9 +13,12 @@
  * of interval_s; each chunk appends to the decoded audio and re-feeds ALL of it, with the prompt plus a prefix:
  * nothing for the first 2 chunks, then the previous raw output's tokens minus the last 5 (more while the decoded
  * prefix is not whole UTF-8). The raw output is prefix + generated text; the transcript is its parse. A tail
- * shorter than a chunk waits; finish decodes everything offline (pn_asr_transcribe's result: peak normalised, split
- * past the longest pass), through pn_asr_finish: the cache's rows reused and the live raw text checked as a draft in
- * batched passes, so only the tail and the misses cost steps (PN_ASR_FINISH=offline: the plain offline decode).
+ * shorter than a chunk waits. The finish (PN_ASR_FINISH) is by default the live text: the last pass's when the audio
+ * after it is quiet, else one more pass over all the audio with the next prefix (only the tail decoded). exact: the
+ * offline text (pn_asr_transcribe's: peak normalised, split past the longest pass) through pn_asr_finish, the
+ * cache's rows reused and the live raw text checked as a draft in batched passes, so only the tail and the misses
+ * cost steps; its live passes check their prefix, and a greedy last pass with a quiet tail is the finish. offline:
+ * the plain offline decode.
  * A dictation resamples through one pn_resampler: each pass computes only the 16 kHz samples new audio changes.
  * The reference feeds streaming audio as given, so the re-decodes do not normalise. A dictation's re-decodes share a
  * cache (qwen3_asr_cache.h): each recomputes only the mel frames, encoder windows and decoder rows the new audio
@@ -172,6 +175,17 @@ static void set_stable(pn_asr_stream *s)
     free(p);
 }
 
+/* How a dictation finishes (PN_ASR_FINISH, the file comment): live (unset), exact or offline. */
+enum { FINISH_LIVE, FINISH_EXACT, FINISH_OFFLINE };
+
+static int finish_mode(void)
+{
+    const char *how = getenv("PN_ASR_FINISH");
+    if (how && strcmp(how, "exact") == 0)
+        return FINISH_EXACT;
+    return how && strcmp(how, "offline") == 0 ? FINISH_OFFLINE : FINISH_LIVE;
+}
+
 /* One re-decode of aud[from, from + len) with `prefix`; the raw output and the transcript replace the old. */
 static int redecode(pn_asr_stream *s, size_t from, size_t len, const char *prefix)
 {
@@ -190,7 +204,7 @@ static int redecode(pn_asr_stream *s, size_t from, size_t len, const char *prefi
     pn_asr_cache *cache = s->mode == PN_ASR_STREAM_DICTATE ? s->cache : NULL;
     int dict = s->mode == PN_ASR_STREAM_DICTATE;   /* the last pass's ids: a draft of this one's text */
     int rc = pn_asr_pass_draft(s->model, s->state, x ? x : y, m, &s->opts, prefix, cache, dict ? s->ids : NULL,
-                               dict ? s->n_ids : 0, &r, &raw);
+                               dict ? s->n_ids : 0, dict && finish_mode() == FINISH_EXACT, &r, &raw);
     free(x);
     if (rc != 0)
         return -1;
@@ -416,13 +430,18 @@ int pn_asr_stream_dictate(pn_asr_stream *s, double start_s)
     return s->text ? 0 : -1;
 }
 
-/* The last re-decode already is the finish: it was the plain decode of its audio (greedy), what came after it is
- * quiet, and nothing is past full scale (the offline decode would normalise). Then the finish is its text. */
-static int finish_from_live(const pn_asr_stream *s)
+/* The audio after the last re-decode is quiet (and there was one). */
+static int tail_quiet(const pn_asr_stream *s)
 {
-    if (s->mode != PN_ASR_STREAM_DICTATE || !s->greedy || !s->raw || s->done == 0 || s->done > s->n)
-        return 0;
-    if (trailing_silence(s) * s->rate + 0.5 < (double)(s->n - s->done))
+    return s->raw && s->done > 0 && s->done <= s->n &&
+           trailing_silence(s) * s->rate + 0.5 >= (double)(s->n - s->done);
+}
+
+/* The last re-decode already is the exact finish: it was the plain decode of its audio (greedy), what came after it
+ * is quiet, and nothing is past full scale (the offline decode would normalise). */
+static int exact_from_live(const pn_asr_stream *s)
+{
+    if (!s->greedy || !tail_quiet(s))
         return 0;
     for (size_t i = 0; i < s->n; i++)
         if (fabsf(s->aud[i]) > 1.0f)
@@ -430,32 +449,48 @@ static int finish_from_live(const pn_asr_stream *s)
     return 1;
 }
 
+/* The finish's result: the last re-decode's raw output, parsed. 0, or -1. */
+static int live_result(const pn_asr_stream *s, pn_asr_result *out, double tail_s)
+{
+    const char *forced = s->opts.language && s->opts.language[0] ? s->opts.language : NULL;
+    if (s->opts.no_repetition_fix) {
+        out->text = strdup(s->raw);
+        if (forced)
+            snprintf(out->language, sizeof(out->language), "%s", forced);
+    } else {
+        out->text = pn_asr_parse_output(s->raw, forced, out->language, sizeof(out->language), &out->no_speech);
+    }
+    out->audio_s = (double)s->n / s->rate;
+    out->n_tokens = s->n_ids;
+    if (getenv("PN_ASR_TRACE"))
+        pn_logf("qwen3-asr stream: finish from the live text (%.2f s decoded, %.2f s %s)\n",
+                (double)(s->decoded_end - s->base) / s->rate, tail_s,
+                tail_s > 0 ? "quiet after" : "in one more pass");
+    return out->text ? 0 : -1;
+}
+
 int pn_asr_stream_finish(pn_asr_stream *s, pn_asr_result *out)
 {
     memset(out, 0, sizeof(*out));
     if (!s || s->n == 0)
         return -1;
-    const char *how = getenv("PN_ASR_FINISH");
-    int offline = how && strcmp(how, "offline") == 0;
-    if (!offline && finish_from_live(s)) {
-        const char *forced = s->opts.language && s->opts.language[0] ? s->opts.language : NULL;
-        if (s->opts.no_repetition_fix) {
-            out->text = strdup(s->raw);
-            if (forced)
-                snprintf(out->language, sizeof(out->language), "%s", forced);
-        } else {
-            out->text = pn_asr_parse_output(s->raw, forced, out->language, sizeof(out->language), &out->no_speech);
-        }
-        out->audio_s = (double)s->n / s->rate;
-        out->n_tokens = s->n_ids;
-        if (getenv("PN_ASR_TRACE"))
-            pn_logf("qwen3-asr stream: finish from the live pass (%.2f s decoded, %.2f s quiet after)\n",
-                    (double)s->done / s->rate, (double)(s->n - s->done) / s->rate);
-        return out->text ? 0 : -1;
+    int how = s->mode == PN_ASR_STREAM_DICTATE ? finish_mode() : FINISH_OFFLINE;
+    if (how == FINISH_LIVE) {
+        if (tail_quiet(s))
+            return live_result(s, out, (double)(s->n - s->done) / s->rate);
+        char *prefix = next_prefix(s);   /* only the tail is new: one more live pass over all the audio */
+        int rc = prefix ? redecode(s, 0, s->n, prefix) : -1;
+        free(prefix);
+        if (rc != 0)
+            return -1;
+        s->done = s->n;
+        return live_result(s, out, 0);
     }
+    if (how == FINISH_EXACT && exact_from_live(s))
+        return live_result(s, out, (double)(s->n - s->done) / s->rate);
     const float *y = NULL;
     size_t m = 0;
-    if (s->mode == PN_ASR_STREAM_DICTATE && !offline && pn_resampler_run(s->rs, s->aud, s->n, &y, &m) == 0)
+    if (how == FINISH_EXACT && pn_resampler_run(s->rs, s->aud, s->n, &y, &m) == 0)
         return pn_asr_finish(s->model, s->state, y, m, ASR_RATE, &s->opts, s->cache, s->ids, s->n_ids, out);
     return pn_asr_transcribe(s->model, s->state, s->aud, s->n, s->rate, &s->opts, NULL, NULL, out);
 }
