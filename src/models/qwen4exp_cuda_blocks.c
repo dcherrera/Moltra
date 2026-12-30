@@ -546,17 +546,48 @@ static int ple_mix(pn_q4c *g, pn_q4c_die *dv, int p, fc_buffer *X, int n, int de
                             g->sq->n % FC_PLE_RING_TOKENS, s->ple_scr, n);
 }
 
-/* The PLE layer on n rows of X on rank p of the PLE stage: every shard's partial lands on dv,
- * the owner select builds the engram vectors, then the layer. */
-int pn_q4c_ple_layer(pn_q4c *g, pn_q4c_die *dv, int p, fc_buffer *X, int n) {
-    return ple_inputs(g, dv, n) != 0 ? -1 : ple_mix(g, dv, p, X, n, 0);
+/* Every PLE-stage rank's inputs for n rows: each rank's own host copies, or (the on-board fan-out,
+ * every shard on its own die) rank 0's, which rank 1 pulls over the board. */
+static int ple_inputs_all(pn_q4c *g, int n) {
+    const pn_qwen4exp_hparams *hp = &g->m->hp;
+    const int s = g->ple_stage, zero = 0;
+    pn_q4c_die *d0 = &g->die[s][0], *d1 = &g->die[s][1];
+    int fan = pn_q4c_fan_on(g, s);
+    for (int i = 0; fan && i < g->n_shard; i++)
+        fan = g->shard[i].ctx != d0->ctx && g->shard[i].ctx != d1->ctx;
+    if (!fan) {
+        for (int p = 0; p < g->n_rank; p++)
+            if (ple_inputs(g, &g->die[s][p], n) != 0)
+                return -1;
+        return 0;
+    }
+    const size_t pb = (size_t)n * (size_t)hp->ple_n_heads * (size_t)hp->ple_head_dim * sizeof(float);
+    if (ple_inputs(g, d0, n) != 0 || pn_q4c_fan_begin(g, s) != 0)
+        return -1;
+    for (int i = 0; i < g->n_shard; i++)
+        if (pn_q4c_fan_copy(g, s, d1->part[i], d0->part[i], pb) != 0 ||
+            pn_q4c_fan_copy(g, s, d1->mask[i], d0->mask[i], (size_t)n * sizeof(uint64_t)) != 0)
+            return -1;
+    return pn_q4c_fan_end(g, s) != 0 ? -1 : pn_q4c_upload(g, d1->ctx, d1->sc.err, &zero, sizeof(int));
+}
+
+/* The PLE layer on n rows of X[cur] on every rank of the PLE stage: every shard's partial lands on
+ * each die, the owner select builds the engram vectors, then the layer. */
+int pn_q4c_ple_layer(pn_q4c *g, int cur, int n) {
+    if (ple_inputs_all(g, n) != 0)
+        return -1;
+    for (int p = 0; p < g->n_rank; p++) {
+        pn_q4c_die *dv = &g->die[g->ple_stage][p];
+        if (ple_mix(g, dv, p, dv->sc.X[cur], n, 0) != 0)
+            return -1;
+    }
+    return 0;
 }
 
 int pn_q4c_ple_fetch(pn_q4c *g, int n) {
     g->ple_fetched = 0;
-    for (int p = 0; p < g->n_rank; p++)
-        if (ple_inputs(g, &g->die[g->ple_stage][p], n) != 0)
-            return -1;
+    if (ple_inputs_all(g, n) != 0)
+        return -1;
     g->ple_fetched = 1;
     return 0;
 }

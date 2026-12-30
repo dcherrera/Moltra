@@ -398,8 +398,9 @@ void pn_q4c_seq_free(struct pn_qwen4exp_cuda *g, pn_q4c_seq *q);
 
 /** The engram row ids of n tokens (host) and every shard's gather on its die. */
 int pn_q4c_engram_issue(struct pn_qwen4exp_cuda *g, const uint32_t *tokens, int n);
-/** Shard partials to dv, owner select, the PLE layer on X's n rows (rank p's PLE weights). */
-int pn_q4c_ple_layer(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, int p, fc_buffer *X, int n);
+/** Shard partials to every PLE-stage rank, owner select, the PLE layer on X[cur]'s n rows
+ * (rank p's PLE weights). */
+int pn_q4c_ple_layer(struct pn_qwen4exp_cuda *g, int cur, int n);
 /** The PLE layer's inputs (every shard's partial and mask, err = 0) on each PLE-stage die for a
  * pass of n rows, ahead of the stage's segment; sets g->ple_fetched. 0 or -1. */
 int pn_q4c_ple_fetch(struct pn_qwen4exp_cuda *g, int n);
@@ -575,6 +576,13 @@ int pn_q4c_dx_copy(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *src_ctx, fc_buffer *
  * blocking copy. 0 or -1. */
 int pn_q4c_upload(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *ctx, fc_buffer *dst, const void *src,
                   size_t bytes);
+/** 1: stage s's rank pair takes the on-board fan-out (devxfer.c): rank 0 takes the host copy,
+ * rank 1 pulls it over the board. Use: the copies to rank 0, pn_q4c_fan_begin, pn_q4c_fan_copy
+ * per buffer (rank 1's dst <- rank 0's src), pn_q4c_fan_end. Each returns 0 or -1. */
+int pn_q4c_fan_on(const struct pn_qwen4exp_cuda *g, int s);
+int pn_q4c_fan_begin(struct pn_qwen4exp_cuda *g, int s);
+int pn_q4c_fan_copy(struct pn_qwen4exp_cuda *g, int s, fc_buffer *dst, fc_buffer *src, size_t bytes);
+int pn_q4c_fan_end(struct pn_qwen4exp_cuda *g, int s);
 
 /** Drain every die, then zero every die's exchange counters (a pass stopped part way: the ranks
  * of a pair may have stopped at different counts). Every sequence stays valid but the stopped
