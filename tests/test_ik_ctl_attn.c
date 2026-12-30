@@ -4,7 +4,8 @@
  * The attention side's controllers under a card form (inkling2_ctlattn.h, the shadow's kind-8 variants, build 20) on
  * the tiny inkling2_loop model.
  * Direct: pn_ik_control_form_at on controller 3 with the FFN norm == pn_ik_control_form, bit for bit; on controllers
- * 0-2 at form 0 == inkling2_forward.c control() then the role's norm, written out here.
+ * 0-2 at form 0 within 1e-5 of inkling2_forward.c control() then the role's norm, written out here (bit for bit
+ * only without fast-math: the shadow's aself check below compares the library's own two copies).
  * Shadow, a CPU-only floor run (moe_bf16, dense_bf16) with --shadow:
  *   - the shadow leaves the trajectory alone: its logits == an unshadowed run's, byte for byte (the cache row and the
  *     conv histories restored);
@@ -77,7 +78,8 @@ static void direct(const pn_ik_model *m) {
     const float *gamma[3] = {m->hp.is_swa[il] ? L->attn_norm : L->q_norm, m->hp.is_swa[il] ? L->attn_norm : L->k_norm,
                              m->hp.is_swa[il] ? L->attn_norm : L->v_norm};
     float x[MAXE], msg[MAXE], a[MAXE], b[MAXE];
-    int same = 1;
+    double worst = 0.0;
+    char what[160];
 
     srand(11);
     for (int i = 0; i < E; i++) {
@@ -90,9 +92,11 @@ static void direct(const pn_ik_model *m) {
     for (int c = 0; c < 3; c++) {
         pn_ik_control_form_at(L, c, gamma[c], E, R, m->hp.eps, x, msg, 0, mv_floor, NULL, a);
         control_ref(L, g_red && c > 0 ? c - 1 : c, gamma[c], E, m->hp.eps, x, msg, b);
-        same &= memcmp(a, b, (size_t)E * sizeof(float)) == 0;
+        for (int i = 0; i < E; i++) /* the library may be built -ffast-math: its copy and this one round apart */
+            worst = fmax(worst, fabs((double)a[i] - (double)b[i]) / (1.0 + fabs((double)b[i])));
     }
-    check(same, "controllers 0-2 at form 0 == control() then the role's norm, bit for bit");
+    snprintf(what, sizeof what, "controllers 0-2 at form 0 within 1e-5 of control() then the role's norm (%.3g)", worst);
+    check(worst <= 1e-5, what);
 }
 
 typedef struct {
