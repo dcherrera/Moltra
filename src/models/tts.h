@@ -17,6 +17,12 @@
  * it (sentence 300 ms, paragraph 700 ms, a cut inside a sentence 120 ms), a 10 ms
  * raised-cosine fade at every chunk edge. The audio handed to on_chunk, in order, is exactly
  * the result's pcm.
+ * Low latency (opts low_latency, a backend with first_chunk): the first chunk takes at most
+ * first_chunk phonemes (the same waterfall cut; a cut between words adds no pause beyond the
+ * kept quiet) and each next chunk at most grow (default 2) times the phonemes of the one before
+ * (at least first_chunk, at most the model's limit; with sentence_style the pieces of a cut sentence
+ * are styled for the whole sentence), so speech starts after a short chunk and every
+ * next chunk renders while the one before plays.
  */
 #ifndef PN_MODELS_TTS_H
 #define PN_MODELS_TTS_H
@@ -29,6 +35,7 @@
 #define PN_TTS_PAUSE_SENTENCE_MS 300
 #define PN_TTS_PAUSE_PARAGRAPH_MS 700
 #define PN_TTS_PAUSE_SPLIT_MS 120
+#define PN_TTS_PAUSE_WORD_MS 0       /* a short first chunk cut between words: only the kept quiet */
 #define PN_TTS_KEEP_MS 30.0
 #define PN_TTS_FADE_MS 10.0
 #define PN_TTS_SILENCE_DBFS (-50.0)
@@ -45,13 +52,17 @@ struct pn_tts_backend {
     int rate;
     int max_phonemes;    /* per chunk, in phoneme symbols (code points) */
     int normalize_default;
+    int first_chunk;     /* phonemes of a low-latency request's first chunk; 0 = it plans as any other */
+    int grow;            /* a low-latency chunk takes at most grow x the phonemes of the one before (0 = 2) */
+    int sentence_style;  /* 1: a low-latency piece of a sentence is styled for the whole sentence (style_n) */
     int on_die;          /* the weights and the net run on an accelerator (a device op table) */
     /** Prepare a request (voice, language). 0, or -1 with a reason. */
     int (*begin)(void *self, const pn_tts_opts *o, char *err, size_t cap);
     /** Phonemes of one sentence (malloc'd UTF-8; NULL on no memory); oov words added. */
     char *(*phonemize)(void *self, const char *sentence, const pn_tts_opts *o, int *oov);
-    /** Render one chunk of phonemes; *pcm malloc'd. 0, or -1 with a reason. */
-    int (*synth)(void *self, const char *phonemes, const pn_tts_opts *o, uint64_t seed, float **pcm,
+    /** Render one chunk of phonemes (style_n: phonemes its style is picked for, 0 = its own); *pcm
+     *  malloc'd. 0, or -1 with a reason. */
+    int (*synth)(void *self, const char *phonemes, int style_n, const pn_tts_opts *o, uint64_t seed, float **pcm,
                  size_t *n, char *err, size_t cap);
     /** Preset voice ids (borrowed); may be NULL. */
     int (*voices)(void *self, const char ***ids, size_t *n);
@@ -64,6 +75,7 @@ uint64_t pn_tts_chunk_seed(uint64_t seed, int k);
 typedef struct {
     char *phonemes;      /* malloc'd */
     int pause_ms;        /* before this chunk (0 for the first) */
+    int style_n;         /* phonemes the style is picked for (a low-latency piece of a sentence: the sentence's); 0 = its own */
 } pn_tts_chunk;
 
 /** Chunk a text for b (no audio): *out malloc'd, each phonemes malloc'd (pn_tts_chunks_free).

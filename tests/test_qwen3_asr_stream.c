@@ -5,9 +5,10 @@
  * @brief  pn_asr_stream_* (qwen3_asr_stream.c) on the tiny Qwen3-ASR model, CPU: every live update equals a direct
  *         pn_asr_pass of the same audio with the reference's prefix, rebuilt here from the rule (no prefix for the
  *         first 2 chunks, then the raw output's tokens minus the last 5, backed off past split UTF-8); a tail shorter
- *         than a chunk waits; finish equals pn_asr_transcribe of all the audio; push sizes and a 48 kHz open do not
- *         change the samples; wake mode decodes only the last window and keeps no more, and dictate starts inside it;
- *         the longest pass refuses more audio (-2); trailing silence is reported; bad options are refused.
+ *         than a chunk waits; finish equals pn_asr_transcribe of all the audio (so does pn_asr_finish with the offline
+ *         ids as its draft, one of them wrong, or an unrelated draft); push sizes and a 48 kHz open do not change the
+ *         samples; wake mode decodes only the last window and keeps no more, and dictate starts inside it;
+ *         live passes take the last pass's text as a draft; the longest pass refuses more audio (-2); trailing silence is reported; bad options are refused.
  *         append + update (the serve's background sessions): append only buffers; update runs ONE re-decode to the
  *         latest whole chunk (6 s of audio: one pass over 6 s, no prefix; the 3 chunks count, so the next pass has
  *         the reference prefix); decoded_s says how far the text reaches; wake: one pass over the last window.
@@ -29,6 +30,7 @@
 #include "../src/audio/resample.h"
 #include "../src/core/bpe_specials.h"
 #include "../src/core/engine.h"
+#include "../src/models/qwen3_asr_cache.h"
 #include "../src/models/qwen3_asr_load.h"
 #include "../src/models/qwen3_asr_pass.h"
 #include "qwen3_asr_tiny.h"
@@ -70,7 +72,7 @@ static char *ref_prefix(const char *raw, int chunk_id)
     if (chunk_id < 2 || !raw[0])
         return strdup("");
     int n = 0;
-    int *ids = pn_bpe_encode_specials(g_m->tokenizer, raw, &n);
+    int *ids = pn_asr_text_ids(g_m, raw, &n);
     char *out = NULL;
     for (int k = 5; ids; k++) {
         int end = n - k > 0 ? n - k : 0;
@@ -112,6 +114,7 @@ static pn_asr_stream *open16(int mode, double interval, double window)
 
 static void test_dictation(const float *x, size_t n)
 {
+    setenv("PN_ASR_FINISH", "exact", 1);   /* the live passes check their prefix, the finish is the offline text */
     pn_asr_stream *s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
     check(s != NULL, "a dictation stream opens");
     if (!s)
@@ -119,10 +122,14 @@ static void test_dictation(const float *x, size_t n)
     pn_asr_stream_info info;
     size_t chunk = 2 * SR, step = SR / 4, pushed = 0;
     int updates = 0, match = 1, chunk_id = 0, buffered_ok = 1;
+    int drafted = 0, more = 0, with_draft = 0;   /* tokens the live passes took from the last pass's text */
     char *raw = strdup(""), *want = NULL;
     for (; pushed + step <= n; pushed += step) {
         int u = pn_asr_stream_push(s, x + pushed, step);
         pn_asr_stream_get(s, &info);
+        drafted += u > 0 ? pn_asr_last_drafted() : 0;
+        more += u > 0 ? pn_asr_last_verify_passes() : 0;
+        with_draft += u > 0 && pn_asr_last_drafted() > 0;
         if (u < 0)
             match = 0;
         if (u == 0 && (pushed + step) / chunk == (size_t)updates && info.decode_ms != 0)
@@ -142,7 +149,10 @@ static void test_dictation(const float *x, size_t n)
     pn_asr_stream_get(s, &info);
     printf("  %d updates over %.2f s; last \"%.40s\"\n", updates, info.audio_s, info.text);
     check(updates == (int)(pushed / chunk) && updates >= 3, "one re-decode per whole 2 s chunk, the tail waits");
+    printf("  live passes took %d tokens from the last pass's text (%d passes, %d batched passes after the "
+           "prefill's)\n", drafted, with_draft, more);
     check(match, "every update equals pn_asr_pass with the reference prefix");
+    check(drafted > 0, "live passes take the last pass's text as a draft");
     check(buffered_ok, "a push that only buffers reports no decode time");
     char *next = ref_prefix(raw, chunk_id);   /* raw text (no repetition fix): the next prefix as the text shows it */
     size_t want_stable = next && strncmp(info.text, next, strlen(next)) == 0 ? strlen(next) : 0;
@@ -152,8 +162,10 @@ static void test_dictation(const float *x, size_t n)
     check(fabs(info.audio_s - (double)pushed / SR) < 1e-9, "audio_s counts every pushed sample");
     pn_asr_result fin, off;
     int f = pn_asr_stream_finish(s, &fin);
+    int took = pn_asr_last_drafted();
     int o = pn_asr_transcribe(g_m, g_st, x, pushed, SR, &g_opts, NULL, NULL, &off);
     check(f == 0 && o == 0 && strcmp(fin.text, off.text) == 0, "finish equals pn_asr_transcribe of all the audio");
+    printf("  finish took %d tokens from the live text\n", took);
     if (f == 0)
         pn_asr_result_free(&fin);
     if (o == 0)
@@ -167,6 +179,7 @@ static void test_dictation(const float *x, size_t n)
     pn_asr_stream_close(s);
     free(raw);
     free(want);
+    unsetenv("PN_ASR_FINISH");
 }
 
 static void test_rate_48k(const float *x, size_t n)
@@ -249,8 +262,8 @@ static void test_rollback(void)
         whole &= got != NULL;
         if (i == 0 && got) {
             int n_all = 0, n_got = 0;
-            int *a = pn_bpe_encode_specials(g_m->tokenizer, texts[0], &n_all);
-            int *b = pn_bpe_encode_specials(g_m->tokenizer, got, &n_got);
+            int *a = pn_asr_text_ids(g_m, texts[0], &n_all);
+            int *b = pn_asr_text_ids(g_m, got, &n_got);
             printf("  rollback: %d tokens -> %d (\"%s\")\n", n_all, n_got, got);
             check(n_all > 8 && n_got == n_all - 5, "plain text: exactly the last 5 tokens rolled back");
             free(a);
@@ -258,6 +271,21 @@ static void test_rollback(void)
         }
         if (i == 2 && got)
             check(strncmp(got, "language English<asr_text>", 26) == 0, "the <asr_text> special token survives");
+        if (i == 2) {   /* the tag (the asr_text token's own text) is ONE id; the <|...|> encoder spells it out */
+            uint32_t tag_id = ((const pn_qwen3_asr_model *)g_m->asr)->hp.tok_asr_text;
+            char *tag = pn_asr_token_bytes(g_m->tokenizer, (int)tag_id), line[160];
+            snprintf(line, sizeof line, "language English%shello there", tag ? tag : "");
+            int n_ids = 0, tags = 0, *ids = pn_asr_text_ids(g_m, line, &n_ids), n_old = 0, old_tags = 0;
+            int *old = pn_bpe_encode_specials(g_m->tokenizer, line, &n_old);
+            for (int k = 0; ids && k < n_ids; k++)
+                tags += (uint32_t)ids[k] == tag_id;
+            for (int k = 0; old && k < n_old; k++)
+                old_tags += (uint32_t)old[k] == tag_id;
+            check(tag && tag[0] && ids && tags == 1 && old_tags == 0, "the transcript tag encodes as its one token");
+            free(old);
+            free(ids);
+            free(tag);
+        }
         free(got);
         free(want);
     }
@@ -352,6 +380,368 @@ static void test_limits(const float *x)
     free(z);
 }
 
+/* The text of token ids (byte-level BPE pieces joined). */
+static char *ids_text(const int *ids, int n)
+{
+    size_t len = 0;
+    char *s = calloc(1, 1);
+    for (int i = 0; s && i < n; i++) {
+        char *p = pn_asr_token_bytes(g_m->tokenizer, ids[i]);
+        size_t k = p ? strlen(p) : 0;
+        char *g = realloc(s, len + k + 1);
+        if (g)
+            memcpy(g + len, p ? p : "", k + 1);
+        else
+            free(s);
+        s = g;
+        len += k;
+        free(p);
+    }
+    return s;
+}
+
+/* pn_asr_finish = pn_asr_transcribe whatever the draft: the offline raw ids are taken whole (every token after the
+ * first from the batched check), one wrong id in them costs a few steps and the rest is still taken, an unrelated
+ * draft only costs its misses. */
+static void test_finish_draft(const float *x, size_t n)
+{
+    pn_asr_result off, fin;
+    char *raw = NULL;
+    char *direct = pass_text(x, n, "", &raw);   /* one piece, no prefix: the offline decode */
+    int nt = 0;
+    const int *last = pn_asr_last_ids(&nt);
+    int *ids = nt > 0 ? malloc((size_t)nt * sizeof(int)) : NULL;
+    if (ids)
+        memcpy(ids, last, (size_t)nt * sizeof(int));
+    int o = pn_asr_transcribe(g_m, g_st, x, n, SR, &g_opts, NULL, NULL, &off);
+    check(direct && o == 0 && strcmp(direct, off.text) == 0 && ids && nt == off.n_tokens && nt > 8,
+          "draft: the one-piece pass is the offline decode, its ids kept");
+    int f = pn_asr_finish(g_m, g_st, x, n, SR, &g_opts, NULL, ids, nt, &fin);
+    int took = pn_asr_last_drafted(), more = pn_asr_last_verify_passes();
+    printf("  exact draft: %d of %d tokens drafted, %d passes after the prefill's\n", took,
+           f == 0 ? fin.n_tokens : -1, more);
+    check(f == 0 && o == 0 && strcmp(fin.text, off.text) == 0 && took == fin.n_tokens - 1,
+          "draft: the offline ids are taken whole, same text");
+    check(more == 0, "draft: the prefill's own pass checks the whole draft");
+    if (f == 0)
+        pn_asr_result_free(&fin);
+    if (ids && nt > 8) {
+        ids[5] = ids[5] == ids[6] ? ids[7] : ids[6];
+        f = pn_asr_finish(g_m, g_st, x, n, SR, &g_opts, NULL, ids, nt, &fin);
+        took = pn_asr_last_drafted();
+        printf("  one wrong id: %d of %d tokens drafted\n", took, f == 0 ? fin.n_tokens : -1);
+        check(f == 0 && o == 0 && strcmp(fin.text, off.text) == 0 && took >= fin.n_tokens - 6 &&
+                  took < fin.n_tokens - 1,
+              "draft: a wrong id is stepped past, the rest still taken, same text");
+        if (f == 0)
+            pn_asr_result_free(&fin);
+    }
+    const int junk[4] = { 1, 2, 3, 4 };
+    f = pn_asr_finish(g_m, g_st, x, n, SR, &g_opts, NULL, junk, 4, &fin);
+    check(f == 0 && o == 0 && strcmp(fin.text, off.text) == 0, "draft: an unrelated draft gives the same text");
+    if (f == 0)
+        pn_asr_result_free(&fin);
+    if (o == 0)
+        pn_asr_result_free(&off);
+    free(ids);
+    free(raw);
+    free(direct);
+}
+
+/* A live pass checks its prefix: with a prefix the offline decode would write itself (the offline ids, cut where
+ * their text encodes back to the same ids), the pass says greedy and writes the offline raw text; one wrong word
+ * appended to it, and the pass says not greedy. */
+static void test_prefix_check(const float *x, size_t n)
+{
+    char *raw = NULL;
+    char *direct = pass_text(x, n, "", &raw);
+    int nt = 0;
+    const int *last = pn_asr_last_ids(&nt);
+    int *ids = nt > 0 ? malloc((size_t)nt * sizeof(int)) : NULL;
+    if (ids)
+        memcpy(ids, last, (size_t)nt * sizeof(int));
+    int cut = 0;
+    char *prefix = NULL;
+    for (int k = nt - 1; ids && k >= 1 && !cut; k--) {   /* the longest leading ids whose text encodes back to them */
+        char *p = ids_text(ids, k);
+        int m = 0, *re = p ? pn_asr_text_ids(g_m, p, &m) : NULL;
+        if (re && m == k && memcmp(re, ids, (size_t)k * sizeof(int)) == 0) {
+            cut = k;
+            prefix = p;
+            p = NULL;
+        }
+        free(re);
+        free(p);
+    }
+    printf("  prefix check: %d of %d offline ids as the prefix\n", cut, nt);
+    pn_asr_cache *c = pn_asr_cache_new();
+    pn_asr_result r;
+    char *raw2 = NULL;
+    int ok = c && prefix && pn_asr_pass(g_m, g_st, x, n, &g_opts, prefix, c, &r, &raw2) == 0;
+    int g1 = pn_asr_last_greedy();   /* max_new counts after the prefix: the pass writes the offline text and more */
+    check(ok && g1 == 1 && raw && raw2 && strncmp(raw, raw2, strlen(raw)) == 0,
+          "prefix check: the offline decode's own prefix is greedy, the pass writes the offline raw text");
+    if (ok)
+        pn_asr_result_free(&r);
+    free(raw2);
+    raw2 = NULL;
+    size_t pl = prefix ? strlen(prefix) : 0;
+    char *bent = prefix ? malloc(pl + 16) : NULL;
+    if (bent)
+        snprintf(bent, pl + 16, "%s zebra", prefix);
+    ok = c && bent && pn_asr_pass(g_m, g_st, x, n, &g_opts, bent, c, &r, &raw2) == 0;
+    check(ok && pn_asr_last_greedy() == 0, "prefix check: a word the decode would not write is not greedy");
+    if (ok)
+        pn_asr_result_free(&r);
+    free(raw2);
+    free(bent);
+    pn_asr_cache_free(c);
+    free(prefix);
+    free(ids);
+    free(raw);
+    free(direct);
+}
+
+/* PN_ASR_FINISH=exact from the live pass: 2 s of sound then 2.5 s of quiet in 2 s chunks: the last pass (chunk 1, no
+ * prefix) is the plain decode of 4 s and the 0.5 s after it is quiet, so the finish is that pass's text with no
+ * decode; sound in the tail instead, and the finish decodes everything. */
+static void test_finish_live(const float *x)
+{
+    size_t n = (size_t)(4.5 * SR);
+    float *a = calloc(n, sizeof(float));
+    if (!a)
+        return;
+    setenv("PN_ASR_FINISH", "exact", 1);
+    memcpy(a, x, 2 * SR * sizeof(float));
+    pn_asr_stream *s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
+    int u = s ? pn_asr_stream_push(s, a, n) : -1;
+    int greedy = pn_asr_last_greedy();
+    pn_asr_result fin, want;
+    int f = s ? pn_asr_stream_finish(s, &fin) : -1;
+    int w = pn_asr_transcribe(g_m, g_st, a, 4 * SR, SR, &g_opts, NULL, NULL, &want);
+    check(u == 2 && greedy == 1 && f == 0 && w == 0 && strcmp(fin.text, want.text) == 0 && fin.encode_s == 0 &&
+              fin.prefill_s == 0,
+          "finish: a greedy last pass and a quiet tail: its text, no decode");
+    if (f == 0)
+        pn_asr_result_free(&fin);
+    if (w == 0)
+        pn_asr_result_free(&want);
+    pn_asr_stream_close(s);
+
+    memcpy(a + 4 * SR, x + 4 * SR, (n - 4 * SR) * sizeof(float));   /* sound in the last 0.5 s */
+    s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
+    u = s ? pn_asr_stream_push(s, a, n) : -1;
+    f = s ? pn_asr_stream_finish(s, &fin) : -1;
+    w = pn_asr_transcribe(g_m, g_st, a, n, SR, &g_opts, NULL, NULL, &want);
+    check(u == 2 && f == 0 && w == 0 && strcmp(fin.text, want.text) == 0 && fin.encode_s > 0,
+          "finish: sound after the last pass: everything decoded, the offline text");
+    if (f == 0)
+        pn_asr_result_free(&fin);
+    if (w == 0)
+        pn_asr_result_free(&want);
+    pn_asr_stream_close(s);
+    free(a);
+    unsetenv("PN_ASR_FINISH");
+}
+
+/* PN_ASR_FINISH=live: a quiet tail after the last pass gives that pass's text with no pass; sound in the
+ * tail gives one more pass over all the audio with the next prefix (the reference rule), never the offline decode. */
+static void test_finish_live_default(const float *x)
+{
+    size_t n = (size_t)(6.5 * SR);
+    float *a = calloc(n, sizeof(float));
+    if (!a)
+        return;
+    setenv("PN_ASR_FINISH", "live", 1);
+    memcpy(a, x, 4 * SR * sizeof(float));   /* 4 s of sound, 2.5 s of quiet: passes at 2, 4 and 6 s */
+    pn_asr_stream *s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
+    int u = s ? pn_asr_stream_push(s, a, n) : -1;
+    pn_asr_stream_info info;
+    pn_asr_stream_get(s, &info);
+    char *last = info.text ? strdup(info.text) : NULL;
+    pn_asr_result fin;
+    int f = s ? pn_asr_stream_finish(s, &fin) : -1;
+    pn_asr_stream_get(s, &info);
+    check(u == 3 && f == 0 && last && strcmp(fin.text, last) == 0 && info.updates == 3,
+          "live finish: a quiet tail: the last pass's text, no pass");
+    if (f == 0)
+        pn_asr_result_free(&fin);
+    pn_asr_stream_close(s);
+    free(last);
+
+    memcpy(a, x, n * sizeof(float));   /* sound to the end: the 0.5 s after the pass at 6 s is new */
+    s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
+    u = s ? pn_asr_stream_push(s, a, n) : -1;
+    char *raw = NULL, *want = NULL;
+    for (int i = 0; i < 3; i++) {   /* the reference passes, to the raw text the finish's prefix comes from */
+        char *prefix = ref_prefix(raw ? raw : "", i), *nraw = NULL;
+        free(want);
+        want = pass_text(a, (size_t)(i + 1) * 2 * SR, prefix, &nraw);
+        free(prefix);
+        free(raw);
+        raw = nraw;
+    }
+    char *prefix = ref_prefix(raw ? raw : "", 3);
+    free(want);
+    want = pass_text(a, n, prefix, NULL);
+    free(prefix);
+    f = s ? pn_asr_stream_finish(s, &fin) : -1;
+    pn_asr_stream_get(s, &info);
+    pn_asr_result off;
+    int o = pn_asr_transcribe(g_m, g_st, a, n, SR, &g_opts, NULL, NULL, &off);
+    printf("  live finish \"%.40s\", offline \"%.40s\"\n", f == 0 ? fin.text : "", o == 0 ? off.text : "");
+    check(u == 3 && f == 0 && want && strcmp(fin.text, want) == 0 && info.updates == 4 && info.decoded_s == 6.5,
+          "live finish: sound in the tail: one more pass over all of it with the next prefix");
+    if (f == 0)
+        pn_asr_result_free(&fin);
+    if (o == 0)
+        pn_asr_result_free(&off);
+    pn_asr_stream_close(s);
+    free(raw);
+    free(want);
+    free(a);
+    unsetenv("PN_ASR_FINISH");
+}
+
+/* Quiet after a pass that ended on quiet costs no pass: 2 s of sound then 4 s of quiet in 2 s chunks runs the passes
+ * at 2 and 4 s and skips the one at 6 s; the finish is the 4 s pass's text at once; sound again and the passes go on. */
+static void test_quiet_skip(const float *x)
+{
+    size_t n = 6 * SR;
+    float *a = calloc(n + 2 * SR, sizeof(float));
+    if (!a)
+        return;
+    memcpy(a, x, 2 * SR * sizeof(float));
+    pn_asr_stream *s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
+    int u = s ? pn_asr_stream_push(s, a, n) : -1;
+    pn_asr_stream_info info;
+    pn_asr_stream_get(s, &info);
+    char *want = pass_text(a, 4 * SR, "", NULL);
+    check(u == 2 && info.decoded_s == 4.0 && want && info.text && strcmp(info.text, want) == 0,
+          "quiet skip: no pass over quiet after a pass that ended on quiet");
+    pn_asr_stream_close(s);
+
+    memcpy(a + n, x + 2 * SR, 2 * SR * sizeof(float));   /* sound again at 6 s */
+    s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
+    u = 0;
+    for (size_t at = 0; s && at < n + 2 * SR; at += SR / 4)   /* as it comes: the pass at 6 s sees only quiet */
+        u += pn_asr_stream_push(s, a + at, SR / 4);
+    pn_asr_stream_get(s, &info);
+    check(u == 3 && info.decoded_s == 8.0, "quiet skip: sound after the quiet: the passes go on over all of it");
+    pn_asr_stream_close(s);
+    free(want);
+    free(a);
+}
+
+/* The default (exact) finish with a quiet end: the finish is the offline text of the audio up to the last pass (the quiet
+ * after it left out), made in the quiet when that pass was not the plain decode, so the finish itself decodes nothing. */
+static void test_exact_in_quiet(const float *x, size_t n)
+{
+    size_t sound = 6 * SR, all = sound + 4 * SR;
+    float *a = calloc(all, sizeof(float));
+    if (!a || n < sound) {
+        free(a);
+        return;
+    }
+    unsetenv("PN_ASR_FINISH");   /* the default is exact */
+    memcpy(a, x, sound * sizeof(float));
+    pn_asr_stream *s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
+    int u = 0, greedy = -2;
+    for (size_t at = 0; s && at < all; at += SR / 4) {
+        int k = pn_asr_stream_push(s, a + at, SR / 4);
+        u += k;
+        if (k > 0)
+            greedy = pn_asr_last_greedy();
+    }
+    pn_asr_stream_info info;
+    pn_asr_stream_get(s, &info);
+    pn_asr_result fin, want;
+    char *mark = pass_text(x, SR / 2, "", NULL);   /* a pass of its own: a finish that decodes replaces its ids */
+    int marked = 0, after = -1;
+    const int *ids = pn_asr_last_ids(&marked);
+    int *keep = marked > 0 ? malloc((size_t)marked * sizeof(int)) : NULL;
+    if (keep)
+        memcpy(keep, ids, (size_t)marked * sizeof(int));
+    int f = s ? pn_asr_stream_finish(s, &fin) : -1;
+    ids = pn_asr_last_ids(&after);
+    int same_ids = keep && after == marked && memcmp(ids, keep, (size_t)marked * sizeof(int)) == 0;
+    free(keep);
+    int w = pn_asr_transcribe(g_m, g_st, a, (size_t)(info.decoded_s * SR), SR, &g_opts, NULL, NULL, &want);
+    printf("  exact in the quiet: %d passes, decoded %.1f s, last pass greedy %d\n", u, info.decoded_s, greedy);
+    check(u == 4 && info.decoded_s == 8.0 && f == 0 && w == 0 && strcmp(fin.text, want.text) == 0,
+          "exact in the quiet: the offline text of the audio to the last pass");
+    check(greedy != 0 || (mark && same_ids), "exact in the quiet: made in the quiet, the finish decodes nothing");
+    free(mark);
+    if (f == 0)
+        pn_asr_result_free(&fin);
+    if (w == 0)
+        pn_asr_result_free(&want);
+    pn_asr_stream_close(s);
+    free(a);
+    unsetenv("PN_ASR_FINISH");
+}
+
+/* A live pass whose draft is what it writes (the same audio and prefix as the pass that wrote it): the prefill's own
+ * pass takes the whole draft after the prefix, no more passes, the same text. */
+static void test_live_draft(const float *x, size_t n)
+{
+    char *raw0 = NULL, *first = pass_text(x, n, "", &raw0);
+    char *prefix = raw0 ? ref_prefix(raw0, 2) : NULL, *raw1 = NULL;
+    char *want = prefix ? pass_text(x, n, prefix, &raw1) : NULL;
+    int nt = 0;
+    const int *last = pn_asr_last_ids(&nt);
+    int *ids = nt > 0 ? malloc((size_t)nt * sizeof(int)) : NULL;
+    if (ids)
+        memcpy(ids, last, (size_t)nt * sizeof(int));
+    pn_asr_result r;
+    int rc = ids ? pn_asr_pass_draft(g_m, g_st, x, n, &g_opts, prefix, NULL, ids, nt, 0, &r, NULL) : -1;
+    int took = pn_asr_last_drafted(), more = pn_asr_last_verify_passes();
+    printf("  live draft: %d tokens taken, %d passes after the prefill's\n", took, more);
+    check(rc == 0 && want && strcmp(r.text, want) == 0 && took > 0 && more == 0,
+          "live draft: the prefill's own pass takes the draft after the prefix, same text");
+    if (rc == 0)
+        pn_asr_result_free(&r);
+    free(ids);
+    free(want);
+    free(raw1);
+    free(prefix);
+    free(first);
+    free(raw0);
+}
+
+/* The draft is found after a prefix by its bytes: a token and the two it was merged from read the same, either way
+ * round; a draft that reads otherwise is not found. */
+static void test_draft_align(void)
+{
+    int a = -1, b = -1, c = -1, nv = g_m->config.n_vocab;
+    for (int i = 0; i < nv && c < 0; i++) {
+        char *ci = pn_asr_token_bytes(g_m->tokenizer, i);
+        size_t len = ci ? strlen(ci) : 0;
+        for (int j = 0; len >= 2 && j < nv && c < 0; j++) {
+            char *cj = pn_asr_token_bytes(g_m->tokenizer, j);
+            size_t lj = cj ? strlen(cj) : 0;
+            if (lj > 0 && lj < len && memcmp(ci, cj, lj) == 0)
+                for (int k = 0; k < nv && c < 0; k++) {
+                    char *ck = pn_asr_token_bytes(g_m->tokenizer, k);
+                    if (ck && strcmp(ck, ci + lj) == 0)
+                        c = i, a = j, b = k;
+                    free(ck);
+                }
+            free(cj);
+        }
+        free(ci);
+    }
+    check(c >= 0, "align: the vocabulary has a token made of two others");
+    if (c < 0)
+        return;
+    const uint32_t pre_c[1] = { (uint32_t)c }, pre_ab[2] = { (uint32_t)a, (uint32_t)b };
+    const int d_ab[3] = { a, b, c }, d_c[2] = { c, a }, d_bad[2] = { b, a };
+    check(pn_asr_draft_after_prefix(g_m, d_ab, 3, pre_c, 1) == 2, "align: a prefix token = two draft tokens");
+    check(pn_asr_draft_after_prefix(g_m, d_c, 2, pre_ab, 2) == 1, "align: two prefix tokens = one draft token");
+    check(pn_asr_draft_after_prefix(g_m, d_bad, 2, pre_c, 1) == -1, "align: other bytes: no draft");
+    check(pn_asr_draft_after_prefix(g_m, d_c, 2, pre_c, 0) == 0, "align: no prefix: the draft from its start");
+}
+
 int main(void)
 {
     char path[256];
@@ -371,6 +761,14 @@ int main(void)
         test_rollback();
         test_limits(x);
         test_catch_up(x, n);
+        test_finish_draft(x, n);
+        test_prefix_check(x, 4 * SR);
+        test_finish_live(x);
+        test_finish_live_default(x);
+        test_draft_align();
+        test_live_draft(x, 4 * SR);
+        test_quiet_skip(x);
+        test_exact_in_quiet(x, n);
     }
     free(x);
     pn_state_free(g_st);

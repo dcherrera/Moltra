@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static const int RES_KERNELS[3] = { 3, 7, 11 };
 static const int RES_DILATIONS[3] = { 1, 3, 5 };
@@ -107,24 +108,69 @@ static void fill_normal(float *x, size_t n, uint64_t seed)
     }
 }
 
+static void *noise_main(void *arg)
+{
+    kk_scratch *s = arg;
+
+    fill_normal(s->noise, s->noise_n, s->noise_seed);
+    return NULL;
+}
+
+/* Start drawing the n normals of seed on a host thread (on the 2-core K80 host the draw was ~13 ms per second of
+ * audio, serial before the harmonic source); harmonic_spec takes them. Without a thread it draws them there. */
+static void noise_start(kk_scratch *s, size_t n, uint64_t seed)
+{
+    if (!(s->noise = malloc(sizeof(float) * n)))
+        return;
+    s->noise_n = n;
+    s->noise_seed = seed;
+    s->noise_live = pthread_create(&s->noise_th, NULL, noise_main, s) == 0;
+    if (!s->noise_live) {
+        free(s->noise);
+        s->noise = NULL;
+    }
+}
+
+/* The drawn normals when they are the n of seed (malloc'd; the caller frees), else NULL. */
+static float *noise_take(kk_scratch *s, size_t n, uint64_t seed)
+{
+    float *x = NULL;
+
+    if (s->noise_live) {
+        pthread_join(s->noise_th, NULL);
+        s->noise_live = 0;
+    }
+    if (s->noise && s->noise_n == n && s->noise_seed == seed)
+        x = s->noise;
+    else
+        free(s->noise);
+    s->noise = NULL;
+    return x;
+}
+
 /* Harmonic source -> har [22][frames 120 L + 1] (magnitude rows, then phase rows). */
 static pn_vbuf *harmonic_spec(pn_kokoro *m, kk_scratch *s, pn_vbuf *f0, int f0_len, uint64_t seed, int *har_t)
 {
     size_t samples = (size_t)f0_len * 300;
     pn_voc_sinegen p = { .mode = PN_VOC_SINEGEN_KOKORO, .frames = f0_len, .upsample = 300, .harmonics = 9,
                          .sample_rate = 24000.0f, .sine_amp = 0.1f, .noise_std = 0.003f, .voiced_threshold = 10.0f };
-    float *noise_host = malloc(sizeof(float) * 9 * samples), lw[9], lb;
+    float *noise_host = noise_take(s, 9 * samples, seed), lw[9], lb;
     pn_vbuf *noise = kk_new(s, 9 * samples), *src = kk_new(s, samples), *mag, *ph, *har, *w;
     const kk_tensor *lin_w = kk_find(m, "decoder.generator.m_source.l_linear.weight");
     const kk_tensor *lin_b = kk_find(m, "decoder.generator.m_source.l_linear.bias");
     int frames = (int)(samples / 5) + 1;
 
+    int drawn = noise_host != NULL;
+
+    if (!drawn)
+        noise_host = malloc(sizeof(float) * 9 * samples);
     if (!noise_host || !noise || !src || !lin_w || !lin_b) {
         free(noise_host);
         s->failed = 1;
         return NULL;
     }
-    fill_normal(noise_host, 9 * samples, seed);
+    if (!drawn)
+        fill_normal(noise_host, 9 * samples, seed);
     m->ops->upload(noise, noise_host, 9 * samples);
     free(noise_host);
     m->ops->download(lw, &lin_w->buf, 9);
@@ -295,6 +341,32 @@ static pn_vbuf *expand(pn_kokoro *m, kk_scratch *s, pn_vbuf *x, int c, int t, co
     return y;
 }
 
+/* PN_TTS_PROFILE=1: each chunk's stages on stderr (each stage ends on a download, so a device has finished it). */
+static double prof_now(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
+static int prof_on(void)
+{
+    static int on = -1;
+
+    if (on < 0)
+        on = getenv("PN_TTS_PROFILE") && atoi(getenv("PN_TTS_PROFILE")) > 0;
+    return on;
+}
+
+static void prof_sync(const pn_kokoro *m, const pn_vbuf *b)
+{
+    float one;
+
+    if (b)
+        m->ops->download(&one, b, 1);
+}
+
 int pn_kokoro_synth(pn_kokoro *m, const int *ids, int n, const float *style_row, float speed, uint64_t noise_seed,
                     pn_kokoro_out *out, char *err, size_t err_cap)
 {
@@ -302,6 +374,7 @@ int pn_kokoro_synth(pn_kokoro *m, const int *ids, int n, const float *style_row,
     int t = n + 2, *padded = malloc(sizeof(int) * (size_t)(n + 2)), rc = -1;
     kk_text_out text = { 0 };
     pn_vbuf *en, *asr, *f0 = NULL, *nn = NULL, *pcm = NULL, *style_pred, *style_dec;
+    double p0 = prof_on() ? prof_now() : 0, p1 = 0, p2 = 0, p3 = 0;
 
     memset(out, 0, sizeof(*out));
     if (!s || !padded || n < 1 || n > PN_KOKORO_MAX_IDS - 2 || speed <= 0.0f) {
@@ -314,6 +387,9 @@ int pn_kokoro_synth(pn_kokoro *m, const int *ids, int n, const float *style_row,
     memcpy(padded + 1, ids, sizeof(int) * (size_t)n);
     if (kk_text_forward(m, s, padded, t, style_row, speed, &text) != 0)
         goto fail;
+    noise_start(s, (size_t)9 * PN_KOKORO_SAMPLES_PER_FRAME * (size_t)text.frames, noise_seed);
+    if (p0)
+        p1 = prof_now();
     en = expand(m, s, text.d, 640, t, text.dur, text.frames);
     asr = expand(m, s, text.t_en, 512, t, text.dur, text.frames);
     style_pred = kk_new(s, 128);
@@ -326,14 +402,26 @@ int pn_kokoro_synth(pn_kokoro *m, const int *ids, int n, const float *style_row,
     kk_drop(s, text.t_en);
     if (kk_f0n_forward(m, s, en, text.frames, style_pred, &f0, &nn) != 0)
         goto fail;
+    if (p0) {
+        prof_sync(m, nn);
+        p2 = prof_now();
+    }
     kk_drop(s, en);
     if (kk_decoder_forward(m, s, asr, f0, nn, text.frames, style_dec, noise_seed, &pcm) != 0)
         goto fail;
+    if (p0) {
+        prof_sync(m, pcm);
+        p3 = prof_now();
+    }
     out->samples = (size_t)text.frames * PN_KOKORO_SAMPLES_PER_FRAME;
     out->pcm = malloc(sizeof(float) * out->samples);
     if (!out->pcm)
         goto fail;
     m->ops->download(out->pcm, pcm, out->samples);
+    if (p0)
+        fprintf(stderr, "kokoro profile: phonemes %d frames %d audio %.2f s: text %.1f f0n %.1f decoder %.1f out %.1f ms\n",
+                n, text.frames, (double)out->samples / PN_KOKORO_RATE, (p1 - p0) * 1e3, (p2 - p1) * 1e3, (p3 - p2) * 1e3,
+                (prof_now() - p3) * 1e3);
     out->durations = text.dur;
     out->n_durations = t;
     text.dur = NULL;
@@ -346,8 +434,10 @@ fail:
 done:
     free(text.dur);
     free(text.dur_raw);
-    if (s)
+    if (s) {
+        free(noise_take(s, 0, 0));   /* a forward that failed before the harmonic source: join the draw */
         kk_scratch_free(s);
+    }
     free(s);
     free(padded);
     return rc;
