@@ -321,6 +321,8 @@ static int run_tput(run_ctx *r, int L, const int *slots, int n_slots) {
     for (int c = 0; ok && c < most; c++)
         ok = prefill_seq(r, c, c, L, ids, rows + (size_t)c * V) == 0;
     double solo = 0;   /* sequence 0 alone through the one-token step: the baseline */
+    unsigned long long cap0 = 0, rep0 = 0, fail0 = 0, cap1 = 0, rep1 = 0, fail1 = 0;
+    pn_qwen4exp_cuda_graph_stats(r->g, &cap0, &rep0, &fail0);
     if (ok) {
         greedy(rows, 1, r->V, tok);
         pn_qwen4exp_cuda_select(r->g, 0);
@@ -332,7 +334,9 @@ static int run_tput(run_ctx *r, int L, const int *slots, int n_slots) {
         }
     }
     if (ok) {
-        printf("SOLO L=%d ms/token=%.1f tok/s=%.2f\n", L, 1e3 * solo / r->n_gen, r->n_gen / solo);
+        pn_qwen4exp_cuda_graph_stats(r->g, &cap1, &rep1, &fail1);
+        printf("SOLO L=%d ms/token=%.1f tok/s=%.2f graph_captures=%llu replays=%llu fails=%llu\n", L,
+               1e3 * solo / r->n_gen, r->n_gen / solo, cap1 - cap0, rep1 - rep0, fail1 - fail0);
         printf("@assay metric step=1 solo_tps=%.3f\n", r->n_gen / solo);
     }
     for (int i = 0; ok && i < n_slots; i++) {
