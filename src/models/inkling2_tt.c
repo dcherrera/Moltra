@@ -113,6 +113,11 @@ struct pn_ik_tt {
     pn_tt_ikres_buffer hist_a[PN_IK_MAX_SLOTS], hist_f[PN_IK_MAX_SLOTS];
     uint8_t ring_a[PN_IK_MAX_SLOTS], ring_f[PN_IK_MAX_SLOTS]; /* each ring's oldest row */
     pn_tt_activation in3s, msg4, msg_v[PN_IK_CTRL], head_x;
+    /* PN_IK_TT_CTL=2 / 3 (build 19): a loop visit's FFN mix and its messages also to the pool (their pieces), the FFN
+     * controller's gates and norm one ikres descriptor at two / three pieces; PN_IK_TT_CTL_NORMS=1 the controller's
+     * two norms from the pieces too (a one-row ikres mix: the row's rms norm) */
+    int ikctl, ikctl_norms;
+    pn_tt_activation fg, fg_v[2]; /* forget, then gain: CTL's gates operand */
     int keep_out;                                             /* the MoE leaves its output on the card */
     int head_in_ready;                                        /* the head's input is on the card (head_in) */
     float *host_e;                                            /* [n_embd] */
@@ -426,6 +431,10 @@ static const char *ik_tt_control(pn_ik_tt *t, int il, int c, const pn_tt_activat
     return NULL;
 }
 
+#define IK_TT_POOL 128u /* stream vectors a token: the embedding, then two a visit (bump-allocated per token) */
+#define IK_TT_XV (IK_TT_POOL - 5u)   /* PN_IK_TT_CTL: the loop visit's FFN mix output (its pieces) */
+#define IK_TT_MSGV (IK_TT_POOL - 4u) /* and its four messages; the bump allocation stops below IK_TT_XV */
+
 /* pn_ik_tt_projections: the visit's three mixed inputs (and messages) up; the controllers, the attention norms
  * (attn_norm on a sliding-window layer, q / k / v norms on a global one) and every projection on the card; only the
  * projections' rows come back. nrm[0] stays as the gate's input. */
@@ -491,6 +500,28 @@ static int ik_tt_qkv(void *user, int il, const float *in3, const float *msgs, fl
     return 0;
 }
 
+/* PN_IK_TT_CTL, a loop visit's FFN side from the stream: the controller's norms (the strips', or the pieces' by a
+ * one-row ikres mix) and its three matvecs as ik_tt_control's, forget and gain into fg, then one ikres CTL: the
+ * gates at the pool's pieces and the FFN norm into the MoE's input strip. NULL, or the failed step. */
+static const char *ik_tt_ffn_ctl(pn_ik_tt *t, int il) {
+    const uint32_t xv = IK_TT_XV, mv = IK_TT_MSGV + 3u;
+
+    if (t->ikctl_norms ? pn_tt_ikres_mix(t->ikr, &xv, 1u, 1u, &t->q_ffn[il], NULL, &t->g0) != 0 ||
+                           pn_tt_ikres_mix(t->ikr, &mv, 1u, 1u, &t->q_ffn[il], NULL, &t->g1) != 0
+                     : pn_tt_rms_norm(t->device, &t->n_unit, &t->in_s[0], &t->g0) != 0 ||
+                           pn_tt_rms_norm(t->device, &t->n_unit, &t->msg_v[3], &t->g1) != 0)
+        return "control norms";
+    if (pn_tt_matvec_resident(t->device, &t->w_down[il][3], &t->g, &t->d) != 0)
+        return "control down";
+    if (pn_tt_matvec_enqueue(t->device, &t->w_gain[il][3], &t->d, &t->fg_v[1]) != 0 ||
+        pn_tt_matvec_enqueue(t->device, &t->w_forget[il][3], &t->d, &t->fg_v[0]) != 0 ||
+        pn_tt_matvec_flush(t->device) != 0)
+        return "control gain / forget";
+    if (pn_tt_ikres_ctl(t->ikr, xv, mv, &t->fg, &t->g_ffn[il], t->ikctl == 3, &t->normed) != 0)
+        return "control gates (ikres)";
+    return NULL;
+}
+
 /* pn_ik_tt_projections, a loop visit's FFN side: the controller and the FFN norm, into the MoE's input strip. */
 /* x NULL: the input (in_s[0]) and the message (msg_v[3]) are on the card already (the stream). */
 static int ik_tt_ffn(void *user, int il, const float *x, const float *msg) {
@@ -503,6 +534,8 @@ static int ik_tt_ffn(void *user, int il, const float *x, const float *msg) {
     if (x && (pn_tt_activation_upload(t->device, &t->in_s[0], x, (uint32_t)E) != 0 ||
               pn_tt_activation_upload(t->device, &t->msg_s, msg, (uint32_t)E) != 0))
         step = "up";
+    else if (!x && t->ikctl)
+        step = ik_tt_ffn_ctl(t, il);
     else if ((step = ik_tt_control(t, il, 3, &t->in_s[0], m, &t->ctl)) == NULL &&
              pn_tt_rms_norm(t->device, &t->n_ffn[il], &t->ctl, &t->normed) != 0)
         step = "ffn norm";
@@ -728,7 +761,6 @@ int pn_ik_tt_projections(pn_ik_tt *t) {
 
 /* ===== pn_ik_tt_stream: the residual stream on the card ================================================== */
 
-#define IK_TT_POOL 128u /* stream vectors a token: the embedding, then two a visit (bump-allocated per token) */
 
 typedef struct {
     uint32_t v[16];
@@ -787,6 +819,17 @@ static const char *ik_tt_mix(pn_ik_tt *t, const ik_tt_rows *rows, uint32_t last,
     return pn_tt_ikres_mix(t->ikr, r, n, nq, q, g, out) != 0 ? "mix" : NULL;
 }
 
+/* ik_tt_mix without a norm, its nq outputs also pool vectors pool_out.. (PN_IK_TT_CTL). NULL, or the step. */
+static const char *ik_tt_mix_pool(pn_ik_tt *t, const ik_tt_rows *rows, uint32_t last, const pn_tt_ikres_buffer *q,
+                                  uint32_t nq, const pn_tt_activation *out, uint32_t pool_out) {
+    uint32_t r[16], n = 0;
+
+    for (uint32_t i = 0; i < rows->n; i++)
+        r[n++] = rows->v[rows->n - 1u - i];
+    r[n++] = last;
+    return pn_tt_ikres_mix_pool(t->ikr, r, n, nq, q, out, pool_out) != 0 ? "mix to the pool" : NULL;
+}
+
 /* One conv ring step: order oldest first, then the ring's oldest row moves on. */
 static void ik_tt_ring(uint8_t *head, uint32_t order[3]) {
     for (uint32_t k = 0; k < 3u; k++)
@@ -807,7 +850,7 @@ static const char *ik_tt_stream_visit(pn_ik_tt *t, pn_ik_state *st, int il, int 
     double t0 = ik_now();
     const char *step = NULL;
 
-    if (c2 >= IK_TT_POOL)
+    if (c2 >= IK_TT_XV)
         return "pool";
     if (L->attn_query) {
         if (t->bridge)
@@ -844,8 +887,12 @@ static const char *ik_tt_stream_visit(pn_ik_tt *t, pn_ik_state *st, int il, int 
         return "post-attention conv";
     ik_st_add(t, IK_ST_CONVA, t0);
     t0 = ik_now();
-    if ((step = ik_tt_mix(t, blocks, a, &t->q_ffn[il], 1u, has_msgs ? NULL : &t->g_ffn[il],
-                          has_msgs ? &t->in_s[0] : &t->normed)) != NULL)
+    if (has_msgs && t->ikctl)
+        step = ik_tt_mix_pool(t, blocks, a, &t->q_ffn[il], 1u, &t->in_s[0], IK_TT_XV);
+    else
+        step = ik_tt_mix(t, blocks, a, &t->q_ffn[il], 1u, has_msgs ? NULL : &t->g_ffn[il],
+                         has_msgs ? &t->in_s[0] : &t->normed);
+    if (step)
         return step;
     ik_st_add(t, IK_ST_FMIX, t0);
     t0 = ik_now();
@@ -926,7 +973,8 @@ static int ik_tt_token(void *user, pn_ik_state_t *st, const float *x, float tau,
 
             if (pass > 0) {
                 t0 = ik_now();
-                step = ik_tt_mix(t, &bank, bank_out, &t->q_msg[ip], PN_IK_CTRL, NULL, &t->msg4);
+                step = t->ikctl ? ik_tt_mix_pool(t, &bank, bank_out, &t->q_msg[ip], PN_IK_CTRL, &t->msg4, IK_TT_MSGV)
+                              : ik_tt_mix(t, &bank, bank_out, &t->q_msg[ip], PN_IK_CTRL, NULL, &t->msg4);
                 ik_st_add(t, IK_ST_MSG, t0);
             }
             if (!step)
@@ -1103,6 +1151,21 @@ int pn_ik_tt_stream(pn_ik_tt *t, int mode) {
     }
     for (int j = 0; j < PN_IK_CTRL; j++)
         t->msg_v[j] = ik_tt_view(&t->msg4, (uint32_t)j * ET, ET);
+    t->ikctl = getenv("PN_IK_TT_CTL") ? (int)strtol(getenv("PN_IK_TT_CTL"), NULL, 10) : 0;
+    t->ikctl_norms = getenv("PN_IK_TT_CTL_NORMS") && strcmp(getenv("PN_IK_TT_CTL_NORMS"), "0") != 0;
+    if (t->ikctl && (t->ikctl != 2 && t->ikctl != 3)) {
+        fprintf(stderr, "inkling2_tt: PN_IK_TT_CTL is 2 or 3 (the pieces)\n");
+        return -1;
+    }
+    if (t->ikctl) {
+        if (pn_tt_activation_alloc(t->device, 2u * ET, &t->fg) != 0)
+            return -1;
+        t->fg_v[0] = ik_tt_view(&t->fg, 0u, ET);
+        t->fg_v[1] = ik_tt_view(&t->fg, ET, ET);
+        fprintf(stderr, "inkling2_tt: the FFN controller in ikres armed (PN_IK_TT_CTL=%d: x and the message at %s; "
+                        "the controller's norms from the %s)\n",
+                t->ikctl, t->ikctl == 3 ? "three pieces" : "h + m", t->ikctl_norms ? "pieces" : "bf16 strips");
+    }
     t->stream = mode;
     t->m->token_fn = ik_tt_token;
     t->m->token_user = t;
