@@ -1846,6 +1846,21 @@ static void moe_explain_failure(pn_tt_device *device, struct pn_tt_moe *moe)
 }
 
 /** CENSUS: charge the members' busy-clock deltas since the last read to the phase just awaited. */
+uint32_t pn_tt_moe_busy(pn_tt_device *device, uint32_t (*w)[4], uint32_t max, uint32_t router[4], int *have_router)
+{
+    struct pn_tt_moe *moe = device ? device->moe : NULL;
+    uint32_t n = 0;
+
+    *have_router = 0;
+    if (!moe)
+        return 0;
+    *have_router = moe->router.running && pn_tt_queue_busy(device, &moe->router.queue, router) == FT_TT_OK;
+    for (uint32_t m = 0; m < moe->member_count && n < max; m++)
+        if (moe->member[m].running && pn_tt_queue_busy(device, &moe->member[m].queue, w[n]) == FT_TT_OK)
+            n++;
+    return n;
+}
+
 static void moe_census(pn_tt_device *device, struct pn_tt_moe *moe, double await_seconds)
 {
     const uint32_t row = moe->census_phase < 3u ? moe->census_phase : 0u;

@@ -5,9 +5,12 @@
  * @brief  What a live dictation costs on a real model: pn_asr_stream_* over each clip of a list, pushed in fixed
  *         pieces, and over all the clips back to back as one long dictation (until the longest pass).
  *
- *   asr_stream_bench --model M --list L [--piece S (0.5)] [--interval S (2)] [--ctx N]
- *       L: "<id>\t<WAV path>[\t...]" lines. One load. Per clip: "C <id> <audio_s> <updates> <live text> | <finish
- *       text>" (escaped). For every update of the long run: "U <audio_s> <decode_ms>". Then a summary: re-decode
+ *   asr_stream_bench --model M --list L [--piece S (0.5)] [--interval S (2)] [--ctx N] [--tail S (0)]
+ *       [--live F] [--finish F] [--clips-only]
+ *       L: "<id>\t<WAV path>[\t<reference>]" lines (a relative path is the list's directory's). One load. Each clip
+ *       is pushed, then S seconds of zeros (the quiet a dictation ends on). Per clip: "C <id> <audio_s> <updates>
+ *       <live text> | <finish text>" (escaped); with --live / --finish a JSONL row {id, ref, hyp} of each for asr_wer,
+ *       and at the end how many clips the finish text equals the live text. For every update of the long run: "U <audio_s> <decode_ms>". Then a summary: re-decode
  *       time p50 / max per audio-length band, the share of updates under interval_s (the stream keeps up), and how
  *       many live texts still carry the prompt tags (<asr_text>, "language ") — 0 when the prefix path parses.
  * Not in the suite (a real model; ONE die or the CPU).
@@ -74,13 +77,45 @@ static float *load_16k(const char *path, size_t *n)
     return out;
 }
 
+/* A JSON row {id, ref, hyp} (asr_wer's input). */
+static void json_row(FILE *f, const char *id, const char *ref, const char *hyp)
+{
+    const char *k[3] = { "id", "ref", "hyp" }, *v[3] = { id, ref ? ref : "", hyp ? hyp : "" };
+    fputc('{', f);
+    for (int i = 0; i < 3; i++) {
+        fprintf(f, "%s\"%s\":\"", i ? "," : "", k[i]);
+        for (const unsigned char *c = (const unsigned char *)v[i]; *c; c++)
+            if (*c == '"' || *c == '\\')
+                fprintf(f, "\\%c", *c);
+            else if (*c < 0x20)
+                fprintf(f, "\\u%04x", *c);
+            else
+                fputc(*c, f);
+        fputc('"', f);
+    }
+    fputs("}\n", f);
+}
+
 int main(int argc, char **argv)
 {
-    const char *model = NULL, *list = NULL;
-    double piece_s = 0.5, interval = 2.0;
-    int ctx = 0;
+    const char *model = NULL, *list = NULL, *live_path = NULL, *fin_path = NULL;
+    double piece_s = 0.5, interval = 2.0, tail_s = 0;
+    int ctx = 0, clips_only = 0;
+    for (int i = 1; i < argc; i++)
+        if (!strcmp(argv[i], "--clips-only"))
+            clips_only = 1;
     for (int i = 1; i + 1 < argc; i += 2) {
-        if (!strcmp(argv[i], "--model"))
+        if (!strcmp(argv[i], "--clips-only")) {
+            i--;
+            continue;
+        }
+        if (!strcmp(argv[i], "--tail"))
+            tail_s = atof(argv[i + 1]);
+        else if (!strcmp(argv[i], "--live"))
+            live_path = argv[i + 1];
+        else if (!strcmp(argv[i], "--finish"))
+            fin_path = argv[i + 1];
+        else if (!strcmp(argv[i], "--model"))
             model = argv[i + 1];
         else if (!strcmp(argv[i], "--list"))
             list = argv[i + 1];
@@ -91,10 +126,20 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--ctx"))
             ctx = atoi(argv[i + 1]);
     }
-    if (!model || !list || piece_s <= 0) {
-        fprintf(stderr, "usage: asr_stream_bench --model M --list L [--piece S] [--interval S] [--ctx N]\n");
+    if (!model || !list || piece_s <= 0 || tail_s < 0) {
+        fprintf(stderr, "usage: asr_stream_bench --model M --list L [--piece S] [--interval S] [--ctx N] [--tail S]"
+                        " [--live F] [--finish F] [--clips-only]\n");
         return 2;
     }
+    FILE *lj = live_path ? fopen(live_path, "w") : NULL, *fj = fin_path ? fopen(fin_path, "w") : NULL;
+    if ((live_path && !lj) || (fin_path && !fj)) {
+        fprintf(stderr, "asr_stream_bench: cannot write the JSONL output\n");
+        return 1;
+    }
+    char dir[2048] = ".";
+    const char *slash = strrchr(list, '/');
+    if (slash && (size_t)(slash - list) < sizeof dir)
+        snprintf(dir, sizeof dir, "%.*s", (int)(slash - list), list);
     char err[256];
     pn_open_opts oo = { NULL, 0, NULL, NULL, NULL, ctx };
     pn_model *m = pn_open(model, &oo, err, sizeof err);
@@ -108,13 +153,23 @@ int main(int argc, char **argv)
     size_t piece = (size_t)(piece_s * 16000), all_n = 0, all_cap = 0;
     float *all = NULL;
     char line[4096];
-    int tagged = 0, clips = 0;
+    int tagged = 0, clips = 0, same = 0;
+    size_t tail = (size_t)(tail_s * 16000);
     while (fgets(line, sizeof line, lf)) {
-        char *id = strtok(line, "\t\r\n"), *path = strtok(NULL, "\t\r\n");
+        char *id = strtok(line, "\t\r\n"), *path = strtok(NULL, "\t\r\n"), *ref = strtok(NULL, "\r\n");
+        char full[4096];
+        if (path && path[0] != '/')
+            snprintf(full, sizeof full, "%s/%s", dir, path);
         size_t n = 0;
-        float *x = id && path ? load_16k(path, &n) : NULL;
-        if (!x)
+        float *x = id && path ? load_16k(path[0] == '/' ? path : full, &n) : NULL;
+        float *g = x && tail ? realloc(x, (n + tail) * sizeof(float)) : x;
+        if (!g) {
+            free(x);
             continue;
+        }
+        x = g;
+        memset(x + n, 0, tail * sizeof(float));
+        n += tail;
         if (all_n + n > all_cap) {
             all_cap = (all_n + n) * 2;
             all = realloc(all, all_cap * sizeof(float));
@@ -136,6 +191,12 @@ int main(int argc, char **argv)
         printf(" | ");
         print_escaped(f == 0 ? fin.text : "(finish failed)");
         putchar('\n');
+        fflush(stdout);
+        if (lj)
+            json_row(lj, id, ref, info.text);
+        if (fj)
+            json_row(fj, id, ref, f == 0 ? fin.text : "");
+        same += f == 0 && info.text && strcmp(info.text, fin.text) == 0;
         tagged += info.text && (strstr(info.text, "<asr_text>") || strncmp(info.text, "language ", 9) == 0);
         clips++;
         if (f == 0)
@@ -144,6 +205,17 @@ int main(int argc, char **argv)
         free(x);
     }
     fclose(lf);
+    if (lj)
+        fclose(lj);
+    if (fj)
+        fclose(fj);
+    printf("clips %d, the finish text equals the live text in %d\n", clips, same);
+    if (clips_only) {
+        free(all);
+        pn_state_free(st);
+        pn_model_free(m);
+        return 0;
+    }
 
     /* one long dictation: every clip back to back */
     double *ms[BANDS] = { 0 };

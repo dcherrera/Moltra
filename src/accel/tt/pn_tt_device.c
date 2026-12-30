@@ -3164,6 +3164,34 @@ void pn_tt_device_wait_report(pn_tt_device *device, double tokens)
         pn_tt_wait_line(device, &device->eltwise.queue, "eltwise", tokens);
 }
 
+/* One residency's busy words into w[n] when it runs; the next n. */
+static uint32_t busy_residency(pn_tt_device *device, const pn_tt_residency *r, uint32_t (*w)[4], uint32_t n,
+                               uint32_t max) {
+    return n < max && r->running && pn_tt_queue_busy(device, &r->queue, w[n]) == FT_TT_OK ? n + 1u : n;
+}
+
+uint32_t pn_tt_device_reduce_busy(pn_tt_device *device, uint32_t (*w)[4], uint32_t max) {
+    uint32_t n = 0;
+
+    if (!device)
+        return 0;
+    n = busy_residency(device, &device->reduce, w, n, max);
+    for (uint32_t m = 0; m + 1u < device->reduce_members; m++)
+        n = busy_residency(device, &device->reduce_member[m], w, n, max);
+    return n;
+}
+
+uint32_t pn_tt_device_eltwise_busy(pn_tt_device *device, uint32_t (*w)[4], uint32_t max) {
+    uint32_t n = 0;
+
+    if (!device)
+        return 0;
+    n = busy_residency(device, &device->eltwise, w, n, max);
+    for (uint32_t m = 0; m + 1u < device->eltwise_members; m++)
+        n = busy_residency(device, &device->eltwise_member[m], w, n, max);
+    return n;
+}
+
 uint32_t pn_tt_device_group_busy(pn_tt_device *device, uint32_t (*w)[4], uint32_t max) {
     uint32_t n = 0;
 
