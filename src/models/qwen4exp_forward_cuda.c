@@ -712,11 +712,14 @@ pn_qwen4exp_cuda *pn_qwen4exp_cuda_new(const pn_qwen4exp_model *m, const pn_qwen
         (g->mtp && pn_q4c_mtp_dies(g) != 0))
         goto fail;
     pn_q4c_ledger_init(g);
+    /* The engram on the trunk dies goes up after the trunk and the scratch (its plan needs their
+     * room) but before the release, which drops the engram file's pages too. */
+    const int trunk_engram = pn_q4c_engram_on_trunk(g);
     const int uploaded = pn_q4c_trunk_acquire(g) == 0 && pn_q4c_weights_upload(g) == 0 &&
-                         pn_q4c_side_upload(g) == 0;
+                         pn_q4c_side_upload(g) == 0 &&
+                         (!trunk_engram || (buffers_alloc(g) == 0 && pn_q4c_engram_trunk_upload(g) == 0));
     pn_q4c_trunk_release(g);   /* a coded trunk's bytes now live on the dies only */
-    if (!uploaded || (g->mtp && pn_q4c_mtp_upload(g) != 0) || buffers_alloc(g) != 0 ||
-        (pn_q4c_engram_on_trunk(g) && pn_q4c_engram_trunk_upload(g) != 0))
+    if (!uploaded || (g->mtp && pn_q4c_mtp_upload(g) != 0) || (!trunk_engram && buffers_alloc(g) != 0))
         goto fail;
     if (state_fit(g) != 0 || pn_q4c_seq_alloc(g, &g->seq[0]) != 0) {
         pn_q4c_ledger_print(g);
