@@ -33,6 +33,7 @@
 #include "../audio/resample.h"
 #include "../core/bpe_specials.h"
 #include "../core/engine.h"
+#include "../core/pn_log.h"
 #include "llama.h"
 #include "qwen3_asr_cache.h"
 #include "qwen3_asr_load.h"
@@ -170,8 +171,12 @@ static int redecode(pn_asr_stream *s, size_t from, size_t len, const char *prefi
 {
     float *x = NULL;
     size_t m = 0;
+    double t0 = now_ms();
     if (pn_resample(s->aud + from, len, s->rate, ASR_RATE, &x, &m) != 0)
         return -1;
+    if (getenv("PN_ASR_TRACE"))
+        pn_logf("qwen3-asr stream: chunk %d, %.2f s of audio at %d Hz, resample %.1f ms\n", s->chunk_id,
+                (double)len / s->rate, s->rate, now_ms() - t0);
     pn_asr_result r;
     char *raw = NULL;
     pn_asr_cache *cache = s->mode == PN_ASR_STREAM_DICTATE ? s->cache : NULL;
