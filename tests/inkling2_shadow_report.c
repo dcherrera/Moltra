@@ -4,7 +4,7 @@
  * Inkling 2 Mini: the shadow probe's report (inkling2_fwd_dump --shadow, inkling2_attnprobe.h). One visit's
  * attention perturbed at a time on the trajectory the dump ran, so no flip cascades.
  *
- *   inkling2_shadow_report [--k 8] SHADOW:ROUTING ...
+ *   inkling2_shadow_report [--k 8] [--embd 2304] SHADOW:ROUTING ...
  *
  * ROUTING is the same dump's OUT.routing.bin: the "base" variant (the trajectory's own attention replayed
  * through the shadow's post path) must pick the same set at every visit, or the report says FAIL.
@@ -38,6 +38,7 @@ typedef struct {
 
 static record *g_rec;
 static int g_n;
+static int g_embd = 2304; /* --embd: the model's width (the card replays' element counts) */
 
 static int cmp_i16(const void *a, const void *b) {
     return *(const int16_t *)a - *(const int16_t *)b;
@@ -151,10 +152,15 @@ int main(int argc, char **argv) {
     int k = 8, bad = 0, nlayers = 0, maxpos = 0, a = 1;
     int ord[9], card, base, nodense, vbase;
 
-    if (argc > 2 && strcmp(argv[1], "--k") == 0)
-        k = atoi(argv[2]), a = 3;
-    if (a >= argc || k < 1 || k > 16)
-        return fprintf(stderr, "usage: %s [--k 8] SHADOW:ROUTING ...\n", argv[0]), 2;
+    for (; a + 1 < argc && argv[a][0] == '-'; a += 2)
+        if (strcmp(argv[a], "--k") == 0)
+            k = atoi(argv[a + 1]);
+        else if (strcmp(argv[a], "--embd") == 0)
+            g_embd = atoi(argv[a + 1]);
+        else
+            return fprintf(stderr, "unknown option %s\n", argv[a]), 2;
+    if (a >= argc || k < 1 || k > 16 || g_embd < 1)
+        return fprintf(stderr, "usage: %s [--k 8] [--embd 2304] SHADOW:ROUTING ...\n", argv[0]), 2;
     g_rec = calloc(MAX_REC, sizeof(record));
     vbase = vindex("base");
     for (; a < argc; a++) {
@@ -364,12 +370,13 @@ int main(int argc, char **argv) {
         static const char *const model[4] = {"ref64", "mixcard", "mixc32", "mixc32"};
 
         printf("\nthe card replays on the shadow's states (flips vs ref64 and vs the CPU model; the mix output's share "
-               "equal to the model's bf16 and within 1 ulp; the card router's set == the CPU router's on the same "
-               "input):\n");
+               "unequal to the model's bf16 and beyond 1 ulp, over every element of every record; the card router's set "
+               "== the CPU router's on the same input):\n");
         for (int i = 0; i < 4; i++) {
             const int v = vindex(rp[i]), mv = vindex(model[i]);
             double qmin, wmin, rmin;
             const double q = mean_rec(v, 2, &qmin), w = mean_rec(v, 3, &wmin), r = mean_rec(v, 4, &rmin);
+            const double e = (double)g_embd * ran(v);
 
             if (!ran(v)) {
                 printf("  %-9s not run\n", rp[i]);
@@ -378,7 +385,8 @@ int main(int argc, char **argv) {
             printf("  %-9s %5d records  vs ref64 %5d  vs %-7s %5d (its own %5d)", rp[i], ran(v), flips(v, k, -1, 0, MAX_POS, 0),
                    model[i], flips_vs(v, mv, k), flips(mv, k, -1, 0, MAX_POS, 0));
             if (!isnan(q))
-                printf("  equal mean %.6f min %.4f  within-ulp mean %.6f min %.4f", q, qmin, w, wmin);
+                printf("  unequal %.0f (%.6f), beyond 1 ulp %.0f (%.6f)", q * ran(v), q * ran(v) / e, w * ran(v),
+                       w * ran(v) / e);
             if (!isnan(r))
                 printf("  router sets equal %.6f (%d differ)", r, (int)lround((1.0 - r) * ran(v)));
             printf("\n");

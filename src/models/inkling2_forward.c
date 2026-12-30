@@ -963,8 +963,9 @@ static int shadow_same_set(const int16_t *a, const int16_t *b, int k) {
 
 /* A kind-7 variant at the visit: the FFN mix of `rows` on the card (or ref64's router input), then the loop
  * controller and norm on the CPU, then the CPU's router and, with PN_IK_RP_ROUTE, the card's (its ids recorded).
- * g_sh_err[vi]: the mix output's share equal to its model's packed bf16 nearest-even (the card's packing), its share
- * within one bf16 ulp of it, 1 / 0 for the card router's set == the CPU's. A failed replay fails the step. */
+ * g_sh_err[vi]: the mix output's elements not equal to its model's packed bf16 nearest-even (the card's packing), its
+ * elements beyond one bf16 ulp of it (counts), 1 / 0 for the card router's set == the CPU's. A failed replay fails the
+ * step. */
 static void shadow_replay(const pn_ik_model *m, const pn_ik_layer *L, int il, int vi, const float *const *rows, int nr,
                           const float *msgs, float *x, int16_t *ids, float *sel) {
     const pn_ik_probe_variant *V = &pn_ik_probe_variants[vi];
@@ -981,7 +982,7 @@ static void shadow_replay(const pn_ik_model *m, const pn_ik_layer *L, int il, in
     }
     if (V->flags & (PN_IK_RP_MIX | PN_IK_RP_MIX32)) {
         const float *mo = g_sh_m + (size_t)shadow_vindex(V->flags & PN_IK_RP_MIX32 ? "mixc32" : "mixcard") * (size_t)E;
-        long equal = 0, within = 0;
+        int differ = 0, beyond = 0;
 
         ok = m->replay_mix(m->replay_user, il, rows, nr, !msgs, (V->flags & PN_IK_RP_MIX32) != 0, x) == 0;
         for (int i = 0; ok && i < E; i++) {
@@ -989,12 +990,12 @@ static void shadow_replay(const pn_ik_model *m, const pn_ik_layer *L, int il, in
             int ex;
 
             (void)frexpf(b, &ex);
-            equal += x[i] == b;
-            within += fabsf(x[i] - b) <= (b == 0.0f ? 0.0f : ldexpf(1.0f, ex - 8));
+            differ += x[i] != b;
+            beyond += fabsf(x[i] - b) > (b == 0.0f ? 0.0f : ldexpf(1.0f, ex - 8));
         }
         if (ok) {
-            g_sh_err[vi][0] = (float)equal / (float)E;
-            g_sh_err[vi][1] = (float)within / (float)E;
+            g_sh_err[vi][0] = (float)differ; /* counts: exact (a share would be an inexact division here) */
+            g_sh_err[vi][1] = (float)beyond;
         }
         memcpy(g_sh_m + (size_t)vi * (size_t)E, x, (size_t)E * sizeof(float));
         if (msgs) {

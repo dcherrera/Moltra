@@ -195,7 +195,7 @@ int main(int argc, char **argv) {
                 sets &= same_set(rp[i].ids[v], rp[i].ids[pairs[p][1]], k);
                 cpu_off &= cpu[i].ids[v][0] == -1;
                 if (pn_ik_probe_variants[v].flags & (PN_IK_RP_MIX | PN_IK_RP_MIX32))
-                    equal &= rp[i].rec[v][2] == 1.0f, within &= rp[i].rec[v][3] == 1.0f;
+                    equal &= rp[i].rec[v][2] == 0.0f, within &= rp[i].rec[v][3] == 0.0f;
                 if (pn_ik_probe_variants[v].flags & PN_IK_RP_ROUTE)
                     routes &= rp[i].rec[v][4] == 1.0f;
             }

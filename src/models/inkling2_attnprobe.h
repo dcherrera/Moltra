@@ -74,8 +74,9 @@ enum {
  * kind 5: fixcard's attention (the card's) and the mix under `flags` (the card stream at the router); kind 6: c3s's
  * attention (the three-piece card form, build 17) and the mix under `flags`. kind 7 (with --replay): ref64's attention,
  * then the card itself under PN_IK_RP_* `flags` (the mix there, the router there, or both); its record's three error
- * slots hold the share of the mix output equal to its CPU model's (mixcard or mixc32) packed bf16 nearest-even, the
- * share within one bf16 ulp of it, and 1 / 0 for the card router's set == the CPU router's on the same input. */
+ * slots hold the mix output's elements not equal to its CPU model's (mixcard or mixc32) packed bf16 nearest-even, its
+ * elements beyond one bf16 ulp of it (counts), and 1 / 0 for the card router's set == the CPU router's on the same
+ * input. */
 enum {
     PN_IK_RP_MIX = 1u,   /* the FFN mix (+ norm) on the card at hi / lo (its model: mixcard) */
     PN_IK_RP_MIX32 = 2u, /* the FFN mix (+ norm) on the card at three pieces (its model: mixc32) */
