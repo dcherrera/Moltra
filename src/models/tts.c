@@ -110,10 +110,12 @@ static size_t waterfall_cut(const char *s, size_t fit, int *bare)
 typedef struct {
     pn_tts_chunk *c;
     int n, cap;
-    int budget, first, max;   /* phonemes the open chunk may take: twice the last chunk's, at least first, at most max */
+    int budget, first, max;   /* phonemes the open chunk may take: grow x the last chunk's, at least first, at most max */
+    int grow;
+    int sentence_style;       /* pieces of a cut sentence are styled for the sentence */
 } chunk_list;
 
-static int push_chunk(chunk_list *l, const char *ps, size_t len, int pause_ms)
+static int push_chunk(chunk_list *l, const char *ps, size_t len, int pause_ms, int style_n)
 {
     if (l->n == l->cap) {
         int cap = l->cap ? l->cap * 2 : 16;
@@ -132,9 +134,10 @@ static int push_chunk(chunk_list *l, const char *ps, size_t len, int pause_ms)
     if (!(l->c[l->n].phonemes = strndup(ps, len)))
         return -1;
     l->c[l->n].pause_ms = l->n ? pause_ms : 0;
+    l->c[l->n].style_n = style_n;
     l->n++;
-    int twice = 2 * cp_count(ps, len);   /* it renders while this one plays (a short cut must not leave a long next) */
-    l->budget = twice < l->first ? l->first : twice > l->max ? l->max : twice;
+    int next = l->grow * cp_count(ps, len);   /* it renders while this one plays (a short cut must not leave a long next) */
+    l->budget = next < l->first ? l->first : next > l->max ? l->max : next;
     return 0;
 }
 
@@ -143,6 +146,7 @@ typedef struct {
     char *buf;
     size_t len, cap;
     int pause_ms;
+    int style_n;   /* the rest of a cut sentence, alone: its sentence's; else 0 */
 } pack_buf;
 
 static int pack_add(pack_buf *p, const char *ps)
@@ -165,15 +169,30 @@ static int pack_add(pack_buf *p, const char *ps)
 
 static int pack_flush(chunk_list *l, pack_buf *p)
 {
-    int rc = p->len ? push_chunk(l, p->buf, p->len, p->pause_ms) : 0;
+    int rc = p->len ? push_chunk(l, p->buf, p->len, p->pause_ms, p->style_n) : 0;
 
     p->len = 0;
+    p->style_n = 0;
     return rc;
 }
 
 static int pause_of(int set, int def)
 {
     return set < 0 ? 0 : set ? set : def;
+}
+
+/* Research overrides of a low-latency plan (A/B without a rebuild): PN_TTS_LL_FIRST (phonemes, 4-510),
+ * PN_TTS_LL_GROW (2-8), PN_TTS_LL_STYLE (0 / 1). */
+static void ll_overrides(chunk_list *l)
+{
+    const char *e;
+
+    if ((e = getenv("PN_TTS_LL_FIRST")) && atoi(e) >= 4 && atoi(e) < l->max)
+        l->first = l->budget = atoi(e);
+    if ((e = getenv("PN_TTS_LL_GROW")) && atoi(e) >= 2 && atoi(e) <= 8)
+        l->grow = atoi(e);
+    if ((e = getenv("PN_TTS_LL_STYLE")) && (e[0] == '0' || e[0] == '1') && !e[1])
+        l->sentence_style = e[0] == '1';
 }
 
 /* One sentence's phonemes into the chunk list: packed with the open chunk if it fits the
@@ -185,21 +204,25 @@ static int add_sentence(chunk_list *l, pack_buf *p, const char *ps, int pause_ms
 
     if (n == 0)
         return 0;
-    if (p->len && cp_count(p->buf, p->len) + 1 + n <= l->budget)
+    if (p->len && cp_count(p->buf, p->len) + 1 + n <= l->budget) {
+        p->style_n = 0;   /* sentences packed together: the chunk's own */
         return pack_add(p, ps);
+    }
     if (pack_flush(l, p) != 0)
         return -1;
     p->pause_ms = pause_ms;
+    int style_n = l->sentence_style && n > l->budget ? (n < l->max ? n : l->max) : 0;
     while (cp_count(ps, strlen(ps)) > l->budget) {
         int bare = 0, short_cut = l->budget < l->max;
         size_t cut = waterfall_cut(ps, cp_prefix(ps, l->budget), &bare);
-        if (push_chunk(l, ps, cut, p->pause_ms) != 0)
+        if (push_chunk(l, ps, cut, p->pause_ms, style_n) != 0)
             return -1;
         p->pause_ms = bare && short_cut ? PN_TTS_PAUSE_WORD_MS : PN_TTS_PAUSE_SPLIT_MS;
         ps += cut;
         while (*ps == ' ')
             ps++;
     }
+    p->style_n = style_n;
     return pack_add(p, ps);
 }
 
@@ -227,6 +250,10 @@ int pn_tts_plan(const pn_tts_backend *b, const char *text, const pn_tts_opts *o,
     if (strlen(text) > PN_TTS_MAX_CHARS)
         return snprintf(err, cap, "text is over %d characters", PN_TTS_MAX_CHARS), -1;
     l.first = l.budget = o->low_latency && b->first_chunk > 0 && b->first_chunk < l.max ? b->first_chunk : l.max;
+    l.grow = b->grow > 1 ? b->grow : 2;
+    l.sentence_style = l.first < l.max && b->sentence_style;
+    if (l.first < l.max)
+        ll_overrides(&l);
     if ((ns = pn_split_sentences(text, &s)) < 0)
         return snprintf(err, cap, "out of memory"), -1;
     for (long i = 0; i < ns; i++) {
@@ -330,7 +357,8 @@ int pn_tts_drive(const pn_tts_backend *b, const char *text, const pn_tts_opts *o
         size_t np = 0;
         double ts = now_s();
 
-        if (b->synth(b->self, c[k].phonemes, &o, pn_tts_chunk_seed(o.seed, k), &pcm, &np, err, cap) != 0) {
+        if (b->synth(b->self, c[k].phonemes, c[k].style_n, &o, pn_tts_chunk_seed(o.seed, k), &pcm, &np, err,
+                     cap) != 0) {
             rc = -1;
             break;
         }

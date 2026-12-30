@@ -45,13 +45,13 @@ static char *fake_phonemize(void *self, const char *s, const pn_tts_opts *o, int
     return p;
 }
 
-static int fake_synth(void *self, const char *ps, const pn_tts_opts *o, uint64_t seed, float **pcm, size_t *n,
-                      char *err, size_t cap)
+static int fake_synth(void *self, const char *ps, int style_n, const pn_tts_opts *o, uint64_t seed, float **pcm,
+                      size_t *n, char *err, size_t cap)
 {
     fake *f = self;
     size_t len = strlen(ps), tone = MS(10) * len, total = MS(100) * 2 + tone;
 
-    (void)o, (void)err, (void)cap;
+    (void)style_n, (void)o, (void)err, (void)cap;
     if (f->calls < 64) {
         snprintf(f->got[f->calls], sizeof(f->got[0]), "%s", ps);
         f->seeds[f->calls] = seed;
@@ -118,6 +118,29 @@ static void plan_case_first(const char *name, int max, int first, const char *te
     pn_tts_chunks_free(c, n);
 }
 
+/* A low-latency plan with the backend's grow and sentence_style; want_style = each chunk's style_n. */
+static void plan_case_ll(const char *name, int first, int grow, int style, const char *text, int want_n,
+                         const char *const *want_ps, const int *want_style)
+{
+    fake f;
+    pn_tts_backend b = make(&f, 510);
+    pn_tts_opts fast = { .low_latency = 1 };
+    b.first_chunk = first;
+    b.grow = grow;
+    b.sentence_style = style;
+    pn_tts_chunk *c = NULL;
+    char err[256] = "";
+    int oov = 0, n = pn_tts_plan(&b, text, &fast, &c, &oov, err, sizeof(err));
+
+    CHECK(n == want_n, "%s: %d chunks, want %d (%s)", name, n, want_n, err);
+    for (int i = 0; i < n && i < want_n; i++) {
+        CHECK(strcmp(c[i].phonemes, want_ps[i]) == 0, "%s: chunk %d \"%s\", want \"%s\"", name, i, c[i].phonemes,
+              want_ps[i]);
+        CHECK(c[i].style_n == want_style[i], "%s: chunk %d style %d, want %d", name, i, c[i].style_n, want_style[i]);
+    }
+    pn_tts_chunks_free(c, n);
+}
+
 static void plan_case(const char *name, int max, const char *text, const pn_tts_opts *o, int want_n,
                       const char *const *want_ps, const int *want_pause)
 {
@@ -161,6 +184,22 @@ static void test_plan_low_latency(void)
         const int pz[] = { 0 };
         plan_case_first("fast off", 510, 8, "Aaaaaa bb cccccc dddddddddddd eeee.", &d, 1, ps, pz);
         plan_case_first("no first chunk", 510, 0, "Aaaaaa bb cccccc dddddddddddd eeee.", &fast, 1, ps, pz);
+    }
+    {
+        /* grow 5: 8, then up to 30 (five times 6): two chunks; styles are the chunks' own */
+        const char *ps[] = { "aaaaaa", "bb cccccc dddddddddddd eeee." };
+        const int st[] = { 0, 0 };
+        plan_case_ll("grow 5", 8, 5, 0, "Aaaaaa bb cccccc dddddddddddd eeee.", 2, ps, st);
+    }
+    {
+        /* sentence style: every piece of the cut sentence (35 phonemes) is styled for it; a sentence packed after
+         * the rest of it makes that chunk its own again; a whole short sentence keeps its own */
+        const char *ps[] = { "aaaaaa", "bb cccccc dddddddddddd eeee.", "ff. g." };
+        const int st[] = { 35, 35, 0 };
+        plan_case_ll("sentence style", 8, 5, 1, "Aaaaaa bb cccccc dddddddddddd eeee. Ff. G.", 3, ps, st);
+        const char *ps2[] = { "aaaaaa", "bb cccccc dddddddddddd eeee. ff." };
+        const int st2[] = { 35, 0 };
+        plan_case_ll("sentence style packed", 8, 6, 1, "Aaaaaa bb cccccc dddddddddddd eeee. Ff.", 2, ps2, st2);
     }
 }
 

@@ -20,6 +20,9 @@
 
 /* A low-latency request's first chunk: ~1.4 s of speech (Kokoro reads ~17 phonemes a second). */
 #define KK_FIRST_CHUNK 24
+/* Each next chunk at most 4x the last: the K80 renders ~13 s of speech, the Mac CPU ~9 s, in the 1.4 s the first plays
+ * (fewer cuts than 2x: every cut costs prosody). */
+#define KK_GROW 4
 
 typedef struct {
     pn_kokoro *m;
@@ -64,19 +67,20 @@ static char *kk_phonemize(void *self, const char *sentence, const pn_tts_opts *o
     return ps;
 }
 
-static int kk_synth(void *self, const char *ps, const pn_tts_opts *o, uint64_t seed, float **pcm, size_t *n,
-                    char *err, size_t cap)
+static int kk_synth(void *self, const char *ps, int style_n, const pn_tts_opts *o, uint64_t seed, float **pcm,
+                    size_t *n, char *err, size_t cap)
 {
     kk_tts *k = self;
     int ids[PN_KOKORO_MAX_IDS], nid = pn_kokoro_phoneme_ids(k->m, ps, ids, PN_KOKORO_MAX_IDS - 2);
     pn_kokoro_out out;
+    int row = (style_n > nid ? (style_n < PN_KOKORO_VOICE_ROWS ? style_n : PN_KOKORO_VOICE_ROWS) : nid) - 1;
 
     if (nid == 0) {
         *pcm = NULL;
         *n = 0;
         return 0;
     }
-    if (pn_kokoro_synth(k->m, ids, nid, k->pack + (size_t)(nid - 1) * PN_KOKORO_STYLE, o->speed, seed, &out, err,
+    if (pn_kokoro_synth(k->m, ids, nid, k->pack + (size_t)row * PN_KOKORO_STYLE, o->speed, seed, &out, err,
                         cap) != 0)
         return -1;
     *pcm = out.pcm;
@@ -129,7 +133,7 @@ pn_tts_backend *pn_tts_kokoro_backend(const char *path, const struct pn_voc_ops 
     for (int i = 0; i < nv; i++)
         k->names[i] = pn_kokoro_voice_name(k->m, i);
     *b = (pn_tts_backend){ .self = k, .rate = PN_KOKORO_RATE, .max_phonemes = PN_KOKORO_MAX_IDS - 2,
-                           .normalize_default = 1, .first_chunk = KK_FIRST_CHUNK,
+                           .normalize_default = 1, .first_chunk = KK_FIRST_CHUNK, .grow = KK_GROW,
                            .on_die = ops && strcmp(ops->name, "cpu") != 0,
                            .begin = kk_begin, .phonemize = kk_phonemize,
                            .synth = kk_synth, .close = kk_close, .voices = kk_voices };
