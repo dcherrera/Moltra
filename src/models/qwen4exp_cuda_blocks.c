@@ -72,7 +72,7 @@ int pn_q4c_gdn_core(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     const pn_q4c_layer_state *st = &g->sq->st[p][il];
     pn_q4c_scratch *s = &dv->sc;
     fc_cuda_ctx *c = dv->ctx;
-    const int S = hp->ssm_state, nk = g->loc.nk, nv = g->loc.nv;
+    const int S = hp->ssm_state, nk = g->loc[dv->rank].nk, nv = g->loc[dv->rank].nv;
     if (g->row_seq)
         return pn_q4c_gdn_core_rows(g, dv, p, il, n);
     if (pn_q4c_gdn_proj(g, c, d, s, n) != 0)
@@ -81,7 +81,7 @@ int pn_q4c_gdn_core(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
         pn_q4c_mk_group_begin(g, c, 2);   /* beta, alpha and qkv each feed one of these */
         fc_sigmoid_ctx(c, s->beta, n * nv);
         fc_ssm_decay_gate_ctx(c, s->alpha, d->dt, d->a, s->gdec, nv);
-        fc_ssm_conv1d_silu_ctx(c, s->qkv, d->conv1d, st->conv_state, s->conv_out, g->loc.conv,
+        fc_ssm_conv1d_silu_ctx(c, s->qkv, d->conv1d, st->conv_state, s->conv_out, g->loc[dv->rank].conv,
                                hp->ssm_conv);
         pn_q4c_mk_group_end(g, c);
         fc_ssm_qknorm_gqa_ctx(c, s->conv_out, s->qg, s->kg, s->vg, nk, nv / nk, S, S * nk, S * nv,
@@ -91,7 +91,7 @@ int pn_q4c_gdn_core(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     } else {
         fc_sigmoid_ctx(c, s->beta, n * nv);
         fc_ssm_decay_gate_nx_ctx(c, s->alpha, d->dt, d->a, s->gdec, nv, n);
-        fc_ssm_conv1d_silu_seq_ctx(c, s->qkv, d->conv1d, st->conv_state, s->conv_out, g->loc.conv,
+        fc_ssm_conv1d_silu_seq_ctx(c, s->qkv, d->conv1d, st->conv_state, s->conv_out, g->loc[dv->rank].conv,
                                    hp->ssm_conv, n, NULL);
         fc_ssm_qknorm_gqa_nx_ctx(c, s->conv_out, s->qg, s->kg, s->vg, nk, nv / nk, S, S * nk,
                                  S * nv, hp->rms_eps, n);
@@ -153,7 +153,7 @@ static int qsa_step(pn_q4c *g, pn_q4c_die *dv, int p, int il, int pos) {
     const pn_q4c_layer_state *st = &g->sq->st[p][il];
     pn_q4c_scratch *s = &dv->sc;
     fc_cuda_ctx *c = dv->ctx;
-    const int hd = hp->head_dim_k, nh = g->loc.n_head;
+    const int hd = hp->head_dim_k, nh = g->qloc.n_head;
     const pn_q4c_weight *const w[3] = { &d->q, &d->k, &d->v };
     fc_buffer *const out[3] = { s->qfull, s->k, s->v };
     if (pn_q4c_matvec_parts(g, c, 3, w, s->m, out, 1) != 0)
@@ -170,7 +170,7 @@ int pn_q4c_qsa_rope_append(pn_q4c *g, pn_q4c_die *dv, int p, int il, const pn_q4
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     const pn_q4c_qsa *d = &g->layers[p][il].qsa;
     fc_cuda_ctx *c = dv->ctx;
-    const int hd = hp->head_dim_k, nh = g->loc.n_head, nkv = g->loc.n_head_kv;
+    const int hd = hp->head_dim_k, nh = g->qloc.n_head, nkv = g->qloc.n_head_kv;
     if (!g->dpos)
         return fc_attn_qknorm_rope_ctx(c, q, k, d->q_norm, d->k_norm, nh, nkv, hd, hp->rms_eps,
                                        hp->rope_dim, pos, hp->rope_theta) ||
@@ -190,7 +190,7 @@ int pn_q4c_qsa_rope_append(pn_q4c *g, pn_q4c_die *dv, int p, int il, const pn_q4
 
 int pn_q4c_kv_append(pn_q4c *g, fc_cuda_ctx *c, const pn_q4c_layer_state *st, fc_buffer *k,
                      fc_buffer *v, int pos) {
-    const int hd = g->m->hp.head_dim_k, nkv = g->loc.n_head_kv;
+    const int hd = g->m->hp.head_dim_k, nkv = g->qloc.n_head_kv;
     if (g->kv_type == PN_QWEN4EXP_KV_Q4) {   /* the Q4 body + its fp16 sink / window */
         fc_attn_kv_append_q4_ctx(c, k, v, st->k_cache, st->v_cache, st->k_sink, st->v_sink,
                                  st->k_win, st->v_win, nkv, hd, g->cap, pos, 1, g->kv_sink,
@@ -209,7 +209,7 @@ int pn_q4c_qsa_attend(pn_q4c *g, pn_q4c_die *dv, const pn_q4c_layer_state *st, f
                       fc_buffer *zq, fc_buffer *pos, fc_buffer *core) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     pn_q4c_scratch *s = &dv->sc;
-    const int hd = hp->head_dim_k, nh = g->loc.n_head, nkv = g->loc.n_head_kv;
+    const int hd = hp->head_dim_k, nh = g->qloc.n_head, nkv = g->qloc.n_head_kv;
     const int cr = hp->compress_ratio, budget = hp->idx_top_k / cr;
     const float scale = 1.0f / sqrtf((float)hd);
     if (pn_qwen4exp_kv_shadowed(g->kv_type))
@@ -232,7 +232,7 @@ static int qsa_prefill(pn_q4c *g, pn_q4c_die *dv, int p, int il, int pos, int n)
     const pn_q4c_layer_state *st = &g->sq->st[p][il];
     pn_q4c_scratch *s = &dv->sc;
     fc_cuda_ctx *c = dv->ctx;
-    const int hd = hp->head_dim_k, nh = g->loc.n_head, nkv = g->loc.n_head_kv;
+    const int hd = hp->head_dim_k, nh = g->qloc.n_head, nkv = g->qloc.n_head_kv;
     const int cr = hp->compress_ratio, budget = hp->idx_top_k / cr;
     if (pn_q4c_matvec_n(c, &d->q, s->m, s->qfull, n) || pn_q4c_matvec_n(c, &d->k, s->m, s->k, n) ||
         pn_q4c_matvec_n(c, &d->v, s->m, s->v, n) || pn_q4c_matvec_n(c, &d->idx_k, s->m, s->ki, n))
@@ -318,7 +318,7 @@ static int moe_up_fallback(pn_q4c *g, pn_q4c_die *dv, const pn_q4c_moe *d, int n
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     pn_q4c_scratch *s = &dv->sc;
     fc_cuda_ctx *c = dv->ctx;
-    const int k = hp->n_expert_used, ffl = g->loc.ff;
+    const int k = hp->n_expert_used, ffl = g->loc[dv->rank].ff;
     for (int t = 0; t < n; t++) {
         fc_buffer *x = n == 1 ? s->m : at(s->m, (size_t)t * (size_t)hp->n_embd);
         int rc = x ? read_selection(g, dv, t) : -1;
@@ -365,7 +365,7 @@ int pn_q4c_moe_up(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     const pn_q4c_moe *d = &g->layers[p][il].moe;
     pn_q4c_scratch *s = &dv->sc;
     fc_cuda_ctx *c = dv->ctx;
-    const int k = hp->n_expert_used, ffl = g->loc.ff;
+    const int k = hp->n_expert_used, ffl = g->loc[dv->rank].ff;
     if (pn_q4c_matvec_n(c, &d->router, s->m, s->logits_r, n) != 0)
         return -1;
     if (n == 1 && p == 0 && pn_qwen4exp_router_dump_on()) {   /* G3 replay dump: rank 0's routing */
@@ -405,7 +405,7 @@ int pn_q4c_moe_up(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     const int rc = !sh || pn_q4c_matvec_parts(g, c, 2, w, s->m, out, n) ? -1 : 0;
     pn_q4c_mk_group_end(g, c);
     if (rc == 0)
-        fc_moe_silu_mul_ctx(c, sg, su, sh, n * g->loc.sff);
+        fc_moe_silu_mul_ctx(c, sg, su, sh, n * g->loc[dv->rank].sff);
     if (n > 1)
         fc_buffer_free_view(sh);
     return rc;
@@ -417,7 +417,7 @@ int pn_q4c_moe_down(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     const pn_q4c_moe *d = &g->layers[p][il].moe;
     pn_q4c_scratch *s = &dv->sc;
     fc_cuda_ctx *c = dv->ctx;
-    const int k = hp->n_expert_used, out = g->loc.out, ff = hp->expert_ff;
+    const int k = hp->n_expert_used, out = g->loc[dv->rank].out, ff = hp->expert_ff;
     if (d->grouped && n == 1) {
         fc_moe_down_accum_ctx(c, d->exp_type, d->down_all, s->hidf, s->top_idx, s->top_wt, s->mol,
                               k, out, ff, d->down_stride);

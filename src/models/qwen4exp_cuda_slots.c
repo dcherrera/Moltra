@@ -47,11 +47,11 @@ static void free_views(fc_buffer **v, int count) {
 static int gdn_conv_row(pn_q4c *g, pn_q4c_die *dv, const pn_q4c_gdn *d, const pn_q4c_layer_state *st,
                         int t) {
     pn_q4c_scratch *s = &dv->sc;
-    const size_t conv = (size_t)g->loc.conv;
+    const size_t conv = (size_t)g->loc[dv->rank].conv;
     fc_buffer *v[2] = { row_view(s->qkv, t, conv), row_view(s->conv_out, t, conv) };
     const int rc = v[0] && v[1] ? 0 : -1;
     if (rc == 0)
-        fc_ssm_conv1d_silu_ctx(dv->ctx, v[0], d->conv1d, st->conv_state, v[1], g->loc.conv,
+        fc_ssm_conv1d_silu_ctx(dv->ctx, v[0], d->conv1d, st->conv_state, v[1], g->loc[dv->rank].conv,
                                g->m->hp.ssm_conv);
     free_views(v, 2);
     return rc;
@@ -64,7 +64,7 @@ int pn_q4c_row_pos(const pn_q4c *g, int t) {
 /* Row t of the GDN recurrence on sequence q's state. */
 static int gdn_recurrence_row(pn_q4c *g, pn_q4c_die *dv, const pn_q4c_layer_state *st, int t) {
     pn_q4c_scratch *s = &dv->sc;
-    const int S = g->m->hp.ssm_state, nv = g->loc.nv;
+    const int S = g->m->hp.ssm_state, nv = g->loc[dv->rank].nv;
     const size_t vh = (size_t)nv * (size_t)S;
     fc_buffer *v[6] = { row_view(s->qg, t, vh), row_view(s->kg, t, vh), row_view(s->vg, t, vh),
                         row_view(s->gdec, t, (size_t)nv), row_view(s->beta, t, (size_t)nv),
@@ -84,7 +84,7 @@ int pn_q4c_gdn_core_rows(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     const pn_q4c_gdn *d = &g->layers[p][il].gdn;
     pn_q4c_scratch *s = &dv->sc;
     fc_cuda_ctx *c = dv->ctx;
-    const int S = hp->ssm_state, nk = g->loc.nk, nv = g->loc.nv;
+    const int S = hp->ssm_state, nk = g->loc[dv->rank].nk, nv = g->loc[dv->rank].nv;
     if (pn_q4c_gdn_proj(g, c, d, s, n) != 0)
         return -1;
     /* beta, alpha and each row's qkv feed one of these; rows are different sequences (a verify
@@ -133,7 +133,7 @@ static int qsa_row(pn_q4c *g, pn_q4c_die *dv, int p, int il, int t) {
     const pn_q4c_layer_state *st = &q->st[p][il];
     pn_q4c_scratch *s = &dv->sc;
     fc_cuda_ctx *c = dv->ctx;
-    const int hd = hp->head_dim_k, nh = g->loc.n_head, nkv = g->loc.n_head_kv;
+    const int hd = hp->head_dim_k, nh = g->qloc.n_head, nkv = g->qloc.n_head_kv;
     const int pos = pn_q4c_row_pos(g, t);
     const int cr = hp->compress_ratio, budget = hp->idx_top_k / cr;
     const size_t nq = (size_t)nh * (size_t)hd, nk = (size_t)nkv * (size_t)hd;
@@ -176,7 +176,7 @@ int pn_q4c_qsa_core_rows(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     if (pn_q4c_matvec_parts(g, c, 4, w, s->m, out, n) ||
         (selects && pn_q4c_matvec_n(c, &d->idx_q, s->m, s->qi, n) != 0))
         return -1;
-    fc_attn_qz_split_ctx(c, s->qfull, s->q, s->zq, g->loc.n_head, hp->head_dim_k, n);
+    fc_attn_qz_split_ctx(c, s->qfull, s->q, s->zq, g->qloc.n_head, hp->head_dim_k, n);
     for (int t = 0; t < n; t++)
         if (qsa_row(g, dv, p, il, t) != 0)
             return -1;
@@ -216,7 +216,7 @@ int pn_q4c_slot_buffers(pn_q4c *g) {
                 return -1;
             if (s >= g->n_stage - 1 && !g->side && !dv->slot_logits &&
                 !(dv->slot_logits = fc_buffer_alloc_ctx(dv->ctx, (size_t)PN_Q4C_MAX_SEQ *
-                                                                     (size_t)g->loc.vocab *
+                                                                     (size_t)g->loc[dv->rank].vocab *
                                                                      sizeof(float))))
                 return -1;
         }
@@ -298,10 +298,9 @@ static size_t seq_bytes_die(const pn_q4c *g, int s, int p) {
      * checks the first sequence */
     size_t b = (size_t)pn_qwen4exp_stage_state_bytes(hp, g->n_stage, g->n_rank, s, g->kv_type,
                                                      g->idx_f16, g->cap);
-    (void)p;
     for (int il = g->layer_lo[s]; il < g->layer_lo[s + 1]; il++)
         if (hp->is_recurrent[il])
-            b += (size_t)g->loc.conv * (size_t)(hp->ssm_conv - 1) * F + S * S * (size_t)g->loc.nv * F;
+            b += (size_t)g->loc[p].conv * (size_t)(hp->ssm_conv - 1) * F + S * S * (size_t)g->loc[p].nv * F;
     if (hp->ple_layer >= 0 && s == g->ple_stage)
         b += (size_t)FC_PLE_RING_TOKENS * (size_t)hp->hc_count * (size_t)hp->n_embd * F;
     return b;
@@ -446,13 +445,13 @@ int pn_q4c_slots_finish(pn_q4c *g, int cur, int n, float *logits, int all) {
             fc_sync_ctx(g->shard[i].ctx);
     }
     pn_q4c_slog_lap(g, PN_Q4L_DRAIN);
-    const size_t vl = (size_t)g->loc.vocab;
     for (int p = 0; logits && !g->side && p < g->n_rank; p++)
         for (int t = 0; t < n; t++) {
+            const size_t vl = (size_t)g->loc[p].vocab;
             fc_buffer *row = row_view(g->die[last][p].slot_logits, t, vl);
             if (!row)
                 return -1;
-            fc_buffer_to_cpu_n(row, logits + (size_t)t * (size_t)hp->n_vocab + (size_t)p * vl,
+            fc_buffer_to_cpu_n(row, logits + (size_t)t * (size_t)hp->n_vocab + (size_t)g->loc[p].vocab0,
                                vl * sizeof(float));
             fc_buffer_free_view(row);
         }

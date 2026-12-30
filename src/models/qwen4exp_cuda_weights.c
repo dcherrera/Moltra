@@ -557,7 +557,7 @@ static int head_upload(pn_q4c *g) {
         fc_cuda_ctx *c = g->die[g->n_stage - 1][p].ctx;
         const size_t mark = pn_q4c_ledger_mark(c);
         pn_q4c_runs r = { 0 };
-        pn_q4c_runs_add(&r, (uint64_t)p * (uint64_t)g->loc.vocab, (uint64_t)g->loc.vocab);
+        pn_q4c_runs_add(&r, (uint64_t)g->loc[p].vocab0, (uint64_t)g->loc[p].vocab);
         if ((!g->side && pn_q4c_weight_runs(c, &m->output, &r, &g->lm_head[p], "output") != 0) ||
             hc_upload(c, &head, m->hp.hc_low_rank, g->hc_widen, &g->head[p]) != 0)
             return -1;
@@ -716,7 +716,7 @@ int pn_q4c_mtp_weights_upload(pn_q4c *g) {
 }
 
 void pn_q4c_mtp_weights_free(pn_q4c *g) {
-    for (int p = 0; p < 2; p++) {
+    for (int p = 0; p < PN_Q4C_MAX_RANK; p++) {
         hc_free(&g->mtp_head[p]);
         pn_q4c_weight_free(&g->mtp_eh[p]);
         fc_buffer_free(g->mtp_enorm[p]);
@@ -726,7 +726,7 @@ void pn_q4c_mtp_weights_free(pn_q4c *g) {
 }
 
 void pn_q4c_weights_free(pn_q4c *g) {
-    for (int p = 0; p < 2; p++) {
+    for (int p = 0; p < PN_Q4C_MAX_RANK; p++) {
         for (int il = 0; g->layers[p] && il < g->m->hp.n_layer + g->mtp; il++) {
             pn_q4c_layer *d = &g->layers[p][il];
             hc_free(&d->hc_attn);
