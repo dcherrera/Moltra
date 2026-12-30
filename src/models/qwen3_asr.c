@@ -304,13 +304,12 @@ int pn_asr_draft_after_prefix(pn_model *m, const int *draft, int nd, const uint3
 
 /* Prefill the prompt (audio rows from emb) and decode greedily. With keep > 0 the state's first keep rows are this
  * prompt's (qwen3_asr_cache.h): the state rewinds to them and only the rest is prefilled. With a draft (token ids
- * the text likely reads, from its start) the decode checks the draft in batched passes (the decoder's verify):
- * every token kept is the argmax after the tokens before it, so the text is the greedy decode's; a miss steps
- * until the draft is found again. The prompt's last n_prefix rows are the live prefix (token rows). When the draft
- * starts with the prefix, what it reads after it is appended to the prompt's rows in the prefill's own batched
- * pass (the decoder's verify), so the tokens the last pass wrote after this prefix cost no steps. With check_prefix
- * the same pass checks the prefix: *agreed = how many leading prefix tokens are the greedy one after the rows before
- * them (-1: not checked); all of them = the prompt's text is what the plain decode would write.
+ * the text likely reads after the prompt, which ends on the live prefix's n_prefix token rows) the prefill's own
+ * batched pass (the decoder's verify) checks the draft's rows appended to the prompt's, so the tokens the last pass
+ * wrote cost no steps; later misses check the rest in batched passes. Every token kept is the argmax after the
+ * tokens before it, so the text is the greedy decode's; a miss steps until the draft is found again. With
+ * check_prefix the same pass checks the prefix: *agreed = how many leading prefix tokens are the greedy one after
+ * the rows before them (-1: not checked); all of them = the prompt's text is what the plain decode would write.
  * out (max_new ids, NULL = none) gets the tokens generated; *drafted = tokens taken from the draft. Returns tokens
  * generated, or -1. */
 static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok_list *t, int audio_at, int n_audio,
@@ -338,10 +337,8 @@ static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok
     int split = t->n - n_prefix - 1;   /* the row before the prefix */
     int check = check_prefix && n_prefix > 0 && dec.verify && split > keep && split >= audio_at + n_audio &&
                 !(dump && dump[0]);
-    int nc = 0, dp = -1;   /* the draft's rows after the prefix (from draft[dp]), checked in the prefill's pass */
-    if (dec.verify && out && draft && nd > 0 && !(dump && dump[0]))
-        dp = pn_asr_draft_after_prefix(m, draft, nd, t->v + t->n - n_prefix, n_prefix);
-    if (dp >= 0 && dp < nd) {
+    int nc = 0, dp = 0;   /* the draft's first rows (it reads from after the prefix), checked in the prefill's pass */
+    if (dec.verify && out && draft && nd > 0 && !(dump && dump[0])) {
         nc = nd - dp < max_new - 1 ? nd - dp : max_new - 1;
         nc = nc < VERIFY_MAX ? nc : VERIFY_MAX;
     }
@@ -591,13 +588,11 @@ static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr
     int head_n = t.n;   /* the prompt before the prefix */
     if (push_prefix(model, &t, prefix) != 0)
         goto out;
-    int np = t.n - head_n;   /* a draft reads from the prefix on: past the prefix ids when it starts with them */
+    int np = t.n - head_n;   /* a draft reads from the prefix on: past the bytes the prefix's ids read */
     if (draft && np > 0) {
-        int with = nd >= np;
-        for (int i = 0; with && i < np; i++)
-            with = draft[i] == (int)t.v[head_n + i];
-        draft = with ? draft + np : NULL;
-        nd = with ? nd - np : 0;
+        int at = pn_asr_draft_after_prefix(model, draft, nd, t.v + head_n, np);
+        draft = at >= 0 ? draft + at : NULL;
+        nd = at >= 0 ? nd - at : 0;
     }
     int keep = cache ? pn_asr_cache_keep(cache, state, t.v, audio_at, stable) : 0;
     state->asr_tag = 0;   /* tagged again once this decode is whole */

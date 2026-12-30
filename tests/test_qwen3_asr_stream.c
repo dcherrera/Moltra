@@ -122,12 +122,14 @@ static void test_dictation(const float *x, size_t n)
     pn_asr_stream_info info;
     size_t chunk = 2 * SR, step = SR / 4, pushed = 0;
     int updates = 0, match = 1, chunk_id = 0, buffered_ok = 1;
-    int drafted = 0;   /* tokens the live passes took from the last pass's text */
+    int drafted = 0, more = 0, with_draft = 0;   /* tokens the live passes took from the last pass's text */
     char *raw = strdup(""), *want = NULL;
     for (; pushed + step <= n; pushed += step) {
         int u = pn_asr_stream_push(s, x + pushed, step);
         pn_asr_stream_get(s, &info);
         drafted += u > 0 ? pn_asr_last_drafted() : 0;
+        more += u > 0 ? pn_asr_last_verify_passes() : 0;
+        with_draft += u > 0 && pn_asr_last_drafted() > 0;
         if (u < 0)
             match = 0;
         if (u == 0 && (pushed + step) / chunk == (size_t)updates && info.decode_ms != 0)
@@ -147,7 +149,8 @@ static void test_dictation(const float *x, size_t n)
     pn_asr_stream_get(s, &info);
     printf("  %d updates over %.2f s; last \"%.40s\"\n", updates, info.audio_s, info.text);
     check(updates == (int)(pushed / chunk) && updates >= 3, "one re-decode per whole 2 s chunk, the tail waits");
-    printf("  live passes took %d tokens from the last pass's text\n", drafted);
+    printf("  live passes took %d tokens from the last pass's text (%d passes, %d batched passes after the "
+           "prefill's)\n", drafted, with_draft, more);
     check(match, "every update equals pn_asr_pass with the reference prefix");
     check(drafted > 0, "live passes take the last pass's text as a draft");
     check(buffered_ok, "a push that only buffers reports no decode time");
@@ -598,6 +601,34 @@ static void test_finish_live_default(const float *x)
     free(a);
 }
 
+/* A live pass whose draft is what it writes (the same audio and prefix as the pass that wrote it): the prefill's own
+ * pass takes the whole draft after the prefix, no more passes, the same text. */
+static void test_live_draft(const float *x, size_t n)
+{
+    char *raw0 = NULL, *first = pass_text(x, n, "", &raw0);
+    char *prefix = raw0 ? ref_prefix(raw0, 2) : NULL, *raw1 = NULL;
+    char *want = prefix ? pass_text(x, n, prefix, &raw1) : NULL;
+    int nt = 0;
+    const int *last = pn_asr_last_ids(&nt);
+    int *ids = nt > 0 ? malloc((size_t)nt * sizeof(int)) : NULL;
+    if (ids)
+        memcpy(ids, last, (size_t)nt * sizeof(int));
+    pn_asr_result r;
+    int rc = ids ? pn_asr_pass_draft(g_m, g_st, x, n, &g_opts, prefix, NULL, ids, nt, 0, &r, NULL) : -1;
+    int took = pn_asr_last_drafted(), more = pn_asr_last_verify_passes();
+    printf("  live draft: %d tokens taken, %d passes after the prefill's\n", took, more);
+    check(rc == 0 && want && strcmp(r.text, want) == 0 && took > 0 && more == 0,
+          "live draft: the prefill's own pass takes the draft after the prefix, same text");
+    if (rc == 0)
+        pn_asr_result_free(&r);
+    free(ids);
+    free(want);
+    free(raw1);
+    free(prefix);
+    free(first);
+    free(raw0);
+}
+
 /* The draft is found after a prefix by its bytes: a token and the two it was merged from read the same, either way
  * round; a draft that reads otherwise is not found. */
 static void test_draft_align(void)
@@ -655,6 +686,7 @@ int main(void)
         test_finish_live(x);
         test_finish_live_default(x);
         test_draft_align();
+        test_live_draft(x, 4 * SR);
     }
     free(x);
     pn_state_free(g_st);
