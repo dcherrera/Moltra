@@ -13,10 +13,12 @@
  * of interval_s; each chunk appends to the decoded audio and re-feeds ALL of it, with the prompt plus a prefix:
  * nothing for the first 2 chunks, then the previous raw output's tokens minus the last 5 (more while the decoded
  * prefix is not whole UTF-8). The raw output is prefix + generated text; the transcript is its parse. A tail
- * shorter than a chunk waits; finish decodes everything offline (pn_asr_transcribe: peak normalised, split past the
- * longest pass). The reference feeds streaming audio as given, so the re-decodes do not normalise. A dictation's
- * re-decodes share a cache (qwen3_asr_cache.h): each recomputes only the mel frames, encoder windows and decoder rows
- * the new audio changes, with the same result.
+ * shorter than a chunk waits; finish decodes everything offline (pn_asr_transcribe's result: peak normalised, split
+ * past the longest pass), through pn_asr_finish: the cache's rows reused and the live raw text checked as a draft in
+ * batched passes, so only the tail and the misses cost steps (PN_ASR_FINISH=offline: the plain offline decode).
+ * The reference feeds streaming audio as given, so the re-decodes do not normalise. A dictation's re-decodes share a
+ * cache (qwen3_asr_cache.h): each recomputes only the mel frames, encoder windows and decoder rows the new audio
+ * changes, with the same result.
  * Wake: every interval_s of new audio one re-decode of the last window_s seconds, no prefix; older audio is dropped.
  * pn_asr_stream_append + pn_asr_stream_update split a push for a caller that decodes off the push (the serve's
  * background sessions): append only buffers; update runs at most one re-decode, to the latest whole chunk, so a
@@ -63,6 +65,7 @@ struct pn_asr_stream {
     int updates;
     double decode_ms;
     pn_asr_cache *cache;      /* dictation: what the last re-decode computed (qwen3_asr_cache.h) */
+    int *ids, n_ids;          /* the last re-decode's raw text as token ids (the finish's draft) */
 };
 
 static double now_ms(void)
@@ -188,6 +191,14 @@ static int redecode(pn_asr_stream *s, size_t from, size_t len, const char *prefi
     free(s->text);
     s->raw = raw;
     s->text = r.text;
+    int k = 0;
+    const int *ids = pn_asr_last_ids(&k);
+    int *g = k > 0 ? realloc(s->ids, (size_t)k * sizeof(int)) : s->ids;
+    if (g) {
+        s->ids = g;
+        memcpy(s->ids, ids, (size_t)k * sizeof(int));
+    }
+    s->n_ids = g ? k : 0;
     s->updates++;
     s->decoded_end = s->base + from + len;
     return 0;
@@ -387,6 +398,7 @@ int pn_asr_stream_dictate(pn_asr_stream *s, double start_s)
     pn_asr_cache_clear(s->cache);
     free(s->raw);
     s->raw = NULL;
+    s->n_ids = 0;
     free(s->text);
     s->text = strdup("");
     s->stable = 0;
@@ -398,6 +410,9 @@ int pn_asr_stream_finish(pn_asr_stream *s, pn_asr_result *out)
     memset(out, 0, sizeof(*out));
     if (!s || s->n == 0)
         return -1;
+    const char *how = getenv("PN_ASR_FINISH");
+    if (s->mode == PN_ASR_STREAM_DICTATE && !(how && strcmp(how, "offline") == 0))
+        return pn_asr_finish(s->model, s->state, s->aud, s->n, s->rate, &s->opts, s->cache, s->ids, s->n_ids, out);
     return pn_asr_transcribe(s->model, s->state, s->aud, s->n, s->rate, &s->opts, NULL, NULL, out);
 }
 
@@ -410,6 +425,7 @@ void pn_asr_stream_close(pn_asr_stream *s)
     free(s->text);
     free(s->language);
     free(s->context);
+    free(s->ids);
     pn_asr_cache_free(s->cache);
     free(s);
 }

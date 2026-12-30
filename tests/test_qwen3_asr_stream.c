@@ -5,8 +5,9 @@
  * @brief  pn_asr_stream_* (qwen3_asr_stream.c) on the tiny Qwen3-ASR model, CPU: every live update equals a direct
  *         pn_asr_pass of the same audio with the reference's prefix, rebuilt here from the rule (no prefix for the
  *         first 2 chunks, then the raw output's tokens minus the last 5, backed off past split UTF-8); a tail shorter
- *         than a chunk waits; finish equals pn_asr_transcribe of all the audio; push sizes and a 48 kHz open do not
- *         change the samples; wake mode decodes only the last window and keeps no more, and dictate starts inside it;
+ *         than a chunk waits; finish equals pn_asr_transcribe of all the audio (so does pn_asr_finish with the offline
+ *         ids as its draft, one of them wrong, or an unrelated draft); push sizes and a 48 kHz open do not change the
+ *         samples; wake mode decodes only the last window and keeps no more, and dictate starts inside it;
  *         the longest pass refuses more audio (-2); trailing silence is reported; bad options are refused.
  *         append + update (the serve's background sessions): append only buffers; update runs ONE re-decode to the
  *         latest whole chunk (6 s of audio: one pass over 6 s, no prefix; the 3 chunks count, so the next pass has
@@ -152,8 +153,10 @@ static void test_dictation(const float *x, size_t n)
     check(fabs(info.audio_s - (double)pushed / SR) < 1e-9, "audio_s counts every pushed sample");
     pn_asr_result fin, off;
     int f = pn_asr_stream_finish(s, &fin);
+    int took = pn_asr_last_drafted();
     int o = pn_asr_transcribe(g_m, g_st, x, pushed, SR, &g_opts, NULL, NULL, &off);
     check(f == 0 && o == 0 && strcmp(fin.text, off.text) == 0, "finish equals pn_asr_transcribe of all the audio");
+    printf("  finish took %d tokens from the live text\n", took);
     if (f == 0)
         pn_asr_result_free(&fin);
     if (o == 0)
@@ -352,6 +355,52 @@ static void test_limits(const float *x)
     free(z);
 }
 
+/* pn_asr_finish = pn_asr_transcribe whatever the draft: the offline raw ids are taken whole (every token after the
+ * first from the batched check), one wrong id in them costs a few steps and the rest is still taken, an unrelated
+ * draft only costs its misses. */
+static void test_finish_draft(const float *x, size_t n)
+{
+    pn_asr_result off, fin;
+    char *raw = NULL;
+    char *direct = pass_text(x, n, "", &raw);   /* one piece, no prefix: the offline decode */
+    int nt = 0;
+    const int *last = pn_asr_last_ids(&nt);
+    int *ids = nt > 0 ? malloc((size_t)nt * sizeof(int)) : NULL;
+    if (ids)
+        memcpy(ids, last, (size_t)nt * sizeof(int));
+    int o = pn_asr_transcribe(g_m, g_st, x, n, SR, &g_opts, NULL, NULL, &off);
+    check(direct && o == 0 && strcmp(direct, off.text) == 0 && ids && nt == off.n_tokens && nt > 8,
+          "draft: the one-piece pass is the offline decode, its ids kept");
+    int f = pn_asr_finish(g_m, g_st, x, n, SR, &g_opts, NULL, ids, nt, &fin);
+    int took = pn_asr_last_drafted();
+    printf("  exact draft: %d of %d tokens drafted\n", took, f == 0 ? fin.n_tokens : -1);
+    check(f == 0 && o == 0 && strcmp(fin.text, off.text) == 0 && took == fin.n_tokens - 1,
+          "draft: the offline ids are taken whole, same text");
+    if (f == 0)
+        pn_asr_result_free(&fin);
+    if (ids && nt > 8) {
+        ids[5] = ids[5] == ids[6] ? ids[7] : ids[6];
+        f = pn_asr_finish(g_m, g_st, x, n, SR, &g_opts, NULL, ids, nt, &fin);
+        took = pn_asr_last_drafted();
+        printf("  one wrong id: %d of %d tokens drafted\n", took, f == 0 ? fin.n_tokens : -1);
+        check(f == 0 && o == 0 && strcmp(fin.text, off.text) == 0 && took >= fin.n_tokens - 6 &&
+                  took < fin.n_tokens - 1,
+              "draft: a wrong id is stepped past, the rest still taken, same text");
+        if (f == 0)
+            pn_asr_result_free(&fin);
+    }
+    const int junk[4] = { 1, 2, 3, 4 };
+    f = pn_asr_finish(g_m, g_st, x, n, SR, &g_opts, NULL, junk, 4, &fin);
+    check(f == 0 && o == 0 && strcmp(fin.text, off.text) == 0, "draft: an unrelated draft gives the same text");
+    if (f == 0)
+        pn_asr_result_free(&fin);
+    if (o == 0)
+        pn_asr_result_free(&off);
+    free(ids);
+    free(raw);
+    free(direct);
+}
+
 int main(void)
 {
     char path[256];
@@ -371,6 +420,7 @@ int main(void)
         test_rollback();
         test_limits(x);
         test_catch_up(x, n);
+        test_finish_draft(x, n);
     }
     free(x);
     pn_state_free(g_st);

@@ -52,6 +52,11 @@ struct tm_tensor *pn_llama_forward_metal(struct pn_model *model, uint32_t token,
 struct tm_tensor *pn_llama_prefill_metal(struct pn_model *model, const uint32_t *tokens,
                                          const float *const *embd_rows, int n_tokens, struct pn_state *state);
 
+/** n token rows on Metal (the contract of pn_llama_prefill_argmax): every row's greedy token, state->pos + n.
+ * 0, or -1 (state->pos is then where some prefix of the rows left it; the caller sets it back). */
+int pn_llama_prefill_argmax_metal(struct pn_model *model, const uint32_t *tokens, int n_tokens,
+                                  struct pn_state *state, int *argmax);
+
 /** A state's KV cache (pn_llama_kv_cache *) is going away: every Metal model drops its views of it (pn_state_free
  * calls it before freeing the cache). Thread-safe: yes. */
 void pn_llama_metal_kv_forget(const void *kv_cache);

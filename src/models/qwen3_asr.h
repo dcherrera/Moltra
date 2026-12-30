@@ -145,6 +145,9 @@ typedef struct pn_asr_decoder {
                    float *logits, float *hidden_out);
     /* Append one token; its logits out and, when hidden_out is not NULL, its final-normed hidden state. */
     int (*step)(void *ctx, uint32_t token, float *logits, float *hidden_out);
+    /* Append n token rows in one batched pass; argmax[i] = the greedy token after row i. 0, or -1 (NULL or -1:
+     * none; the caller rewinds state->pos and steps). */
+    int (*verify)(void *ctx, const uint32_t *tokens, int n, int *argmax);
 } pn_asr_decoder;
 
 struct pn_model;

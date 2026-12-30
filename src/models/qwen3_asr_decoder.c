@@ -4,7 +4,8 @@
  * @file   qwen3_asr_decoder.c
  * @brief  The CPU pn_asr_decoder: a dense Qwen3 / Llama model's batched prefill with embedding-override rows (per
  *         token when the batched path declines the model), pn_llama_forward per step, the logits and optionally
- *         the final-normed hidden state (state->hidden_out) out of each.
+ *         the final-normed hidden state (state->hidden_out) out of each; verify = pn_llama_prefill_argmax (the
+ *         greedy token after every row of one batched pass, on whichever device the forward runs).
  *
  * @status Done.
  * @issues None
@@ -89,6 +90,12 @@ static int dec_step(void *ctx, uint32_t token, float *logits, float *hidden_out)
     return take_logits(t, c->m->config.n_vocab, logits);
 }
 
+static int dec_verify(void *ctx, const uint32_t *tokens, int n, int *argmax)
+{
+    cpu_dec *c = ctx;
+    return pn_llama_prefill_argmax(c->m, tokens, n, c->st, argmax);
+}
+
 int pn_asr_decoder_cpu(pn_asr_decoder *d, pn_model *model, pn_state *state)
 {
     if (!d || !model || !state || !model->forward)
@@ -104,7 +111,8 @@ int pn_asr_decoder_cpu(pn_asr_decoder *d, pn_model *model, pn_state *state)
     c->m = model;
     c->st = state;
     *d = (pn_asr_decoder){ .ctx = c, .n_vocab = model->config.n_vocab, .d_model = model->config.n_embd,
-                           .reset = dec_reset, .prefill = dec_prefill, .step = dec_step };
+                           .reset = dec_reset, .prefill = dec_prefill, .step = dec_step,
+                           .verify = dec_verify };
     return 0;
 }
 

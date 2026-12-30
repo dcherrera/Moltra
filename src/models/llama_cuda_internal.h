@@ -55,6 +55,8 @@ typedef struct {
     int rows;
     fc_buffer *x, *normed, *q, *k, *v, *attn, *proj, *gate, *up;
     fc_buffer *wf32;        /* one projection widened to f32 for the GEMM (largest weight) */
+    fc_buffer *head_x, *head_y;   /* pn_llama_prefill_argmax_cuda: HEAD_ROWS normed rows, their logits */
+    float *h_head;          /* those logits on the host */
 } llama_gpu_batch;
 
 typedef struct {

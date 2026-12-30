@@ -41,6 +41,9 @@
 #define SPLIT_SLACK_SECONDS 10.0   /* each cut moves up to 5 s, so a piece is at most MAX_SECONDS + 10 s */
 #define PROMPT_ROWS 256            /* the prompt around the audio rows, a short context text included */
 
+static _Thread_local int g_drafted;   /* pn_asr_last_drafted */
+static _Thread_local int *g_ids, g_n_ids, g_ids_cap;   /* pn_asr_last_ids */
+
 /* Ring rows a piece cut near `seconds` needs: its audio rows (the cut may move it up to the slack), the prompt, the
  * default new tokens. */
 static int ring_need(double seconds, const pn_asr_hparams *hp)
@@ -245,16 +248,48 @@ static int stream_delta(raw_text *r, pn_asr_delta_fn fn, void *user)
     return stop;
 }
 
+/* Append a generated token's bytes to raw and hand on_delta what is new. 0, or nonzero to stop. */
+static int emit(pn_model *m, raw_text *raw, pn_asr_delta_fn fn, void *user, int tok)
+{
+    char *piece = pn_asr_token_bytes(m->tokenizer, tok);
+    int bad = !piece || append_raw(raw, piece) != 0;
+    free(piece);
+    return bad || stream_delta(raw, fn, user) != 0;
+}
+
+/* The draft index of the token expected after out[0, n), or -1. j: the index that was expected for out[n - 1]. In
+ * step when the draft had out[n - 1] there; else the place nearest j after which the draft reads out's last two
+ * tokens (one when n is 1). */
+static int draft_sync(const int *draft, int nd, const uint32_t *out, int n, int j)
+{
+    if (j >= 0 && j < nd && (uint32_t)draft[j] == out[n - 1])
+        return j + 1;
+    int from = j > 8 ? j - 8 : 1;
+    for (int k = 0; k < 2 * nd; k++) {   /* forward from `from`, then back from it */
+        int p = k < nd ? from + k : from - (k - nd) - 1;
+        if (p >= 1 && p <= nd && (uint32_t)draft[p - 1] == out[n - 1] &&
+            (n < 2 || (p >= 2 && (uint32_t)draft[p - 2] == out[n - 2])))
+            return p;
+    }
+    return -1;
+}
+
+#define VERIFY_MAX 256   /* draft rows per verify pass */
+
 /* Prefill the prompt (audio rows from emb) and decode greedily. With keep > 0 the state's first keep rows are this
- * prompt's (qwen3_asr_cache.h): the state rewinds to them and only the rest is prefilled. Returns tokens generated,
- * or -1. */
+ * prompt's (qwen3_asr_cache.h): the state rewinds to them and only the rest is prefilled. With a draft (token ids
+ * the text likely reads, from its start) the decode checks the draft in batched passes (the decoder's verify):
+ * every token kept is the argmax after the tokens before it, so the text is the greedy decode's; a miss steps
+ * until the draft is found again. out (max_new ids, NULL = none) gets the tokens generated; *drafted = tokens taken
+ * from the draft. Returns tokens generated, or -1. */
 static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok_list *t, int audio_at, int n_audio,
                   const float *emb, int keep, int max_new, pn_asr_delta_fn fn, void *user, raw_text *raw,
-                  double *prefill_s)
+                  const int *draft, int nd, uint32_t *out, double *prefill_s, int *drafted)
 {
     pn_asr_decoder dec;
     unsigned char *use = calloc((size_t)t->n, 1);
     float *logits = malloc((size_t)m->config.n_vocab * sizeof(float));
+    *drafted = 0;
     if (!use || !logits || keep < 0 || keep >= t->n || keep > audio_at + n_audio ||
         pn_asr_decoder_cpu(&dec, m, st) != 0) {
         free(use);
@@ -275,19 +310,52 @@ static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok
     if (ok)
         dump_stage("logits0.f32", logits, (size_t)dec.n_vocab);
     FILE *steps = ok ? dump_steps_open() : NULL;
-    for (; ok && n < max_new; n++) {
-        int tok = argmax(logits, dec.n_vocab);
+    int with_draft = ok && out && draft && nd > 0 && dec.verify && !steps;
+    uint32_t *rows = with_draft ? malloc((VERIFY_MAX + 1) * sizeof(uint32_t)) : NULL;
+    int *am = with_draft ? malloc((VERIFY_MAX + 1) * sizeof(int)) : NULL;
+    with_draft = with_draft && rows && am;
+    int tok = ok ? argmax(logits, dec.n_vocab) : 0, j = 0;
+    while (ok && n < max_new) {
         dump_step(steps, n, logits, dec.n_vocab);
-        if (is_stop(hp, (uint32_t)tok))
+        if (is_stop(hp, (uint32_t)tok) || emit(m, raw, fn, user, tok) != 0)
             break;
-        char *piece = pn_asr_token_bytes(m->tokenizer, tok);
-        int bad = !piece || append_raw(raw, piece) != 0;
-        free(piece);
-        if (bad || stream_delta(raw, fn, user) != 0 || dec.step(dec.ctx, (uint32_t)tok, logits, NULL) != 0)
+        if (out)
+            out[n] = (uint32_t)tok;
+        if (++n >= max_new)
             break;
+        j = with_draft ? draft_sync(draft, nd, out, n, j) : -1;
+        if (j >= 0 && j < nd) {
+            int b = nd - j, pos0 = st->pos, i = 0, stop = 0;
+            b = b < max_new - n ? b : max_new - n;
+            b = b < VERIFY_MAX ? b : VERIFY_MAX;
+            rows[0] = (uint32_t)tok;
+            for (int k = 0; k < b; k++)
+                rows[1 + k] = (uint32_t)draft[j + k];
+            if (dec.verify(dec.ctx, rows, b + 1, am) == 0) {
+                for (; i < b && am[i] == draft[j + i] && !is_stop(hp, (uint32_t)am[i]); i++) {
+                    if ((stop = emit(m, raw, fn, user, am[i]) != 0))
+                        break;
+                    out[n++] = (uint32_t)am[i];
+                }
+                st->pos = pos0 + 1 + i;   /* tok's row and the drafted rows kept */
+                *drafted += i;
+                tok = am[i];   /* the greedy token after the last kept row */
+                j += i;
+                if (stop)
+                    break;
+                continue;
+            }
+            st->pos = pos0;   /* no batched pass on this decoder: step from here on */
+            with_draft = 0;
+        }
+        if (dec.step(dec.ctx, (uint32_t)tok, logits, NULL) != 0)
+            break;
+        tok = argmax(logits, dec.n_vocab);
     }
     if (steps)
         fclose(steps);
+    free(rows);
+    free(am);
     pn_asr_decoder_close(&dec);
     free(logits);
     return n;
@@ -348,11 +416,31 @@ static int features(const pn_qwen3_asr_model *a, const float *x, size_t m, pn_as
     return 0;
 }
 
+/* The last pass's raw ids on this thread: the prefix ids it was fed, then the ids it generated. 0, or -1. */
+static int keep_ids(const uint32_t *prefix, int n_prefix, const uint32_t *gen, int n_gen)
+{
+    int need = n_prefix + n_gen;
+    if (need > g_ids_cap) {
+        int *g = realloc(g_ids, (size_t)need * 2 * sizeof(int));
+        if (!g)
+            return -1;
+        g_ids = g;
+        g_ids_cap = need * 2;
+    }
+    for (int i = 0; i < n_prefix; i++)
+        g_ids[i] = (int)prefix[i];
+    for (int i = 0; i < n_gen; i++)
+        g_ids[n_prefix + i] = (int)gen[i];
+    g_n_ids = need;
+    return 0;
+}
+
 static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr_model *a, const float *x, size_t m,
-                            const pn_asr_opts *opts, const char *prefix, pn_asr_cache *cache, pn_asr_delta_fn on_delta,
-                            void *user, pn_asr_result *out, char **raw_out)
+                            const pn_asr_opts *opts, const char *prefix, pn_asr_cache *cache, const int *draft,
+                            int nd, pn_asr_delta_fn on_delta, void *user, pn_asr_result *out, char **raw_out)
 {
     char *full = NULL;
+    uint32_t *gen = NULL;
     const pn_asr_hparams *hp = &a->hp;
     const float *emb = NULL;
     float *own = NULL;
@@ -360,12 +448,16 @@ static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr
     raw_text raw = { calloc(1, 1), 0, 1, 0, opts && opts->language && opts->language[0] };
     int rc = -1, n_audio = 0, audio_at = 0, stable = 0;
     double t0 = now_s();
+    g_drafted = 0;
     if (!raw.raw || features(a, x, m, cache, &emb, &own, &n_audio, &stable) != 0 ||
         model->config.n_embd != hp->out_dim)
         goto out;
     dump_stage("enc_out.f32", emb, (size_t)n_audio * (size_t)hp->out_dim);
     out->encode_s = now_s() - t0;
-    if (build_prompt(model, hp, n_audio, opts, &t, &audio_at) != 0 || push_prefix(model, &t, prefix) != 0)
+    if (build_prompt(model, hp, n_audio, opts, &t, &audio_at) != 0)
+        goto out;
+    int head_n = t.n;   /* the prompt before the prefix */
+    if (push_prefix(model, &t, prefix) != 0)
         goto out;
     int keep = cache ? pn_asr_cache_keep(cache, state, t.v, audio_at, stable) : 0;
     state->asr_tag = 0;   /* tagged again once this decode is whole */
@@ -378,15 +470,21 @@ static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr
         goto out;
     }
     max_new = max_new < room ? max_new : room;
-    out->n_tokens = decode(model, state, hp, &t, audio_at, n_audio, emb, keep, max_new, on_delta, user, &raw,
-                           &out->prefill_s);
+    int drafted = 0;
+    if (!(gen = malloc((size_t)max_new * sizeof(uint32_t))))
+        goto out;
+    out->n_tokens = decode(model, state, hp, &t, audio_at, n_audio, emb, keep, max_new, on_delta, user, &raw, draft,
+                           nd, gen, &out->prefill_s, &drafted);
     out->decode_s = now_s() - t1 - out->prefill_s;
+    g_drafted = drafted;
     if (getenv("PN_ASR_TRACE"))   /* where a pass's time goes (live passes and the finish alike) */
         pn_logf("qwen3-asr pass: audio %.2f s, %d audio rows (%d kept), prompt %d rows, prefill %d rows %.0f ms, "
-                "encode %.0f ms, %d tokens %.0f ms (%.1f ms/token)\n", (double)m / hp->sample_rate, n_audio, stable,
-                t.n, t.n - keep, 1e3 * out->prefill_s, 1e3 * out->encode_s, out->n_tokens, 1e3 * out->decode_s,
-                out->n_tokens > 0 ? 1e3 * out->decode_s / out->n_tokens : 0.0);
+                "encode %.0f ms, %d tokens (%d of %d drafted) %.0f ms (%.1f ms/token)\n", (double)m / hp->sample_rate,
+                n_audio, stable, t.n, t.n - keep, 1e3 * out->prefill_s, 1e3 * out->encode_s, out->n_tokens, drafted, nd,
+                1e3 * out->decode_s, out->n_tokens > 0 ? 1e3 * out->decode_s / out->n_tokens : 0.0);
     if (out->n_tokens < 0 || (cache && pn_asr_cache_decoded(cache, state, t.v, audio_at, n_audio) != 0))
+        goto out;
+    if (keep_ids(t.v + head_n, t.n - head_n, gen, out->n_tokens) != 0)
         goto out;
     const char *forced = raw.forced ? opts->language : NULL;
     if (!(full = join_prefix(prefix, raw.raw)))
@@ -406,6 +504,7 @@ static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr
 out:
     free(full);
     free(own);
+    free(gen);
     free(t.v);
     free(raw.raw);
     return rc;
@@ -434,8 +533,11 @@ static int merge_piece(pn_asr_result *all, const pn_asr_result *p, int first)
     return 0;
 }
 
-int pn_asr_transcribe(pn_model *model, pn_state *state, const float *pcm, size_t n, int sample_rate,
-                      const pn_asr_opts *opts, pn_asr_delta_fn on_delta, void *user, pn_asr_result *out)
+/* pn_asr_transcribe, and the live finish (pn_asr_finish): with `cache` and a one-piece clip the pass reuses the
+ * cache's rows and checks the draft (token ids) as decode()'s. */
+static int transcribe_all(pn_model *model, pn_state *state, const float *pcm, size_t n, int sample_rate,
+                          const pn_asr_opts *opts, pn_asr_delta_fn on_delta, void *user, pn_asr_cache *cache,
+                          const int *draft, int nd, pn_asr_result *out)
 {
     memset(out, 0, sizeof(*out));
     const pn_qwen3_asr_model *a = model ? model->asr : NULL;
@@ -465,7 +567,8 @@ int pn_asr_transcribe(pn_model *model, pn_state *state, const float *pcm, size_t
         rc = piece ? 0 : -1;
         if (rc == 0) {
             memcpy(piece, x + s, (e - s) * sizeof(float));
-            rc = transcribe_piece(model, state, a, piece, len, opts, NULL, NULL, on_delta, user, &p, NULL) ||
+            rc = transcribe_piece(model, state, a, piece, len, opts, NULL, k == 1 ? cache : NULL, k == 1 ? draft : NULL,
+                                  k == 1 ? nd : 0, on_delta, user, &p, NULL) ||
                  merge_piece(out, &p, i == 0);
         }
         free(p.text);
@@ -479,6 +582,29 @@ int pn_asr_transcribe(pn_model *model, pn_state *state, const float *pcm, size_t
     if (rc != 0)
         pn_asr_result_free(out);
     return rc;
+}
+
+int pn_asr_transcribe(pn_model *model, pn_state *state, const float *pcm, size_t n, int sample_rate,
+                      const pn_asr_opts *opts, pn_asr_delta_fn on_delta, void *user, pn_asr_result *out)
+{
+    return transcribe_all(model, state, pcm, n, sample_rate, opts, on_delta, user, NULL, NULL, 0, out);
+}
+
+int pn_asr_finish(pn_model *model, pn_state *state, const float *pcm, size_t n, int sample_rate,
+                  const pn_asr_opts *opts, pn_asr_cache *cache, const int *draft, int nd, pn_asr_result *out)
+{
+    return transcribe_all(model, state, pcm, n, sample_rate, opts, NULL, NULL, cache, draft, nd, out);
+}
+
+int pn_asr_last_drafted(void)
+{
+    return g_drafted;
+}
+
+const int *pn_asr_last_ids(int *n)
+{
+    *n = g_n_ids;
+    return g_ids;
 }
 
 void pn_asr_result_free(pn_asr_result *r)
@@ -507,7 +633,7 @@ int pn_asr_pass(pn_model *model, pn_state *state, const float *pcm16k, size_t n,
     memcpy(x, pcm16k, n * sizeof(float));
     out->audio_s = (double)n / a->hp.sample_rate;
     double audio_s = out->audio_s;
-    int rc = transcribe_piece(model, state, a, x, len, opts, prefix, cache, NULL, NULL, out, raw);
+    int rc = transcribe_piece(model, state, a, x, len, opts, prefix, cache, NULL, 0, NULL, NULL, out, raw);
     out->audio_s = audio_s;
     free(x);
     if (rc != 0)

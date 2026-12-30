@@ -31,6 +31,26 @@ int pn_asr_pass(pn_model *model, pn_state *state, const float *pcm16k, size_t n,
                 const char *prefix, struct pn_asr_cache *cache, pn_asr_result *out, char **raw);
 
 /**
+ * The live finish: pn_asr_transcribe's result on `n` samples at `sample_rate` (resampled, peak normalised, split
+ * past the longest pass), but a one-piece clip reuses what `cache` (the stream's) computed and decodes with the `nd`
+ * ids of `draft` (the live raw text's, pn_asr_last_ids; NULL = none) checked in batched passes: every kept token is
+ * the greedy one, so the text is the offline decode's up to the batched rows' arithmetic (a near tie). 0, or -1
+ * with the reason logged.
+ *
+ * Thread-safe: no (one caller per state). Reentrant: no. Signal-safe: no
+ */
+int pn_asr_finish(pn_model *model, pn_state *state, const float *pcm, size_t n, int sample_rate,
+                  const pn_asr_opts *opts, struct pn_asr_cache *cache, const int *draft, int nd,
+                  pn_asr_result *out);
+
+/** Tokens the last pass on this thread took from its draft (0 without one): tests and the trace. */
+int pn_asr_last_drafted(void);
+
+/** The last pass's raw text as token ids on this thread (the prefix it was fed, then what it generated): *n of
+ * them, valid until the next pass on this thread. */
+const int *pn_asr_last_ids(int *n);
+
+/**
  * The live stream's prefix for chunk `chunk_id` (qwen3_asr_stream.c), the reference rule: "" for the first 2 chunks,
  * else `raw`'s tokens (special tokens recognised) minus the last 5, one more while their decode is not whole UTF-8.
  * New string (caller frees), or NULL.
