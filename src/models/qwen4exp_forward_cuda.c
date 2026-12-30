@@ -568,7 +568,7 @@ int pn_q4c_engram_trunk_upload(pn_q4c *g) {
         room[i] = (free_b > pad ? free_b - pad : 0) / row_bytes;
         cost[i] = ((uint64_t)pn_q4c_seq_bytes_die(g, s, i) + row_bytes - 1) / row_bytes;
     }
-    if (pn_qwen4exp_engram_fill(g->m->engram.ne[1], g->n_shard, room, cost, begin) != 0)
+    if (pn_qwen4exp_engram_fill(g->m->engram.ne[1], g->n_shard, room, cost, rpb, begin) != 0)
         return -1;
     shards_set(g, begin, rpb);
     for (int i = 0; i < g->n_shard; i++)

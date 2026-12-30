@@ -100,7 +100,7 @@ static void test_shard_fill(void) {
     const uint64_t room[6] = { 4300, 4800, 5100, 5100, 5200, 5200 };
     const uint64_t cost[6] = { 556, 556, 419, 419, 415, 415 };
     const uint64_t n = 19300;
-    ASSERT_INT_EQ(pn_qwen4exp_engram_fill(n, 6, room, cost, begin), 0);
+    ASSERT_INT_EQ(pn_qwen4exp_engram_fill(n, 6, room, cost, 1, begin), 0);
     ASSERT_TRUE(begin[0] == 0 && begin[6] == n);
     double lmin = 1e30, lmax = 0;
     for (int s = 0; s < 6; s++) {
@@ -116,15 +116,25 @@ static void test_shard_fill(void) {
     /* equal dies: an even split */
     const uint64_t r2[3] = { 1000, 1000, 1000 }, c2[3] = { 10, 10, 10 };
     uint64_t b2[4];
-    ASSERT_INT_EQ(pn_qwen4exp_engram_fill(2400, 3, r2, c2, b2), 0);
+    ASSERT_INT_EQ(pn_qwen4exp_engram_fill(2400, 3, r2, c2, 1, b2), 0);
     ASSERT_TRUE(b2[1] == 800 && b2[2] == 1600 && b2[3] == 2400);
-    /* a die whose room is below the level takes no rows */
+    /* a die whose room is below the level takes only the least (here 1 row, then 16) */
     const uint64_t r3[3] = { 100, 1000, 1000 }, c3[3] = { 100, 10, 10 };
     uint64_t b3[4];
-    ASSERT_INT_EQ(pn_qwen4exp_engram_fill(1500, 3, r3, c3, b3), 0);
-    ASSERT_TRUE(b3[1] == 0 && b3[3] == 1500);
+    ASSERT_INT_EQ(pn_qwen4exp_engram_fill(1500, 3, r3, c3, 1, b3), 0);
+    ASSERT_TRUE(b3[1] == 1 && b3[3] == 1500);
+    ASSERT_INT_EQ(pn_qwen4exp_engram_fill(1500, 3, r3, c3, 16, b3), 0);
+    ASSERT_TRUE(b3[1] == 16 && b3[3] == 1500);
+    /* a small table on roomy dies (the tiny model on 4 ranks): every shard still holds rows */
+    const uint64_t r5[4] = { 1000000, 1000000, 1400000, 1400000 }, c5[4] = { 5, 5, 4, 4 };
+    uint64_t b5[5];
+    ASSERT_INT_EQ(pn_qwen4exp_engram_fill(4096, 4, r5, c5, 1, b5), 0);
+    for (int s = 0; s < 4; s++)
+        ASSERT_TRUE(b5[s + 1] > b5[s]);
+    ASSERT_TRUE(b5[4] == 4096);
     const uint64_t small[2] = { 100, 100 }, c4[2] = { 1, 1 };
-    ASSERT_INT_EQ(pn_qwen4exp_engram_fill(4096, 2, small, c4, b2), -1);
+    ASSERT_INT_EQ(pn_qwen4exp_engram_fill(4096, 2, small, c4, 1, b2), -1);
+    ASSERT_INT_EQ(pn_qwen4exp_engram_fill(100, 2, small, c4, 60, b2), -1);   /* 2 x 60 > 100 rows */
 }
 
 /* 6-shard emulation == the unsharded gather, bit for bit, on the tiny model's Q8_0 table. */

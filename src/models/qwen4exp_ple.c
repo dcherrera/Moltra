@@ -103,15 +103,9 @@ static long double fill_rows(int n, const uint64_t *room, const uint64_t *cost, 
     return t;
 }
 
-int pn_qwen4exp_engram_fill(uint64_t n_rows, int n_shards, const uint64_t *room,
-                            const uint64_t *cost, uint64_t *row_begin) {
-    if (n_shards < 1 || n_shards > PN_QWEN4EXP_MAX_LAYERS || !room || !cost || !row_begin)
-        return -1;
-    if (fill_rows(n_shards, room, cost, 0) < (long double)n_rows) {
-        fprintf(stderr, "qwen4exp: engram fill: %d shards hold fewer than %llu rows\n", n_shards,
-                (unsigned long long)n_rows);
-        return -1;
-    }
+/* The water-fill of n_rows over room (see pn_qwen4exp_engram_fill) into take. */
+static void fill_take(uint64_t n_rows, int n_shards, const uint64_t *room, const uint64_t *cost,
+                      uint64_t *take) {
     /* the rows taken fall as L grows: the largest L that still places n_rows, by bisection */
     long double lo = 0, hi = 0;
     for (int s = 0; s < n_shards; s++)
@@ -124,7 +118,7 @@ int pn_qwen4exp_engram_fill(uint64_t n_rows, int n_shards, const uint64_t *room,
         else
             hi = mid;
     }
-    uint64_t take[PN_QWEN4EXP_MAX_LAYERS], given = 0;
+    uint64_t given = 0;
     for (int s = 0; s < n_shards; s++) {
         const long double r = (long double)room[s] - lo * (long double)cost[s];
         take[s] = r > 0 ? (uint64_t)r : 0;
@@ -141,9 +135,28 @@ int pn_qwen4exp_engram_fill(uint64_t n_rows, int n_shards, const uint64_t *room,
         take[s] += add;
         given += add;
     }
+}
+
+int pn_qwen4exp_engram_fill(uint64_t n_rows, int n_shards, const uint64_t *room,
+                            const uint64_t *cost, uint64_t least, uint64_t *row_begin) {
+    if (n_shards < 1 || n_shards > PN_QWEN4EXP_MAX_LAYERS || !room || !cost || !row_begin)
+        return -1;
+    uint64_t rest[PN_QWEN4EXP_MAX_LAYERS], take[PN_QWEN4EXP_MAX_LAYERS];
+    int ok = least * (uint64_t)n_shards <= n_rows;
+    for (int s = 0; ok && s < n_shards; s++) {
+        ok = room[s] >= least;
+        rest[s] = ok ? room[s] - least : 0;
+    }
+    const uint64_t n_rest = ok ? n_rows - least * (uint64_t)n_shards : 0;
+    if (!ok || fill_rows(n_shards, rest, cost, 0) < (long double)n_rest) {
+        fprintf(stderr, "qwen4exp: engram fill: %d shards of at least %llu rows hold fewer than "
+                "%llu rows\n", n_shards, (unsigned long long)least, (unsigned long long)n_rows);
+        return -1;
+    }
+    fill_take(n_rest, n_shards, rest, cost, take);
     row_begin[0] = 0;
     for (int s = 0; s < n_shards; s++)
-        row_begin[s + 1] = row_begin[s] + take[s];
+        row_begin[s + 1] = row_begin[s] + take[s] + least;
     return 0;
 }
 

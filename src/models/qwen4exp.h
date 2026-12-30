@@ -202,16 +202,19 @@ int pn_qwen4exp_engram_plan(uint64_t n_rows, int n_shards, const uint64_t *capac
  * takes room[s] - L * cost[s] rows (at least 0), one L for all, so every die is left the same
  * number of sequences' worth of room (the most sequences every die can hold). Contiguous ranges
  * as pn_qwen4exp_engram_plan; rounding leftovers go to the shards with room, last first.
+ * Every shard takes at least `least` rows (a shard of no rows has no table to upload).
  *
  * @param room       rows each shard could hold with no sequence [n_shards]
  * @param cost       one sequence's bytes on the shard's die, in rows [n_shards]
+ * @param least      rows every shard takes at least (one coded block, or 1)
  * @param row_begin  out [n_shards + 1]
- * @return           0, or -1 (stderr) when n_shards < 1 or the rooms sum below n_rows
+ * @return           0, or -1 (stderr) when n_shards < 1 or the rooms sum below n_rows, or a shard
+ *                   has less room than least
  *
  * Thread-safe: yes. Reentrant: yes. Signal-safe: yes
  */
 int pn_qwen4exp_engram_fill(uint64_t n_rows, int n_shards, const uint64_t *room,
-                            const uint64_t *cost, uint64_t *row_begin);
+                            const uint64_t *cost, uint64_t least, uint64_t *row_begin);
 
 /**
  * One shard's part of the engram gather: dequantize the row of every head whose row id
