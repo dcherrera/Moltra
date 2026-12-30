@@ -418,12 +418,14 @@ static void test_te_on_die(void) {
     ASSERT_TRUE(pn_llama_model_gpu_loaded(te) && pn_llama_cuda_attention_on_die(te));
 #endif
     const pn_gguf_file *v = ((pn_llama_qweights *)te->weights)->gguf;
-    long mats = 0;
+    /* each layer was written, uploaded and given back: only the tensors outside the layers stay (the embedding
+     * table the lookups read, the final norm) */
+    long outside = 0;
     for (uint64_t i = 0; i < v->n_tensors; i++)
-        mats += v->tensors[i].n_dims == 2 && strcmp(v->tensors[i].name.data, "token_embd.weight") != 0;
-    printf("    host view: %ld of %llu tensors written (%ld matrices on the die)\n", pn_llama_view_written(v),
-           (unsigned long long)v->n_tensors, mats);
-    ASSERT_TRUE(mats > 0 && pn_llama_view_written(v) == (long)v->n_tensors - mats);
+        outside += strncmp(v->tensors[i].name.data, "blk.", 4) != 0;
+    printf("    host view: %ld of %llu tensors written (%ld outside the layers)\n", pn_llama_view_written(v),
+           (unsigned long long)v->n_tensors, outside);
+    ASSERT_TRUE(outside > 0 && outside < (long)v->n_tensors && pn_llama_view_written(v) == outside);
     uint32_t *ids = NULL;
     int n = 0;
     ASSERT_INT_EQ(0, zim_te_tokenize(g, prompt, &ids, &n));
