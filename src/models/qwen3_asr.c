@@ -381,6 +381,11 @@ static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr
     out->n_tokens = decode(model, state, hp, &t, audio_at, n_audio, emb, keep, max_new, on_delta, user, &raw,
                            &out->prefill_s);
     out->decode_s = now_s() - t1 - out->prefill_s;
+    if (getenv("PN_ASR_TRACE"))   /* where a pass's time goes (live passes and the finish alike) */
+        pn_logf("qwen3-asr pass: audio %.2f s, %d audio rows (%d kept), prompt %d rows, prefill %d rows %.0f ms, "
+                "encode %.0f ms, %d tokens %.0f ms (%.1f ms/token)\n", (double)m / hp->sample_rate, n_audio, stable,
+                t.n, t.n - keep, 1e3 * out->prefill_s, 1e3 * out->encode_s, out->n_tokens, 1e3 * out->decode_s,
+                out->n_tokens > 0 ? 1e3 * out->decode_s / out->n_tokens : 0.0);
     if (out->n_tokens < 0 || (cache && pn_asr_cache_decoded(cache, state, t.v, audio_at, n_audio) != 0))
         goto out;
     const char *forced = raw.forced ? opts->language : NULL;
