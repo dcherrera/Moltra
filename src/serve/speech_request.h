@@ -11,7 +11,8 @@
  * response_format (mp3 default; wav, flac, pcm; opus / aac -> 400), speed (0.5-2.0),
  * stream_format ("audio" | "sse"), stream (true = "sse"). Extensions: voice_data (base64 voice
  * file), seed, exaggeration, cfg_weight, temperature, pause_sentence_ms, pause_paragraph_ms
- * (-1 = no pause, 0 = default, up to 10000), normalize (bool), lang ("en-us" | "en-gb").
+ * (-1 = no pause, 0 = default, up to 10000), normalize (bool), lang ("en-us" | "en-gb"), low_latency (bool: a
+ * short first chunk and growing chunks after it, so a stream starts speaking at once).
  */
 #ifndef PN_SERVE_SPEECH_REQUEST_H
 #define PN_SERVE_SPEECH_REQUEST_H
@@ -45,6 +46,7 @@ typedef struct {
     int            pause_sentence_ms, pause_paragraph_ms;   /* 0 = default, -1 = none */
     int            normalize;     /* PN_TTS_NORM_* */
     const char    *lang;          /* NULL = "en-us" */
+    bool           low_latency;   /* a short first chunk, growing chunks after it */
     size_t         input_chars;   /* code points in input */
 } pn_sp_request;
 
