@@ -22,6 +22,8 @@
  * A dictation resamples through one pn_resampler: each pass computes only the 16 kHz samples new audio changes.
  * A dictation skips the pass of a chunk when everything after the last pass is quiet and that pass ended on at least
  * QUIET_PASS_S of quiet (the live text would not change), so the end of speech never waits on a pass over silence.
+ * With PN_ASR_FINISH=exact and a quiet end the finish is the offline text of the audio to the last pass (the quiet
+ * left out), made in that skipped pass's time when the last pass was not already the plain decode.
  * The reference feeds streaming audio as given, so the re-decodes do not normalise. A dictation's re-decodes share a
  * cache (qwen3_asr_cache.h): each recomputes only the mel frames, encoder windows and decoder rows the new audio
  * changes, with the same result.
@@ -54,6 +56,8 @@
 #define QUIET_PASS_S 0.3   /* a dictation skips a pass over quiet audio once the last pass ended on this much quiet */
 
 static double trailing_silence(const pn_asr_stream *s);
+static int exact_from_live(const pn_asr_stream *s);
+static int exact_finish(pn_asr_stream *s, size_t end, pn_asr_result *out);
 
 struct pn_asr_stream {
     pn_model *model;
@@ -77,6 +81,8 @@ struct pn_asr_stream {
     int *ids, n_ids;          /* the last re-decode's raw text as token ids (the finish's draft) */
     int greedy;               /* the last re-decode wrote what the plain decode of its audio writes */
     pn_resampler *rs;         /* dictation: the audio at 16 kHz so far (each pass resamples only the new samples) */
+    pn_asr_result pre;        /* PN_ASR_FINISH=exact: the finish of aud[0, pre_end), made during the quiet after it */
+    size_t pre_end;           /* 0 = none */
 };
 
 static double now_ms(void)
@@ -338,6 +344,10 @@ static int run(pn_asr_stream *s, int catch_up)
                 trailing_silence(s) * s->rate + 0.5 >= (double)(s->n - end) + QUIET_PASS_S * s->rate) {
                 s->done += k * s->chunk;   /* nothing but quiet since a pass that ended on quiet: no pass */
                 s->chunk_id += (int)k;
+                if (finish_mode() == FINISH_EXACT && s->pre_end != end && !exact_from_live(s)) {
+                    pn_asr_result_free(&s->pre);   /* the exact finish now, in the quiet, not after it */
+                    s->pre_end = exact_finish(s, end, &s->pre) == 0 ? end : 0;
+                }
                 continue;
             }
             char *prefix = next_prefix(s);
@@ -481,6 +491,17 @@ static int live_result(const pn_asr_stream *s, pn_asr_result *out, double tail_s
     return out->text ? 0 : -1;
 }
 
+/* The offline text of aud[0, end) through pn_asr_finish (the cache's rows, the live raw text as a draft). */
+static int exact_finish(pn_asr_stream *s, size_t end, pn_asr_result *out)
+{
+    const float *y = NULL;
+    size_t m = 0;
+    memset(out, 0, sizeof(*out));
+    if (pn_resampler_run(s->rs, s->aud, end, &y, &m) != 0)
+        return -1;
+    return pn_asr_finish(s->model, s->state, y, m, ASR_RATE, &s->opts, s->cache, s->ids, s->n_ids, out);
+}
+
 int pn_asr_stream_finish(pn_asr_stream *s, pn_asr_result *out)
 {
     memset(out, 0, sizeof(*out));
@@ -500,10 +521,18 @@ int pn_asr_stream_finish(pn_asr_stream *s, pn_asr_result *out)
     }
     if (how == FINISH_EXACT && exact_from_live(s))
         return live_result(s, out, (double)(s->n - (s->decoded_end - s->base)) / s->rate);
-    const float *y = NULL;
-    size_t m = 0;
-    if (how == FINISH_EXACT && pn_resampler_run(s->rs, s->aud, s->n, &y, &m) == 0)
-        return pn_asr_finish(s->model, s->state, y, m, ASR_RATE, &s->opts, s->cache, s->ids, s->n_ids, out);
+    if (how == FINISH_EXACT) {   /* a quiet tail is left out: the audio to the last pass, made in the quiet if it was */
+        size_t end = tail_quiet(s) ? s->decoded_end - s->base : s->n;
+        if (s->pre_end && s->pre_end == end) {
+            *out = s->pre;
+            memset(&s->pre, 0, sizeof(s->pre));
+            s->pre_end = 0;
+            if (getenv("PN_ASR_TRACE"))
+                pn_logf("qwen3-asr stream: exact finish made in the quiet (%.2f s)\n", (double)end / s->rate);
+            return out->text ? 0 : -1;
+        }
+        return exact_finish(s, end, out);
+    }
     return pn_asr_transcribe(s->model, s->state, s->aud, s->n, s->rate, &s->opts, NULL, NULL, out);
 }
 
@@ -517,6 +546,7 @@ void pn_asr_stream_close(pn_asr_stream *s)
     free(s->language);
     free(s->context);
     free(s->ids);
+    pn_asr_result_free(&s->pre);
     pn_asr_cache_free(s->cache);
     pn_resampler_free(s->rs);
     free(s);

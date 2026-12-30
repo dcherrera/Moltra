@@ -631,6 +631,54 @@ static void test_quiet_skip(const float *x)
     free(a);
 }
 
+/* PN_ASR_FINISH=exact with a quiet end: the finish is the offline text of the audio up to the last pass (the quiet
+ * after it left out), made in the quiet when that pass was not the plain decode, so the finish itself decodes nothing. */
+static void test_exact_in_quiet(const float *x, size_t n)
+{
+    size_t sound = 6 * SR, all = sound + 4 * SR;
+    float *a = calloc(all, sizeof(float));
+    if (!a || n < sound) {
+        free(a);
+        return;
+    }
+    setenv("PN_ASR_FINISH", "exact", 1);
+    memcpy(a, x, sound * sizeof(float));
+    pn_asr_stream *s = open16(PN_ASR_STREAM_DICTATE, 2.0, 0);
+    int u = 0, greedy = -2;
+    for (size_t at = 0; s && at < all; at += SR / 4) {
+        int k = pn_asr_stream_push(s, a + at, SR / 4);
+        u += k;
+        if (k > 0)
+            greedy = pn_asr_last_greedy();
+    }
+    pn_asr_stream_info info;
+    pn_asr_stream_get(s, &info);
+    pn_asr_result fin, want;
+    char *mark = pass_text(x, SR / 2, "", NULL);   /* a pass of its own: a finish that decodes replaces its ids */
+    int marked = 0, after = -1;
+    const int *ids = pn_asr_last_ids(&marked);
+    int *keep = marked > 0 ? malloc((size_t)marked * sizeof(int)) : NULL;
+    if (keep)
+        memcpy(keep, ids, (size_t)marked * sizeof(int));
+    int f = s ? pn_asr_stream_finish(s, &fin) : -1;
+    ids = pn_asr_last_ids(&after);
+    int same_ids = keep && after == marked && memcmp(ids, keep, (size_t)marked * sizeof(int)) == 0;
+    free(keep);
+    int w = pn_asr_transcribe(g_m, g_st, a, (size_t)(info.decoded_s * SR), SR, &g_opts, NULL, NULL, &want);
+    printf("  exact in the quiet: %d passes, decoded %.1f s, last pass greedy %d\n", u, info.decoded_s, greedy);
+    check(u == 4 && info.decoded_s == 8.0 && f == 0 && w == 0 && strcmp(fin.text, want.text) == 0,
+          "exact in the quiet: the offline text of the audio to the last pass");
+    check(greedy != 0 || (mark && same_ids), "exact in the quiet: made in the quiet, the finish decodes nothing");
+    free(mark);
+    if (f == 0)
+        pn_asr_result_free(&fin);
+    if (w == 0)
+        pn_asr_result_free(&want);
+    pn_asr_stream_close(s);
+    free(a);
+    unsetenv("PN_ASR_FINISH");
+}
+
 /* A live pass whose draft is what it writes (the same audio and prefix as the pass that wrote it): the prefill's own
  * pass takes the whole draft after the prefix, no more passes, the same text. */
 static void test_live_draft(const float *x, size_t n)
@@ -718,6 +766,7 @@ int main(void)
         test_draft_align();
         test_live_draft(x, 4 * SR);
         test_quiet_skip(x);
+        test_exact_in_quiet(x, n);
     }
     free(x);
     pn_state_free(g_st);
