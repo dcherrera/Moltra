@@ -61,6 +61,9 @@ int pn_tt_ikres_add(pn_tt_ikres *r, uint32_t cur, uint32_t out, const float *v);
 int pn_tt_ikres_mix(pn_tt_ikres *r, const uint32_t *rows, uint32_t nr, uint32_t nq, const pn_tt_ikres_buffer *queries,
                     const pn_tt_ikres_buffer *gamma, const pn_tt_activation *outputs);
 
+/** The depth mixes from the next descriptor on at three pieces (on) or hi / lo (off): PN_IK_TT_MIX32 changed after arm. */
+void pn_tt_ikres_set_mix32(pn_tt_ikres *r, int on);
+
 /** Descriptors run and their host wall (issue + await). */
 void pn_tt_ikres_stats(const pn_tt_ikres *r, uint64_t *runs, double *seconds);
 /** The census: the core's busy clock, control words 12-15 (resident_busy_clock.h). 0, or the read's error. */

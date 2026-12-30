@@ -72,14 +72,24 @@ enum {
  * the flash orders' shapes in this probe (bit for bit, test_ik_attn_probe); ord8 is the --bf16-attn floor's form.
  * kind 4: ref64's attention, the FFN depth mix (+ the FFN norm) under PN_IK_MIX_* `flags` (only the mix moves);
  * kind 5: fixcard's attention (the card's) and the mix under `flags` (the card stream at the router); kind 6: c3s's
- * attention (the three-piece card form, build 17) and the mix under `flags`. */
+ * attention (the three-piece card form, build 17) and the mix under `flags`. kind 7 (with --replay): ref64's attention,
+ * then the card itself under PN_IK_RP_* `flags` (the mix there, the router there, or both); its record's three error
+ * slots hold the mix output's elements not equal to its CPU model's (mixcard or mixc32) packed bf16 nearest-even, its
+ * elements beyond one bf16 ulp of it (counts), and 1 / 0 for the card router's set == the CPU router's on the same
+ * input. */
+enum {
+    PN_IK_RP_MIX = 1u,   /* the FFN mix (+ norm) on the card at hi / lo (its model: mixcard) */
+    PN_IK_RP_MIX32 = 2u, /* the FFN mix (+ norm) on the card at three pieces (its model: mixc32) */
+    PN_IK_RP_ROUTE = 4u  /* the router on the card (without a mix bit: on ref64's router input) */
+};
 enum {
     PN_IK_MIX_F64 = 1u,    /* rmsnorms, dots, softmax, the weighted sum and the FFN norm in double */
     PN_IK_MIX_CARD = 2u,   /* the card's ikres arithmetic (ft_tt_ikres_model.h ft_ikr_mix, the norm fused) */
     PN_IK_MIX_REV = 4u,    /* fp32, the rows oldest first (pn_ik_mix: newest block first, oldest, cur) */
     PN_IK_MIX_TREE = 8u,   /* fp32, the dots and the weighted sum's terms as balanced pairwise trees */
     PN_IK_MIX_BLK32 = 16u, /* fp32, the dots summed in 32-element blocks, then the blocks in order */
-    PN_IK_MIX_X_SHIFT = 5  /* with CARD: bits 5-8 = the FT_IKR_X_* points carried in fp32 (ft_ikr_mix_x) */
+    PN_IK_MIX_X_SHIFT = 5, /* with CARD: bits 5-8 = the FT_IKR_X_* points carried in fp32 (ft_ikr_mix_x) */
+    PN_IK_MIX_BF16 = 512u  /* the mix output packed bf16 nearest-even (the card's pack), then the controller / router */
 };
 #define PN_IK_MIX_X(b) ((unsigned)(b) << PN_IK_MIX_X_SHIFT)
 
@@ -152,6 +162,15 @@ static const pn_ik_probe_variant pn_ik_probe_variants[] = {
     {"attnc3s", 6, 0, 0},
     {"stream3", 6, PN_IK_MIX_CARD, 0},
     {"stream32", 6, PN_IK_MIX_CARD | PN_IK_MIX_X(15), 0},
+    /* build 18e: the card replays (kind 7): the router alone, the hi / lo mix, the three-piece mix, and the
+     * three-piece mix into the card router (C6's FFN side) */
+    {"rrt", 7, PN_IK_RP_ROUTE, 0},
+    {"rmix", 7, PN_IK_RP_MIX, 0},
+    {"rmix32", 7, PN_IK_RP_MIX32, 0},
+    {"rmix32rt", 7, PN_IK_RP_MIX32 | PN_IK_RP_ROUTE, 0},
+    /* build 18e: the replays' models with the card's bf16 pack of the mix output (the pack alone) */
+    {"mixcardb", 4, PN_IK_MIX_CARD | PN_IK_MIX_BF16, 0},
+    {"mixc32b", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_BF16, 0},
 };
 #define PN_IK_PROBE_NV ((int)(sizeof pn_ik_probe_variants / sizeof pn_ik_probe_variants[0]))
 

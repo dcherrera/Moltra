@@ -4,14 +4,16 @@
  * Inkling 2 Mini: the shadow probe's report (inkling2_fwd_dump --shadow, inkling2_attnprobe.h). One visit's
  * attention perturbed at a time on the trajectory the dump ran, so no flip cascades.
  *
- *   inkling2_shadow_report [--k 8] SHADOW:ROUTING ...
+ *   inkling2_shadow_report [--k 8] [--embd 2304] SHADOW:ROUTING ...
  *
  * ROUTING is the same dump's OUT.routing.bin: the "base" variant (the trajectory's own attention replayed
  * through the shadow's post path) must pick the same set at every visit, or the report says FAIL.
  * Per variant: local flips (top-k set != ref64's), at visit 0, and the median / p90 of the score RMS, the
  * weight L1, the attention output's and the attention contribution's relative errors, the key RMS (vs
  * ref64). Then the ensemble's spread (ord0-ord8), where the card model leaves it step by step, each point's
- * share of the card's flips, and flips by layer and by position.
+ * share of the card's flips, and flips by layer and by position. With --replay records, the card replays (kind 7):
+ * each one's agreement with its CPU model on the shadow's own states. A variant not run (ids -1: a mix-only shadow,
+ * or kind 7 without --replay) is left out of every count and reads "not run".
  * Exit 0 when the replay check holds, 1 when it does not, 2 on bad input.
  */
 #include <math.h>
@@ -36,6 +38,7 @@ typedef struct {
 
 static record *g_rec;
 static int g_n;
+static int g_embd = 2304; /* --embd: the model's width (the card replays' element counts) */
 
 static int cmp_i16(const void *a, const void *b) {
     return *(const int16_t *)a - *(const int16_t *)b;
@@ -91,7 +94,7 @@ static int flips(int v, int k, int layer, int pos_lo, int pos_hi, int visit0) {
 
         if ((layer >= 0 && R->layer != layer) || R->pos < pos_lo || R->pos > pos_hi || (visit0 && R->visit != 0))
             continue;
-        f += !same_set(R->ids[v], R->ids[0], k);
+        f += R->ids[v][0] >= 0 && R->ids[0][0] >= 0 && !same_set(R->ids[v], R->ids[0], k);
     }
     return f;
 }
@@ -101,8 +104,35 @@ static int flips_vs(int v, int ref, int k) {
     int f = 0;
 
     for (int i = 0; i < g_n; i++)
-        f += !same_set(g_rec[i].ids[v], g_rec[i].ids[ref], k);
+        f += g_rec[i].ids[v][0] >= 0 && g_rec[i].ids[ref][0] >= 0 && !same_set(g_rec[i].ids[v], g_rec[i].ids[ref], k);
     return f;
+}
+
+/* records where variant v ran */
+static int ran(int v) {
+    int c = 0;
+
+    for (int i = 0; i < g_n; i++)
+        c += g_rec[i].ids[v][0] >= 0;
+    return c;
+}
+
+/* the mean and the minimum of slot `slot` (rec[slot]) of variant v over the records that hold one */
+static double mean_rec(int v, int slot, double *min) {
+    double sum = 0.0;
+    int c = 0;
+
+    *min = NAN;
+    for (int i = 0; i < g_n; i++) {
+        const float x = g_rec[i].rec[v][slot];
+
+        if (isnan(x))
+            continue;
+        sum += x, c++;
+        if (isnan(*min) || x < *min)
+            *min = x;
+    }
+    return c ? sum / c : NAN;
 }
 
 static int count(int layer, int pos_lo, int pos_hi, int visit0) {
@@ -122,10 +152,15 @@ int main(int argc, char **argv) {
     int k = 8, bad = 0, nlayers = 0, maxpos = 0, a = 1;
     int ord[9], card, base, nodense, vbase;
 
-    if (argc > 2 && strcmp(argv[1], "--k") == 0)
-        k = atoi(argv[2]), a = 3;
-    if (a >= argc || k < 1 || k > 16)
-        return fprintf(stderr, "usage: %s [--k 8] SHADOW:ROUTING ...\n", argv[0]), 2;
+    for (; a + 1 < argc && argv[a][0] == '-'; a += 2)
+        if (strcmp(argv[a], "--k") == 0)
+            k = atoi(argv[a + 1]);
+        else if (strcmp(argv[a], "--embd") == 0)
+            g_embd = atoi(argv[a + 1]);
+        else
+            return fprintf(stderr, "unknown option %s\n", argv[a]), 2;
+    if (a >= argc || k < 1 || k > 16 || g_embd < 1)
+        return fprintf(stderr, "usage: %s [--k 8] [--embd 2304] SHADOW:ROUTING ...\n", argv[0]), 2;
     g_rec = calloc(MAX_REC, sizeof(record));
     vbase = vindex("base");
     for (; a < argc; a++) {
@@ -197,6 +232,10 @@ int main(int argc, char **argv) {
     for (int v = 1; v < NV; v++) {
         const int f = flips(v, k, -1, 0, MAX_POS, 0);
 
+        if (!ran(v)) {
+            printf("%-10s not run\n", pn_ik_probe_variants[v].name);
+            continue;
+        }
         printf("%-10s %7d %7.4f %6d", pn_ik_probe_variants[v].name, f, (double)f / g_n, flips(v, k, -1, 0, MAX_POS, 1));
         for (int m = 0; m < NM; m++)
             printf("  %9.3g/%-9.3g", quant(v, m, 0.5), quant(v, m, 0.9));
@@ -323,6 +362,48 @@ int main(int argc, char **argv) {
                flips(c3s, k, -1, 0, MAX_POS, 0), flips(vindex("stream3"), k, -1, 0, MAX_POS, 0),
                flips(vindex("stream32"), k, -1, 0, MAX_POS, 0));
         bad += flips_vs(a3, c3s, k);
+    }
+
+    /* build 18e: the card replays (kind 7) on the shadow's own states, against their CPU models */
+    {
+        static const char *const rp[4] = {"rrt", "rmix", "rmix32", "rmix32rt"};
+        static const char *const model[4] = {"ref64", "mixcard", "mixc32", "mixc32"};
+
+        printf("\nthe card replays on the shadow's states (flips vs ref64 and vs the CPU model; the mix output's share "
+               "unequal to the model's bf16 and beyond 1 ulp, over every element of every record; the card router's set "
+               "== the CPU router's on the same input):\n");
+        for (int i = 0; i < 4; i++) {
+            const int v = vindex(rp[i]), mv = vindex(model[i]);
+            double qmin, wmin, rmin;
+            const double q = mean_rec(v, 2, &qmin), w = mean_rec(v, 3, &wmin), r = mean_rec(v, 4, &rmin);
+            const double e = (double)g_embd * ran(v);
+
+            if (!ran(v)) {
+                printf("  %-9s not run\n", rp[i]);
+                continue;
+            }
+            printf("  %-9s %5d records  vs ref64 %5d  vs %-7s %5d (its own %5d)", rp[i], ran(v), flips(v, k, -1, 0, MAX_POS, 0),
+                   model[i], flips_vs(v, mv, k), flips(mv, k, -1, 0, MAX_POS, 0));
+            if (!isnan(q))
+                printf("  unequal %.0f (%.6f), beyond 1 ulp %.0f (%.6f)", q * ran(v), q * ran(v) / e, w * ran(v),
+                       w * ran(v) / e);
+            if (!isnan(r))
+                printf("  router sets equal %.6f (%d differ)", r, (int)lround((1.0 - r) * ran(v)));
+            printf("\n");
+        }
+        if (ran(vindex("mixcardb")) && ran(vindex("mixc32b"))) { /* the pack alone, the card's arithmetic alone */
+            const int cb = vindex("mixcardb"), c32b = vindex("mixc32b");
+
+            printf("  the models with the card's bf16 pack (the pack alone): mixcardb vs mixcard %d (vs ref64 %d), "
+                   "mixc32b vs mixc32 %d (vs ref64 %d)\n",
+                   flips_vs(cb, vindex("mixcard"), k), flips(cb, k, -1, 0, MAX_POS, 0),
+                   flips_vs(c32b, vindex("mixc32"), k), flips(c32b, k, -1, 0, MAX_POS, 0));
+            if (ran(vindex("rmix")))
+                printf("  the card's arithmetic alone: rmix vs mixcardb %d, rmix32 vs mixc32b %d, "
+                       "rmix32rt vs mixc32b %d\n",
+                       flips_vs(vindex("rmix"), cb, k), flips_vs(vindex("rmix32"), c32b, k),
+                       flips_vs(vindex("rmix32rt"), c32b, k));
+        }
     }
 
     printf("\nflips by stored layer (records, ensemble max, nodense, card, fix):\n");

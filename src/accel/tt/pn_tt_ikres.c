@@ -313,6 +313,11 @@ int pn_tt_ikres_mix(pn_tt_ikres *r, const uint32_t *rows, uint32_t nr, uint32_t 
     return ikr_run(r, words);
 }
 
+void pn_tt_ikres_set_mix32(pn_tt_ikres *r, int on) {
+    if (r)
+        r->mix32 = on ? 1u : 0u;
+}
+
 void pn_tt_ikres_stats(const pn_tt_ikres *r, uint64_t *runs, double *seconds) {
     *runs = r ? r->runs : 0u;
     *seconds = r ? r->run_s : 0.0;
