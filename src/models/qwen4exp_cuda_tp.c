@@ -71,7 +71,12 @@ int pn_q4c_gather(pn_q4c *g, int s, int slot, fc_buffer *const *src, fc_buffer *
                   const int *off, int chunks, int row, int n) {
     if (g->n_rank == 1)
         return 0;
-    if (g->xb[s])
+    static int xb_on = -1;   /* PN_QWEN4_XB=0: cross-board exchanges through the blocking host path (an A/B) */
+    if (xb_on < 0) {
+        const char *e = getenv("PN_QWEN4_XB");
+        xb_on = !(e && e[0] == '0');
+    }
+    if (g->xb[s] && xb_on)
         return gather_xb(g, s, slot, src, dst, width, off, chunks, row, n);
     /* a board pair with even runs: the counter-ordered pair kernel */
     if (g->n_rank != 2 || !g->peer[s] || width[0] != width[1] || off[0] != 0 || off[1] != width[0])
