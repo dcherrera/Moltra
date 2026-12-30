@@ -76,6 +76,7 @@
 #include "openai_audio_stream.h"
 #include "openai_embeddings.h"
 #include "openai_frames.h"
+#include "openai_images.h"
 #include "openai_music.h"
 #include "openai_speech.h"
 #include "http_server.h"
@@ -490,6 +491,22 @@ static int dispatch(int cfd, serve_ctx *ctx, const hs_request *req)
             return 0;
         }
         oai_handle_voice_encode(cfd, ctx->reg, req);
+        pn_serve_generation_leave();
+        return 0;
+    }
+    if (strcmp(req->method, "POST") == 0 &&
+        (strcmp(req->path, "/v1/images/generations") == 0 || strcmp(req->path, "/v1/images/edits") == 0)) {
+        /* Bracketed like chat: a drain waits for an in-flight image too. */
+        if (pn_serve_generation_enter() != 0) {
+            hs_send_error_ex(cfd, 503, "server_shutting_down",
+                             "the server is shutting down; retry shortly",
+                             "Retry-After: 1\r\n");
+            return 0;
+        }
+        if (strcmp(req->path, "/v1/images/edits") == 0)
+            oai_handle_image_edits(cfd, ctx->reg, req);
+        else
+            oai_handle_image_generations(cfd, ctx->reg, req);
         pn_serve_generation_leave();
         return 0;
     }
@@ -1276,6 +1293,7 @@ int pn_serve_main(int argc, char **argv)
     oai_speech_set_backend(oai_speech_engine_backend());
     /* In-betweens: the engine interpolates with any frame model pn_load opened (openai_frames.h). */
     oai_frames_set_backend(oai_frames_engine_backend());
+    oai_images_set_backend(oai_images_engine_backend());
     serve_ctx ctx = { .reg = &reg, .watch = watch };
     oai_audio_set_backend(pn_asr_audio_backend());   /* POST /v1/audio/transcriptions */
 
