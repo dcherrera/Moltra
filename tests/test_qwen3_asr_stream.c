@@ -72,7 +72,7 @@ static char *ref_prefix(const char *raw, int chunk_id)
     if (chunk_id < 2 || !raw[0])
         return strdup("");
     int n = 0;
-    int *ids = pn_bpe_encode_specials(g_m->tokenizer, raw, &n);
+    int *ids = pn_asr_text_ids(g_m, raw, &n);
     char *out = NULL;
     for (int k = 5; ids; k++) {
         int end = n - k > 0 ? n - k : 0;
@@ -253,8 +253,8 @@ static void test_rollback(void)
         whole &= got != NULL;
         if (i == 0 && got) {
             int n_all = 0, n_got = 0;
-            int *a = pn_bpe_encode_specials(g_m->tokenizer, texts[0], &n_all);
-            int *b = pn_bpe_encode_specials(g_m->tokenizer, got, &n_got);
+            int *a = pn_asr_text_ids(g_m, texts[0], &n_all);
+            int *b = pn_asr_text_ids(g_m, got, &n_got);
             printf("  rollback: %d tokens -> %d (\"%s\")\n", n_all, n_got, got);
             check(n_all > 8 && n_got == n_all - 5, "plain text: exactly the last 5 tokens rolled back");
             free(a);
@@ -262,6 +262,21 @@ static void test_rollback(void)
         }
         if (i == 2 && got)
             check(strncmp(got, "language English<asr_text>", 26) == 0, "the <asr_text> special token survives");
+        if (i == 2) {   /* the tag (the asr_text token's own text) is ONE id; the <|...|> encoder spells it out */
+            uint32_t tag_id = ((const pn_qwen3_asr_model *)g_m->asr)->hp.tok_asr_text;
+            char *tag = pn_asr_token_bytes(g_m->tokenizer, (int)tag_id), line[160];
+            snprintf(line, sizeof line, "language English%shello there", tag ? tag : "");
+            int n_ids = 0, tags = 0, *ids = pn_asr_text_ids(g_m, line, &n_ids), n_old = 0, old_tags = 0;
+            int *old = pn_bpe_encode_specials(g_m->tokenizer, line, &n_old);
+            for (int k = 0; ids && k < n_ids; k++)
+                tags += (uint32_t)ids[k] == tag_id;
+            for (int k = 0; old && k < n_old; k++)
+                old_tags += (uint32_t)old[k] == tag_id;
+            check(tag && tag[0] && ids && tags == 1 && old_tags == 0, "the transcript tag encodes as its one token");
+            free(old);
+            free(ids);
+            free(tag);
+        }
         free(got);
         free(want);
     }
@@ -438,7 +453,7 @@ static void test_prefix_check(const float *x, size_t n)
     char *prefix = NULL;
     for (int k = nt - 1; ids && k >= 1 && !cut; k--) {   /* the longest leading ids whose text encodes back to them */
         char *p = ids_text(ids, k);
-        int m = 0, *re = p ? pn_bpe_encode_specials(g_m->tokenizer, p, &m) : NULL;
+        int m = 0, *re = p ? pn_asr_text_ids(g_m, p, &m) : NULL;
         if (re && m == k && memcmp(re, ids, (size_t)k * sizeof(int)) == 0) {
             cut = k;
             prefix = p;

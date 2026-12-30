@@ -130,7 +130,7 @@ char *pn_asr_rollback_prefix(pn_model *model, const char *raw, int chunk_id)
     if (chunk_id < UNFIXED_CHUNKS || !raw || !raw[0])
         return strdup("");
     int n = 0;
-    int *ids = pn_bpe_encode_specials(model->tokenizer, raw, &n);
+    int *ids = pn_asr_text_ids(model, raw, &n);
     if (!ids)
         return n == 0 ? strdup("") : NULL;
     char *p = NULL;

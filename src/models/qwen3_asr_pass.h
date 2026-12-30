@@ -64,4 +64,13 @@ const int *pn_asr_last_ids(int *n);
  */
 char *pn_asr_rollback_prefix(pn_model *model, const char *raw, int chunk_id);
 
+/**
+ * Transcript text as the model's token ids, the way the reference tokenizer encodes it: <|...|> names and the
+ * transcript tag (the asr_text token's own text, <asr_text>) as their special tokens, the rest through the BPE.
+ * *n ids, new array (caller frees), or NULL.
+ *
+ * Thread-safe: yes (the tokenizer is read only). Reentrant: yes. Signal-safe: no
+ */
+int *pn_asr_text_ids(pn_model *model, const char *text, int *n);
+
 #endif /* PN_QWEN3_ASR_PASS_H */

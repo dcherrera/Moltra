@@ -383,17 +383,59 @@ static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok
 
 
 /* One pass over prepared 16 kHz audio (at least 0.5 s). */
+/* The transcript tag is the model's asr_text token by its own text (<asr_text>): matched as that one id, the rest
+ * through the special-aware BPE (which knows only <|...|> names). */
+int *pn_asr_text_ids(pn_model *m, const char *s, int *n_out)
+{
+    const pn_qwen3_asr_model *a = m ? m->asr : NULL;
+    *n_out = 0;
+    if (!a || !s)
+        return NULL;
+    tok_list t = { 0 };
+    char *tag = a->hp.tok_asr_text ? pn_asr_token_bytes(m->tokenizer, (int)a->hp.tok_asr_text) : NULL;
+    size_t tag_n = tag ? strlen(tag) : 0;
+    int rc = 0;
+    while (rc == 0) {
+        const char *at = tag_n ? strstr(s, tag) : NULL;
+        size_t len = at ? (size_t)(at - s) : strlen(s);
+        char *seg = malloc(len + 1);
+        int n = 0, *ids = NULL;
+        if (seg) {
+            memcpy(seg, s, len);
+            seg[len] = 0;
+            ids = len ? pn_bpe_encode_specials(m->tokenizer, seg, &n) : NULL;
+        }
+        rc = !seg || (len && !ids) ? -1 : 0;
+        for (int i = 0; rc == 0 && i < n; i++)
+            rc = push(&t, (uint32_t)ids[i]);
+        free(ids);
+        free(seg);
+        if (rc != 0 || !at)
+            break;
+        rc = push(&t, a->hp.tok_asr_text);
+        s = at + tag_n;
+    }
+    free(tag);
+    int *out = rc == 0 ? malloc(((size_t)t.n + 1) * sizeof(int)) : NULL;
+    for (int i = 0; out && i < t.n; i++)
+        out[i] = (int)t.v[i];
+    free(t.v);
+    if (out)
+        *n_out = t.n;
+    return out;
+}
+
 /* Prefix text after the assistant turn (special tokens recognised, as the reference tokenizer encodes it). */
 static int push_prefix(pn_model *m, tok_list *t, const char *prefix)
 {
     if (!prefix || !prefix[0])
         return 0;
     int n = 0, rc = 0;
-    int *ids = pn_bpe_encode_specials(m->tokenizer, prefix, &n);
+    int *ids = pn_asr_text_ids(m, prefix, &n);
     for (int i = 0; ids && i < n && rc == 0; i++)
         rc = push(t, (uint32_t)ids[i]);
     free(ids);
-    return ids || n == 0 ? rc : -1;
+    return ids ? rc : -1;
 }
 
 /* prefix + generated text, as one string (the raw the parse and the next re-feed read). */
