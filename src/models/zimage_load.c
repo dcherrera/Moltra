@@ -485,6 +485,13 @@ zim_model *zim_from_gguf(pn_gguf_file *gguf, zim_te_format te_format, int owns_g
     return from_gguf(gguf, te_format, owns_gguf, 0, NULL, NULL);
 }
 
+zim_model *zim_from_gguf_ops(pn_gguf_file *gguf, int dit_q8, zim_te_format te_format, const pn_dit_ops *ops,
+                             const zim_vae_ops *vops, int owns_gguf) {
+    return from_gguf(gguf, te_format, owns_gguf, dit_q8, ops, vops);
+}
+
+int zim_on_die(const zim_model *m) { return m && m->vops && m->vops == zim_vae_ops_cuda(); }
+
 static zim_model *from_gguf(pn_gguf_file *gguf, zim_te_format te_format, int owns_gguf, int dit_q8, const pn_dit_ops *ops,
                             const zim_vae_ops *vops) {
     zim_model *m = gguf ? calloc(1, sizeof(*m)) : NULL;

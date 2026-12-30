@@ -30,6 +30,7 @@
 
 #include "lib/test.h"
 
+#include "../include/moltra.h"
 #include "../src/core/engine.h"
 #include "../src/diffusion/pn_dit_host.h"
 #include "../src/diffusion/pn_dit_ops_cuda.h"
@@ -457,6 +458,28 @@ static void test_te_on_die(void) {
     zim_close(c), zim_close(g);
 }
 
+/* pn_load on a CUDA build lands Z-Image on the die (the k80-die-q8 profile: Q8_0 DiT, f32 VAE there) and samples
+ * exactly as the model opened on the CUDA tables directly. */
+static void test_engine_on_die(void) {
+    pn_model *pm = pn_load(ZPATH);
+    ASSERT_NOT_NULL(pm);
+    if (!pm)
+        return;
+    ASSERT_TRUE(pn_model_on_accelerator(pm));
+    zim_model *e = (zim_model *)pm->weights, *g = open_gpu();
+    ASSERT_TRUE(e && g && zim_on_die(e) && e->dit_q8 && e->te_format == ZIM_TE_Q8_0);
+    ASSERT_TRUE(zim_on_die(g));
+    enum { LH = 8, LW = 8, NC = 5, NL = TZ_IN * LH * LW };
+    static float cap[NC * TZ_CAP], a[NL], b[NL];
+    fill(cap, sizeof(cap) / 4, 99);
+    zim_sample_req req = { .cap = cap, .n_cap = NC, .width = 8 * LW, .height = 8 * LH, .seed = 5 };
+    ASSERT_INT_EQ(0, zim_sample(e, &req, a, NULL));
+    ASSERT_INT_EQ(0, zim_sample(g, &req, b, NULL));
+    ASSERT_TRUE(memcmp(a, b, sizeof(a)) == 0);
+    zim_close(g);
+    pn_model_free(pm);
+}
+
 /* moltra image --backend cuda vs the CPU q8 run, same prompt and seed (the text encoder on the die vs the CPU). */
 static uint8_t *read_png(const char *path, int *w, int *h) {
     FILE *f = fopen(path, "rb");
@@ -611,6 +634,7 @@ int main(void) {
     RUN_TEST(model_stages);
     RUN_TEST(modes_on_die);
     RUN_TEST(te_on_die);
+    RUN_TEST(engine_on_die);
     RUN_TEST(cli);
     RUN_TEST(cli_modes);
     RUN_TEST(memory_returns);
