@@ -49,6 +49,7 @@
 #include "batch_sched.h"
 #include "batch_sched_slots.h"
 #include "model_session.h"
+#include "images_backend.h"
 #include "music_backend.h"
 #include "speech_backend.h"
 #include "frames_backend.h"
@@ -1161,6 +1162,7 @@ int mr_snapshot(mr_registry *reg, mr_info *out, int max)
         out[n].speech = oai_speech_model_speaks(e->model) != 0;
         out[n].voice_clone = oai_speech_model_clones(e->model) != 0;
         out[n].interpolation = oai_frames_model_interpolates(e->model) != 0;
+        out[n].image = oai_images_model_makes_images(e->model) != 0;
         out[n].refs = e->refs;
         out[n].watch_refs = e->watch_refs;
         out[n].replica = e->replica;
