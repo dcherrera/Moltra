@@ -19,8 +19,9 @@
  * the result's pcm.
  * Low latency (opts low_latency, a backend with first_chunk): the first chunk takes at most
  * first_chunk phonemes (the same waterfall cut; a cut between words adds no pause beyond the
- * kept quiet) and each next chunk at most twice the last, up to the model's limit, so speech
- * starts after a short chunk and every next chunk renders while the one before plays.
+ * kept quiet) and each next chunk at most twice the phonemes of the one before (at least
+ * first_chunk, at most the model's limit), so speech starts after a short chunk and every
+ * next chunk renders while the one before plays.
  */
 #ifndef PN_MODELS_TTS_H
 #define PN_MODELS_TTS_H

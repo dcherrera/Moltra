@@ -110,7 +110,7 @@ static size_t waterfall_cut(const char *s, size_t fit, int *bare)
 typedef struct {
     pn_tts_chunk *c;
     int n, cap;
-    int budget, max;   /* phonemes the open chunk may take; it doubles per chunk up to max (low latency) */
+    int budget, first, max;   /* phonemes the open chunk may take: twice the last chunk's, at least first, at most max */
 } chunk_list;
 
 static int push_chunk(chunk_list *l, const char *ps, size_t len, int pause_ms)
@@ -133,7 +133,8 @@ static int push_chunk(chunk_list *l, const char *ps, size_t len, int pause_ms)
         return -1;
     l->c[l->n].pause_ms = l->n ? pause_ms : 0;
     l->n++;
-    l->budget = l->budget * 2 < l->max ? l->budget * 2 : l->max;
+    int twice = 2 * cp_count(ps, len);   /* it renders while this one plays (a short cut must not leave a long next) */
+    l->budget = twice < l->first ? l->first : twice > l->max ? l->max : twice;
     return 0;
 }
 
@@ -225,7 +226,7 @@ int pn_tts_plan(const pn_tts_backend *b, const char *text, const pn_tts_opts *o,
         return snprintf(err, cap, "no text"), -1;
     if (strlen(text) > PN_TTS_MAX_CHARS)
         return snprintf(err, cap, "text is over %d characters", PN_TTS_MAX_CHARS), -1;
-    l.budget = o->low_latency && b->first_chunk > 0 && b->first_chunk < l.max ? b->first_chunk : l.max;
+    l.first = l.budget = o->low_latency && b->first_chunk > 0 && b->first_chunk < l.max ? b->first_chunk : l.max;
     if ((ns = pn_split_sentences(text, &s)) < 0)
         return snprintf(err, cap, "out of memory"), -1;
     for (long i = 0; i < ns; i++) {

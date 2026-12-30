@@ -124,41 +124,43 @@ static void plan_case(const char *name, int max, const char *text, const pn_tts_
     plan_case_first(name, max, 0, text, o, want_n, want_ps, want_pause);
 }
 
-/* Low latency: a first chunk of at most first_chunk phonemes, each next one at most twice the last. */
+/* Low latency: a first chunk of at most first_chunk phonemes, each next one at most twice the one before (at least
+ * first_chunk, at most the limit). */
 static void test_plan_low_latency(void)
 {
     pn_tts_opts fast = { .low_latency = 1 }, d = { 0 };
 
     {
-        /* cut between words at 8, then 16; a cut between words adds no pause; then whole sentences in 32 */
-        const char *ps[] = { "aaaa", "bbbb cccc dddd", "eeee ffff. gggg hhhh." };
+        /* cuts between words at 8, then 12 (twice 6), then 18; a cut between words adds no pause */
+        const char *ps[] = { "aaaaaa", "bb cccccc", "dddddddddddd eeee." };
         const int pz[] = { 0, 0, 0 };
-        plan_case_first("fast words", 510, 8, "Aaaa bbbb cccc dddd eeee ffff. Gggg hhhh.", &fast, 3, ps, pz);
+        plan_case_first("fast words", 510, 8, "Aaaaaa bb cccccc dddddddddddd eeee.", &fast, 3, ps, pz);
     }
     {
         /* a comma inside the first budget is the cut (the split pause after it) */
-        const char *ps[] = { "one,", "two three four", "five. six." };
+        const char *ps[] = { "hello,", "two three", "four five." };
         const int pz[] = { 0, 120, 0 };
-        plan_case_first("fast comma", 510, 8, "One, two three four five. Six.", &fast, 3, ps, pz);
+        plan_case_first("fast comma", 510, 12, "Hello, two three four five.", &fast, 3, ps, pz);
     }
     {
-        /* short sentences: packed under a budget of 8, 16, 32 */
-        const char *ps[] = { "a b.", "c d. e f. g h.", "i j. k l. m n." };
+        /* short sentences: packed under 9, then 18 (twice 9), then 28 */
+        const char *ps[] = { "a b. c d.", "e f. g h. i j.", "k l. m n." };
         const int pz[] = { 0, 300, 300 };
-        plan_case_first("fast growth", 510, 8, "A b. C d. E f. G h. I j. K l. M n.", &fast, 3, ps, pz);
+        plan_case_first("fast growth", 510, 9, "A b. C d. E f. G h. I j. K l. M n.", &fast, 3, ps, pz);
     }
     {
-        /* the budget stops at the model's limit: a cut there is the plain waterfall (split pause) */
-        const char *ps[] = { "aa", "bbbb", "cccc dddd", "eeee ffff", "gggg." };
-        const int pz[] = { 0, 0, 0, 120, 120 };
-        plan_case_first("fast at the limit", 10, 3, "Aa bbbb cccc dddd eeee ffff gggg.", &fast, 5, ps, pz);
+        /* a short chunk keeps the next one short (twice 1 is under 6: 6); at the limit a cut is the plain waterfall
+         * (split pause) */
+        const char *ps[] = { "aaaaa", "bbbbbbbbbb", "b", "cccccc", "cccc dddd." };
+        const int pz[] = { 0, 0, 0, 120, 0 };
+        plan_case_first("fast at the limit", 12, 6, "Aaaaa bbbbbbbbbbb cccccccccc dddd.", &fast, 5, ps, pz);
     }
     {
         /* off: no low_latency, or a model without a first chunk, plans as before */
-        const char *ps[] = { "aaaa bbbb cccc dddd eeee ffff. gggg hhhh." };
+        const char *ps[] = { "aaaaaa bb cccccc dddddddddddd eeee." };
         const int pz[] = { 0 };
-        plan_case_first("fast off", 510, 8, "Aaaa bbbb cccc dddd eeee ffff. Gggg hhhh.", &d, 1, ps, pz);
-        plan_case_first("no first chunk", 510, 0, "Aaaa bbbb cccc dddd eeee ffff. Gggg hhhh.", &fast, 1, ps, pz);
+        plan_case_first("fast off", 510, 8, "Aaaaaa bb cccccc dddddddddddd eeee.", &d, 1, ps, pz);
+        plan_case_first("no first chunk", 510, 0, "Aaaaaa bb cccccc dddddddddddd eeee.", &fast, 1, ps, pz);
     }
 }
 
