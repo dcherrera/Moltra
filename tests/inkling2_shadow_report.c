@@ -32,6 +32,7 @@
 
 typedef struct {
     int32_t pos, visit, layer, ip;
+    int loop; /* 1: the layer already ran at this position (a loop pass: the visit has messages and controllers) */
     int16_t ids[NV][16];
     float rec[NV][7];
 } record;
@@ -108,6 +109,16 @@ static int flips_vs(int v, int ref, int k) {
     return f;
 }
 
+/* records where variant v's set differs from variant ref's, on loop visits (loop 1) or the others (loop 0) */
+static int flips_vs_loop(int v, int ref, int k, int loop) {
+    int f = 0;
+
+    for (int i = 0; i < g_n; i++)
+        f += g_rec[i].loop == loop && g_rec[i].ids[v][0] >= 0 && g_rec[i].ids[ref][0] >= 0 &&
+             !same_set(g_rec[i].ids[v], g_rec[i].ids[ref], k);
+    return f;
+}
+
 /* records where variant v ran */
 static int ran(int v) {
     int c = 0;
@@ -166,7 +177,8 @@ int main(int argc, char **argv) {
     for (; a < argc; a++) {
         char *colon = strchr(argv[a], ':');
         FILE *fs, *fr;
-        int nd = 0;
+        int nd = 0, lpos = -1;
+        unsigned char seen[MAX_LAYERS];
 
         if (!colon)
             return fprintf(stderr, "bad pair %s\n", argv[a]), 2;
@@ -184,6 +196,11 @@ int main(int argc, char **argv) {
             if (g_n >= MAX_REC)
                 return fprintf(stderr, "too many records\n"), 2;
             R->pos = head[0], R->visit = head[1], R->layer = head[2], R->ip = head[3];
+            if (R->layer < 0 || R->layer >= MAX_LAYERS)
+                return fprintf(stderr, "layer %d out of range in %s\n", R->layer, argv[a]), 2;
+            if (R->pos != lpos)
+                memset(seen, 0, sizeof seen), lpos = R->pos;
+            R->loop = seen[R->layer], seen[R->layer] = 1;
             for (int v = 0; v < NV; v++)
                 if (fread(R->ids[v], sizeof(int16_t), (size_t)k, fs) != (size_t)k ||
                     fread(R->rec[v], sizeof(float), 7, fs) != 7)
@@ -404,6 +421,33 @@ int main(int argc, char **argv) {
                        flips_vs(vindex("rmix"), cb, k), flips_vs(vindex("rmix32"), c32b, k),
                        flips_vs(vindex("rmix32rt"), c32b, k));
         }
+    }
+
+    /* build 19: mixc32's output into the FFN controller under a card form; off the loop visits every form is mixc32 */
+    if (ran(vindex("ctlself"))) {
+        static const char *const cf[] = {"mixc32b", "ctlself", "ctlxb", "ctlcard", "ctlgate",
+                                         "ctlmsg",  "ctlx2",   "ctlf3", "ctlf2",  "ctlh2"};
+        const int c32 = vindex("mixc32"), self = vindex("ctlself"), xb = vindex("ctlxb"), c32b = vindex("mixc32b");
+        int off = 0, nloop = 0;
+
+        for (int i = 0; i < g_n; i++)
+            nloop += g_rec[i].loop;
+        printf("\nthe FFN mix output into the controller (mixc32's mix; %d loop visits of %d records): flips vs mixc32 on "
+               "loop / other visits, vs ref64, router-input err vs ref64 p90\n",
+               nloop, g_n);
+        for (int i = 0; i < (int)(sizeof cf / sizeof cf[0]); i++) {
+            const int v = vindex(cf[i]);
+
+            off += flips_vs_loop(v, c32, k, 0);
+            printf("  %-8s vs mixc32 loop %5d other %5d  vs ref64 %5d  err p90 %9.3g\n", cf[i],
+                   flips_vs_loop(v, c32, k, 1), flips_vs_loop(v, c32, k, 0), flips(v, k, -1, 0, MAX_POS, 0),
+                   quant(v, 3, 0.9));
+        }
+        printf("  self-checks: ctlself == mixc32 on %d of %d records (%s); ctlxb == mixc32b on %d (%s); the forms == mixc32 "
+               "off the loop visits (%d differ: %s)\n",
+               g_n - flips_vs(self, c32, k), g_n, flips_vs(self, c32, k) ? "FAIL" : "ok", g_n - flips_vs(xb, c32b, k),
+               flips_vs(xb, c32b, k) ? "FAIL" : "ok", off, off ? "FAIL" : "ok");
+        bad += flips_vs(self, c32, k) + flips_vs(xb, c32b, k) + off;
     }
 
     printf("\nflips by stored layer (records, ensemble max, nodense, card, fix):\n");

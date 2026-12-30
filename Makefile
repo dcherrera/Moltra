@@ -452,6 +452,7 @@ PN_SRC = \
 	src/models/inkling2_forward.c \
 	src/models/inkling2_sumorder.c \
 	src/models/inkling2_attnprobe.c \
+	src/models/inkling2_ctlform.c \
 	src/models/inkling2_engine.c \
 	src/models/inkling2_tt.c \
 	src/models/qwen4exp_load.c \
@@ -2306,6 +2307,11 @@ tests/test_ik_attn_probe: tests/test_ik_attn_probe.c src/models/inkling2_attnpro
 tests/test_ik_shadow_replay: tests/test_ik_shadow_replay.c tests/inkling2_tiny.c tests/qwen4exp_tiny_meta.c $(PN_OBJ) \
 		$(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -o $@ tests/test_ik_shadow_replay.c tests/inkling2_tiny.c tests/qwen4exp_tiny_meta.c \
+		$(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_OBJ) $(FOUNDRY_OBJ) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# The FFN controller under a card form (inkling2_ctlform.h) and the shadow's build-19 variants; `--red` must fail.
+tests/test_ik_ctl_form: tests/test_ik_ctl_form.c tests/inkling2_tiny.c tests/qwen4exp_tiny_meta.c $(PN_OBJ) \
+		$(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -o $@ tests/test_ik_ctl_form.c tests/inkling2_tiny.c tests/qwen4exp_tiny_meta.c \
 		$(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_OBJ) $(FOUNDRY_OBJ) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # The card stream's mix and conv (foundry tt/tests/ft_tt_ikres_model.h) against the CPU reference's.
 tests/test_ik_mix_card: tests/test_ik_mix_card.c src/models/inkling2_ops.c src/models/inkling2.h \

@@ -89,9 +89,12 @@ enum {
     PN_IK_MIX_TREE = 8u,   /* fp32, the dots and the weighted sum's terms as balanced pairwise trees */
     PN_IK_MIX_BLK32 = 16u, /* fp32, the dots summed in 32-element blocks, then the blocks in order */
     PN_IK_MIX_X_SHIFT = 5, /* with CARD: bits 5-8 = the FT_IKR_X_* points carried in fp32 (ft_ikr_mix_x) */
-    PN_IK_MIX_BF16 = 512u  /* the mix output packed bf16 nearest-even (the card's pack), then the controller / router */
+    PN_IK_MIX_BF16 = 512u, /* the mix output packed bf16 nearest-even (the card's pack), then the controller / router */
+    PN_IK_MIX_CTL = 1024u, /* a loop visit's controller + FFN norm by pn_ik_control_form (inkling2_ctlform.h) */
+    PN_IK_MIX_CF_SHIFT = 11 /* with CTL: bits 11-16 = its PN_IK_CF_* form */
 };
 #define PN_IK_MIX_X(b) ((unsigned)(b) << PN_IK_MIX_X_SHIFT)
+#define PN_IK_MIX_CF(f) (PN_IK_MIX_CTL | ((unsigned)(f) << PN_IK_MIX_CF_SHIFT))
 
 typedef struct {
     const char *name;
@@ -171,6 +174,19 @@ static const pn_ik_probe_variant pn_ik_probe_variants[] = {
     /* build 18e: the replays' models with the card's bf16 pack of the mix output (the pack alone) */
     {"mixcardb", 4, PN_IK_MIX_CARD | PN_IK_MIX_BF16, 0},
     {"mixc32b", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_BF16, 0},
+    /* build 19: mixc32's output into the FFN controller under a card form (PN_IK_CF_*: 1 x bf16, 2 x hi / lo, 4 / 8
+     * the message, 16 the norms read the hi pieces, 32 the card's gates packed bf16). ctlself (form 0) and ctlxb must
+     * equal mixc32 and mixc32b; ctlcard is the card today; ctlf2 / ctlf3 the fused gates at two / three pieces with
+     * the norms on the hi strips, ctlh2 at two pieces with the norms on the pieces too. */
+    {"ctlself", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(0), 0},
+    {"ctlxb", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(1), 0},
+    {"ctlcard", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(1 | 4 | 16 | 32), 0},
+    {"ctlgate", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(32), 0},
+    {"ctlmsg", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(4), 0},
+    {"ctlx2", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(2), 0},
+    {"ctlf3", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(16), 0},
+    {"ctlf2", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(2 | 8 | 16), 0},
+    {"ctlh2", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(2 | 8), 0},
 };
 #define PN_IK_PROBE_NV ((int)(sizeof pn_ik_probe_variants / sizeof pn_ik_probe_variants[0]))
 

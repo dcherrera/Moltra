@@ -21,6 +21,7 @@
 #include "inkling2.h"
 #include "inkling2_sumorder.h"
 #include "inkling2_attnprobe.h"
+#include "inkling2_ctlform.h"
 #include "../core/pn_fbits.h"
 #include "tt/tests/ft_tt_ikres_model.h"
 #include "../oracle/inkling2_mix_model.h"
@@ -916,6 +917,11 @@ static void shadow_mix(const float *const *rows, int nr, const float *query, int
     free(st), free(t), free(sd);
 }
 
+/* pn_ik_control_form's matvec: the forward's own (the floor's rounding). */
+static void shadow_mv(void *user, const pn_qweight *w, const float *x, float *y) {
+    mv((const pn_ik_model *)user, w, x, y);
+}
+
 /* The router's top-k as moe() takes it, and every expert's selection key. */
 static void shadow_select(const pn_ik_model *m, const pn_ik_layer *L, const float *x_in, int16_t *ids, float *sel) {
     const int E = m->hp.n_embd, n = m->hp.n_expert, k = m->hp.n_expert_used;
@@ -1085,12 +1091,18 @@ static void shadow_route(const pn_ik_model *m, const pn_ik_layer *L, int il, int
         } else {
             pn_ik_mix((const float *const *)blocks->v, blocks->n, a2, L->ffn_query, 1, E, x);
         }
-        if (msgs) {
-            control(mm, L, 3, x, msgs + 3 * E, y);
+        if (msgs && (V->flags & PN_IK_MIX_CTL)) { /* the controller + norm under a card form (build 19) */
+            pn_ik_control_form(L, E, m->hp.gate_rank, m->hp.eps, x, msgs + 3 * E,
+                               (V->flags >> PN_IK_MIX_CF_SHIFT) & PN_IK_CF_ALL, shadow_mv, (void *)mm, y);
             memcpy(x, y, (size_t)E * sizeof(float));
+        } else {
+            if (msgs) {
+                control(mm, L, 3, x, msgs + 3 * E, y);
+                memcpy(x, y, (size_t)E * sizeof(float));
+            }
+            if (V->kind < 4 || msgs)
+                pn_ik_rmsnorm(x, L->ffn_norm, E, m->hp.eps, x);
         }
-        if (V->kind < 4 || msgs)
-            pn_ik_rmsnorm(x, L->ffn_norm, E, m->hp.eps, x);
         memcpy(g_sh_x + (size_t)vi * (size_t)E, x, (size_t)E * sizeof(float));
         shadow_select(mm, L, x, ids[vi], sel + (size_t)vi * (size_t)n);
     }
