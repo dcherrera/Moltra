@@ -5,7 +5,8 @@
  * @brief  Z-Image on one CUDA die vs the CPU: every DiT and VAE op of the CUDA tables against the
  *         CPU tables on the same inputs, then a tiny Z-Image (head dim 128, as the real model) stage
  *         by stage on the same Q8_0 weights: DiT forward, VAE decode (whole and row-chunked), VAE
- *         encode, the 8-step sample, the CLI; the die's memory after close; a coded file decoded on the die.
+ *         encode, the 8-step sample, the CLI; the die's memory after close; a coded file decoded on the die;
+ *         the text encoder on the die (rows only, a lazy view) vs the CPU's: all layers, an early exit, chunks.
  *
  * @status None
  * @issues None
@@ -28,11 +29,14 @@
 
 #include "lib/test.h"
 
+#include "../src/core/engine.h"
 #include "../src/diffusion/pn_dit_host.h"
 #include "../src/diffusion/pn_dit_ops_cuda.h"
 #include "../src/formats/gguf_encode.h"
 #include "../src/formats/gguf_ingot.h"
 #include "../src/image/png.h"
+#include "../src/models/llama.h"
+#include "../src/models/llama_view.h"
 #include "../src/models/zimage.h"
 #include "ingot/container/ingot_writer.h"
 #include "zimage_tiny.h"
@@ -336,7 +340,79 @@ static void test_model_stages(void) {
     zim_close(c), zim_close(g);
 }
 
-/* moltra image --backend cuda vs the CPU q8 run, same prompt and seed (the text encoder on the CPU in both). */
+/* ---- the text encoder on the die vs the CPU's (same Q8_0 weights) ---- */
+
+static void te_rows(pn_model *te, const uint32_t *ids, int n, int layers, float *out) {
+    pn_state *st = pn_state_new(te);
+    ASSERT_TRUE(st && pn_llama_hidden_rows(te, ids, n, layers, st, out) == 0);
+    pn_state_free(st);
+}
+
+static void test_te_on_die(void) {
+    zim_model *c = zim_open_q8(ZPATH), *g = open_gpu();
+    ASSERT_TRUE(c && g);
+    if (!c || !g) {
+        zim_close(c), zim_close(g);
+        return;
+    }
+    size_t free0 = 0, free1 = 0, total = 0;
+    pn_dit_cuda_mem(&free0, &total);
+    const char *prompt = "a red cube on a blue table in studio light";
+    float *fc = NULL, *fg = NULL;
+    int nc = 0, ng = 0;
+    ASSERT_INT_EQ(0, zim_te_encode(c, prompt, &fc, &nc));
+    ASSERT_INT_EQ(0, zim_te_encode(g, prompt, &fg, &ng));
+    ASSERT_TRUE(nc == ng && nc > 8 && fc && fg);
+    double e = fc && fg ? rel_err(fg, fc, (size_t)nc * TZ_CAP) : 1.0;
+    printf("    text encoder (%d rows) on the die vs the CPU: rel err %.3g\n", nc, e);
+    ASSERT_TRUE(e < 1e-5);
+    /* on the die, rows only: no forward or prefill (no head); the host holds the vectors and the table only */
+    pn_model *te = g->te;
+    ASSERT_TRUE(te && te->forward != c->te->forward);
+#ifdef USE_CUDA
+    ASSERT_TRUE(pn_llama_model_gpu_loaded(te) && pn_llama_cuda_attention_on_die(te));
+#endif
+    const pn_gguf_file *v = ((pn_llama_qweights *)te->weights)->gguf;
+    long mats = 0;
+    for (uint64_t i = 0; i < v->n_tensors; i++)
+        mats += v->tensors[i].n_dims == 2 && strcmp(v->tensors[i].name.data, "token_embd.weight") != 0;
+    printf("    host view: %ld of %llu tensors written (%ld matrices on the die)\n", pn_llama_view_written(v),
+           (unsigned long long)v->n_tensors, mats);
+    ASSERT_TRUE(mats > 0 && pn_llama_view_written(v) == (long)v->n_tensors - mats);
+    uint32_t *ids = NULL;
+    int n = 0;
+    ASSERT_INT_EQ(0, zim_te_tokenize(g, prompt, &ids, &n));
+    pn_state *st = pn_state_new(te);
+    ASSERT_TRUE(st && pn_llama_prefill(te, ids, NULL, n, st) == NULL);
+    pn_state_free(st);
+    /* an early exit (layer 1 of 2), and short chunks (3 rows) give the CPU's rows */
+    const size_t nr = (size_t)n * TZ_CAP;
+    float *a = malloc(nr * 4), *b = malloc(nr * 4), *full = malloc(nr * 4);
+    te_rows(c->te, ids, n, 1, a);
+    te_rows(te, ids, n, 1, b);
+    te_rows(te, ids, n, 0, full);
+    e = rel_err(b, a, nr);
+    printf("    exit after layer 1: rel err %.3g (vs all layers %.3g)\n", e, rel_err(full, a, nr));
+    ASSERT_TRUE(e < 1e-5 && rel_err(full, a, nr) > 1e-2);
+    setenv("PN_LLAMA_CUDA_PREFILL_CHUNK", "3", 1);
+    te_rows(te, ids, n, 0, b);
+    unsetenv("PN_LLAMA_CUDA_PREFILL_CHUNK");
+    e = rel_err(b, fc, nr);
+    printf("    3-row chunks: rel err %.3g\n", e);
+    ASSERT_TRUE(e < 1e-5);
+    /* unloaded: the die gets its memory back */
+    zim_te_unload(g);
+    pn_dit_cuda_mem(&free1, &total);
+    printf("    die free %.1f MiB before the encoder, %.1f MiB after unloading it\n", (double)free0 / 1048576.0,
+           (double)free1 / 1048576.0);
+    ASSERT_TRUE(free1 + ((size_t)8 << 20) >= free0);
+    char why[256];
+    ASSERT_FALSE(pn_dit_cuda_take_error(why, sizeof(why)));
+    free(ids), free(a), free(b), free(full), free(fc), free(fg);
+    zim_close(c), zim_close(g);
+}
+
+/* moltra image --backend cuda vs the CPU q8 run, same prompt and seed (the text encoder on the die vs the CPU). */
 static uint8_t *read_png(const char *path, int *w, int *h) {
     FILE *f = fopen(path, "rb");
     static unsigned char buf[1 << 20];
@@ -383,7 +459,7 @@ static void test_memory_returns(void) {
 }
 
 /* A coded file: its plain tensors decode on the die, the model is the plain file's bit for bit, and
- * the text encoder (loaded after, on the CPU) reads the same bytes. */
+ * the text encoder (loaded after, on the die) reads the same bytes. */
 static void test_coded_file(void) {
     ingot_encode_options opt = { .threads = 2, .policy = INGOT_POLICY_PLAIN };
     ingot_encode_stats st;
@@ -436,6 +512,7 @@ int main(void) {
     RUN_TEST(attention);
     RUN_TEST(vae_ops);
     RUN_TEST(model_stages);
+    RUN_TEST(te_on_die);
     RUN_TEST(cli);
     RUN_TEST(memory_returns);
     RUN_TEST(coded_file);

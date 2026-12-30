@@ -1213,6 +1213,10 @@ tests/test_zimage_model: tests/test_zimage_model.c tests/zimage_tiny.h $(PN_SRC)
 	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tests/test_zimage_model.c $(PN_SRC) $(FOUNDRY_SRC) $(FOUNDRY)/tt/convert/ft_gguf_write.c \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+tests/test_llama_view_lazy: tests/test_llama_view_lazy.c tests/zimage_tiny.h $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_llama_view_lazy.c $(PN_OBJ) $(FOUNDRY_OBJ) $(FOUNDRY)/tt/convert/ft_gguf_write.c \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 tests/test_llama_hidden_rows: tests/test_llama_hidden_rows.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_llama_hidden_rows.c $(PN_OBJ) $(FOUNDRY_OBJ) $(FOUNDRY)/tt/convert/ft_gguf_write.c \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)

@@ -196,7 +196,21 @@ int pn_llama_gpu_upload(pn_model *model)
     return pn_llama_gpu_upload_fmt(model, llama_gpu_format_from_env());
 }
 
+/* The upload; rows_only: the layers only (no head; hidden rows), on `borrow` (another part's context on the same
+ * die, not freed here) when it is given. */
+static int gpu_upload(pn_model *model, pn_llama_gpu_format fmt, int rows_only, fc_cuda_ctx *borrow);
+
 int pn_llama_gpu_upload_fmt(pn_model *model, pn_llama_gpu_format fmt)
+{
+    return gpu_upload(model, fmt, 0, NULL);
+}
+
+int pn_llama_gpu_upload_rows(pn_model *model, pn_llama_gpu_format fmt, void *ctx)
+{
+    return gpu_upload(model, fmt, 1, ctx);
+}
+
+static int gpu_upload(pn_model *model, pn_llama_gpu_format fmt, int rows_only, fc_cuda_ctx *borrow)
 {
     if (!model || !model->weights)
         return -1;
@@ -221,7 +235,9 @@ int pn_llama_gpu_upload_fmt(pn_model *model, pn_llama_gpu_format fmt)
      * the full device list visible it put a model asked for die 6 onto die 0 —
      * a die another serve owns. Unplaced models keep the ordinal-0 default. */
     int die = (model->n_gpu_dies > 0) ? model->gpu_dies[0] : 0;
-    g->ctx = fc_cuda_init_device(die);
+    g->ctx = borrow ? borrow : fc_cuda_init_device(die);
+    g->ctx_borrowed = borrow != NULL;
+    g->rows_only = rows_only;
     if (!g->ctx || !fc_cuda_ctx_available(g->ctx)) {
         fprintf(stderr, "llama: fc_cuda_init_device(%d) failed\n", die);
         pn_accel_refusal_note("no CUDA context on GPU die %d", die);
@@ -271,20 +287,22 @@ int pn_llama_gpu_upload_fmt(pn_model *model, pn_llama_gpu_format fmt)
 
     /* The head: token_embd's bytes are only the head's when tied (the lookup reads the f32 copy, or its
      * rows from these bytes, which then stay), so an untied head's file gives them back before decoding
-     * output.weight. */
+     * output.weight. A rows-only upload has no head: the lookups read token_embd on the host. */
     pn_gguf_tensor_info *embd = pn_gguf_find_tensor(qw->gguf, "token_embd.weight");
-    if (embd && qw->output.data != (const char *)qw->gguf->data + embd->offset && !rows_read_gguf(qw))
+    if (!rows_only && embd && qw->output.data != (const char *)qw->gguf->data + embd->offset && !rows_read_gguf(qw))
         pn_gguf_release(qw->gguf, pick_embd, NULL);
-    if (pn_gguf_acquire(qw->gguf, pick_head, NULL, 0) != 0)
+    if (!rows_only && pn_gguf_acquire(qw->gguf, pick_head, NULL, 0) != 0)
         goto fail;
-    g->output_norm = llama_gpu_vec_upload(g->ctx, qw->output_norm, cfg->n_embd);
-    if (llama_gpu_weight_upload(g->ctx, &g->output, &qw->output, fmt) != 0)
-        goto fail;
-    if (!g->output_norm || !layer_weight_ok(&g->output)) {
-        fprintf(stderr, "llama: LM head not GPU-resident; aborting GPU upload\n");
-        goto fail;
+    if (!rows_only) {
+        g->output_norm = llama_gpu_vec_upload(g->ctx, qw->output_norm, cfg->n_embd);
+        if (llama_gpu_weight_upload(g->ctx, &g->output, &qw->output, fmt) != 0)
+            goto fail;
+        if (!g->output_norm || !layer_weight_ok(&g->output)) {
+            fprintf(stderr, "llama: LM head not GPU-resident; aborting GPU upload\n");
+            goto fail;
+        }
+        pn_gguf_release(qw->gguf, pick_head_done, qw);
     }
-    pn_gguf_release(qw->gguf, pick_head_done, qw);
 
     /* Persistent per-token scratch. */
     g->q_rows = q_rows;
@@ -320,9 +338,17 @@ int pn_llama_gpu_upload_fmt(pn_model *model, pn_llama_gpu_format fmt)
     g->n_ff = cfg->n_ff;
     if (llama_cuda_on_die_eligible(model, g) && llama_cuda_on_die_setup(model, g) != 0)
         goto fail;
+    if (rows_only && !g->on_die) {
+        fprintf(stderr, "llama: a rows-only upload needs attention on the die\n");
+        goto fail;
+    }
 
     g->loaded = 1;
     model->gpu = g;
+    if (rows_only) {   /* each layer's pages went back after its upload; token_embd stays for the lookups */
+        fprintf(stderr, "llama: on GPU (single die, %d layers, rows only, no head)\n", g->n_layers);
+        return 0;
+    }
     if (embd_rows_to_die(model, g))
         pn_gguf_release(qw->gguf, pick_embd, NULL);   /* the die gives the rows: token_embd's bytes go */
     /* Weights are fully device-resident now — drop the host mmap page cache
@@ -403,7 +429,7 @@ void pn_llama_gpu_free(pn_model *model)
     free(g->h_attn);
     free(g->h_embd);
     free(g->h_embd_raw);
-    if (g->ctx)
+    if (g->ctx && !g->ctx_borrowed)
         fc_cuda_ctx_free(g->ctx);
     free(g);
     model->gpu = NULL;
@@ -550,7 +576,7 @@ tm_tensor *pn_llama_forward_cuda(pn_model *model, uint32_t token, pn_state *stat
     if (!model || !state || !model->weights || !model->gpu)
         return NULL;
     pn_llama_gpu *g = (pn_llama_gpu *)model->gpu;
-    if (!g->loaded)
+    if (!g->loaded || g->rows_only)   /* rows only: no head, no logits */
         return NULL;
     if (g->on_die) {
         tm_tensor *logits = forward_on_die(model, g, token, state);

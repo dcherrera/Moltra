@@ -62,6 +62,10 @@ const zim_vae_ops *zim_vae_ops_cuda(void);
 void zim_vae_cpu_set_chunk_floats(size_t n);
 /** The same for the CUDA VAE ops (a no-op without CUDA). */
 void zim_vae_cuda_set_chunk_floats(size_t n);
+struct pn_model;
+/** Move a text encoder on a lazy Q8_0 view (zim_te_load) to the die of the CUDA tables, on their context: its
+ *  layers only (no head), the hidden rows then run there. 0, or -1 (without CUDA, or the upload failed). */
+int zim_te_cuda_attach(struct pn_model *te);
 
 /** One transformer block (refiner or main). Norm gammas are backend buffers. */
 typedef struct {
@@ -181,7 +185,9 @@ void zim_close(zim_model *m);
 /** Tokenize `prompt` through the model's template: prefix + prompt + suffix, specials as single ids. */
 int zim_te_tokenize(zim_model *m, const char *prompt, uint32_t **ids, int *n);
 
-/** Load / free the text encoder (F32 or Q8_0 copies of its layers). 0 or -1. */
+/** Load / free the text encoder (F32 or Q8_0 copies of its layers). With the CUDA tables it goes to their die
+ *  (Q8_0; the host holds one layer at a time while it uploads, then the embedding table only);
+ *  PN_ZIMAGE_TE=cpu keeps it on the CPU. 0 or -1. */
 int zim_te_load(zim_model *m);
 void zim_te_unload(zim_model *m);
 

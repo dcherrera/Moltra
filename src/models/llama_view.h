@@ -35,6 +35,11 @@ typedef struct {
     const void *(*acquire)(const char *tensor_name, void *ctx);
     void (*release)(const char *tensor_name, void *ctx);
     void *io_ctx;
+    /* 1: a lazy view, for a loader that moves the weights elsewhere layer by layer (a GPU upload).
+     * Its matrices are written by pn_gguf_acquire and given back by pn_gguf_release, so the host
+     * holds what is acquired; the vectors are written at once, and the embedding table is kept in
+     * its stored type (BF16 or F32). A forward on the host reads only acquired matrices. */
+    int lazy;
 } pn_llama_view_opts;
 
 /**
@@ -42,6 +47,9 @@ typedef struct {
  * closed afterwards. NULL with a stderr line on failure.
  */
 pn_gguf_file *pn_llama_view(pn_gguf_file *src, const pn_llama_view_opts *opts);
+
+/** A lazy view's tensors written now (acquired or written at build), or -1 for a view that is not lazy. */
+long pn_llama_view_written(const pn_gguf_file *view);
 
 /**
  * A dense model of architecture `arch` on `view` (llama.c's quantized loader + forward, its own pool): the model owns

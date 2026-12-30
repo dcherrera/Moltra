@@ -88,7 +88,8 @@ void pn_gguf_set_decoder(pn_gguf_file *file, pn_gguf_decode_fn fn, void *ctx, in
 /**
  * Decode the picked tensors in place (each once; a tensor already acquired is kept): through the
  * set decoder's lanes if any, then the CPU's share in one ingot_reader_decode_many call with
- * `threads` decode threads (across tensors as well as inside them). A plain GGUF: nothing to do.
+ * `threads` decode threads (across tensors as well as inside them). A plain GGUF: nothing to do,
+ * unless it is a lazy view (gguf.h `lazy`), whose picked tensors are written now.
  * @return 0, or -1 (a tensor failed its hash or its decode; stderr names it; tensors the set
  *         decoder finished stay acquired, none of the CPU's share is)
  * Thread-safe: no (the file's tensor state)   Reentrant: yes   Signal-safe: no
@@ -99,7 +100,7 @@ int pn_gguf_acquire(pn_gguf_file *file, pn_gguf_tensor_pick pick, void *ctx, int
  * Give back the picked tensors' memory: their bytes read as faults again. Pages a tensor shares
  * with a neighbour stay mapped (the neighbour may be acquired). A plain GGUF: the file pages wholly
  * inside each picked tensor are dropped (from the page cache too); a later read faults them back
- * from the file, the same bytes.
+ * from the file, the same bytes. A lazy view's picked tensors are written again by the next acquire.
  * Thread-safe: no   Reentrant: yes   Signal-safe: no
  */
 void pn_gguf_release(pn_gguf_file *file, pn_gguf_tensor_pick pick, void *ctx);
