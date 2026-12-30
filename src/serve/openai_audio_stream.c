@@ -16,7 +16,11 @@
  * at once with the last decode's text, then, when no decode runs, that request's thread runs the decode loop after
  * the answer (still holding the routed entry): append what is queued, one catch-up re-decode, again while audio
  * comes. dictate and finish wait for the pass that runs, then hand the queued audio to the stream first. A session
- * dropped while its decode runs is closed by that decode when it ends.
+ * dropped while its decode or a request runs is closed by whichever ends last.
+ *
+ * A dictate open takes the model's seat from a wake session (one still waiting for its word): the wake session is
+ * dropped (its next request is 404) and its client opens again later. A wake open, or a dictate open while a
+ * dictation holds the seat, is 429.
  */
 #include "openai_audio_stream.h"
 
@@ -73,7 +77,7 @@ static double idle_limit(void)
 
 static void drop_locked(tx_session *s)
 {
-    if (s->decoding) {   /* its decode uses the stream: it closes it when it ends */
+    if (s->decoding || s->busy) {   /* its decode or request uses the stream: the one that ends last closes it */
         s->doomed = 1;
         return;
     }
@@ -240,6 +244,13 @@ static void do_open(int fd, const oai_audio_target *t, const hs_request *req)
     bg = bg && b->stream_append && b->stream_update;   /* a backend without them decodes in the push */
     pthread_mutex_lock(&g_lock);
     sweep_locked();
+    if (so.mode == PN_ASR_STREAM_DICTATE)
+        for (int i = 0; i < PN_AUDIO_MAX_SESSIONS; i++)   /* a dictation takes the seat from a wake listener */
+            if (g_sessions[i].id[0] && !g_sessions[i].doomed && g_sessions[i].model == t->model &&
+                g_sessions[i].mode == PN_ASR_STREAM_WAKE) {
+                fprintf(stderr, "asr: session %s (wake) dropped: a dictation took the seat\n", g_sessions[i].id);
+                drop_locked(&g_sessions[i]);
+            }
     tx_session *slot = NULL;
     int taken = 0;
     for (int i = 0; i < PN_AUDIO_MAX_SESSIONS; i++) {
@@ -255,6 +266,8 @@ static void do_open(int fd, const oai_audio_target *t, const hs_request *req)
         return;
     }
     slot->busy = 1;
+    slot->model = t->model;   /* the seat is held while it opens: a second open is 429, a dictation may take it */
+    slot->mode = so.mode;
     pn_request_id_new("asr-", slot->id, sizeof(slot->id));
     pthread_mutex_unlock(&g_lock);
 
@@ -271,6 +284,14 @@ static void do_open(int fd, const oai_audio_target *t, const hs_request *req)
         memset(slot, 0, sizeof(*slot));
         pthread_mutex_unlock(&g_lock);
         bad(fd, 400, "invalid_value", NULL, err[0] ? err : "the session could not be opened");
+        return;
+    }
+    if (slot->doomed) {   /* a dictation took the seat while this wake session opened */
+        slot->stream = stream;
+        slot->busy = 0;
+        drop_locked(slot);
+        pthread_mutex_unlock(&g_lock);
+        bad(fd, 429, "session_limit", NULL, "this model already has a live session (finish or delete it)");
         return;
     }
     snprintf(slot->model_name, sizeof(slot->model_name), "%s", t->name ? t->name : "");
@@ -337,12 +358,11 @@ static tx_session *take(int fd, const oai_audio_target *t, const char *id)
 static void give_back(tx_session *s, int drop)
 {
     pthread_mutex_lock(&g_lock);
-    if (drop)
+    s->busy = 0;
+    if (drop || s->doomed)   /* doomed: dropped while this request ran (a dictation took the seat) */
         drop_locked(s);
-    else {
-        s->busy = 0;
+    else
         s->last = now_s();
-    }
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -393,6 +413,7 @@ static void snap_store_locked(tx_session *s, const pn_asr_stream_info *info, cha
     free(s->snap_text);
     s->snap_text = text;
     s->snap = *info;
+    s->mode = info->mode;
     s->snap.text = NULL;
 }
 
@@ -478,10 +499,12 @@ static void do_audio_bg(int fd, const oai_audio_target *t, tx_session *s, const 
     info.updates = s->fresh;
     info.decode_ms = s->fresh ? s->snap.decode_ms : 0;
     s->fresh = 0;
-    int run = !err && !oom && !s->decoding && !s->want;
+    int run = !err && !oom && !s->decoding && !s->want && !s->doomed;
     s->decoding |= run;
     s->busy = 0;   /* the next push may queue while this one decodes */
     s->last = now_s();
+    if (s->doomed)
+        drop_locked(s);   /* a dictation took the seat while this push ran: its next request is 404 */
     pthread_mutex_unlock(&g_lock);
     if (err == PN_AUDIO_ETOOLONG)
         bad(fd, 413, "audio_too_long", NULL, "the session holds the model's longest pass: finish it and open another");
@@ -566,11 +589,11 @@ static void do_dictate(int fd, const oai_audio_target *t, tx_session *s, const h
     b->stream_get(s->stream, &info);
     char *text = s->bg ? strdup(info.text ? info.text : "") : NULL;
     pthread_mutex_unlock(t->lock);
-    if (text) {
-        pthread_mutex_lock(&g_lock);
+    pthread_mutex_lock(&g_lock);
+    if (text)
         snap_store_locked(s, &info, text);   /* a dictation starts with no text */
-        pthread_mutex_unlock(&g_lock);
-    }
+    s->mode = info.mode;   /* dictating now: a dictate open no longer takes its seat */
+    pthread_mutex_unlock(&g_lock);
     give_back(s, 0);
     if (rc != 0) {
         bad(fd, 400, "invalid_value", "start_s", "start_s is outside the kept wake window, or the session dictates");

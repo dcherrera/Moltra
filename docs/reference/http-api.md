@@ -700,7 +700,9 @@ Open fields (all optional): `model` (routed like the file route), `language`, `p
   `decode_ms` is the push's re-decode time (0 when it buffered);
   `silence_s` is the trailing quiet (100 ms windows under 10 % of the loudest kept one), a hint for end of speech;
   the server never ends a session itself.
-- One live session per model; a session idle `PN_AUDIO_SESSION_IDLE_S` (default 60) is dropped; one whose model
+- One live session per model. A `dictate` open takes the seat from a `wake` session (one still waiting for its
+  word): that session is dropped, its next request is 404, and its client opens again later. A wake open, or a
+  dictate open while a dictation holds the seat, is 429. A session idle `PN_AUDIO_SESSION_IDLE_S` (default 60) is dropped; one whose model
   was unloaded or reloaded is gone. Dictation audio is capped at the model's longest pass (about 216 s at
   `--ctx-cap 4096`). Every decode runs under the model's lock, like a file transcription.
 
@@ -709,10 +711,10 @@ Open fields (all optional): `model` (routed like the file route), `language`, `p
 | 400 | `invalid_json` / `invalid_value` | Open body not a JSON object; a bad `format`, `mode`, `language`, rate, interval or window; `dictate` without `start_s` or outside the kept window |
 | 400 | `invalid_audio` | A push that is not whole samples |
 | 400 | `model_not_supported` | The model does not transcribe (or the backend has no live sessions) |
-| 404 | `session_not_found` | No live session with that id (finished, deleted, idle, or its model is gone) |
+| 404 | `session_not_found` | No live session with that id (finished, deleted, idle, its model is gone, or a dictation took a wake session's seat) |
 | 409 | `session_busy` | Another request is running on the session |
 | 413 | `audio_too_long` | The dictation would pass the model's longest pass (the session is kept: finish it) |
-| 429 | `session_limit` | The model already has a live session |
+| 429 | `session_limit` | The model already has a live session (a dictation, or any session for a wake open) |
 | 500 | `server_error` | A decode failed |
 
 Source: `openai_audio_stream.c`, `asr_backend.c`, `qwen3_asr_stream.c`.

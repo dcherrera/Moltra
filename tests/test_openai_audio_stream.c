@@ -19,6 +19,9 @@
  *      the decode and the stream gets every pushed sample first; a failed append is answered on the next push
  *      (413); DELETE answers at once and the stream closes when its decode ends; a backend without append/update
  *      opens a plain session.
+ *   H. a dictate open takes the seat from a wake session (closed, its next request 404), also one whose decode or
+ *      request runs (closed once, when that ends); a wake session that switched to dictate keeps it; while a
+ *      dictation holds it, wake and dictate opens are 429.
  *
  * No child processes.
  */
@@ -260,8 +263,8 @@ static void test_open(char *id, size_t cap)
               strcmp(g_seen_context, "Argus") == 0, "A: the backend gets rate, mode, window, interval, language, prompt");
     reply_id(r, id, cap);
     free(r);
-    r = post_json(k_asr, PN_AUDIO_SESSION_PATH, NULL);
-    CHECK(strstr(r, " 429 ") && strstr(r, "session_limit"), "A: a second session on the model is 429");
+    r = post_json(k_asr, PN_AUDIO_SESSION_PATH, "{\"mode\":\"wake\"}");
+    CHECK(strstr(r, " 429 ") && strstr(r, "session_limit"), "A: a second (wake) session on the model is 429");
     free(r);
     r = post_json(k_asr2, PN_AUDIO_SESSION_PATH, NULL);
     char id2[64];
@@ -537,6 +540,122 @@ static void test_background(void)
     oai_audio_set_backend(&k_fake);
 }
 
+/* ---- a dictation takes the seat from a wake listener ---- */
+
+/* Start a POST on k_asr from a new thread and return at once: the answer is read later from *rd (drain). */
+static void async_start(const char *path, const void *body, size_t len, async_call *c, int *rd)
+{
+    memset(c, 0, sizeof *c);
+    c->copy = malloc(len + 1);
+    memcpy(c->copy, body, len);
+    c->req.method = "POST";
+    c->req.path = (char *)path;
+    c->req.body = c->copy;
+    c->req.body_len = len;
+    int sv[2];
+    *rd = -1;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
+        return;
+    c->fd = sv[1];
+    *rd = sv[0];
+    g_lock_of_call = &g_lock_a;
+    pthread_create(&c->th, NULL, async_main, c);
+}
+
+static void delete_id(const char *id)
+{
+    char p[128];
+    path_of(p, sizeof p, id, NULL);
+    free(call(k_asr, "DELETE", p, NULL, 0));
+}
+
+static void test_preempt(void)
+{
+    char wid[64], did[64], p[128];
+    static int16_t pcm[1600];
+    char *r = post_json(k_asr, PN_AUDIO_SESSION_PATH, "{\"mode\":\"wake\"}");
+    reply_id(r, wid, sizeof wid);
+    free(r);
+    int closed = g_closed;
+    r = post_json(k_asr, PN_AUDIO_SESSION_PATH, "{\"mode\":\"dictate\"}");
+    reply_id(r, did, sizeof did);
+    CHECK(strstr(r, " 201 ") && g_closed == closed + 1, "H: a dictate open takes the seat from a wake session (closed)");
+    free(r);
+    path_of(p, sizeof p, wid, "audio");
+    r = call(k_asr, "POST", p, pcm, sizeof pcm);
+    CHECK(strstr(r, " 404 ") && strstr(r, "session_not_found"), "H: the wake session's next request is 404");
+    free(r);
+    r = post_json(k_asr, PN_AUDIO_SESSION_PATH, "{\"mode\":\"wake\"}");
+    char *r2 = post_json(k_asr, PN_AUDIO_SESSION_PATH, "{\"mode\":\"dictate\"}");
+    CHECK(strstr(r, " 429 ") && strstr(r2, " 429 "), "H: while a dictation holds the seat, wake and dictate opens are 429");
+    free(r);
+    free(r2);
+    delete_id(did);
+
+    /* a wake session that heard its word (dictating now) keeps the seat */
+    r = post_json(k_asr, PN_AUDIO_SESSION_PATH, "{\"mode\":\"wake\"}");
+    reply_id(r, wid, sizeof wid);
+    free(r);
+    path_of(p, sizeof p, wid, "audio");
+    free(call(k_asr, "POST", p, pcm, sizeof pcm));
+    path_of(p, sizeof p, wid, "dictate");
+    free(post_json(k_asr, p, "{\"start_s\":0}"));
+    r = post_json(k_asr, PN_AUDIO_SESSION_PATH, "{\"mode\":\"dictate\"}");
+    CHECK(strstr(r, " 429 "), "H: a wake session that switched to dictate is not taken");
+    free(r);
+    delete_id(wid);
+
+    /* a background wake session whose decode runs: the dictation gets the seat, the decode closes the stream */
+    r = post_json(k_asr, PN_AUDIO_SESSION_PATH, "{\"mode\":\"wake\",\"background\":true}");
+    reply_id(r, wid, sizeof wid);
+    free(r);
+    path_of(p, sizeof p, wid, "audio");
+    g_update_us = 300 * 1000;
+    async_call c1, c2;
+    double ms1;
+    free(async_post(p, pcm, sizeof pcm, &c1, &ms1));   /* a 300 ms decode runs after the answer */
+    closed = g_closed;
+    r = post_json(k_asr, PN_AUDIO_SESSION_PATH, "{\"mode\":\"dictate\"}");
+    reply_id(r, did, sizeof did);
+    async_join(&c1);
+    CHECK(strstr(r, " 201 ") && g_closed == closed + 1, "H: a decoding wake session yields; its decode closes it");
+    free(r);
+    r = call(k_asr, "POST", p, pcm, sizeof pcm);
+    CHECK(strstr(r, " 404 "), "H: ... and its next push is 404");
+    free(r);
+    delete_id(did);
+
+    /* a wake session with a request running (dictate waits for its decode): dropped when that request ends */
+    r = post_json(k_asr, PN_AUDIO_SESSION_PATH, "{\"mode\":\"wake\",\"background\":true}");
+    reply_id(r, wid, sizeof wid);
+    free(r);
+    path_of(p, sizeof p, wid, "audio");
+    free(async_post(p, pcm, sizeof pcm, &c1, &ms1));
+    char dp[128];
+    path_of(dp, sizeof dp, wid, "dictate");
+    int rd;
+    async_start(dp, "{\"start_s\":0}", 13, &c2, &rd);
+    struct timespec ts = { 0, 60 * 1000 * 1000 };
+    nanosleep(&ts, NULL);   /* the dictate is in, waiting for the decode */
+    closed = g_closed;
+    r = post_json(k_asr, PN_AUDIO_SESSION_PATH, "{\"mode\":\"dictate\"}");
+    reply_id(r, did, sizeof did);
+    char *dr = rd >= 0 ? drain(rd) : strdup("");
+    if (rd >= 0)
+        close(rd);
+    async_join(&c2);
+    async_join(&c1);
+    CHECK(strstr(r, " 201 ") && strstr(dr, " 200 ") && g_closed == closed + 1,
+          "H: a busy wake session yields: its request finishes on a live stream, then it closes once");
+    free(r);
+    free(dr);
+    r = call(k_asr, "POST", p, pcm, sizeof pcm);
+    CHECK(strstr(r, " 404 "), "H: ... and it is gone");
+    free(r);
+    delete_id(did);
+    g_update_us = 0;
+}
+
 static void test_route(void)
 {
     hs_request q;
@@ -570,6 +689,7 @@ int main(void)
     test_dictate_finish(wake_id);
     test_drop();
     test_background();
+    test_preempt();
     test_route();
     CHECK(g_unlocked_calls == 0, "F: every backend call ran under the model's lock");
     oai_audio_sessions_reset();

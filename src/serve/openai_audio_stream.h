@@ -17,9 +17,9 @@
  *   POST   /v1/audio/transcriptions/sessions/{id}/dictate  json {start_s} -> {mode, audio_s} (wake -> dictate)
  *   POST   /v1/audio/transcriptions/sessions/{id}/finish   -> {text, language?, usage} (an offline decode), closed
  *   DELETE /v1/audio/transcriptions/sessions/{id}          -> 204
- * One live session per model (a second open is 429); a session idle PN_AUDIO_SESSION_IDLE_S (60) is dropped; a
- * session whose model was unloaded or reloaded is 404. Every engine call runs under the model's lock. Errors are
- * the OpenAI error shape.
+ * One live session per model (a second open is 429, but a dictate open takes the seat from a wake session, whose
+ * next request is 404); a session idle PN_AUDIO_SESSION_IDLE_S (60) is dropped; a session whose model was unloaded
+ * or reloaded is 404. Every engine call runs under the model's lock. Errors are the OpenAI error shape.
  */
 #ifndef PN_SERVE_OPENAI_AUDIO_STREAM_H
 #define PN_SERVE_OPENAI_AUDIO_STREAM_H
