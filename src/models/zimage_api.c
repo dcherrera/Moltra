@@ -12,8 +12,8 @@
  *
  * One image at a time in the process (a K80 die or a Mac runs one model): the requests wait on one lock. A DiT-role
  * model (the k80-stage layout) sends its prompt, init image and final latent to its stage (zim_set_stage).
- * The text encoder is unloaded after each prompt (its memory goes back for the steps); PN_ZIMAGE_TE_RESIDENT=1
- * keeps it loaded.
+ * The text encoder stays loaded on a die and is unloaded after each prompt on the CPU (zim_te_resident); a die's
+ * size limit follows from it (zim_max_pixels).
  */
 #include "zimage.h"
 
@@ -28,6 +28,9 @@
 #include "../image/rgb.h"
 
 #define ZIM_API_SIDE_MAX 2048
+#ifndef PN_ZIMAGE_API_RED
+#define PN_ZIMAGE_API_RED 0   /* red mutations for tests/test_zimage_cuda.c (ZA_RED=N) */
+#endif
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -42,12 +45,32 @@ static int fail(char *err, size_t cap, const char *msg) {
     return -1;
 }
 
+int zim_te_resident(const zim_model *m) {
+    const char *keep = getenv("PN_ZIMAGE_TE_RESIDENT");
+#if PN_ZIMAGE_API_RED == 1
+    return keep && keep[0] ? keep[0] == '1' : 0;   /* red: the die unloads it too */
+#else
+    return keep && keep[0] ? keep[0] == '1' : zim_on_die(m);
+#endif
+}
+
+long zim_max_pixels(const zim_model *m) {
+    if (!m || !zim_on_die(m) || m->role != ZIM_ROLE_FULL)
+        return 0;
+    return zim_te_resident(m) ? 512L * 512 : 1024L * 1024;
+}
+
 static int bad_opts(const zim_model *m, const pn_image_opts *o, char *err, size_t cap) {
     if (!o || !o->prompt || !o->prompt[0])
         return fail(err, cap, "the prompt is required");
     if (o->width < 16 || o->height < 16 || o->width % 16 || o->height % 16 || o->width > ZIM_API_SIDE_MAX ||
         o->height > ZIM_API_SIDE_MAX)
         return fail(err, cap, "the size must be multiples of 16, 16 to 2048 per side");
+    const long max = zim_max_pixels(m);
+    if (max && (long)o->width * o->height > max) {
+        snprintf(err, cap, "this model makes at most %ld pixels an image here", max);
+        return -1;
+    }
     if (o->steps != 0 && o->steps != m->steps) {
         snprintf(err, cap, "this model takes %d steps", m->steps);
         return -1;
@@ -106,8 +129,7 @@ static int run(zim_model *m, const pn_image_opts *o, step_ctx *sc, pn_image_resu
     if (rc == 0 && (st ? st->encode(st->ctx, o->prompt, &cap_rows, &n_cap) : zim_te_encode(m, o->prompt, &cap_rows, &n_cap)) != 0)
         rc = fail(err, cap, st ? "the stage did not encode the prompt" :
                                  "the prompt could not be encoded (too long, or the text encoder failed)");
-    const char *keep = getenv("PN_ZIMAGE_TE_RESIDENT");
-    if (!st && !(keep && keep[0] == '1'))
+    if (!st && !zim_te_resident(m))
         zim_te_unload(m);
     out->te_s = now_s() - t0;
     t0 = now_s();
@@ -183,4 +205,10 @@ void pn_image_result_free(pn_image_result *r) {
         return;
     free(r->rgb);
     memset(r, 0, sizeof(*r));
+}
+
+long pn_image_max_pixels(const pn_model *model) {
+    if (!model || model->config.arch != PN_ARCH_ZIMAGE || !model->weights)
+        return 0;
+    return zim_max_pixels(model->weights);
 }

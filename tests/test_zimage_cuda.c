@@ -8,6 +8,8 @@
  *         encode, the 8-step sample, image-to-image and inpaint (the init encoded on each backend), the CLI
  *         (text-to-image, --init, --mask); the die's memory after close; a coded file decoded on the die;
  *         the text encoder on the die (rows only, a lazy view) vs the CPU's: all layers, an early exit, chunks.
+ *         pn_load on the die; pn_image_generate keeps the encoder there (PN_ZIMAGE_TE_RESIDENT=0 unloads it) and
+ *         holds the die profile's size limit (ZA_RED=1, the die unloading it too, fails that test).
  *
  * @status None
  * @issues None
@@ -482,6 +484,34 @@ static void test_engine_on_die(void) {
     pn_model_free(pm);
 }
 
+/* k80-die-q8 through pn_image_generate: the text encoder stays on the die between prompts and the size limit is
+ * 512x512; PN_ZIMAGE_TE_RESIDENT=0 unloads it after each prompt and lifts the limit to 1024x1024. */
+static void test_resident_on_die(void) {
+    pn_model *pm = pn_load(ZPATH);
+    ASSERT_NOT_NULL(pm);
+    if (!pm)
+        return;
+    zim_model *e = (zim_model *)pm->weights;
+    pn_image_opts o = { "a red cube", 64, 48, 3, 0, NULL, 0, 0, 0.0, NULL };
+    pn_image_result r = {0};
+    char err[160] = "";
+    ASSERT_INT_EQ(0, pn_image_generate(pm, &o, NULL, NULL, &r, err, sizeof(err)));
+    ASSERT_TRUE(e->te != NULL);   /* resident */
+    ASSERT_TRUE(pn_image_max_pixels(pm) == 512L * 512);
+    pn_image_result_free(&r);
+    o.width = 528, o.height = 512;
+    ASSERT_INT_EQ(-1, pn_image_generate(pm, &o, NULL, NULL, &r, err, sizeof(err)));
+    ASSERT_TRUE(strstr(err, "at most") != NULL);
+    setenv("PN_ZIMAGE_TE_RESIDENT", "0", 1);
+    o.width = 64, o.height = 48;
+    ASSERT_INT_EQ(0, pn_image_generate(pm, &o, NULL, NULL, &r, err, sizeof(err)));
+    ASSERT_TRUE(e->te == NULL);   /* unloaded after the prompt */
+    ASSERT_TRUE(pn_image_max_pixels(pm) == 1024L * 1024);
+    unsetenv("PN_ZIMAGE_TE_RESIDENT");
+    pn_image_result_free(&r);
+    pn_model_free(pm);
+}
+
 /* moltra image --backend cuda vs the CPU q8 run, same prompt and seed (the text encoder on the die vs the CPU). */
 static uint8_t *read_png(const char *path, int *w, int *h) {
     FILE *f = fopen(path, "rb");
@@ -637,6 +667,7 @@ int main(void) {
     RUN_TEST(modes_on_die);
     RUN_TEST(te_on_die);
     RUN_TEST(engine_on_die);
+    RUN_TEST(resident_on_die);
     RUN_TEST(cli);
     RUN_TEST(cli_modes);
     RUN_TEST(memory_returns);

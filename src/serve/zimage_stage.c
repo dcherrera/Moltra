@@ -68,9 +68,8 @@ static void answer(int fd, zim_model *m, int route, const hs_request *req)
         if (prompt)
             memcpy(prompt, req->body ? req->body : "", req->body_len), prompt[req->body_len] = '\0';
         const int rc = prompt && req->body_len ? zim_te_encode(m, prompt, &rows, &n) : -1;
-        const char *keep = getenv("PN_ZIMAGE_TE_RESIDENT");
-        if (!(keep && keep[0] == '1'))
-            zim_te_unload(m);   /* its memory goes back to the die between prompts */
+        if (!zim_te_resident(m))
+            zim_te_unload(m);   /* a stage sharing its die with the DiT (PN_ZIMAGE_TE_RESIDENT=0) */
         free(prompt);
         if (rc != 0) {
             free(rows);

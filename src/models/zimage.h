@@ -205,6 +205,12 @@ zim_model *zim_from_gguf_ops(pn_gguf_file *gguf, int dit_q8, zim_te_format te_fo
                              const zim_vae_ops *vops, int owns_gguf);
 /** 1 when the model runs on the CUDA tables (its DiT and VAE on a die). */
 int zim_on_die(const zim_model *m);
+/** 1 when the text encoder stays loaded between prompts. PN_ZIMAGE_TE_RESIDENT=1 / 0 decides; unset: on the die
+ *  yes (k80-die-q8: reloading it costs ~160 s an image on the bank host), on the CPU no (its memory goes back). */
+int zim_te_resident(const zim_model *m);
+/** The most pixels one image may have on this model, or 0 for no limit of its own. A whole model on one K80 die
+ *  (measured, 12 GB): 512x512 with the text encoder resident, 1024x1024 with it unloaded after each prompt. */
+long zim_max_pixels(const zim_model *m);
 /** zim_from_gguf_ops holding only what `role` needs: a stage skips the DiT, a DiT role the VAE. */
 zim_model *zim_from_gguf_role(pn_gguf_file *gguf, int dit_q8, zim_te_format te_format, const pn_dit_ops *ops,
                               const zim_vae_ops *vops, int owns_gguf, zim_role role);

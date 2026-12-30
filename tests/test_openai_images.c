@@ -290,6 +290,11 @@ static void test_edits(void)
     CHECK(strncmp(r, "HTTP/1.1 200", 12) == 0 && g_seen.init_rgb && !g_seen.mask && g_seen.width == 256,
           "B: no mask = image-to-image at the asked size");
     free(r);
+    const char *const nosize[] = { "prompt", "brighter", NULL };
+    r = edit(1000, 600, 0, 0, nosize);   /* 1000x600 is over the model's 512x512 pixels */
+    CHECK(strncmp(r, "HTTP/1.1 200", 12) == 0 && g_seen.width == 656 && g_seen.height == 384,
+          "B: no size: an image over the model's pixels is scaled down to fit (aspect kept, floored to 16)");
+    free(r);
 }
 
 static void test_errors(void)

@@ -3733,12 +3733,14 @@ tests/test_http_cloexec: tests/test_http_cloexec.c $(PN_OBJ) $(SERVE_OBJ) $(FOUN
 # Z-Image on one CUDA die vs the CPU, op by op and stage by stage on a tiny model (needs one die and
 # USE_CUDA=1; SKIP without CUDA; not in `test`). Links libmoltra.a, so a red build (ZC_RED=N) recompiles only
 # the two CUDA files; LC_RED=N also compiles the dense CUDA forward's upload and prefill with PN_LLAMA_CUDA_RED=N
-# (the text encoder's reds), ZE_RED=N the engine with PN_ZIMAGE_ENGINE_RED=N, ahead of the archive.
+# (the text encoder's reds), ZE_RED=N the engine with PN_ZIMAGE_ENGINE_RED=N, ZA_RED=N the image API with
+# PN_ZIMAGE_API_RED=N, ahead of the archive.
 ZC_LLAMA_RED_SRC = src/models/llama_forward_cuda.c src/models/llama_cuda_prefill.c
 tests/test_zimage_cuda: tests/test_zimage_cuda.c tests/zimage_tiny.h libmoltra.a $(ZIMAGE_CUDA_SRC) $(ALL_HDR)
 	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off $(if $(ZC_RED),-DZC_RED=$(ZC_RED)) \
 		$(if $(LC_RED),-DPN_LLAMA_CUDA_RED=$(LC_RED) $(ZC_LLAMA_RED_SRC)) \
-		$(if $(ZE_RED),-DPN_ZIMAGE_ENGINE_RED=$(ZE_RED) src/core/engine.c) -o $@ $< \
+		$(if $(ZE_RED),-DPN_ZIMAGE_ENGINE_RED=$(ZE_RED) src/core/engine.c) \
+		$(if $(ZA_RED),-DPN_ZIMAGE_API_RED=$(ZA_RED) src/models/zimage_api.c) -o $@ $< \
 		$(ZIMAGE_CUDA_SRC) $(FOUNDRY)/tt/convert/ft_gguf_write.c libmoltra.a -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Moltra Local desktop mode over a unix socket (curl --unix-socket).
