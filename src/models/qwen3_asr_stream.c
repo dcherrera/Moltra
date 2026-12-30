@@ -16,6 +16,7 @@
  * shorter than a chunk waits; finish decodes everything offline (pn_asr_transcribe's result: peak normalised, split
  * past the longest pass), through pn_asr_finish: the cache's rows reused and the live raw text checked as a draft in
  * batched passes, so only the tail and the misses cost steps (PN_ASR_FINISH=offline: the plain offline decode).
+ * A dictation resamples through one pn_resampler: each pass computes only the 16 kHz samples new audio changes.
  * The reference feeds streaming audio as given, so the re-decodes do not normalise. A dictation's re-decodes share a
  * cache (qwen3_asr_cache.h): each recomputes only the mel frames, encoder windows and decoder rows the new audio
  * changes, with the same result.
@@ -67,6 +68,7 @@ struct pn_asr_stream {
     pn_asr_cache *cache;      /* dictation: what the last re-decode computed (qwen3_asr_cache.h) */
     int *ids, n_ids;          /* the last re-decode's raw text as token ids (the finish's draft) */
     int greedy;               /* the last re-decode wrote what the plain decode of its audio writes */
+    pn_resampler *rs;         /* dictation: the audio at 16 kHz so far (each pass resamples only the new samples) */
 };
 
 static double now_ms(void)
@@ -174,9 +176,11 @@ static void set_stable(pn_asr_stream *s)
 static int redecode(pn_asr_stream *s, size_t from, size_t len, const char *prefix)
 {
     float *x = NULL;
+    const float *y = NULL;
     size_t m = 0;
     double t0 = now_ms();
-    if (pn_resample(s->aud + from, len, s->rate, ASR_RATE, &x, &m) != 0)
+    if (s->mode == PN_ASR_STREAM_DICTATE && from == 0 ? pn_resampler_run(s->rs, s->aud, len, &y, &m) != 0
+                                                   : pn_resample(s->aud + from, len, s->rate, ASR_RATE, &x, &m) != 0)
         return -1;
     if (getenv("PN_ASR_TRACE"))
         pn_logf("qwen3-asr stream: chunk %d, %.2f s of audio at %d Hz, resample %.1f ms\n", s->chunk_id,
@@ -184,7 +188,7 @@ static int redecode(pn_asr_stream *s, size_t from, size_t len, const char *prefi
     pn_asr_result r;
     char *raw = NULL;
     pn_asr_cache *cache = s->mode == PN_ASR_STREAM_DICTATE ? s->cache : NULL;
-    int rc = pn_asr_pass(s->model, s->state, x, m, &s->opts, prefix, cache, &r, &raw);
+    int rc = pn_asr_pass(s->model, s->state, x ? x : y, m, &s->opts, prefix, cache, &r, &raw);
     free(x);
     if (rc != 0)
         return -1;
@@ -244,7 +248,8 @@ pn_asr_stream *pn_asr_stream_open(pn_model *model, pn_state *state, int sample_r
     s->max_keep = (size_t)(pass * sample_rate);
     s->text = strdup("");
     s->cache = pn_asr_cache_new();
-    if (!s->text || !s->cache) {
+    s->rs = pn_resampler_new(sample_rate, ASR_RATE);
+    if (!s->text || !s->cache || !s->rs) {
         pn_asr_stream_close(s);
         return NULL;
     }
@@ -398,6 +403,7 @@ int pn_asr_stream_dictate(pn_asr_stream *s, double start_s)
     s->decoded_end = s->base;   /* the dictation has decoded nothing yet */
     s->chunk_id = 0;
     pn_asr_cache_clear(s->cache);
+    pn_resampler_reset(s->rs);
     free(s->raw);
     s->raw = NULL;
     s->n_ids = 0;
@@ -445,8 +451,10 @@ int pn_asr_stream_finish(pn_asr_stream *s, pn_asr_result *out)
                     (double)s->done / s->rate, (double)(s->n - s->done) / s->rate);
         return out->text ? 0 : -1;
     }
-    if (s->mode == PN_ASR_STREAM_DICTATE && !offline)
-        return pn_asr_finish(s->model, s->state, s->aud, s->n, s->rate, &s->opts, s->cache, s->ids, s->n_ids, out);
+    const float *y = NULL;
+    size_t m = 0;
+    if (s->mode == PN_ASR_STREAM_DICTATE && !offline && pn_resampler_run(s->rs, s->aud, s->n, &y, &m) == 0)
+        return pn_asr_finish(s->model, s->state, y, m, ASR_RATE, &s->opts, s->cache, s->ids, s->n_ids, out);
     return pn_asr_transcribe(s->model, s->state, s->aud, s->n, s->rate, &s->opts, NULL, NULL, out);
 }
 
@@ -461,5 +469,6 @@ void pn_asr_stream_close(pn_asr_stream *s)
     free(s->context);
     free(s->ids);
     pn_asr_cache_free(s->cache);
+    pn_resampler_free(s->rs);
     free(s);
 }
