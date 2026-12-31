@@ -322,8 +322,9 @@ int pn_tt_moe_await(pn_tt_device *device);
  */
 int pn_tt_moe_bridge_scale(pn_tt_device *device, uint32_t tile_count, uint32_t function);
 
-/** Visits bridged, and refused (the 1 above), so far. */
-void pn_tt_moe_bridge_counts(const pn_tt_device *device, uint64_t *bridged, uint64_t *unbridged);
+/** Visits bridged so far, and refused (the 1 above) by reason: [0] the phase carried no pull,
+ *  [1] the multiply splits over several members, [2] the eltwise residency was not ready. */
+void pn_tt_moe_bridge_counts(const pn_tt_device *device, uint64_t *bridged, uint64_t refused[3]);
 
 /**
  * Read the routing slot back (gates and diagnostics only; the forward never does).

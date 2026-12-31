@@ -147,6 +147,7 @@ struct pn_tt_moe {
      *  descriptor gated on it (`down_gate`); the await settles it. `bridged` visits, `unbridged` refused. */
     const pn_tt_residency *down_gate;
     uint64_t bridged, unbridged;
+    uint64_t refused[3]; /**< [0] no pull this phase, [1] the multiply splits, [2] eltwise not ready */
     uint64_t routes, expert_descriptors, awaits;
     double route_seconds, issue_seconds, await_seconds;
     /** BUSY-CLOCK CENSUS (`PN_TT_MOE_CENSUS=1`): after every await, each member's writer clock
@@ -2027,10 +2028,14 @@ int pn_tt_moe_bridge_scale(pn_tt_device *device, uint32_t tile_count, uint32_t f
         return -1;
     /* One producer each way, or no bridge: member 0's count covers every member only when it
      * carries the PULL, and the down members can wait on one eltwise residency only. */
-    if (!moe->phase_pulled || moe->phase_kind != 1u || moe->member_issued[0] == 0u ||
-        pn_tt_eltwise_group_members_used(device, tile_count, function) != 1u ||
-        !pn_tt_residency_enqueue_ready(&device->eltwise)) {
+    const int why = !moe->phase_pulled || moe->phase_kind != 1u || moe->member_issued[0] == 0u ? 0
+                    : pn_tt_eltwise_group_members_used(device, tile_count, function) != 1u ? 1
+                    : !pn_tt_residency_enqueue_ready(&device->eltwise)                      ? 2
+                                                                                            : -1;
+
+    if (why >= 0) {
         moe->unbridged++;
+        moe->refused[why]++;
         return 1;
     }
     if (pn_tt_residency_gate_next(&device->eltwise, &moe->member[0]) != 0)
@@ -2041,12 +2046,13 @@ int pn_tt_moe_bridge_scale(pn_tt_device *device, uint32_t tile_count, uint32_t f
     return 0;
 }
 
-void pn_tt_moe_bridge_counts(const pn_tt_device *device, uint64_t *bridged, uint64_t *unbridged)
+void pn_tt_moe_bridge_counts(const pn_tt_device *device, uint64_t *bridged, uint64_t refused[3])
 {
     const struct pn_tt_moe *moe = device ? device->moe : NULL;
 
     *bridged = moe ? moe->bridged : 0u;
-    *unbridged = moe ? moe->unbridged : 0u;
+    for (int i = 0; i < 3; i++)
+        refused[i] = moe ? moe->refused[i] : 0u;
 }
 
 int pn_tt_moe_read_slot(pn_tt_device *device, uint32_t *out_index, float *out_weight)

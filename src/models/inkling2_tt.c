@@ -1818,11 +1818,13 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
                     "(slot, act down, A up, out down)\n",
             (unsigned long long)t->visits, t->card_s / tokens, t->link_s / tokens);
     if (t->moe_bridge) {
-        uint64_t bridged, unbridged;
+        uint64_t bridged, refused[3];
 
-        pn_tt_moe_bridge_counts(t->device, &bridged, &unbridged);
-        fprintf(stderr, "inkling2_tt: the MoE bridge: %llu visits bridged, %llu awaited unbridged\n",
-                (unsigned long long)bridged, (unsigned long long)unbridged);
+        pn_tt_moe_bridge_counts(t->device, &bridged, refused);
+        fprintf(stderr, "inkling2_tt: the MoE bridge: %llu visits bridged, %llu awaited unbridged (no pull %llu, the "
+                        "scale split %llu, eltwise not ready %llu)\n", (unsigned long long)bridged,
+                (unsigned long long)(refused[0] + refused[1] + refused[2]), (unsigned long long)refused[0],
+                (unsigned long long)refused[1], (unsigned long long)refused[2]);
     }
     if (t->mirror_check)
         fprintf(stderr, "inkling2_tt: mirror check: %llu strips read back, %llu with a mirror unequal to its primary\n",
