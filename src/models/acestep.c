@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../core/pn_log.h"
 #include "../formats/gguf_ingot.h"
 
 /* Tensors the host still reads once the DiT side is on an accelerator: the silence latent (context, timbre). */
@@ -121,6 +122,17 @@ static int condition(pn_acestep *a, const pn_ace_prompt_in *in, const pn_acestep
     return rc;
 }
 
+/* The backend's memory after `stage`, and its error when `rc` failed. */
+static int be_note(const pn_acestep *a, const char *stage, int rc)
+{
+    char e[256];
+    if (a->be.note)
+        a->be.note(stage);
+    if (rc && a->be.take_error && a->be.take_error(e, sizeof(e)))
+        pn_logf("acestep: %s on the accelerator: %s\n", stage, e);
+    return rc;
+}
+
 int pn_acestep_latents(pn_acestep *a, const pn_acestep_req *r, float *x0, pn_diff_step_fn on_step, void *user,
                        pn_ace_dump_fn dump, void *duser)
 {
@@ -138,7 +150,7 @@ int pn_acestep_latents(pn_acestep *a, const pn_acestep_req *r, float *x0, pn_dif
     float *ctx2 = ctx && sw ? malloc(sizeof(float) * (size_t)T * 2 * L) : NULL;
     int rows = 0, rows2 = 0, rc = PN_DIFF_ERROR;
     if (!ctx || (sw && !ctx2) || (src_task && (!r->src || r->n_src <= 0)) ||
-        condition(a, &in, r, &enc, &rows, dump, duser) != 0)
+        be_note(a, "condition", condition(a, &in, r, &enc, &rows, dump, duser)) != 0)
         goto out;
     if (sw) {  /* cover strength < 1: the rest of the steps on silence with the text2music condition */
         pn_ace_prompt_in nc = in;
@@ -151,7 +163,8 @@ int pn_acestep_latents(pn_acestep *a, const pn_acestep_req *r, float *x0, pn_dif
             goto out;
     } else {
         hints = r->codes ? malloc(sizeof(float) * (size_t)r->n_codes * PN_ACE_FRAMES_PER_CODE * L) : NULL;
-        if ((r->codes && (!hints || pn_ace_cond_detok(&a->cond, r->codes, r->n_codes, hints, dump, duser) != 0)) ||
+        if ((r->codes && (!hints || be_note(a, "detokenizer", pn_ace_cond_detok(&a->cond, r->codes, r->n_codes,
+                                                                                 hints, dump, duser)) != 0)) ||
             pn_ace_cond_context(&a->cond, hints, r->n_codes * PN_ACE_FRAMES_PER_CODE, T, ctx) != 0)
             goto out;
     }
@@ -159,7 +172,7 @@ int pn_acestep_latents(pn_acestep *a, const pn_acestep_req *r, float *x0, pn_dif
         dump("context", ctx, T, 2 * L, duser);
     pn_ace_dit_cond dc, dc2;
     pn_ace_dit_run run;
-    if (pn_ace_dit_cond_build(&a->dit, enc, rows, &dc) != 0)
+    if (be_note(a, "cross-attention keys", pn_ace_dit_cond_build(&a->dit, enc, rows, &dc)) != 0)
         goto out;
     if (sw && pn_ace_dit_cond_build(&a->dit, enc2, rows2, &dc2) != 0) {
         pn_ace_dit_cond_free(&a->dit, &dc);
@@ -168,8 +181,9 @@ int pn_acestep_latents(pn_acestep *a, const pn_acestep_req *r, float *x0, pn_dif
     pn_ace_sample_opts o = r->sample;
     o.context_after = sw ? ctx2 : NULL;
     o.switch_step = sw ? (int)((float)o.steps * r->strength) : 0;
-    if (pn_ace_dit_run_init(&a->dit, T, &run) == 0) {
+    if (be_note(a, "DiT buffers", pn_ace_dit_run_init(&a->dit, T, &run)) == 0) {
         rc = pn_ace_sample_switch(&a->dit, &dc, sw ? &dc2 : NULL, &run, ctx, &o, x0, on_step, user, dump, duser);
+        be_note(a, "diffusion", rc != PN_DIFF_OK && rc != PN_DIFF_CANCELLED);
         pn_ace_dit_run_free(&a->dit, &run);
     }
     pn_ace_dit_cond_free(&a->dit, &dc);

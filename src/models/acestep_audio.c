@@ -60,6 +60,11 @@ int pn_acestep_decode(pn_acestep *a, const float *x0, int T, int chunk, int over
     const int dflt = a->be.vae_chunk > 0 ? a->be.vae_chunk : PN_ACE_VAE_CHUNK;
     const int rc = pn_ace_vae_decode_tiled(&a->vae, x0, T, chunk > 0 ? chunk : dflt,
                                            overlap > 0 ? overlap : PN_ACE_VAE_OVERLAP, audio, cancel, user);
+    char e[256];
+    if (a->be.note)
+        a->be.note("VAE decode");
+    if (rc == -1 && a->be.take_error && a->be.take_error(e, sizeof(e)))
+        pn_logf("acestep: VAE decode on the accelerator: %s\n", e);
     if (rc == 0 && dump)
         dump("vae_audio", audio, a->vae.audio_ch, (int)pn_acestep_samples(a, T), duser);
     return rc;

@@ -250,6 +250,8 @@ int pn_acestep_song_make(pn_acestep_model *m, const pn_acestep_song_req *r, pn_a
         pn_logf("acestep: no room for %d latent frames\n", T);
         rc = -1;
     }
+    if (m->core.be.note)
+        m->core.be.note("the plan");
     if (!rc && progress && progress("encode", 0, 1, user))
         rc = -2;
     if (!rc) {

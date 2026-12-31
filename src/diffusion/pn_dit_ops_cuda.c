@@ -286,8 +286,14 @@ static fc_buffer *dc_raw_alloc(size_t bytes) {
         dc_cache_flush();
         b = fc_buffer_alloc_ctx(dc.fc, bytes);
     }
-    if (b)
+    if (b) {
         dc_count((long long)bytes);
+    } else {
+        size_t f = 0, t = 0;
+        fc_mem_info_ctx(dc.fc, &f, &t);
+        fprintf(stderr, "pn_dit_cuda: %zu MiB on die %d failed (table %zu MiB, %zu MiB free)\n", bytes >> 20,
+                dc.device, dc.bytes >> 20, f >> 20);
+    }
     return b;
 }
 

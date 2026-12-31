@@ -3807,7 +3807,7 @@ tests/test_zimage_cuda: tests/test_zimage_cuda.c tests/zimage_tiny.h libmoltra.a
 # ACE_RED=N builds the DiT table with PN_ACE_CUDA_RED=N (the test must then fail).
 tests/test_acestep_cuda: tests/test_acestep_cuda.c libmoltra.a $(ZIMAGE_CUDA_SRC) $(ACESTEP_CUDA_SRC) $(ALL_HDR)
 	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off $(if $(ACE_RED),-DPN_ACE_CUDA_RED=$(ACE_RED)) -o $@ $< \
-		$(ZIMAGE_CUDA_SRC) $(ACESTEP_CUDA_SRC) libmoltra.a -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+		$(ZIMAGE_CUDA_SRC) $(ACESTEP_CUDA_SRC) libmoltra.a -lm $(LDFLAGS) $(ASR_BLAS_TEST_LIBS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Moltra Local desktop mode over a unix socket (curl --unix-socket).
 tests/test_local_desktop: tests/test_local_desktop.c $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)

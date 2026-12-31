@@ -61,6 +61,10 @@ typedef struct {
     /* the 5 Hz LM (a lazy view) moved onto it with its head, two KV sets resident (the CFG rows): 0 or -1 */
     int (*lm_attach)(pn_model *lm);
     int vae_chunk;           /* the VAE tile in latent frames when the request gives none (0: PN_ACE_VAE_CHUNK) */
+    /* the accelerator's memory after a stage (`stage` names it), on stderr; NULL: nothing */
+    void (*note)(const char *stage);
+    /* the accelerator's last error into err (1), or 0 when there is none; NULL: none */
+    int (*take_error)(char *err, size_t cap);
 } pn_ace_backend;
 
 typedef struct pn_acestep {
