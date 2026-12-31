@@ -132,7 +132,7 @@ static char *transcribe(fake_target *t, const char *ctype, char *body, size_t le
         return strdup("");
     pn_tx_request *tx = malloc(sizeof *tx);
     if (oai_audio_parse(sv[1], &req, tx) == 0) {
-        oai_audio_target target = { "m", t->model, NULL, &t->lock };
+        oai_audio_target target = { "m", t->model, NULL, &t->lock, NULL, 0 };
         int tokens = 0;
         oai_audio_answer(sv[1], &target, tx, &tokens);
     }

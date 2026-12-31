@@ -93,12 +93,15 @@ size_t oai_audio_max_bytes(void);
 /** POST /v1/audio/transcriptions. */
 void oai_handle_transcriptions(int client_fd, mr_registry *reg, const hs_request *req);
 
-/* The model one request runs on (the routed registry entry's pieces). */
+/* The model one request runs on (the routed registry entry's pieces). `pool` (n_pool states, [0] = state) holds a
+ * transcriber's live sessions, a state each; NULL: one live session, on `state`. */
 typedef struct {
     const char      *name;
     pn_model        *model;
     pn_state        *state;
     pthread_mutex_t *lock;
+    pn_state *const *pool;
+    int              n_pool;
 } oai_audio_target;
 
 /**
