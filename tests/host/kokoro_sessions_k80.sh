@@ -5,7 +5,8 @@
 # kokoro_sessions_k80.sh: several Kokoro listeners at once on ONE K80 die, as one job.
 #   1. tests/kokoro_sessions_check on the die: N_CHECK lines alone, then 4 at once: every line byte-identical
 #      (and the red build, TTS_SESSIONS_RED=1, must differ); device bytes after load, peak alone, peak with 4.
-#   2. `moltra serve` on the die per arm in ARMS (max sessions; default "4 1 4"): tests/speech_sessions_bench with
+#   2. `moltra serve` on the die per arm in ARMS (max sessions[@cache MiB]; default "4 1 4"; "4@512" serves with
+#      PN_VOC_CUDA_CACHE_MB=512): tests/speech_sessions_bench with
 #      1, 2 and 4 speakers at once, every line of LINES once per speaker count (after one warm-up request);
 #      the serve's die memory (nvidia-smi, each second) and the die's SM clock logged per run.
 #   W=<work dir> COMMIT=<Moltra sha> KOKORO=<kokoro .gguf.ingot> LINES=<id TAB text file> [N_CHECK=16]
@@ -62,10 +63,13 @@ stop() {
 }
 trap stop EXIT
 k=0
-for s in $ARMS; do
+for arm in $ARMS; do
     k=$((k + 1))
-    tag="arm${k}_sessions$s"
-    src/moltra serve --model "$KOKORO" --name kokoro --host 127.0.0.1 --port "$PORT" --max-sessions "$s" \
+    s=${arm%@*}
+    cache=
+    case "$arm" in *@*) cache=${arm#*@} ;; esac
+    tag="arm${k}_sessions$s${cache:+_cache$cache}"
+    env ${cache:+PN_VOC_CUDA_CACHE_MB=$cache} src/moltra serve --model "$KOKORO" --name kokoro --host 127.0.0.1 --port "$PORT" --max-sessions "$s" \
         > "$O/serve_$tag.log" 2>&1 &
     spid=$!
     up=0
