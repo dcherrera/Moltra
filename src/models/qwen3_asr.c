@@ -620,6 +620,16 @@ static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr
                 (double)m / hp->sample_rate, n_audio, stable, t.n, t.n - keep, 1e3 * out->prefill_s,
                 1e3 * out->encode_s, agreed, n_check, out->n_tokens, drafted, nd, g_vpasses,
                 1e3 * out->decode_s, out->n_tokens > 0 ? 1e3 * out->decode_s / out->n_tokens : 0.0);
+#ifdef USE_CUDA
+    if (getenv("PN_ASR_TRACE") && model->forward == pn_llama_forward_cuda) {   /* the sessions' KV on the die */
+        int resident = 0;
+        long handbacks = 0;
+        uint64_t kv_bytes = 0;
+        pn_llama_cuda_kv_stats(model, &resident, &handbacks, &kv_bytes);
+        pn_logf("qwen3-asr die kv: %d resident, %.1f MB, %ld hand-backs\n", resident, (double)kv_bytes / 1e6,
+                handbacks);
+    }
+#endif
     if (out->n_tokens < 0 || (cache && pn_asr_cache_decoded(cache, state, t.v, audio_at, n_audio) != 0))
         goto out;
     if (keep_ids(t.v + head_n, t.n - head_n, gen, out->n_tokens) != 0)
