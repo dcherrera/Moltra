@@ -14,14 +14,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-int pn_acestep_open(pn_acestep *a, const char *dit_path, const char *te_path, int threads)
+int pn_acestep_open(pn_acestep *a, const char *dit_path, const char *te_path, int threads, pn_llama_view_format te_fmt)
 {
     memset(a, 0, sizeof(*a));
     const pn_dit_ops *ops = pn_dit_ops_cpu(threads);
     a->dit_f = pn_ace_open_gguf(dit_path, threads);
     a->te_f = a->dit_f ? pn_ace_open_gguf(te_path, threads) : NULL;
     if (!a->te_f || pn_ace_dit_load(&a->dit, a->dit_f, ops) || pn_ace_cond_load(&a->cond, a->dit_f, ops) ||
-        pn_ace_te_load(&a->te, a->te_f, PN_ACE_CAPTION_MAX_TOKENS) || a->te.hidden != a->cond.text_dim) {
+        pn_ace_te_load(&a->te, a->te_f, PN_ACE_CAPTION_MAX_TOKENS, te_fmt) || a->te.hidden != a->cond.text_dim) {
         pn_acestep_close(a);
         return -1;
     }

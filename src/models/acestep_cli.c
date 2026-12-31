@@ -37,7 +37,7 @@ static void usage(void)
             "usage: moltra music --model <dir> --prompt <caption> [--lyrics <text> | --lyrics-file <path>]\n"
             "                    [--duration <s>] [--bpm <n>] [--key \"<note> major|minor\"] [--time-sig <2|3|4|6>]\n"
             "                    [--language <code>] [--seed <n>] [--steps <n>] [--shift <x>] [--no-plan]\n"
-            "                    [--dcw off|low|high|double|pix] [--threads <n>] [--format wav|flac|mp3]\n"
+            "                    [--dcw off|low|high|double|pix] [--threads <n>] [--f32] [--format wav|flac|mp3]\n"
             "                    -o <song.flac>\n"
             "       moltra music --model <dir> --request <acestep.cpp request.json> [options above] -o <song.flac>\n"
             "  The model directory holds the four parts (" PN_ACE_DIT_FILE ", " PN_ACE_TE_FILE ",\n"
@@ -45,7 +45,9 @@ static void usage(void)
             "  --no-plan skips the LM (DiT-only, 30 s unless --duration). --dcw: the sampler's correction (double).\n"
             "  A request file sets caption, lyrics, duration, bpm, keyscale, timesignature, vocal_language, seed,\n"
             "  thinking, inference_steps, shift, dcw_mode, dcw_scaler, dcw_high_scaler and audio_codes (the LM's\n"
-            "  codes: the song uses them and no LM runs); options after it override.\n");
+            "  codes: the song uses them and no LM runs); options after it override. --f32 keeps the LM and text\n"
+            "  encoder matrices in f32 (the reference check; BF16 is the default: the same products, half the\n"
+            "  memory).\n");
 }
 
 static char *slurp(const char *path)
@@ -155,14 +157,14 @@ static int write_file(const char *path, const pn_bytes *b)
 }
 
 static int run(const char *dir, const char *out, const char *fmt_name, const char *lyrics_file, pn_acestep_song_req *rq,
-               int threads, char **lyrics_buf);
+               int threads, int f32, char **lyrics_buf);
 
 int pn_acestep_cli_main(int argc, char **argv)
 {
     const char *dir = NULL, *out = NULL, *fmt_name = NULL, *lyrics_file = NULL;
     pn_acestep_song_req r;
     pn_acestep_song_defaults(&r);
-    int threads = 0;
+    int threads = 0, f32 = 0;
     char *lyrics_buf = NULL, *req_buf = NULL;
     int *codes = NULL;
     jr_value *req = NULL;
@@ -171,6 +173,8 @@ int pn_acestep_cli_main(int argc, char **argv)
         int used = 1;
         if (strcmp(a, "--no-plan") == 0)
             r.plan = 0, used = 0;
+        else if (strcmp(a, "--f32") == 0)
+            f32 = 1, used = 0;
         else if (!v)
             used = -1;
         else if (strcmp(a, "--request") == 0) {
@@ -223,7 +227,7 @@ int pn_acestep_cli_main(int argc, char **argv)
         }
         i += used;
     }
-    int rc = run(dir, out, fmt_name, lyrics_file, &r, threads, &lyrics_buf);
+    int rc = run(dir, out, fmt_name, lyrics_file, &r, threads, f32, &lyrics_buf);
     jr_free(req);
     free(req_buf);
     free(codes);
@@ -232,7 +236,7 @@ int pn_acestep_cli_main(int argc, char **argv)
 }
 
 static int run(const char *dir, const char *out, const char *fmt_name, const char *lyrics_file, pn_acestep_song_req *rq,
-               int threads, char **lyrics_buf)
+               int threads, int f32, char **lyrics_buf)
 {
     pn_acestep_song_req r = *rq;
     if (!dir || !out || !r.prompt.caption || !*r.prompt.caption) {
@@ -258,7 +262,8 @@ static int run(const char *dir, const char *out, const char *fmt_name, const cha
     }
     double t = now_s();
     pn_acestep_model m;
-    if (pn_acestep_model_open(&m, dir, r.plan && !r.codes, threads) != 0)
+    const pn_llama_view_format view = f32 ? PN_LLAMA_VIEW_F32 : PN_LLAMA_VIEW_BF16;
+    if (pn_acestep_model_open(&m, dir, r.plan && !r.codes, threads, view) != 0)
         return 1;
     fprintf(stderr, "moltra music: load %.1f s\n", now_s() - t);
     timing_t tm = { NULL, now_s() };

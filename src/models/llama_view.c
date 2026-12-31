@@ -32,8 +32,8 @@
 
 static int is_embd(const char *name) { return strcmp(name, "token_embd.weight") == 0; }
 
-/* Bytes of a converted tensor: vectors and the embedding table F32 (a lazy view's table as stored), matrices F32
- * or Q8_0. */
+/* Bytes of a converted tensor: vectors and the embedding table F32 (a lazy view's table as stored), matrices F32,
+ * Q8_0 or BF16 (a BF16 source). */
 static size_t conv_bytes(const pn_gguf_tensor_info *t, const pn_llama_view_opts *o, pn_gguf_quant *type) {
     uint64_t n = 1;
     for (uint32_t d = 0; d < t->n_dims; d++)
@@ -42,9 +42,11 @@ static size_t conv_bytes(const pn_gguf_tensor_info *t, const pn_llama_view_opts 
         *type = GGUF_QUANT_BF16;
         return (size_t)n * 2;
     }
-    const int q8 = o->format == PN_LLAMA_VIEW_Q8_0 && t->n_dims == 2 && t->dims[0] % 32 == 0 && !is_embd(t->name.data);
-    *type = q8 ? GGUF_QUANT_Q8_0 : GGUF_QUANT_F32;
-    return q8 ? (size_t)(n / 32) * PN_Q8_0_BLOCK_BYTES : (size_t)n * sizeof(float);
+    const int matrix = t->n_dims == 2 && !is_embd(t->name.data);
+    const int q8 = o->format == PN_LLAMA_VIEW_Q8_0 && matrix && t->dims[0] % 32 == 0;
+    const int bf16 = o->format == PN_LLAMA_VIEW_BF16 && matrix && t->type == GGUF_QUANT_BF16;
+    *type = q8 ? GGUF_QUANT_Q8_0 : bf16 ? GGUF_QUANT_BF16 : GGUF_QUANT_F32;
+    return q8 ? (size_t)(n / 32) * PN_Q8_0_BLOCK_BYTES : (size_t)n * (bf16 ? sizeof(uint16_t) : sizeof(float));
 }
 
 static void bf16_rows(const void *src, pn_gguf_quant st, size_t at, size_t n, float *dst) {
