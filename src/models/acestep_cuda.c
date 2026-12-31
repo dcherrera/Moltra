@@ -1,0 +1,70 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file   acestep_cuda.c
+ * @brief  ACE-Step 1.5 on one CUDA die (pn_ace_backend_cuda, acestep.h): the DiT, the condition encoder and the
+ *         detokenizer on the CUDA DiT table with their BF16 weights kept as stored (each GEMM widens one into the
+ *         table's scratch: exact, half the memory of F32), the text encoder's layers on the same context (a lazy
+ *         BF16 view uploaded layer by layer, every row out of the on-die prefill), the Oobleck VAE on the CUDA
+ *         vocoder table in 256-frame tiles.
+ *
+ * @status None
+ * @issues None
+ * @todo   None
+ */
+#include "acestep.h"
+
+#include <stdio.h>
+
+#ifndef USE_CUDA
+
+int pn_ace_backend_cuda(int die, pn_ace_backend *be, char *err, size_t cap)
+{
+    (void)die, (void)be;
+    if (err && cap)
+        snprintf(err, cap, "this build has no CUDA (make USE_CUDA=1)");
+    return -1;
+}
+
+#else
+
+#include <string.h>
+
+#include "../diffusion/pn_dit_ops_cuda.h"
+#include "../diffusion/pn_dit_ops_cuda_internal.h"
+#include "llama.h"
+#include "vocoder_ops_cuda.h"
+
+#define ACE_DIE_VAE_CHUNK 256  /* latent frames per VAE tile on a die (spec 8b: three 0.38 GB buffers) */
+
+/* The encoder's layers (BF16 as the view holds them, vectors F32) onto the DiT table's context; no head. */
+static int te_attach(pn_model *te)
+{
+    fc_cuda_ctx *fc = pn_dit_cuda_fc();
+    size_t free0 = 0, free1 = 0, total = 0;
+    pn_dit_cuda_mem(&free0, &total);
+    if (!fc || !te || pn_llama_gpu_upload_rows(te, PN_LLAMA_GPU_NATIVE, fc) != 0 || !pn_llama_model_gpu_loaded(te))
+        return -1;
+    te->forward = pn_llama_forward_cuda;  /* pn_llama_hidden_rows on the die; the host has no matrices */
+    pn_dit_cuda_mem(&free1, &total);
+    fprintf(stderr, "acestep: text encoder on the die: %.0f MiB, %.0f of %.0f MiB free\n",
+            (double)(free0 - free1) / 1048576.0, (double)free1 / 1048576.0, (double)total / 1048576.0);
+    return 0;
+}
+
+int pn_ace_backend_cuda(int die, pn_ace_backend *be, char *err, size_t cap)
+{
+    memset(be, 0, sizeof(*be));
+    const pn_dit_ops *dit = pn_dit_ops_cuda(die, err, cap);
+    const pn_voc_ops *vae = dit ? pn_voc_ops_cuda(die, err, cap) : NULL;
+    if (!dit || !vae)
+        return -1;
+    pn_dit_cuda_keep_bf16(1);
+    be->dit = dit;
+    be->vae = vae;
+    be->te_attach = te_attach;
+    be->vae_chunk = ACE_DIE_VAE_CHUNK;
+    return 0;
+}
+
+#endif /* USE_CUDA */

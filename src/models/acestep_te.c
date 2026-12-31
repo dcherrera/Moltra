@@ -25,6 +25,11 @@
 
 int pn_ace_te_load(pn_ace_te *te, pn_gguf_file *f, int max_tokens, pn_llama_view_format fmt)
 {
+    return pn_ace_te_load_ex(te, f, max_tokens, fmt, 0);
+}
+
+int pn_ace_te_load_ex(pn_ace_te *te, pn_gguf_file *f, int max_tokens, pn_llama_view_format fmt, int lazy)
+{
     memset(te, 0, sizeof(*te));
     const char *arch = pn_gguf_get_str(f, "general.architecture");
     te->hidden = (int)pn_gguf_get_u32(f, "qwen3.embedding_length", 0);
@@ -47,7 +52,7 @@ int pn_ace_te_load(pn_ace_te *te, pn_gguf_file *f, int max_tokens, pn_llama_view
     for (int i = 0; i < te->hidden; i++)
         te->out_norm[i] = pn_ace_w_elem(ti, g, (size_t)i);
     const pn_llama_view_opts o = { "qwen3.", "qwen3", NULL, NULL, fmt, max_tokens + TE_CTX_SLACK,
-                                   NULL, NULL, NULL };
+                                   NULL, NULL, NULL, lazy };
     te->model = pn_llama_view_model(pn_llama_view(f, &o), PN_ARCH_QWEN3);
     if (!te->model || te->model->config.n_embd != te->hidden) {
         pn_logf("acestep te: the text encoder does not load as Qwen3\n");

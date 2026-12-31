@@ -2,8 +2,9 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   acestep_audio.c
- * @brief  ACE-Step 1.5 audio side: the Oobleck VAE on the CPU vocoder op table, the latent -> waveform decode in
- *         overlap-discard tiles, and the song post-process (interleave, peak normalise to -1 dBFS, no fade).
+ * @brief  ACE-Step 1.5 audio side: the Oobleck VAE on a vocoder op table (the CPU, or the backend's), the latent
+ *         -> waveform decode in overlap-discard tiles, and the song post-process (interleave, peak normalise to
+ *         -1 dBFS, no fade).
  *
  * @status Done.
  * @issues None
@@ -21,7 +22,8 @@
 int pn_acestep_open_vae(pn_acestep *a, const char *vae_path, int threads)
 {
     a->vae_f = pn_ace_open_gguf(vae_path, threads);
-    const int loaded = a->vae_f && pn_ace_vae_load(&a->vae, a->vae_f, pn_voc_ops_cpu()) == 0;  /* frees itself on failure */
+    const pn_voc_ops *ops = a->be.vae ? a->be.vae : pn_voc_ops_cpu();
+    const int loaded = a->vae_f && pn_ace_vae_load(&a->vae, a->vae_f, ops) == 0;  /* frees itself on failure */
     if (!loaded || a->vae.latent_ch != a->cond.latent_ch) {
         if (!loaded && a->vae_f)
             pn_gguf_close(a->vae_f), a->vae_f = NULL;
@@ -52,7 +54,8 @@ int pn_acestep_decode(pn_acestep *a, const float *x0, int T, int chunk, int over
 {
     if (!a->vae_f || T <= 0)
         return -1;
-    const int rc = pn_ace_vae_decode_tiled(&a->vae, x0, T, chunk > 0 ? chunk : PN_ACE_VAE_CHUNK,
+    const int dflt = a->be.vae_chunk > 0 ? a->be.vae_chunk : PN_ACE_VAE_CHUNK;
+    const int rc = pn_ace_vae_decode_tiled(&a->vae, x0, T, chunk > 0 ? chunk : dflt,
                                            overlap > 0 ? overlap : PN_ACE_VAE_OVERLAP, audio, cancel, user);
     if (rc == 0 && dump)
         dump("vae_audio", audio, a->vae.audio_ch, (int)pn_acestep_samples(a, T), duser);

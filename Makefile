@@ -581,7 +581,9 @@ ACESTEP_LIB_SRC = $(filter-out %_cuda.c %_metal.c src/models/acestep_backend.c,$
 ACESTEP_OBJS    = $(addprefix $(ACESTEP_OBJDIR)/,$(notdir $(ACESTEP_LIB_SRC:.c=.o)))
 # The serve's music backend is a plain object ahead of the archive: serve_command.c (linked after PN_SRC) calls
 # it, and GNU ld reads an archive once, in order.
-PN_SRC += src/models/acestep_backend.c $(ACESTEP_LIB)
+# ACE-Step on a CUDA die (pn_ace_backend_cuda; a stub without USE_CUDA): Lane K's sources.
+ACESTEP_CUDA_SRC = src/models/acestep_cuda.c
+PN_SRC += src/models/acestep_backend.c $(ACESTEP_CUDA_SRC) $(ACESTEP_LIB)
 # The DiT op table and Z-Image's VAE ops on a CUDA die (stubs without USE_CUDA); fc_cuda through FOUNDRY_SRC.
 ZIMAGE_CUDA_SRC = src/diffusion/pn_dit_ops_cuda.c src/models/zimage_ops_cuda.c
 PN_SRC += $(ZIMAGE_CUDA_SRC)
@@ -3800,6 +3802,12 @@ tests/test_zimage_cuda: tests/test_zimage_cuda.c tests/zimage_tiny.h libmoltra.a
 		$(if $(ZE_RED),-DPN_ZIMAGE_ENGINE_RED=$(ZE_RED) src/core/engine.c) \
 		$(if $(ZA_RED),-DPN_ZIMAGE_API_RED=$(ZA_RED) src/models/zimage_api.c) -o $@ $< \
 		$(ZIMAGE_CUDA_SRC) $(FOUNDRY)/tt/convert/ft_gguf_write.c libmoltra.a -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# ACE-Step's ops on one CUDA die vs the CPU at the model's shapes (G1b; needs one die, USE_CUDA=1; SKIP without).
+# ACE_RED=N builds the DiT table with PN_ACE_CUDA_RED=N (the test must then fail).
+tests/test_acestep_cuda: tests/test_acestep_cuda.c libmoltra.a $(ZIMAGE_CUDA_SRC) $(ACESTEP_CUDA_SRC) $(ALL_HDR)
+	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off $(if $(ACE_RED),-DPN_ACE_CUDA_RED=$(ACE_RED)) -o $@ $< \
+		$(ZIMAGE_CUDA_SRC) $(ACESTEP_CUDA_SRC) libmoltra.a -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Moltra Local desktop mode over a unix socket (curl --unix-socket).
 tests/test_local_desktop: tests/test_local_desktop.c $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)

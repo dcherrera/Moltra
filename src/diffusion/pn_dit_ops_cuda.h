@@ -13,7 +13,8 @@
  * One instance per process: the first pn_dit_ops_cuda call picks the die, later calls return the
  * same table. Buffers are device memory. Weights are moved to the die by weight_upload as the model
  * loads: Q8_0 stays Q8_0 (each GEMM dequantises it into one shared f32 scratch, then SGEMM), BF16 and
- * F32 become F32. A coded GGUF's BF16 plain and Q8_0 tensors decode on the die as the model loads
+ * F32 become F32 (BF16 stays BF16 after pn_dit_cuda_keep_bf16(1): each GEMM widens it into the same
+ * scratch, exact, at half the die memory). A coded GGUF's BF16 plain and Q8_0 tensors decode on the die as the model loads
  * (file_attach; PN_INGOT_DECODE=cpu keeps them on the CPU), the rest on the CPU.
  * Launches are asynchronous on the die's stream; upload and download synchronise.
  * GEMM and attention sums are cuBLAS's and the kernel's order, the norms' statistics are f32: results
@@ -45,6 +46,10 @@ void pn_dit_cuda_mem(size_t *free_bytes, size_t *total_bytes);
 
 /** Wait for every launch on the die. */
 void pn_dit_cuda_sync(void);
+
+/** 1: weights uploaded from now on keep BF16 as stored (the GEMM widens them per call; needs Foundry's
+ *  fc_widen_bf16, else they become F32 as before); 0 (the default): BF16 becomes F32 at upload. */
+void pn_dit_cuda_keep_bf16(int on);
 
 /** A coded file's decode during the last load the table was attached to (file_attach). */
 typedef struct {

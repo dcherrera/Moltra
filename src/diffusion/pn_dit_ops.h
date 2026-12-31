@@ -108,7 +108,8 @@ typedef struct pn_dit_ops {
     /**
      * Optional (NULL: weights stay where they are, host memory, as on the CPU): move a loaded weight
      * into the backend. On return w->data is the backend's handle (bias included, w->bias NULL) and
-     * w->type the format it keeps there (Q8_0 stays Q8_0; BF16 and F32 become F32); the caller may then
+     * w->type the format it keeps there (Q8_0 stays Q8_0; BF16 and F32 become F32, or BF16 stays BF16 where
+     * the backend keeps it); the caller may then
      * free its host copy. 0 or -1.
      */
     int (*weight_upload)(void *be, pn_dit_weight *w);

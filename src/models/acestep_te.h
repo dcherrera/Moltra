@@ -36,6 +36,10 @@ typedef struct {
 /** Load from an opened text-encoder GGUF (may be closed after). max_tokens caps a prompt (the KV ring); fmt: the
  *  matrices F32 (the oracle) or BF16 as stored (half the memory, the same products). 0 or -1. */
 int pn_ace_te_load(pn_ace_te *te, pn_gguf_file *f, int max_tokens, pn_llama_view_format fmt);
+
+/** pn_ace_te_load; lazy 1: a lazy view (its matrices are written as an accelerator upload acquires them, layer by
+ *  layer), for a backend's te_attach. `f` must then stay open while the encoder is used. */
+int pn_ace_te_load_ex(pn_ace_te *te, pn_gguf_file *f, int max_tokens, pn_llama_view_format fmt, int lazy);
 void pn_ace_te_free(pn_ace_te *te);
 
 /** Token ids of `text` (malloc'd into *ids, count *n), at most `max` ids, the end id last. 0 or -1. */

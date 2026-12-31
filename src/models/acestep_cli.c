@@ -37,7 +37,8 @@ static void usage(void)
             "usage: moltra music --model <dir> --prompt <caption> [--lyrics <text> | --lyrics-file <path>]\n"
             "                    [--duration <s>] [--bpm <n>] [--key \"<note> major|minor\"] [--time-sig <2|3|4|6>]\n"
             "                    [--language <code>] [--seed <n>] [--steps <n>] [--shift <x>] [--no-plan]\n"
-            "                    [--dcw off|low|high|double|pix] [--threads <n>] [--f32] [--format wav|flac|mp3]\n"
+            "                    [--dcw off|low|high|double|pix] [--threads <n>] [--f32] [--die <n>]\n"
+            "                    [--format wav|flac|mp3]\n"
             "                    [--task cover|repaint|extend --src song.wav [--start s] [--end s] [--strength x]]\n"
             "                    [--ref reference.wav] -o <song.flac>\n"
             "       moltra music --model <dir> --request <acestep.cpp request.json> [options above] -o <song.flac>\n"
@@ -48,7 +49,7 @@ static void usage(void)
             "  thinking, inference_steps, shift, dcw_mode, dcw_scaler, dcw_high_scaler and audio_codes (the LM's\n"
             "  codes: the song uses them and no LM runs); options after it override. --f32 keeps the LM and text\n"
             "  encoder matrices in f32 (the reference check; BF16 is the default: the same products, half the\n"
-            "  memory).\n"
+            "  memory). --die runs the DiT, the text encoder and the VAE on that CUDA die (the LM on the CPU).\n"
             "  Edits (48 kHz WAV in): cover restyles --src (--strength: the share of steps on it); repaint\n"
             "  regenerates --start..--end of it (past its ends: extend; --task extend runs from its end to\n"
             "  --duration); --ref lends a song's timbre (its first 30 s). Given codes are not used by an edit.\n");
@@ -237,7 +238,7 @@ static int write_file(const char *path, const pn_bytes *b)
 }
 
 static int run(const char *dir, const char *out, const char *fmt_name, const char *lyrics_file, pn_acestep_song_req *rq,
-               int threads, int f32, const edit_args *ed, char **lyrics_buf);
+               int threads, int f32, int die, const edit_args *ed, char **lyrics_buf);
 
 int pn_acestep_cli_main(int argc, char **argv)
 {
@@ -245,7 +246,7 @@ int pn_acestep_cli_main(int argc, char **argv)
     edit_args ed = { NULL, NULL, NULL };
     pn_acestep_song_req r;
     pn_acestep_song_defaults(&r);
-    int threads = 0, f32 = 0;
+    int threads = 0, f32 = 0, die = -1;
     char *lyrics_buf = NULL, *req_buf = NULL;
     int *codes = NULL;
     jr_value *req = NULL;
@@ -306,6 +307,8 @@ int pn_acestep_cli_main(int argc, char **argv)
             used = pn_acestep_dcw_mode_parse(v, &r.sample.dcw.mode) == 0 ? 1 : -1;
         else if (strcmp(a, "--threads") == 0)
             threads = atoi(v);
+        else if (strcmp(a, "--die") == 0)
+            used = (die = atoi(v)) >= 0 ? 1 : -1;
         else if (strcmp(a, "--format") == 0)
             fmt_name = v;
         else if (strcmp(a, "-o") == 0 || strcmp(a, "--output") == 0)
@@ -320,7 +323,7 @@ int pn_acestep_cli_main(int argc, char **argv)
         }
         i += used;
     }
-    int rc = run(dir, out, fmt_name, lyrics_file, &r, threads, f32, &ed, &lyrics_buf);
+    int rc = run(dir, out, fmt_name, lyrics_file, &r, threads, f32, die, &ed, &lyrics_buf);
     jr_free(req);
     free(req_buf);
     free(codes);
@@ -329,7 +332,7 @@ int pn_acestep_cli_main(int argc, char **argv)
 }
 
 static int run(const char *dir, const char *out, const char *fmt_name, const char *lyrics_file, pn_acestep_song_req *rq,
-               int threads, int f32, const edit_args *ed, char **lyrics_buf)
+               int threads, int f32, int die, const edit_args *ed, char **lyrics_buf)
 {
     pn_acestep_song_req r = *rq;
     if (!dir || !out || !r.prompt.caption || !*r.prompt.caption) {
@@ -368,7 +371,14 @@ static int run(const char *dir, const char *out, const char *fmt_name, const cha
     double t = now_s();
     pn_acestep_model m;
     const pn_llama_view_format vf = f32 ? PN_LLAMA_VIEW_F32 : PN_LLAMA_VIEW_BF16;
-    if (pn_acestep_model_open(&m, dir, r.plan && !r.codes && r.mode == PN_ACE_TEXT2MUSIC, threads, vf) != 0) {
+    pn_ace_backend be;
+    if (die >= 0 && pn_ace_backend_cuda(die, &be, why, sizeof(why)) != 0) {
+        fprintf(stderr, "moltra music: die %d: %s\n", die, why);
+        free(src), free(ref);
+        return 1;
+    }
+    if (pn_acestep_model_open_on(&m, dir, r.plan && !r.codes && r.mode == PN_ACE_TEXT2MUSIC, threads, vf,
+                                 die >= 0 ? &be : NULL) != 0) {
         free(src), free(ref);
         return 1;
     }

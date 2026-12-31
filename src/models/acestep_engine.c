@@ -65,10 +65,22 @@ static tm_tensor *no_token_forward(pn_model *model, uint32_t token, pn_state *st
 
 pn_model *pn_acestep_engine_load(const char *path, int threads)
 {
+    return pn_acestep_engine_load_on(path, threads, -1);
+}
+
+pn_model *pn_acestep_engine_load_on(const char *path, int threads, int die)
+{
     pn_model *model = calloc(1, sizeof(*model));
     ace_engine *e = calloc(1, sizeof(*e));
+    pn_ace_backend be;
+    char why[256] = "";
+    if (die >= 0 && pn_ace_backend_cuda(die, &be, why, sizeof(why)) != 0) {
+        pn_logf("engine: ACE-Step did not load on die %d: %s\n", die, why);
+        free(model), free(e);
+        return NULL;
+    }
     if (!model || !e || !(model->path = strdup(path)) ||
-        pn_acestep_model_open(&e->m, path, 1, threads, PN_LLAMA_VIEW_BF16) != 0) {
+        pn_acestep_model_open_on(&e->m, path, 1, threads, PN_LLAMA_VIEW_BF16, die >= 0 ? &be : NULL) != 0) {
         if (model)
             free(model->path);
         free(model);
@@ -104,6 +116,12 @@ int pn_acestep_engine_lyric_tokens(pn_model *model, const char *lyrics)
         return -1;
     free(ids);
     return n - 1;  /* without the end id the tokenizer appends */
+}
+
+int pn_acestep_engine_on_die(const pn_model *model)
+{
+    const ace_engine *e = model && model->config.arch == PN_ARCH_ACESTEP ? model->weights : NULL;
+    return e && pn_acestep_on_die(&e->m.core);
 }
 
 uint64_t pn_acestep_engine_bytes(const pn_model *model)

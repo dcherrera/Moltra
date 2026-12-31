@@ -65,7 +65,7 @@ static int patch_in(pn_ace_dit *m, pn_gguf_file *f)
                 w[((size_t)h * P + p) * C + c] = elem(ti, d, ((size_t)h * C + c) * P + p);
     m->proj_in = (pn_dit_weight){ PN_DIT_W_F32, H, P * C, w, NULL };
     m->proj_in.bias = host_f32(m, f, "decoder.proj_in.1.bias", (uint64_t)H, 0, 0);
-    return m->proj_in.bias ? 0 : -1;
+    return m->proj_in.bias ? pn_ace_w_upload(&m->own, &m->proj_in) : -1;
 }
 
 /* proj_out: ConvTranspose1d [hidden][out_ch][patch] -> a GEMM weight [patch * out_ch][hidden], bias per patch. */
@@ -85,7 +85,7 @@ static int patch_out(pn_ace_dit *m, pn_gguf_file *f)
     for (int p = 0; p < P; p++)
         memcpy(bp + (size_t)p * C, b, (size_t)C * sizeof(float));
     m->proj_out = (pn_dit_weight){ PN_DIT_W_F32, P * C, H, w, bp };
-    return 0;
+    return pn_ace_w_upload(&m->own, &m->proj_out);
 }
 
 static int temb(pn_ace_dit *m, pn_gguf_file *f, const char *prefix, pn_ace_temb_w *w)

@@ -38,10 +38,16 @@ static char *part(const char *dir, const char *name)
 
 int pn_acestep_model_open(pn_acestep_model *m, const char *dir, int with_lm, int threads, pn_llama_view_format fmt)
 {
+    return pn_acestep_model_open_on(m, dir, with_lm, threads, fmt, NULL);
+}
+
+int pn_acestep_model_open_on(pn_acestep_model *m, const char *dir, int with_lm, int threads, pn_llama_view_format fmt,
+                             const pn_ace_backend *be)
+{
     memset(m, 0, sizeof(*m));
     char *dit = part(dir, PN_ACE_DIT_FILE), *te = part(dir, PN_ACE_TE_FILE), *vae = part(dir, PN_ACE_VAE_FILE);
     char *lm = with_lm ? part(dir, PN_ACE_LM_FILE) : NULL;
-    int rc = !dit || !te || !vae || (with_lm && !lm) || pn_acestep_open(&m->core, dit, te, threads, fmt) != 0;
+    int rc = !dit || !te || !vae || (with_lm && !lm) || pn_acestep_open_on(&m->core, dit, te, threads, fmt, be) != 0;
     if (!rc && pn_acestep_open_vae(&m->core, vae, threads) != 0) {
         pn_acestep_close(&m->core);
         rc = 1;

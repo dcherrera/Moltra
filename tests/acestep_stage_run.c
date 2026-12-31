@@ -11,6 +11,7 @@
  *        [--vae <oobleck-vae.gguf> [--wav song.wav]]   (--vae: decode, dump vae_audio; --wav: the post-processed song)
  *        [--force <ref_dir>]   (teacher forcing: the DiT reads the reference's enc_hidden, and each step starts
  *                               from its noise / dit_stepN_xt)
+ *        [--die N]   (the DiT side, the text encoder (BF16 as stored) and the VAE on CUDA die N)
  *
  * @status Done.
  * @issues None
@@ -155,12 +156,12 @@ int main(int argc, char **argv)
 {
     if (argc < 5) {
         fprintf(stderr, "usage: %s <dit.gguf> <text-encoder.gguf> <request.json> <out_dir> [--dcw off|double] "
-                        "[--threads N] [--vae <oobleck-vae.gguf> [--wav song.wav]] [--force <ref_dir>]\n", argv[0]);
+                        "[--threads N] [--vae <oobleck-vae.gguf> [--wav song.wav]] [--force <ref_dir>] [--die N]\n", argv[0]);
         return 2;
     }
     out_dir = argv[4];
     mkdir(out_dir, 0755);
-    int threads = 0, dcw_off = 1;
+    int threads = 0, dcw_off = 1, die = -1;
     const char *vae = NULL, *wav = NULL;
     for (int i = 5; i + 1 < argc; i += 2) {
         if (strcmp(argv[i], "--threads") == 0)
@@ -173,6 +174,8 @@ int main(int argc, char **argv)
             wav = argv[i + 1];
         else if (strcmp(argv[i], "--force") == 0)
             force_dir = argv[i + 1];
+        else if (strcmp(argv[i], "--die") == 0)
+            die = atoi(argv[i + 1]);
     }
     char *json = slurp(argv[3]);
     jr_value *j = json ? jr_parse(json) : NULL;
@@ -199,8 +202,16 @@ int main(int argc, char **argv)
         r.sample.dcw.mode = PN_ACE_DCW_OFF;
 
     pn_acestep a;
+    pn_ace_backend be;
+    char why[256] = "";
     int rc = 1;
-    if (pn_acestep_open(&a, argv[1], argv[2], threads, PN_LLAMA_VIEW_F32) == 0 && (!vae || pn_acestep_open_vae(&a, vae, threads) == 0)) {
+    if (die >= 0 && pn_ace_backend_cuda(die, &be, why, sizeof(why)) != 0) {
+        fprintf(stderr, "acestep_stage_run: die %d: %s\n", die, why);
+        return 1;
+    }
+    const pn_llama_view_format te_fmt = die >= 0 ? PN_LLAMA_VIEW_BF16 : PN_LLAMA_VIEW_F32;
+    if (pn_acestep_open_on(&a, argv[1], argv[2], threads, te_fmt, die >= 0 ? &be : NULL) == 0 &&
+        (!vae || pn_acestep_open_vae(&a, vae, threads) == 0)) {
         const int T = pn_acestep_frames(&a, &r);
         float *x0 = T > 0 ? malloc(sizeof(float) * (size_t)T * a.dit.out_ch) : NULL;
         rc = x0 && pn_acestep_latents(&a, &r, x0, NULL, NULL, write_stage, NULL) == PN_DIFF_OK && !force_bad ? 0 : 1;

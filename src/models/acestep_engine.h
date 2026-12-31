@@ -27,6 +27,13 @@ int pn_acestep_is_model_dir(const char *path);
 /** The engine model for the directory (all four parts, CPU), or NULL with a log line. */
 pn_model *pn_acestep_engine_load(const char *path, int threads);
 
+/** pn_acestep_engine_load with the DiT side, the text encoder and the VAE on CUDA die `die` (-1: the CPU); NULL
+ *  with a log line when the die refuses (the caller's load guard says so). */
+pn_model *pn_acestep_engine_load_on(const char *path, int threads, int die);
+
+/** 1 when the model's DiT side runs on a die. */
+int pn_acestep_engine_on_die(const pn_model *model);
+
 /** Free what the load made (the engine's pn_model_free calls it for PN_ARCH_ACESTEP). */
 void pn_acestep_engine_free(pn_model *model);
 

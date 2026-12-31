@@ -52,17 +52,38 @@ typedef struct {
     int n_timbre;
 } pn_acestep_req;
 
+/** Where the parts run (pn_ace_backend_cuda fills one for a die); a NULL member is the CPU. */
+typedef struct {
+    const pn_dit_ops *dit;   /* the DiT, the condition encoder and the detokenizer: their weights move into it */
+    const pn_voc_ops *vae;   /* the Oobleck VAE */
+    /* the text encoder (loaded as a lazy view) moved onto the same accelerator: 0 or -1 */
+    int (*te_attach)(pn_model *te);
+    int vae_chunk;           /* the VAE tile in latent frames when the request gives none (0: PN_ACE_VAE_CHUNK) */
+} pn_ace_backend;
+
 typedef struct pn_acestep {
     pn_gguf_file *dit_f, *te_f, *vae_f;  /* vae_f: NULL until pn_acestep_open_vae */
     pn_ace_dit dit;
     pn_ace_cond cond;
     pn_ace_te te;
     pn_ace_vae vae;
+    pn_ace_backend be;                   /* all NULL: the CPU */
 } pn_acestep;
 
 /** Open the DiT GGUF (acestep-dit) and the text encoder GGUF (qwen3) on the CPU (threads 0 = all); te_fmt: the text
  *  encoder's matrices F32 (the oracle) or BF16. 0 or -1. */
 int pn_acestep_open(pn_acestep *a, const char *dit_path, const char *te_path, int threads, pn_llama_view_format te_fmt);
+
+/** pn_acestep_open on the backend `be` (NULL: the CPU); pn_acestep_open_vae then puts the VAE on be->vae. */
+int pn_acestep_open_on(pn_acestep *a, const char *dit_path, const char *te_path, int threads,
+                       pn_llama_view_format te_fmt, const pn_ace_backend *be);
+
+/** Fill `be` for CUDA die `die` (the DiT side keeps its BF16 weights as stored). 0, or -1 with the reason in err
+ *  (no CUDA build, no device, kernels missing). */
+int pn_ace_backend_cuda(int die, pn_ace_backend *be, char *err, size_t err_cap);
+
+/** 1 when the model's DiT side runs on an accelerator. */
+int pn_acestep_on_die(const pn_acestep *a);
 void pn_acestep_close(pn_acestep *a);
 
 /** Latent frames the request runs (see the file comment), or -1 (no length, or beyond the silence latent). */

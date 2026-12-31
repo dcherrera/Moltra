@@ -3,7 +3,7 @@
 /**
  * @file   pn_dit_ops_cuda.c
  * @brief  The DiT op table on one CUDA die (pn_dit_ops_cuda.h): device buffers with a size-class
- *         cache, weights on the die, GEMM (Q8_0 dequant to scratch + cuBLAS), norms, adaLN modulate,
+ *         cache, weights on the die, GEMM (Q8_0 dequant / BF16 widen to scratch + cuBLAS), norms, adaLN modulate,
  *         gates, activations, RoPE and bidirectional attention through Foundry's kernels.
  *
  * @status None
@@ -39,6 +39,7 @@ void pn_dit_cuda_mem(size_t *free_bytes, size_t *total_bytes) {
         *total_bytes = 0;
 }
 void pn_dit_cuda_sync(void) {}
+void pn_dit_cuda_keep_bf16(int on) { (void)on; }
 void pn_dit_cuda_decode_stats_get(pn_dit_cuda_decode_stats *out) {
     if (out)
         memset(out, 0, sizeof(*out));
@@ -59,6 +60,9 @@ void pn_dit_cuda_decode_stats_get(pn_dit_cuda_decode_stats *out) {
 #ifndef ZC_RED
 #define ZC_RED 0   /* red mutations for tests/test_zimage_cuda.c */
 #endif
+#ifndef PN_ACE_CUDA_RED
+#define PN_ACE_CUDA_RED 0   /* red mutations for tests/test_acestep_cuda.c */
+#endif
 #define DC_CACHE_MAX ((size_t)1 << 30)   /* freed device bytes kept for reuse */
 #define DC_CONV_FLOATS ((size_t)1 << 20) /* host staging for weight conversion */
 
@@ -68,7 +72,7 @@ struct pn_dit_buf {
     size_t cls;   /* the device buffer's bytes (its cache class) */
 };
 
-/* An uploaded weight: Q8_0 blocks or f32 [out][in], and the bias. */
+/* An uploaded weight: Q8_0 blocks, BF16 or f32 [out][in], and the bias. */
 typedef struct {
     pn_dit_wtype type;
     fc_buffer *w, *bias;
@@ -88,13 +92,14 @@ static struct {
     size_t bytes, peak;
     dc_cached *cache;
     size_t n_cache, cap_cache, cache_bytes;
-    fc_buffer *deq;          /* f32 scratch for a dequantised Q8_0 weight */
+    fc_buffer *deq;          /* f32 scratch for a dequantised Q8_0 / widened BF16 weight */
     size_t deq_n;
     fc_buffer *ones, *zeros; /* layer_norm's identity affine */
     int ln_dim;
     fc_buffer *mask;         /* attention key mask as bytes */
     size_t mask_n;
     unsigned long long launches;
+    int keep_bf16;           /* pn_dit_cuda_keep_bf16 */
 } dc;
 
 static pn_dit_ops dc_ops;
@@ -150,6 +155,8 @@ void pn_dit_cuda_sync(void) {
     if (dc.fc)
         fc_sync_ctx(dc.fc);
 }
+
+void pn_dit_cuda_keep_bf16(int on) { dc.keep_bf16 = on != 0; }
 
 /* ---- a coded file's tensors decoded on the die while a model loads (one lane) ---- */
 
@@ -411,6 +418,14 @@ static int cu_weight_upload(void *be, pn_dit_weight *w) {
             rc = -1;
         else
             fc_buffer_from_cpu_at(d->w, 0, w->data, d->bytes);
+    } else if (w->type == PN_DIT_W_BF16 && dc.keep_bf16 && fc_widen_bf16_available_ctx(dc.fc) &&
+               n <= 0x7fffffff / 2) {   /* as stored; each GEMM widens it (exact) */
+        d->type = PN_DIT_W_BF16;
+        d->bytes = n * sizeof(uint16_t);
+        if (!(d->w = dc_raw_alloc(d->bytes)))
+            rc = -1;
+        else
+            fc_buffer_from_cpu_at(d->w, 0, w->data, d->bytes);
     } else {
         d->type = PN_DIT_W_F32;
         d->bytes = n * sizeof(float);
@@ -485,6 +500,13 @@ fc_buffer *pn_dit_cuda_weight_f32(const pn_dit_weight *w, fc_buffer **bias) {
             return NULL;
         }
         dc.deq_n = n;
+    }
+    if (d->type == PN_DIT_W_BF16) {
+#if PN_ACE_CUDA_RED == 1
+        return dc.deq;   /* red: the scratch is not widened (it holds the last weight) */
+#endif
+        return pn_dit_cuda_rc(fc_widen_bf16_ctx(dc.fc, d->w, dc.deq, w->out, w->in, w->in * 2), "widen_bf16") ? NULL
+                                                                                                              : dc.deq;
     }
     if (pn_dit_cuda_rc(fc_q8_0_to_f32_rows_ctx(dc.fc, d->w, dc.deq, w->out, w->in), "q8_0_to_f32_rows"))
         return NULL;

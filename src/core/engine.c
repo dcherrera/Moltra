@@ -599,6 +599,9 @@ bool pn_model_on_accelerator(const pn_model *model) {
         if (b && b->on_die)
             return true;
     }
+    /* ACE-Step: its DiT side on the CUDA tables. */
+    if (model && pn_acestep_engine_on_die(model))
+        return true;
     /* Qwen4: the engine handle says whether its forward is on the K80 dies. */
     if (model && model->forward == pn_qwen4exp_forward && model->weights &&
         pn_qwen4exp_engine_on_cuda((const pn_qwen4exp_engine *)model->weights))
@@ -1168,8 +1171,17 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
     }
 
     /* ---- ACE-Step: a model directory (src/models/acestep_engine.c) ---- */
-    if (pn_acestep_is_model_dir(path))
-        return pn_acestep_engine_load(path, 0);
+    if (pn_acestep_is_model_dir(path)) {
+        /* A CUDA build with an accelerator placement runs the DiT side on the model's first die (or the load
+         * guard refuses it); otherwise the CPU. */
+        const bool cpu = pn_load_guard_cpu_planned(opts && opts->cpu_only);
+        pn_model *m = pn_acestep_engine_load_on(path, 0, cpu ? -1 : n_dies > 0 ? dies[0] : 0);
+        if (m)
+            model_record_dies(m, dies, n_dies);
+        else if (!cpu)
+            pn_load_guard_refuse(path, "ACE-Step did not load on its die");
+        return m;
+    }
 
     /* ---- Safetensors path ---- */
     if (pn_is_safetensors(path)) {

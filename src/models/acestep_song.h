@@ -39,6 +39,10 @@ typedef struct {
 /** Open dir/<file> for the four parts (a .gguf, else its .gguf.ingot); with_lm 0 skips the LM; fmt: the text
  *  encoder's and the LM's matrices F32 (the oracle) or BF16 (the product: half the memory). 0 or -1. */
 int pn_acestep_model_open(pn_acestep_model *m, const char *dir, int with_lm, int threads, pn_llama_view_format fmt);
+/** pn_acestep_model_open with the DiT side, the text encoder and the VAE on `be` (NULL: the CPU); the LM stays on
+ *  the CPU. */
+int pn_acestep_model_open_on(pn_acestep_model *m, const char *dir, int with_lm, int threads, pn_llama_view_format fmt,
+                             const pn_ace_backend *be);
 void pn_acestep_model_close(pn_acestep_model *m);
 
 typedef struct {

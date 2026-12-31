@@ -16,12 +16,22 @@
 
 int pn_acestep_open(pn_acestep *a, const char *dit_path, const char *te_path, int threads, pn_llama_view_format te_fmt)
 {
+    return pn_acestep_open_on(a, dit_path, te_path, threads, te_fmt, NULL);
+}
+
+int pn_acestep_open_on(pn_acestep *a, const char *dit_path, const char *te_path, int threads,
+                       pn_llama_view_format te_fmt, const pn_ace_backend *be)
+{
     memset(a, 0, sizeof(*a));
-    const pn_dit_ops *ops = pn_dit_ops_cpu(threads);
+    if (be)
+        a->be = *be;
+    const pn_dit_ops *ops = a->be.dit ? a->be.dit : pn_dit_ops_cpu(threads);
+    const int te_lazy = a->be.te_attach != NULL;
     a->dit_f = pn_ace_open_gguf(dit_path, threads);
     a->te_f = a->dit_f ? pn_ace_open_gguf(te_path, threads) : NULL;
     if (!a->te_f || pn_ace_dit_load(&a->dit, a->dit_f, ops) || pn_ace_cond_load(&a->cond, a->dit_f, ops) ||
-        pn_ace_te_load(&a->te, a->te_f, PN_ACE_CAPTION_MAX_TOKENS, te_fmt) || a->te.hidden != a->cond.text_dim) {
+        pn_ace_te_load_ex(&a->te, a->te_f, PN_ACE_CAPTION_MAX_TOKENS, te_fmt, te_lazy) ||
+        a->te.hidden != a->cond.text_dim || (te_lazy && a->be.te_attach(a->te.model) != 0)) {
         pn_acestep_close(a);
         return -1;
     }
@@ -42,6 +52,11 @@ void pn_acestep_close(pn_acestep *a)
         pn_gguf_close(a->te_f);
     pn_acestep_close_vae(a);
     memset(a, 0, sizeof(*a));
+}
+
+int pn_acestep_on_die(const pn_acestep *a)
+{
+    return a && a->be.dit != NULL;
 }
 
 int pn_acestep_frames(const pn_acestep *a, const pn_acestep_req *r)

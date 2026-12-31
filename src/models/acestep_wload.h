@@ -25,7 +25,8 @@ typedef struct {
     const pn_dit_ops *ops;
     pn_dit_buf **bufs;
     float **host;
-    int n_bufs, n_host;
+    pn_dit_weight **up;   /* weights moved into the backend (weight_upload), freed with it */
+    int n_bufs, n_host, n_up;
 } pn_ace_owner;
 
 /** One attention block's weights: q / k / v / o projections and the per-head q / k RMSNorm gains. */
@@ -53,7 +54,12 @@ float *pn_ace_w_host(pn_ace_owner *o, pn_gguf_file *f, const char *name, uint64_
 /** The vector tensor (n values) in an owned op-table buffer as f32, or NULL. */
 pn_dit_buf *pn_ace_w_buf(pn_ace_owner *o, pn_gguf_file *f, const char *name, uint64_t n);
 
-/** `prefix`.weight [out][in] as stored (+ `prefix`.bias as owned f32 when with_bias). 0 or -1. */
+/** Move a built weight into the backend when it has weight_upload (its handle replaces w->data; o frees it),
+ *  else leave it in host memory. w must stay where it is while o owns it. 0 or -1. */
+int pn_ace_w_upload(pn_ace_owner *o, pn_dit_weight *w);
+
+/** `prefix`.weight [out][in] as stored (+ `prefix`.bias as owned f32 when with_bias), then pn_ace_w_upload.
+ *  0 or -1. */
 int pn_ace_w_linear(pn_ace_owner *o, pn_gguf_file *f, const char *prefix, int out, int in, int with_bias,
                     pn_dit_weight *w);
 

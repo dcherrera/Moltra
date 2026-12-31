@@ -124,6 +124,22 @@ pn_dit_buf *pn_ace_w_buf(pn_ace_owner *o, pn_gguf_file *f, const char *name, uin
     return b;
 }
 
+int pn_ace_w_upload(pn_ace_owner *o, pn_dit_weight *w)
+{
+    if (!o->ops->weight_upload)
+        return 0;
+    pn_dit_weight **grown = realloc(o->up, sizeof(*grown) * (size_t)(o->n_up + 1));
+    if (!grown)
+        return -1;
+    o->up = grown;
+    if (o->ops->weight_upload(o->ops->backend, w) != 0) {
+        pn_logf("acestep: a %d x %d weight did not move into the %s backend\n", w->out, w->in, o->ops->name);
+        return -1;
+    }
+    o->up[o->n_up++] = w;
+    return 0;
+}
+
 int pn_ace_w_linear(pn_ace_owner *o, pn_gguf_file *f, const char *prefix, int out, int in, int with_bias,
                     pn_dit_weight *w)
 {
@@ -134,10 +150,12 @@ int pn_ace_w_linear(pn_ace_owner *o, pn_gguf_file *f, const char *prefix, int ou
     if (!d)
         return -1;
     *w = (pn_dit_weight){ ti->type == GGUF_QUANT_BF16 ? PN_DIT_W_BF16 : PN_DIT_W_F32, out, in, d, NULL };
-    if (!with_bias)
-        return 0;
-    snprintf(name, sizeof(name), "%s.bias", prefix);
-    return (w->bias = pn_ace_w_host(o, f, name, (uint64_t)out, 0, 0)) ? 0 : -1;
+    if (with_bias) {
+        snprintf(name, sizeof(name), "%s.bias", prefix);
+        if (!(w->bias = pn_ace_w_host(o, f, name, (uint64_t)out, 0, 0)))
+            return -1;
+    }
+    return pn_ace_w_upload(o, w);
 }
 
 int pn_ace_w_attn(pn_ace_owner *o, pn_gguf_file *f, const char *prefix, int hidden, int heads, int kv_heads,
@@ -163,12 +181,15 @@ int pn_ace_w_attn(pn_ace_owner *o, pn_gguf_file *f, const char *prefix, int hidd
 
 void pn_ace_owner_free(pn_ace_owner *o)
 {
+    for (int i = 0; i < o->n_up; i++)
+        o->ops->weight_free(o->ops->backend, o->up[i]);
     for (int i = 0; i < o->n_bufs; i++)
         o->ops->free_buf(o->ops->backend, o->bufs[i]);
     for (int i = 0; i < o->n_host; i++)
         free(o->host[i]);
     free(o->bufs);
     free(o->host);
+    free(o->up);
     const pn_dit_ops *ops = o->ops;
     memset(o, 0, sizeof(*o));
     o->ops = ops;
