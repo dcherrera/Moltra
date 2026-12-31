@@ -8,12 +8,19 @@
  * @issues None
  * @todo   None
  */
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
+#define _DEFAULT_SOURCE
+#endif
+
 #include "acestep_lm.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "../core/pn_log.h"
 #include "llama.h"
@@ -21,6 +28,22 @@
 
 #define N_ROWS2 (1 + PN_ACE_LM_CODES_ALLOWED)  /* the codes phase's head rows: the end, then the codes */
 #define PN_ACE_NEG (-1e30f)                    /* a masked logit (finite: the tests build with fast-math) */
+
+static double now_s(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+/* A phase's time: the prompts' rows and prefill, each generated token's forwards (per row), the rest (head picks,
+ * CFG, mask, sampling) per token. */
+static void lm_time(const char *phase, int n, int n_rows, double all, double prefill, double fwd)
+{
+    const int k = n > 0 ? n : 1;
+    pn_logf("acestep lm: %s %d tokens in %.1f s: prompts %.1f s, forward %.1f ms per row, head + sample %.1f ms "
+            "per token\n", phase, n, all, prefill, 1e3 * fwd / k / n_rows, 1e3 * (all - prefill - fwd) / k);
+}
 
 void pn_ace_lm_defaults(pn_ace_lm_opts *o)
 {
@@ -346,6 +369,8 @@ static int plan_cot(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o
 {
     const float cfg = o->use_cot_caption ? 1.0f : o->cfg;  /* CFG bends free text: off while the caption is written */
     int *pc = NULL, *pu = NULL, nc = 0, nu = 0, rc = -1, n_gen = 0;
+    const double t0 = now_s();
+    double tp = 0, tf = 0;
     int *gen = malloc(sizeof(int) * PN_ACE_LM_PLAN_BUDGET);
     row_t c = { 0 }, u = { 0 };
     pn_ace_fsm fsm;
@@ -375,6 +400,7 @@ static int plan_cot(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o
     }
     if (row_feed(lm, &c, pc, nc) != 0 || (u.st && row_feed(lm, &u, pu, nu) != 0))
         goto out;
+    tp = now_s() - t0;   /* the rows, the FSM and the prompts' prefill */
     for (;;) {
         if (cancel && cancel(user)) {
             rc = -2;
@@ -396,9 +422,12 @@ static int plan_cot(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o
         gen[n_gen++] = tok;
         if (tok == PN_ACE_TOK_THINK_END || n_gen == PN_ACE_LM_PLAN_BUDGET)
             break;
+        const double f0 = now_s();
         if (row_feed(lm, &c, &tok, 1) != 0 || (u.st && row_feed(lm, &u, &tok, 1) != 0))
             goto out;
+        tf += now_s() - f0;
     }
+    lm_time("CoT", n_gen, u.st ? 2 : 1, now_s() - t0, tp, tf);
     char *text = detok(lm, gen, n_gen);
     if (text) {
         if (!pn_ace_lm_parse_cot(text, meta, o->use_cot_caption))
@@ -448,12 +477,15 @@ int pn_ace_lm_plan(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o,
     pn_ace_rng rng;
     pn_ace_rng_seed(&rng, o->seed);
     const int use_cfg = o->cfg > 1.0f;
+    const double t0 = now_s();
+    double tp = 0, tf = 0;
     if (!rows || !out || pn_ace_lm_prompt(lm->tok, meta, PN_ACE_LM_CODES, &pc, &nc) != 0 ||
         row_open(lm, &c, N_ROWS2) != 0 ||
         (use_cfg && (pn_ace_lm_prompt(lm->tok, meta, PN_ACE_LM_CODES_UNCOND, &pu, &nu) != 0 ||
                      row_open(lm, &u, N_ROWS2) != 0)) ||
         row_feed(lm, &c, pc, nc) != 0 || (use_cfg && row_feed(lm, &u, pu, nu) != 0))
         goto out;
+    tp = now_s() - t0;
     for (int i = 0; i < target; i++) {
         if (cancel && cancel(user)) {
             rc = -2;
@@ -469,9 +501,12 @@ int pn_ace_lm_plan(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o,
         const int k = pn_ace_lm_sample(c.lg, N_ROWS2, o->temperature, o->top_p, o->top_k, &rng);
         out[i] = k > 0 ? k - 1 : 0;
         const int tok = PN_ACE_TOK_CODE0 + out[i];
+        const double f0 = now_s();
         if (i + 1 < target && (row_feed(lm, &c, &tok, 1) != 0 || (use_cfg && row_feed(lm, &u, &tok, 1) != 0)))
             goto out;
+        tf += now_s() - f0;
     }
+    lm_time("codes", target, use_cfg ? 2 : 1, now_s() - t0, tp, tf);
     *codes = out;
     *n_codes = target;
     out = NULL;
