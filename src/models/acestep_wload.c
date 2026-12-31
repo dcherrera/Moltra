@@ -14,13 +14,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../core/pn_log.h"
 #include "../formats/gguf_ingot.h"
 
 pn_gguf_file *pn_ace_open_gguf(const char *path, int threads)
 {
     pn_gguf_file *f = pn_gguf_open_any(path);
     if (f && pn_gguf_is_coded(f) && pn_gguf_acquire(f, NULL, NULL, threads > 0 ? threads : 4) != 0) {
-        fprintf(stderr, "acestep: cannot decode %s\n", path);
+        pn_logf("acestep: cannot decode %s\n", path);
         pn_gguf_close(f);
         return NULL;
     }
@@ -45,7 +46,7 @@ const void *pn_ace_w_tensor(pn_gguf_file *f, const char *name, uint64_t d0, uint
 {
     const pn_gguf_tensor_info *ti = pn_gguf_find_tensor(f, name);
     if (!ti) {
-        fprintf(stderr, "acestep: missing tensor %s\n", name);
+        pn_logf("acestep: missing tensor %s\n", name);
         return NULL;
     }
     uint64_t want[3] = { d0, d1, d2 }, n = 1;
@@ -54,14 +55,14 @@ const void *pn_ace_w_tensor(pn_gguf_file *f, const char *name, uint64_t d0, uint
     for (int i = 0; i < 3; i++) {
         uint64_t have = i < (int)ti->n_dims ? ti->dims[i] : 1;
         if (want[i] && have != want[i]) {
-            fprintf(stderr, "acestep: %s dim %d is %llu, want %llu\n", name, i, (unsigned long long)have,
+            pn_logf("acestep: %s dim %d is %llu, want %llu\n", name, i, (unsigned long long)have,
                     (unsigned long long)want[i]);
             return NULL;
         }
     }
     if (n != (d0 ? d0 : 1) * (d1 ? d1 : 1) * (d2 ? d2 : 1) ||
         (ti->type != GGUF_QUANT_BF16 && ti->type != GGUF_QUANT_F32)) {
-        fprintf(stderr, "acestep: %s has an unexpected size or type %d\n", name, (int)ti->type);
+        pn_logf("acestep: %s has an unexpected size or type %d\n", name, (int)ti->type);
         return NULL;
     }
     *ti_out = ti;

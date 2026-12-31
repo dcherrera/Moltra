@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 
 #include "../../include/moltra.h"
+#include "../models/acestep_engine.h"
 #include "engine.h"
 #include "engine_pool.h"
 #include "load_progress.h"
@@ -176,6 +177,8 @@ unsigned pn_model_caps(const pn_model *model)
         return 0;
     if (model->config.arch == PN_ARCH_KOKORO || model->tts)
         return PN_CAP_SPEECH;
+    if (model->config.arch == PN_ARCH_ACESTEP)
+        return PN_CAP_MUSIC;
     if (model->config.arch == PN_ARCH_RIFE)
         return PN_CAP_INTERPOLATE;
     if (model->config.arch == PN_ARCH_ZIMAGE)
@@ -220,6 +223,11 @@ int pn_model_status_get(const pn_model *model, pn_model_status *out)
         out->arch = "rife";
         out->backend = pn_rife_model_ops((pn_rife_model *)model->weights)->name;
         pn_rife_model_stats((pn_rife_model *)model->weights, &out->s_per_frame_last, &out->frames_total, &out->busy);
+    }
+    if (model->config.arch == PN_ARCH_ACESTEP) {
+        out->arch = "acestep";
+        out->weights_bytes = pn_acestep_engine_bytes(model);
+        pn_acestep_engine_rtf(model, &out->rtf_last, &out->rtf_p50, &out->audio_s_total);
     }
     return 0;
 }

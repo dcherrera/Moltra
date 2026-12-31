@@ -15,10 +15,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../core/pn_log.h"
 #include "llama.h"
 #include "llama_view.h"
 
 #define N_ROWS2 (1 + PN_ACE_LM_CODES_ALLOWED)  /* the codes phase's head rows: the end, then the codes */
+#define PN_ACE_NEG (-1e30f)                    /* a masked logit (finite: the tests build with fast-math) */
 
 void pn_ace_lm_defaults(pn_ace_lm_opts *o)
 {
@@ -40,7 +42,7 @@ int pn_ace_lm_load(pn_ace_lm *lm, pn_gguf_file *f, int max_seq)
     if (!arch || strcmp(arch, "qwen3") != 0 || lm->hidden <= 0 || max_seq <= 0 || !ti || ti->n_dims != 2 ||
         (int)ti->dims[0] != lm->hidden || (ti->type != GGUF_QUANT_BF16 && ti->type != GGUF_QUANT_F32) ||
         pn_gguf_find_tensor(f, "output.weight")) {
-        fprintf(stderr, "acestep lm: not a qwen3 LM GGUF with a tied BF16 / F32 head\n");
+        pn_logf("acestep lm: not a qwen3 LM GGUF with a tied BF16 / F32 head\n");
         return -1;
     }
     lm->vocab = (int)ti->dims[1];
@@ -48,14 +50,14 @@ int pn_ace_lm_load(pn_ace_lm *lm, pn_gguf_file *f, int max_seq)
     lm->head = pn_gguf_tensor_data(f, "token_embd.weight");
     lm->tok = lm->head ? pn_tokenizer_from_gguf(f) : NULL;
     if (!lm->tok || lm->vocab < PN_ACE_TOK_CODE0 + PN_ACE_LM_CODES_ALLOWED) {
-        fprintf(stderr, "acestep lm: no tokenizer, or a vocabulary without the audio codes\n");
+        pn_logf("acestep lm: no tokenizer, or a vocabulary without the audio codes\n");
         pn_ace_lm_free(lm);
         return -1;
     }
     const pn_llama_view_opts o = { "qwen3.", "qwen3", NULL, NULL, PN_LLAMA_VIEW_F32, max_seq, NULL, NULL, NULL };
     lm->model = pn_llama_view_model(pn_llama_view(f, &o), PN_ARCH_QWEN3);
     if (!lm->model || lm->model->config.n_embd != lm->hidden) {
-        fprintf(stderr, "acestep lm: the LM does not load as Qwen3\n");
+        pn_logf("acestep lm: the LM does not load as Qwen3\n");
         pn_ace_lm_free(lm);
         return -1;
     }
@@ -173,11 +175,11 @@ int pn_ace_lm_sample(float *lg, int V, float temperature, float top_p, int top_k
             const float thr = t[top_k - 1];
             for (int i = 0; i < V; i++)
                 if (lg[i] < thr)
-                    lg[i] = -INFINITY;
+                    lg[i] = PN_ACE_NEG;
             free(t);
         }
     }
-    float mx = -INFINITY;
+    float mx = PN_ACE_NEG;
     for (int i = 0; i < V; i++)
         mx = lg[i] > mx ? lg[i] : mx;
     if (top_p > 0.0f && top_p < 1.0f) {
@@ -191,14 +193,14 @@ int pn_ace_lm_sample(float *lg, int V, float temperature, float top_p, int top_k
             if (lg[i] >= mx - 16.0f)
                 s[K++] = (tok_p){ i, expf(lg[i] - mx) / sum };
             else
-                lg[i] = -INFINITY;
+                lg[i] = PN_ACE_NEG;
         }
         if (s) {
             qsort(s, (size_t)K, sizeof(*s), by_p_desc);
             float cum = 0.0f;
             for (int i = 0; i < K; i++) {
                 if (i > 0 && cum >= top_p)
-                    lg[s[i].id] = -INFINITY;
+                    lg[s[i].id] = PN_ACE_NEG;
                 cum += s[i].p;
             }
             free(s);
@@ -343,7 +345,7 @@ static int plan_cot(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o
     char *text = detok(lm, gen, n_gen);
     if (text) {
         if (!pn_ace_lm_parse_cot(text, meta, o->use_cot_caption))
-            fprintf(stderr, "acestep lm: the CoT gave no bpm or duration\n");
+            pn_logf("acestep lm: the CoT gave no bpm or duration\n");
         free(text);
         rc = 0;
     }
@@ -403,7 +405,7 @@ int pn_ace_lm_plan(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o,
             for (int v = 0; v < N_ROWS2; v++)
                 c.lg[v] = u.lg[v] + o->cfg * (c.lg[v] - u.lg[v]);
         }
-        c.lg[0] = -INFINITY;  /* the end only after int(duration * 5) codes */
+        c.lg[0] = PN_ACE_NEG;  /* the end only after int(duration * 5) codes */
         const int k = pn_ace_lm_sample(c.lg, N_ROWS2, o->temperature, o->top_p, o->top_k, &rng);
         out[i] = k > 0 ? k - 1 : 0;
         const int tok = PN_ACE_TOK_CODE0 + out[i];

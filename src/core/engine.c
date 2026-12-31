@@ -33,6 +33,7 @@
 #include "../models/tts.h"
 #include "../diffusion/pn_dit_ops_cuda.h"
 #include "../models/zimage.h"
+#include "../models/acestep_engine.h"
 #include "../models/rife_model.h"
 #include "../models/vocoder_ops_cuda.h"
 #include "../models/qwen4exp.h"
@@ -1166,6 +1167,10 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
         return NULL;
     }
 
+    /* ---- ACE-Step: a model directory (src/models/acestep_engine.c) ---- */
+    if (pn_acestep_is_model_dir(path))
+        return pn_acestep_engine_load(path, 0);
+
     /* ---- Safetensors path ---- */
     if (pn_is_safetensors(path)) {
         const char *config_path = opts ? opts->config_path : NULL;
@@ -1867,6 +1872,8 @@ void pn_model_free(pn_model *model) {
             pn_qwen4exp_engine_close((pn_qwen4exp_engine *)model->weights);
         } else if (model->config.arch == PN_ARCH_INKLING2) {
             pn_inkling2_engine_close((pn_ik_engine *)model->weights);
+        } else if (model->config.arch == PN_ARCH_ACESTEP) {
+            pn_acestep_engine_free(model);
         } else if (model->config.arch == PN_ARCH_ZIMAGE) {
             pn_gguf_file *gguf = ((zim_model *)model->weights)->gguf;
             zim_close((zim_model *)model->weights);
@@ -1969,7 +1976,7 @@ pn_state* pn_state_new(pn_model *model) {
     }
 
     /* Z-Image: an image model keeps no token state. */
-    if (model->config.arch == PN_ARCH_ZIMAGE) {
+    if (model->config.arch == PN_ARCH_ZIMAGE || model->config.arch == PN_ARCH_ACESTEP) {
         state->arena = NULL;
         return state;
     }
@@ -2074,7 +2081,7 @@ void pn_state_free(pn_state *state) {
         free(state);
         return;
     }
-    if (state->config && state->config->arch == PN_ARCH_ZIMAGE) {
+    if (state->config && (state->config->arch == PN_ARCH_ZIMAGE || state->config->arch == PN_ARCH_ACESTEP)) {
         free(state);
         return;
     }

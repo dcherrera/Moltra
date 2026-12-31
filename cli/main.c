@@ -15,6 +15,7 @@
 #include "../src/local/local_command.h"
 #include "../src/models/speak_command.h"
 #include "../src/models/zimage.h"
+#include "../src/models/acestep_song.h"
 #include "../src/models/rife_cli.h"
 #include "tensor/tensor.h"
 
@@ -95,6 +96,9 @@ int main(int argc, char **argv) {
     /* `moltra image ...`: text-to-image from a Z-Image GGUF (src/models/zimage_cli.c). */
     if (argc > 1 && strcmp(argv[1], "image") == 0)
         return pn_zimage_cli_main(argc - 1, argv + 1);
+    /* `moltra music ...`: a song from an ACE-Step 1.5 model directory (src/models/acestep_cli.c). */
+    if (argc > 1 && strcmp(argv[1], "music") == 0)
+        return pn_acestep_cli_main(argc - 1, argv + 1);
     /* `moltra interpolate ...`: in-betweens of two PNG keyframes from a RIFE model (src/models/rife_cli.c). */
     if (argc > 1 && strcmp(argv[1], "interpolate") == 0)
         return pn_rife_cli_main(argc - 1, argv + 1);
