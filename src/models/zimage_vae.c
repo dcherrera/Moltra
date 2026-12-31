@@ -81,7 +81,7 @@ static int step(const zim_model *m, const zim_resnet *r, pn_dit_buf **x, int h, 
 }
 
 int zim_vae_decode(zim_model *m, const float *latent, int lh, int lw, float *rgb) {
-    if (!m || !latent || !rgb || lh < 1 || lw < 1)
+    if (!m || m->role == ZIM_ROLE_DIT || !latent || !rgb || lh < 1 || lw < 1)   /* a DiT role holds no VAE */
         return -1;
     const zim_vae *v = &m->vae;
     void *be = m->ops->backend;
@@ -123,7 +123,7 @@ int zim_vae_decode(zim_model *m, const float *latent, int lh, int lw, float *rgb
 }
 
 int zim_vae_encode(zim_model *m, const float *rgb, int h, int w, float *latent) {
-    if (!m || !rgb || !latent || !m->vae.has_encoder || h < 8 || w < 8 || h % 8 || w % 8)
+    if (!m || m->role == ZIM_ROLE_DIT || !rgb || !latent || !m->vae.has_encoder || h < 8 || w < 8 || h % 8 || w % 8)
         return -1;
     const zim_vae *v = &m->vae;
     const zim_vae_enc *e = &v->enc;

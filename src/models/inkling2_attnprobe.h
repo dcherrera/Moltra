@@ -72,16 +72,38 @@ enum {
  * the flash orders' shapes in this probe (bit for bit, test_ik_attn_probe); ord8 is the --bf16-attn floor's form.
  * kind 4: ref64's attention, the FFN depth mix (+ the FFN norm) under PN_IK_MIX_* `flags` (only the mix moves);
  * kind 5: fixcard's attention (the card's) and the mix under `flags` (the card stream at the router); kind 6: c3s's
- * attention (the three-piece card form, build 17) and the mix under `flags`. */
+ * attention (the three-piece card form, build 17) and the mix under `flags`. kind 7 (with --replay): ref64's attention,
+ * then the card itself under PN_IK_RP_* `flags` (the mix there, the router there, or both); its record's three error
+ * slots hold the mix output's elements not equal to its CPU model's (mixcard or mixc32) packed bf16 nearest-even, its
+ * elements beyond one bf16 ulp of it (counts), and 1 / 0 for the card router's set == the CPU router's on the same
+ * input. kind 8 (build 20): the attention side's roles in PN_IK_AF_* `flags` recomputed under the PN_IK_CF_* form
+ * in its bits 0-5 (inkling2_ctlattn.h: the controllers and attention norms, the projections, the fp64 attention), then
+ * mixc32's FFN mix and the FFN controller (form 0) to the router; its three error slots count the recomputed elements
+ * unequal to the trajectory's (the q role's q, r, sink and gate; k; v). */
+enum {
+    PN_IK_AF_Q = 64u,  /* kind 8: the q role (q, rel, sink, gate) takes the form */
+    PN_IK_AF_K = 128u, /* the k role (k, k_dyn) */
+    PN_IK_AF_V = 256u, /* the v role (v, v_dyn) */
+    PN_IK_AF_QKV = 448u
+};
+enum {
+    PN_IK_RP_MIX = 1u,   /* the FFN mix (+ norm) on the card at hi / lo (its model: mixcard) */
+    PN_IK_RP_MIX32 = 2u, /* the FFN mix (+ norm) on the card at three pieces (its model: mixc32) */
+    PN_IK_RP_ROUTE = 4u  /* the router on the card (without a mix bit: on ref64's router input) */
+};
 enum {
     PN_IK_MIX_F64 = 1u,    /* rmsnorms, dots, softmax, the weighted sum and the FFN norm in double */
     PN_IK_MIX_CARD = 2u,   /* the card's ikres arithmetic (ft_tt_ikres_model.h ft_ikr_mix, the norm fused) */
     PN_IK_MIX_REV = 4u,    /* fp32, the rows oldest first (pn_ik_mix: newest block first, oldest, cur) */
     PN_IK_MIX_TREE = 8u,   /* fp32, the dots and the weighted sum's terms as balanced pairwise trees */
     PN_IK_MIX_BLK32 = 16u, /* fp32, the dots summed in 32-element blocks, then the blocks in order */
-    PN_IK_MIX_X_SHIFT = 5  /* with CARD: bits 5-8 = the FT_IKR_X_* points carried in fp32 (ft_ikr_mix_x) */
+    PN_IK_MIX_X_SHIFT = 5, /* with CARD: bits 5-8 = the FT_IKR_X_* points carried in fp32 (ft_ikr_mix_x) */
+    PN_IK_MIX_BF16 = 512u, /* the mix output packed bf16 nearest-even (the card's pack), then the controller / router */
+    PN_IK_MIX_CTL = 1024u, /* a loop visit's controller + FFN norm by pn_ik_control_form (inkling2_ctlform.h) */
+    PN_IK_MIX_CF_SHIFT = 11 /* with CTL: bits 11-16 = its PN_IK_CF_* form */
 };
 #define PN_IK_MIX_X(b) ((unsigned)(b) << PN_IK_MIX_X_SHIFT)
+#define PN_IK_MIX_CF(f) (PN_IK_MIX_CTL | ((unsigned)(f) << PN_IK_MIX_CF_SHIFT))
 
 typedef struct {
     const char *name;
@@ -152,6 +174,42 @@ static const pn_ik_probe_variant pn_ik_probe_variants[] = {
     {"attnc3s", 6, 0, 0},
     {"stream3", 6, PN_IK_MIX_CARD, 0},
     {"stream32", 6, PN_IK_MIX_CARD | PN_IK_MIX_X(15), 0},
+    /* build 18e: the card replays (kind 7): the router alone, the hi / lo mix, the three-piece mix, and the
+     * three-piece mix into the card router (C6's FFN side) */
+    {"rrt", 7, PN_IK_RP_ROUTE, 0},
+    {"rmix", 7, PN_IK_RP_MIX, 0},
+    {"rmix32", 7, PN_IK_RP_MIX32, 0},
+    {"rmix32rt", 7, PN_IK_RP_MIX32 | PN_IK_RP_ROUTE, 0},
+    /* build 18e: the replays' models with the card's bf16 pack of the mix output (the pack alone) */
+    {"mixcardb", 4, PN_IK_MIX_CARD | PN_IK_MIX_BF16, 0},
+    {"mixc32b", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_BF16, 0},
+    /* build 19: mixc32's output into the FFN controller under a card form (PN_IK_CF_*: 1 x bf16, 2 x hi / lo, 4 / 8
+     * the message, 16 the norms read the hi pieces, 32 the card's gates packed bf16). ctlself (form 0) and ctlxb must
+     * equal mixc32 and mixc32b; ctlcard is the card today; ctlf2 / ctlf3 the fused gates at two / three pieces with
+     * the norms on the hi strips, ctlh2 at two pieces with the norms on the pieces too. */
+    {"ctlself", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(0), 0},
+    {"ctlxb", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(1), 0},
+    {"ctlcard", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(1 | 4 | 16 | 32), 0},
+    {"ctlgate", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(32), 0},
+    {"ctlmsg", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(4), 0},
+    {"ctlx2", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(2), 0},
+    {"ctlf3", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(16), 0},
+    {"ctlf2", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(2 | 8 | 16), 0},
+    {"ctlh2", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(2 | 8), 0},
+    /* build 20: the attention side's q / k / v inputs under a card form (PN_IK_CF_* as build 19's; off the loop
+     * visits only the x bits act: the mix output's format into the attention norm), the fp64 attention, mixc32's FFN.
+     * aself (form 0) must equal mixc32; acard is the card today on every role, acard-q / -k / -v on one role alone. */
+    {"aself", 8, PN_IK_AF_QKV, 0},
+    {"acard", 8, PN_IK_AF_QKV | 1 | 4 | 16 | 32, 0},
+    {"acard-q", 8, PN_IK_AF_Q | 1 | 4 | 16 | 32, 0},
+    {"acard-k", 8, PN_IK_AF_K | 1 | 4 | 16 | 32, 0},
+    {"acard-v", 8, PN_IK_AF_V | 1 | 4 | 16 | 32, 0},
+    {"axb", 8, PN_IK_AF_QKV | 1, 0},
+    {"amsg", 8, PN_IK_AF_QKV | 4, 0},
+    {"af3", 8, PN_IK_AF_QKV | 16, 0},
+    {"agate", 8, PN_IK_AF_QKV | 32, 0},
+    {"ax2", 8, PN_IK_AF_QKV | 2, 0},
+    {"ah2", 8, PN_IK_AF_QKV | 2 | 8, 0},
 };
 #define PN_IK_PROBE_NV ((int)(sizeof pn_ik_probe_variants / sizeof pn_ik_probe_variants[0]))
 

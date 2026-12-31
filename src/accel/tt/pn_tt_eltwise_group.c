@@ -679,24 +679,15 @@ int pn_tt_eltwise_group_settle(pn_tt_device *device)
                                   device->eltwise_pending_started);
 }
 
-int pn_tt_eltwise_group_submit(pn_tt_device *device, const ft_tt_op_eltwise_request *request)
+uint32_t pn_tt_eltwise_group_members_used(const pn_tt_device *device, uint32_t tile_count,
+                                          uint32_t function)
 {
-    uint32_t words[PN_TT_ELTWISE_MAX_MEMBERS][FT_TT_OP_VECTOR_WORDS];
-    pn_tt_residency *set[PN_TT_ELTWISE_MAX_MEMBERS];
-    bool bad[PN_TT_ELTWISE_MAX_MEMBERS];
-    uint32_t members, index, table;
-    double started;
-    bool wide, defer, pulled, enqueue_failed;
+    uint32_t members;
+    bool wide;
 
-    if (!device || !request)
-        return -1;
-    defer = device->eltwise_defer_next;
-    device->eltwise_defer_next = false;
-    /* The ring is FIFO, but the bookkeeping is not: a pending descriptor is awaited first. */
-    if (pn_tt_eltwise_group_settle(device) != 0)
-        return -1;
-    members = pn_tt_eltwise_group_members_for(device, request->tile_count,
-                                              (uint32_t)request->function);
+    if (!device)
+        return 1u;
+    members = pn_tt_eltwise_group_members_for(device, tile_count, function);
     wide = members > device->eltwise_decode_members && device->eltwise_decode_members != 0u;
     /* A WIDTH THE SET DOES NOT DIVIDE RUNS WHOLE ON MEMBER 0 rather than failing. The arm
      * planned the split over every width the residency DECLARED, and a caller that reaches
@@ -704,7 +695,7 @@ int pn_tt_eltwise_group_submit(pn_tt_device *device, const ft_tt_op_eltwise_requ
      * serves it, and one core is slower rather than wrong. Failing instead would turn a new
      * call site into a dropped descriptor, which on this family is a wrong answer with a
      * return code nobody reads. Said once, because 136 descriptors a token is a flood. */
-    if (!wide && (request->tile_count % members) != 0u) {
+    if (!wide && (tile_count % members) != 0u) {
         static bool narrowed;
 
         if (!narrowed) {
@@ -712,7 +703,7 @@ int pn_tt_eltwise_group_submit(pn_tt_device *device, const ft_tt_op_eltwise_requ
             fprintf(stderr, "pn_tt: %u eltwise tiles do not divide over %u members — this "
                             "width runs WHOLE on member 0; the split was planned for the "
                             "widths the residency was armed with\n",
-                    request->tile_count, members);
+                    tile_count, members);
         }
         members = 1u;
     }
@@ -722,8 +713,30 @@ int pn_tt_eltwise_group_submit(pn_tt_device *device, const ft_tt_op_eltwise_requ
      * are made 1.46x and 1.41x faster. See the table beside
      * PN_TT_ELTWISE_SPLIT_FUNCTIONS_ENV. Member 0's placement serves the whole width, so
      * this is one core rather than wrong. */
-    if (members > 1u && !eltwise_split_covers(ft_tt_op_vector_function_name(request->function)))
+    if (members > 1u &&
+        !eltwise_split_covers(ft_tt_op_vector_function_name((ft_tt_op_vector_function)function)))
         members = 1u;
+    return members;
+}
+
+int pn_tt_eltwise_group_submit(pn_tt_device *device, const ft_tt_op_eltwise_request *request)
+{
+    uint32_t words[PN_TT_ELTWISE_MAX_MEMBERS][FT_TT_OP_VECTOR_WORDS];
+    pn_tt_residency *set[PN_TT_ELTWISE_MAX_MEMBERS];
+    bool bad[PN_TT_ELTWISE_MAX_MEMBERS];
+    uint32_t members, index, table;
+    double started;
+    bool defer, pulled, enqueue_failed;
+
+    if (!device || !request)
+        return -1;
+    defer = device->eltwise_defer_next;
+    device->eltwise_defer_next = false;
+    /* The ring is FIFO, but the bookkeeping is not: a pending descriptor is awaited first. */
+    if (pn_tt_eltwise_group_settle(device) != 0)
+        return -1;
+    members = pn_tt_eltwise_group_members_used(device, request->tile_count,
+                                               (uint32_t)request->function);
     memset(bad, 0, sizeof(bad));
     for (index = 0; index < members; index++)
         if (!eltwise_slice_words(device, request, members, index, words[index]))

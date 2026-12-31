@@ -198,6 +198,25 @@ int pn_qwen4exp_engram_plan(uint64_t n_rows, int n_shards, const uint64_t *capac
                             uint64_t *row_begin);
 
 /**
+ * Split n_rows engram rows over shards that share their dies with per-sequence state: shard s
+ * takes room[s] - L * cost[s] rows (at least 0), one L for all, so every die is left the same
+ * number of sequences' worth of room (the most sequences every die can hold). Contiguous ranges
+ * as pn_qwen4exp_engram_plan; rounding leftovers go to the shards with room, last first.
+ * Every shard takes at least `least` rows (a shard of no rows has no table to upload).
+ *
+ * @param room       rows each shard could hold with no sequence [n_shards]
+ * @param cost       one sequence's bytes on the shard's die, in rows [n_shards]
+ * @param least      rows every shard takes at least (one coded block, or 1)
+ * @param row_begin  out [n_shards + 1]
+ * @return           0, or -1 (stderr) when n_shards < 1 or the rooms sum below n_rows, or a shard
+ *                   has less room than least
+ *
+ * Thread-safe: yes. Reentrant: yes. Signal-safe: yes
+ */
+int pn_qwen4exp_engram_fill(uint64_t n_rows, int n_shards, const uint64_t *room,
+                            const uint64_t *cost, uint64_t least, uint64_t *row_begin);
+
+/**
  * One shard's part of the engram gather: dequantize the row of every head whose row id
  * lies in [row_begin, row_end) into out[h * ple_head_dim ...]; other heads are left as
  * they are. Returns a bitmask of the heads written (bit h = head h).
@@ -315,8 +334,9 @@ void pn_qwen4exp_kv_round_row(int kv_type, float *x, int n);
  * Device bytes of the per-sequence QSA state (K and V caches, Q4 / Q8W's fp16 shadow, raw-key ring,
  * pooled keys) on
  * each die of stage `stage` of the K80 layout (n_stage stages, layers split evenly in order;
- * n_rank dies per stage, each holding n_head_kv / n_rank KV heads), for a sequence of cap
- * tokens. The allocation the K80 forward makes, byte for byte.
+ * n_rank dies per stage, each holding n_head_kv / n_rank KV heads; with more than two ranks each
+ * QSA layer on one board pair, n_head_kv / 2 heads a die, and the bytes are the heaviest pair's), for
+ * a sequence of cap tokens. The allocation the K80 forward makes, byte for byte.
  *
  * @return  Bytes, or 0 for a bad layout or KV type
  *
@@ -324,6 +344,18 @@ void pn_qwen4exp_kv_round_row(int kv_type, float *x, int n);
  */
 uint64_t pn_qwen4exp_stage_state_bytes(const pn_qwen4exp_hparams *hp, int n_stage, int n_rank,
                                        int stage, int kv_type, int idx_f16, int cap);
+
+/**
+ * pn_qwen4exp_stage_state_bytes for one die: rank `rank` of stage `stage`. With more than two
+ * ranks, the QSA layers of the rank's board pair (QSA layer q of the stage on pair q % pairs);
+ * else every rank's share is the same. Rank 0 is the heaviest (the stage's figure).
+ *
+ * @return  Bytes, or 0 for a bad layout, rank or KV type
+ *
+ * Thread-safe: yes. Reentrant: yes. Signal-safe: yes
+ */
+uint64_t pn_qwen4exp_rank_state_bytes(const pn_qwen4exp_hparams *hp, int n_stage, int n_rank,
+                                      int stage, int rank, int kv_type, int idx_f16, int cap);
 
 /** Allocate a zeroed state for layer il holding up to cap tokens. 0 or -1. */
 int pn_qwen4exp_qsa_init(pn_qwen4exp_qsa_state *st, const pn_qwen4exp_hparams *hp, int il, int cap);

@@ -13,6 +13,7 @@
 #ifndef PN_MODELS_KOKORO_INTERNAL_H
 #define PN_MODELS_KOKORO_INTERNAL_H
 
+#include <pthread.h>
 #include <stdint.h>
 
 #include "kokoro.h"
@@ -51,6 +52,12 @@ typedef struct {
     pn_vbuf bufs[KK_MAX_SCRATCH];
     int n;
     int failed;
+    /* the harmonic source's normals, drawn on a host thread while the device runs the text and F0 / N stages */
+    float *noise;
+    size_t noise_n;
+    uint64_t noise_seed;
+    pthread_t noise_th;
+    int noise_live;
 } kk_scratch;
 
 pn_vbuf *kk_new(kk_scratch *s, size_t count);

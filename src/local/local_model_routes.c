@@ -277,12 +277,14 @@ static void write_loaded_status(json_writer *jw, pn_local_ctx *ctx, const pn_loa
         /* The model's own capabilities and live numbers; a music row (the music backend's), or a row whose model
          * reports none, says what the registry knows. */
         if ((row->music || !pn_local_write_row_stats(jw, ctx, e->catalog_id)) &&
-            (row->transcription || row->music || row->speech || row->interpolation))
-            jw_printf(jw, ",\"capabilities\":[%s%s%s%s%s%s%s]", row->transcription ? "\"transcription\"" : "",
-                      row->transcription && (row->music || row->speech || row->interpolation) ? "," : "",
-                      row->music ? "\"music\"" : "", row->music && (row->speech || row->interpolation) ? "," : "",
-                      row->speech ? "\"speech\"" : "", row->speech && row->interpolation ? "," : "",
-                      row->interpolation ? "\"interpolation\"" : "");
+            (row->transcription || row->music || row->speech || row->interpolation || row->image))
+            jw_printf(jw, ",\"capabilities\":[%s%s%s%s%s%s%s%s%s]", row->transcription ? "\"transcription\"" : "",
+                      row->transcription && (row->music || row->speech || row->interpolation || row->image) ? "," : "",
+                      row->music ? "\"music\"" : "",
+                      row->music && (row->speech || row->interpolation || row->image) ? "," : "",
+                      row->speech ? "\"speech\"" : "", row->speech && (row->interpolation || row->image) ? "," : "",
+                      row->interpolation ? "\"interpolation\"" : "", row->interpolation && row->image ? "," : "",
+                      row->image ? "\"image\"" : "");
         write_progress(jw, prog);
         jw_raw(jw, "}");
         return;

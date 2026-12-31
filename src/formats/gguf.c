@@ -349,6 +349,9 @@ void pn_gguf_close(pn_gguf_file *file) {
     if (file->coded_close) {
         file->coded_close(file->coded);
     }
+    if (file->lazy_close) {
+        file->lazy_close(file->lazy);
+    }
     if (file->fd >= 0) {
         close(file->fd);
     }

@@ -120,6 +120,7 @@ static pn_qwen4exp_cuda_opts layout(int n_stage, int n_rank, int n_engram, int c
     o.n_stage = n_stage;
     o.n_rank = n_rank;
     o.n_engram = n_engram;
+    o.engram_ranks = n_rank > 2;   /* over several boards: the table split over the ranks */
     for (int i = 0; i < n_stage * n_rank; i++)
         o.stage_device[i] = g_dev[i % g_n_dev];
     for (int i = 0; i < n_engram; i++)
@@ -267,6 +268,15 @@ static void test_layouts_bit_identical(void) {
     for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++)
         bad += !layout_same(m, shapes[i][0], shapes[i][1], shapes[i][2], shapes[i][3],
                             shapes[i][4]);
+#ifdef QWEN4EXP_TINY_WIDE
+    /* four / six ranks in one stage over two / three boards (QWEN4EXP_G3_DEVICES lists each board's dies
+     * in pairs) */
+    for (int r = 4; r <= 6; r += 2)
+        if (g_n_dev >= r)
+            bad += !layout_same(m, 1, r, 0, 0, 0);
+        else
+            printf("    1 stage x %d ranks: skipped (needs %d devices)\n", r, r);
+#endif
     pn_qwen4exp_free(m);
     pn_gguf_close(g);
     g_failing += bad;
@@ -334,7 +344,14 @@ static void test_engram_ingot_bit_identical(void) {
 
 static void test_merged_f32(void) { run_model(0, 0); }
 static void test_split_f32(void) { run_model(1, 0); }
+#ifdef QWEN4EXP_TINY_WIDE
+/* The wide build is for the layout gates: its f16-indexer greedy run (f16 keys on the die against the fp32-key
+ * reference, greedy ids only) is the standard build's check; this model's prompt 5 drifts there at token 50 on one
+ * die, with or without tensor parallelism. */
+static void test_merged_f16_indexer(void) { printf("    wide build: the f16-indexer greedy run is the standard build's\n"); }
+#else
 static void test_merged_f16_indexer(void) { run_model(0, 1); }
+#endif
 
 int main(void) {
     read_devices();

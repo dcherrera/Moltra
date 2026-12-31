@@ -62,6 +62,28 @@ const zim_vae_ops *zim_vae_ops_cuda(void);
 void zim_vae_cpu_set_chunk_floats(size_t n);
 /** The same for the CUDA VAE ops (a no-op without CUDA). */
 void zim_vae_cuda_set_chunk_floats(size_t n);
+struct pn_model;
+/** Move a text encoder on a lazy Q8_0 view (zim_te_load) to the die of the CUDA tables, on their context: its
+ *  layers only (no head), the hidden rows then run there. 0, or -1 (without CUDA, or the upload failed). */
+int zim_te_cuda_attach(struct pn_model *te);
+
+/** What a model holds (the k80-stage layout splits one image across two processes, spec 7c/7e). */
+typedef enum {
+    ZIM_ROLE_FULL = 0,   /* text encoder, DiT and VAE */
+    ZIM_ROLE_STAGE = 1,  /* the text encoder and the VAE only: it encodes prompts and images and decodes latents */
+    ZIM_ROLE_DIT = 2,    /* the DiT only: its prompts, inits and latents go to a stage (zim_set_stage) */
+} zim_role;
+
+/** A stage another process runs, as a DiT-role model calls it. Each 0 or -1. */
+typedef struct {
+    /* caption features of a prompt: rows malloc'd [n][cap_dim] */
+    int (*encode)(void *ctx, const char *prompt, float **rows, int *n);
+    /* planar RGB [3][h][w] in [-1, 1] -> latent [ch][h / 8][w / 8] */
+    int (*vae_encode)(void *ctx, const float *planar, int h, int w, int ch, float *latent);
+    /* latent [ch][lh][lw] -> planar RGB [3][8 lh][8 lw] */
+    int (*vae_decode)(void *ctx, const float *latent, int ch, int lh, int lw, float *planar);
+    void *ctx;
+} zim_stage;
 
 /** One transformer block (refiner or main). Norm gammas are backend buffers. */
 typedef struct {
@@ -146,6 +168,8 @@ typedef struct zim_model {
     int (*tap)(void *user, const char *name, const float *v, int rows, int cols);
     void *tap_user;
     int sdcpp_compat;            /* zim_dit_set_sdcpp_compat: round as stable-diffusion.cpp does (G1a compares only) */
+    zim_role role;
+    const zim_stage *stage;      /* a DiT-role model's stage (zim_set_stage), NULL otherwise */
 } zim_model;
 
 /** A tensor's bytes (a coded file: decoded in place first), or NULL; release gives a coded tensor's memory back. */
@@ -176,12 +200,36 @@ zim_model *zim_open_q8(const char *path);
  */
 zim_model *zim_open_ops(const char *path, int dit_q8, zim_te_format te_format, const pn_dit_ops *ops,
                         const zim_vae_ops *vops);
+/** zim_open_ops over an open GGUF (owns_gguf as zim_from_gguf). */
+zim_model *zim_from_gguf_ops(pn_gguf_file *gguf, int dit_q8, zim_te_format te_format, const pn_dit_ops *ops,
+                             const zim_vae_ops *vops, int owns_gguf);
+/** 1 when the model runs on the CUDA tables (its DiT and VAE on a die). */
+int zim_on_die(const zim_model *m);
+/** 1 when the text encoder stays loaded between prompts. PN_ZIMAGE_TE_RESIDENT=1 / 0 decides; unset: on the die
+ *  yes (k80-die-q8: reloading it costs ~160 s an image on the bank host), on the CPU no (its memory goes back). */
+int zim_te_resident(const zim_model *m);
+/** The most pixels one image may have on this model, or 0 for no limit of its own. A whole model on one K80 die
+ *  (measured, 12 GB): 512x512 with the text encoder resident, 1024x1024 with it unloaded after each prompt. */
+long zim_max_pixels(const zim_model *m);
+/** zim_from_gguf_ops holding only what `role` needs: a stage skips the DiT, a DiT role the VAE. */
+zim_model *zim_from_gguf_role(pn_gguf_file *gguf, int dit_q8, zim_te_format te_format, const pn_dit_ops *ops,
+                              const zim_vae_ops *vops, int owns_gguf, zim_role role);
+/** The role PN_ZIMAGE_ROLE names ("stage", "dit"; anything else or unset: full), for pn_load. */
+zim_role zim_role_from_env(void);
+/** Give a DiT-role model its stage (kept by pointer; NULL clears). 0, or -1 for another role. */
+int zim_set_stage(zim_model *m, const zim_stage *stage);
+/** The stage a DiT-role model without its own uses (serve sets it from PN_ZIMAGE_STAGE; kept by pointer). */
+void zim_set_default_stage(const zim_stage *stage);
+/** A model's stage: its own, else the default (a DiT role only; NULL otherwise). */
+const zim_stage *zim_stage_of(const zim_model *m);
 void zim_close(zim_model *m);
 
 /** Tokenize `prompt` through the model's template: prefix + prompt + suffix, specials as single ids. */
 int zim_te_tokenize(zim_model *m, const char *prompt, uint32_t **ids, int *n);
 
-/** Load / free the text encoder (F32 or Q8_0 copies of its layers). 0 or -1. */
+/** Load / free the text encoder (F32 or Q8_0 copies of its layers). With the CUDA tables it goes to their die
+ *  (Q8_0; the host holds one layer at a time while it uploads, then the embedding table only);
+ *  PN_ZIMAGE_TE=cpu keeps it on the CPU. 0 or -1. */
 int zim_te_load(zim_model *m);
 void zim_te_unload(zim_model *m);
 

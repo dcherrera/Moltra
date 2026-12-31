@@ -77,6 +77,9 @@ static void test_generate_refusals(void)
     fake.config.arch = PN_ARCH_ACESTEP;
     fake.weights = NULL;  /* the checks come before the weights */
     CHECK(pn_model_caps(&fake) == PN_CAP_MUSIC, "caps %u", pn_model_caps(&fake));
+    /* its own bit: an image or chat backend must never take a song model */
+    CHECK((PN_CAP_MUSIC & (PN_CAP_CHAT | PN_CAP_EMBED | PN_CAP_TRANSCRIBE | PN_CAP_SPEECH | PN_CAP_IMAGE |
+                           PN_CAP_INTERPOLATE)) == 0, "PN_CAP_MUSIC %u shares a bit", PN_CAP_MUSIC);
     pn_model_status st;
     CHECK(pn_model_status_get(&fake, &st) == 0 && strcmp(st.arch, "acestep") == 0, "status arch %s", st.arch);
     fake.weights = &fake;  /* any non-NULL: still refused on the fields, before it is read */

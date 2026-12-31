@@ -18,12 +18,17 @@
 
 const zim_vae_ops *zim_vae_ops_cuda(void) { return NULL; }
 void zim_vae_cuda_set_chunk_floats(size_t n) { (void)n; }
+int zim_te_cuda_attach(struct pn_model *te) { (void)te; return -1; }
 
 #else
 
+#include <stdio.h>
 #include <stdlib.h>
 
+#include "../core/engine.h"
+#include "../diffusion/pn_dit_ops_cuda.h"
 #include "../diffusion/pn_dit_ops_cuda_internal.h"
+#include "llama.h"
 
 #ifndef ZC_RED
 #define ZC_RED 0   /* red mutations for tests/test_zimage_cuda.c */
@@ -88,6 +93,10 @@ static int cu_conv2d(void *be, pn_dit_buf *y, const pn_dit_buf *x, const pn_dit_
         fc_im2col_ex_shape e = { 0 };
         e.in = (fc_im2col_shape){ 1, c, h, wd, c * h * wd, h * wd, wd, 1, 0 };
         e.stride = s, e.pad_t = pt, e.pad_b = pb, e.pad_l = pl, e.pad_r = pr;
+#if ZC_RED == 12
+        if (s == 2)
+            e.pad_t = pb, e.pad_b = pt;   /* red: the encoder's downsample padded at the top, not the bottom */
+#endif
         for (int oy0 = 0; rc == 0 && oy0 < ho; oy0 += rows_per) {
             const int nr = ho - oy0 < rows_per ? ho - oy0 : rows_per;
             e.ho0 = oy0, e.n_ho = nr;
@@ -128,6 +137,20 @@ static int cu_transpose(void *be, pn_dit_buf *y, const pn_dit_buf *x, int rows, 
 const zim_vae_ops *zim_vae_ops_cuda(void) {
     static const zim_vae_ops ops = { cu_group_norm, cu_conv2d, cu_upsample2x, cu_transpose };
     return pn_dit_cuda_fc() ? &ops : NULL;
+}
+
+/* The encoder's weights stay as the view holds them (Q8_0 matrices, F32 vectors), on the tables' context. */
+int zim_te_cuda_attach(struct pn_model *te) {
+    fc_cuda_ctx *fc = pn_dit_cuda_fc();
+    size_t free0 = 0, free1 = 0, total = 0;
+    pn_dit_cuda_mem(&free0, &total);
+    if (!fc || !te || pn_llama_gpu_upload_rows(te, PN_LLAMA_GPU_NATIVE, fc) != 0 || !pn_llama_model_gpu_loaded(te))
+        return -1;
+    te->forward = pn_llama_forward_cuda;   /* pn_llama_hidden_rows on the die; the CPU forward has no matrices */
+    pn_dit_cuda_mem(&free1, &total);
+    fprintf(stderr, "zimage: text encoder on the die: %.0f MiB, %.0f of %.0f MiB free\n",
+            (double)(free0 - free1) / 1048576.0, (double)free1 / 1048576.0, (double)total / 1048576.0);
+    return 0;
 }
 
 #endif /* USE_CUDA */
