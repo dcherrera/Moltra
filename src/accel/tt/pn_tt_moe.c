@@ -132,7 +132,7 @@ struct pn_tt_moe {
     bool red_idx_shift;
     bool red_stride_off;
     bool red_pull_skip;   /**< RED moe_pull_skip: member 0 posts without pulling */
-    bool red_done_stale;  /**< RED moe_done_stale: each member boots with a done word already ahead */
+    bool red_done_stale;  /**< RED moe_done_stale: each pulled phase starts with the done words ahead */
     bool red_list_shift;  /**< RED moe_list_shift: every rows-mode list entry + 1 */
     bool red_down_offset; /**< RED moe_down_offset: the NVFP4 down reads the expert's w13 */
     bool red_mx_stride_off; /**< RED moe_mx_stride_off: the MXFP8 stride two tiles long */
@@ -852,15 +852,28 @@ static int moe_clear_mailbox(pn_tt_device *device, const pn_tt_residency *r)
  * first pull at once: member 0 posts while the last-issued members still run, and their output is
  * read stale (measured 2026-12-31, the pull probe: m47 completed 0 of 1 at seq 1, done word 6144).
  * The matmul group zeroes the same word at its arm (pn_tt_matmul_group.c). One word: the reduce
- * compute keeps a clock in 57-59 on its cores (pn_tt_group_pull.c). RED `moe_done_stale` writes a
- * value 2^28 ahead instead.
+ * compute keeps a clock in 57-59 on its cores (pn_tt_group_pull.c).
  */
-static int moe_clear_done_word(pn_tt_device *device, const struct pn_tt_moe *moe, const pn_tt_residency *r)
+static int moe_clear_done_word(pn_tt_device *device, const pn_tt_residency *r)
 {
-    const uint32_t word = moe->red_done_stale ? moe->sequence + 0x10000000u : 0u;
+    const uint32_t word = 0u;
 
     return device->runtime.noc.write(device->runtime.noc.user, r->core_x, r->core_y, FT_TT_OP_QUEUE_BASE + 0xE0u,
                                      &word, sizeof(word)) == FT_TT_OK ? 0 : -1;
+}
+
+/** RED `moe_done_stale`: before every pulled phase, each other member's done word is written 2^28
+ *  ahead of the phase's sequence (what a word left by the last process does to the first phase), so
+ *  member 0's pull passes at once and posts while the members still run. Must DIFFER. */
+static void moe_red_done_stale(pn_tt_device *device, const struct pn_tt_moe *moe, uint32_t sequence)
+{
+    const uint32_t word = sequence + 0x10000000u;
+
+    if (!moe->red_done_stale || !moe->phase_pulled)
+        return;
+    for (uint32_t m = 1; m < moe->member_count; m++)
+        (void)device->runtime.noc.write(device->runtime.noc.user, moe->member[m].core_x, moe->member[m].core_y,
+                                        FT_TT_OP_QUEUE_BASE + 0xE0u, &word, sizeof(word));
 }
 
 /** Tile rows CB_IN0 holds two chunks of: the batched prefill's group height when it is on
@@ -902,7 +915,7 @@ static int moe_arm_member(pn_tt_device *device, struct pn_tt_moe *moe, uint32_t 
                                    moe->shape.mx_stride != 0u, &scratch)
              : moe_place_cbs(r, PN_TT_MOE_DEPTH, PN_TT_MOE_BFP8_TILE, PN_TT_MOE_BF16_TILE,
                              FT_TT_MOE_SCRATCH_BYTES, moe_in0_rows(), &scratch)) != 0 ||
-        moe_clear_mailbox(device, r) != 0 || moe_clear_done_word(device, moe, r) != 0) {
+        moe_clear_mailbox(device, r) != 0 || moe_clear_done_word(device, r) != 0) {
         pn_tt_residency_release(r);
         return -1;
     }
@@ -1426,6 +1439,7 @@ int pn_tt_moe_gate_up(pn_tt_device *device, const pn_tt_moe_stack *gate,
     }
     sequence = moe_begin_phase(moe, count);
     moe->phase_kind = 1u;
+    moe_red_done_stale(device, moe, sequence);
     for (m = 0; m < moe->member_count; m++)
         if (moe_issue_phase(device, moe, m, words[m], count[m], sequence, NULL) != 0)
             return -1;
@@ -1506,6 +1520,7 @@ int pn_tt_moe_gate_up_act(pn_tt_device *device, const pn_tt_moe_stack *gate_up,
         a2[d] = up_offset;
     sequence = moe_begin_phase(moe, count);
     moe->phase_kind = 1u;
+    moe_red_done_stale(device, moe, sequence);
     for (m = 0; m < moe->member_count; m++) {
         const uint32_t end = (uint32_t)((uint64_t)cells * (m + 1u) / moe->member_count);
 
@@ -1569,6 +1584,7 @@ int pn_tt_moe_down(pn_tt_device *device, const pn_tt_moe_stack *down,
     }
     sequence = moe_begin_phase(moe, count);
     moe->phase_kind = 2u;
+    moe_red_done_stale(device, moe, sequence);
     for (m = 0; m < moe->member_count; m++) {
         const uint32_t end = (uint32_t)((uint64_t)columns * (m + 1u) / moe->member_count);
 
