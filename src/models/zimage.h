@@ -259,9 +259,13 @@ void zim_dit_set_tap(zim_model *m, int (*fn)(void *user, const char *name, const
 /**
  * stable-diffusion.cpp compat, for the G1a compares against its references only (off by default: exact).
  * sd.cpp keeps x_embedder and final_layer.adaLN_modulation.1 as stored bf16, so ggml rounds their inputs to
- * bf16; on, the forward rounds the same two (the patches and silu(adaln), nearest even).
+ * bf16; on, the forward rounds the same two (the patches and silu(adaln), nearest even). Its VAE (bf16) runs the
+ * mid-block attention's q, k, v and out projections as linears, so on, the VAE rounds their inputs too (its convs
+ * widen the weight instead: exact).
  */
 void zim_dit_set_sdcpp_compat(zim_model *m, int on);
+/** f32 rounded to bf16 (nearest even) and widened back: ggml's input rounding for a bf16 weight (sdcpp compat). */
+float zim_round_bf16(float v);
 
 /** Decode a latent [latent_ch][lh][lw] to planar RGB [3][8 lh][8 lw] in [-1, 1] (unclamped). 0 or -1. */
 int zim_vae_decode(zim_model *m, const float *latent, int lh, int lw, float *rgb);

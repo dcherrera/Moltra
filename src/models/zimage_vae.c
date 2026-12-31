@@ -52,6 +52,19 @@ static pn_dit_buf *resnet(const zim_model *m, const zim_resnet *r, const pn_dit_
     return y;
 }
 
+/* sdcpp compat: b[0, n) rounded to bf16 in place, through the host (a projection's input, zim_dit_set_sdcpp_compat). */
+static int compat_round(const zim_model *m, pn_dit_buf *b, size_t n) {
+    if (!m->sdcpp_compat)
+        return 0;
+    float *h = malloc(n * sizeof(*h));
+    int rc = h && m->ops->download(m->ops->backend, h, b, 0, n) == 0 ? 0 : -1;
+    for (size_t i = 0; rc == 0 && i < n; i++)
+        h[i] = zim_round_bf16(h[i]);
+    rc = rc ? rc : m->ops->upload(m->ops->backend, b, 0, h, n);
+    free(h);
+    return rc;
+}
+
 /* x[c][hw] += out_proj(attn(GN(x))) over the hw pixels as tokens, one head of c dims. */
 static int mid_attn(const zim_model *m, const zim_vae_attn *a, pn_dit_buf *x, int c, size_t hw) {
     const zim_vae *v = &m->vae;
@@ -62,9 +75,11 @@ static int mid_attn(const zim_model *m, const zim_vae_attn *a, pn_dit_buf *x, in
     int rc = t && tt && q && k && vv ? 0 : -1;
     rc = rc ? rc : m->vops->group_norm(be, t, x, a->ng, a->nb, c, hw, v->groups, v->eps, 0);
     rc = rc ? rc : m->vops->transpose(be, tt, t, c, (int)hw);
+    rc = rc ? rc : compat_round(m, tt, n);
     rc = rc ? rc : m->ops->gemm(be, q, tt, &a->q, (int)hw) | m->ops->gemm(be, k, tt, &a->k, (int)hw) |
                        m->ops->gemm(be, vv, tt, &a->v, (int)hw);
     rc = rc ? rc : m->ops->attn(be, t, q, k, vv, &sh);
+    rc = rc ? rc : compat_round(m, t, n);
     rc = rc ? rc : m->ops->gemm(be, tt, t, &a->o, (int)hw);
     rc = rc ? rc : m->vops->transpose(be, t, tt, (int)hw, c);
     rc = rc ? rc : m->ops->add(be, x, t, n);

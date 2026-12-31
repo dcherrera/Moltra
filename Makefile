@@ -1241,7 +1241,7 @@ tests/test_pn_image: tests/test_pn_image.c $(DIFFUSION_LIB) $(ALL_HDR)
 	$(CC) $(DIFFUSION_CFLAGS) -o $@ tests/test_pn_image.c $(DIFFUSION_LIB) -lm
 
 # Strict FP (no contraction): the test re-runs the sampler's Euler loop by hand and compares bytes.
-tests/test_zimage_model: tests/test_zimage_model.c tests/zimage_tiny.h $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+tests/test_zimage_model: tests/test_zimage_model.c tests/zimage_tiny.h tests/zimage_vae_ref.h $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tests/test_zimage_model.c $(PN_SRC) $(FOUNDRY_SRC) $(FOUNDRY)/tt/convert/ft_gguf_write.c \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 

@@ -18,8 +18,7 @@
 
 #include "../diffusion/pn_dit_host.h"
 
-/* f32 rounded to bf16 (nearest even) and widened back: ggml's input rounding for a bf16 weight (sdcpp_compat) */
-static float round_bf16(float v) {
+float zim_round_bf16(float v) {
     uint32_t u;
     memcpy(&u, &v, sizeof(u));
     u = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
@@ -143,7 +142,7 @@ static int timestep(const zim_model *m, float sigma, pn_dit_buf **adaln, pn_dit_
     if (rc == 0 && m->sdcpp_compat) {
         rc = o->download(o->backend, emb, tmp, 0, 256);
         for (int i = 0; i < 256; i++)
-            emb[i] = round_bf16(emb[i]);
+            emb[i] = zim_round_bf16(emb[i]);
         rc = rc ? rc : o->upload(o->backend, tmp, 0, emb, 256);
     }
     rc = rc ? rc : o->gemm(o->backend, *fscale, tmp, &m->final_ada, 1);
@@ -206,7 +205,7 @@ int zim_dit_forward(zim_model *m, const float *x, int lh, int lw, float sigma, c
                             x[((size_t)c * lh + ty * p + py) * lw + tx * p + px];
     if (m->sdcpp_compat)
         for (size_t i = 0; i < (size_t)n_img * pin; i++)
-            patches[i] = round_bf16(patches[i]);
+            patches[i] = zim_round_bf16(patches[i]);
     for (int i = 0; i < capP; i++)
         pos[i * 3] = i + 1;
     for (int i = 0; i < n_img; i++) {
