@@ -4,7 +4,8 @@
  * Retention check of K80 die memory (ECC off): every listed die's free memory in 256 MiB chunks,
  * filled with a pattern, left for wait_s seconds, read back; each changed byte is a flip. Patterns
  * 0xFF, 0x00, 0xAA, 0x55. Prints "FLIP dev=.. pattern=.. chunk=.. off=.. got=.. xor=.." (the first 64),
- * "RETENTION dev=.. pattern=.. bytes=.. flips=..", then "RETENTION_RULE PASS|FAIL".
+ * "RETENTION dev=.. pattern=.. bytes=.. flips=..", then "RETENTION_RULE PASS|FAIL". Assay: retention_flips
+ * (result), per die and pattern retention_flips_dev<d>_p<pattern>.
  * A bank job: argus schedule submit --k80 N ... -- tests/k80_die_retention 0,1,.. 300
  * Usage: k80_die_retention <devices a,b,..> <wait_s> [leave_mib=192]
  */
@@ -80,10 +81,12 @@ int main(int argc, char **argv) {
             }
             printf("RETENTION dev=%d pattern=0x%02x bytes=%zu flips=%ld\n", d[i].device, pattern[k],
                    (size_t)d[i].n * CHUNK, flips);
+            printf("@assay result retention_flips_dev%d_p%02x=%ld\n", d[i].device, pattern[k], flips);
             fflush(stdout);
             total += flips;
         }
     }
+    printf("@assay result retention_flips=%ld\n", total);
     printf("RETENTION_RULE %s (flips=%ld)\n", total == 0 ? "PASS" : "FAIL", total);
     free(buf);
     for (int i = 0; i < nd; i++) {
