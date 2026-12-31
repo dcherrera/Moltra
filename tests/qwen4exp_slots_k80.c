@@ -13,7 +13,7 @@
  *         |log-prob delta| of the reference's id. Lines "REFHASH conv=c .. hash=.." (FNV of the
  *         reference's logits rows: equal across two builds iff their one-token steps agree to the
  *         bit), "GATE conv=c L=.. bits=a/b flips=f ties=t lp_max=..", "GATE_RULE PASS|FAIL"
- *         (every row bit-identical).
+ *         (every row bit-identical). $QWEN4EXP_WHASH=1: then "WHASH .." (weight digests, as taps).
  *   tput  max(slots) sequences prefilled to L_TP tokens each; for each N in slots: n_gen batched
  *         steps of sequences 0..N-1 (greedy per row), timed; N = 1 also through the one-token
  *         step. Lines "TPUT N=.. ms/step=.. agg_tok/s=.. slot_tok/s=..", "SOLO ms/token=..".
@@ -260,6 +260,8 @@ static int gate_batched(run_ctx *r, int n_conv, const uint32_t *gen, const float
     return ok ? 0 : -1;
 }
 
+static void print_whash(run_ctx *r);
+
 static int run_gate(run_ctx *r, const int *lens, int n_conv) {
     const size_t V = (size_t)r->V;
     int max_len = 0;
@@ -304,6 +306,7 @@ static int run_gate(run_ctx *r, const int *lens, int n_conv) {
         printf("GATE_RULE %s (every row bit-identical to the conversation alone)\n",
                all.bits == all.rows ? "PASS" : "FAIL");
     }
+    print_whash(r);   /* after the run: a weight byte that flipped during it stays flipped */
     free(ids);
     free(gen);
     free(want);
@@ -1029,15 +1032,10 @@ static int taps_point(run_ctx *r, int at, const float *lg, FILE *out, FILE *ref,
 
 /* taps mode: conversation 0's lens[0] ids prefilled, then n_gen greedy one-token steps; a taps point
  * after the prefill and after each step. */
-static int run_taps(run_ctx *r, const int *lens) {
-    const char *path = getenv("QWEN4EXP_TAPS"), *rpath = getenv("QWEN4EXP_TAPS_REF");
+/* $QWEN4EXP_WHASH=1: every layer's weight digests, per rank ("WHASH il=.. p=.."; il = n_layer is the head). */
+static void print_whash(run_ctx *r) {
     const pn_qwen4exp_hparams *hp = &r->m->hp;
-    const size_t hcd = (size_t)hp->hc_count * (size_t)hp->n_embd;
-    const size_t big = hcd > (size_t)r->V ? hcd : (size_t)r->V;
-    FILE *out = path ? fopen(path, "wb") : NULL, *ref = rpath ? fopen(rpath, "rb") : NULL;
-    uint32_t *ids = malloc((size_t)lens[0] * sizeof(uint32_t));
-    float *lg = malloc((size_t)r->V * sizeof(float)), *buf = malloc(big * sizeof(float));
-    const char *wh = getenv("QWEN4EXP_WHASH");   /* 1: every layer's weight digests first, per rank */
+    const char *wh = getenv("QWEN4EXP_WHASH");
     for (int il = 0; wh && wh[0] == '1' && il <= hp->n_layer; il++)
         for (int p = 0; p < 2 * PN_QWEN4EXP_CUDA_MAX_STAGES; p++) {
             uint64_t d[PN_Q4C_WD_PARTS];
@@ -1049,6 +1047,17 @@ static int run_taps(run_ctx *r, const int *lens) {
                    (unsigned long long)d[0], (unsigned long long)d[1], (unsigned long long)d[2],
                    (unsigned long long)d[3], (unsigned long long)d[4]);
         }
+}
+
+static int run_taps(run_ctx *r, const int *lens) {
+    const char *path = getenv("QWEN4EXP_TAPS"), *rpath = getenv("QWEN4EXP_TAPS_REF");
+    const pn_qwen4exp_hparams *hp = &r->m->hp;
+    const size_t hcd = (size_t)hp->hc_count * (size_t)hp->n_embd;
+    const size_t big = hcd > (size_t)r->V ? hcd : (size_t)r->V;
+    FILE *out = path ? fopen(path, "wb") : NULL, *ref = rpath ? fopen(rpath, "rb") : NULL;
+    uint32_t *ids = malloc((size_t)lens[0] * sizeof(uint32_t));
+    float *lg = malloc((size_t)r->V * sizeof(float)), *buf = malloc(big * sizeof(float));
+    print_whash(r);
     const char *wk = getenv("PN_QWEN4_WKEEP");   /* "il:p": that layer-rank's experts now vs at upload */
     const char *ww = getenv("QWEN4EXP_WKEEP_WATCH");   /* seconds: restore, then check once a second */
     const int watch = ww ? atoi(ww) : 0;
