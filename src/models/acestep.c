@@ -14,6 +14,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../formats/gguf_ingot.h"
+
+/* Tensors the host still reads once the DiT side is on an accelerator: the silence latent (context, timbre). */
+static bool not_host_read(const char *name, void *ctx)
+{
+    (void)ctx;
+    return strcmp(name, "silence_latent") != 0;
+}
+
 int pn_acestep_open(pn_acestep *a, const char *dit_path, const char *te_path, int threads, pn_llama_view_format te_fmt)
 {
     return pn_acestep_open_on(a, dit_path, te_path, threads, te_fmt, NULL);
@@ -35,6 +44,8 @@ int pn_acestep_open_on(pn_acestep *a, const char *dit_path, const char *te_path,
         pn_acestep_close(a);
         return -1;
     }
+    if (a->be.dit)   /* the weights are on the accelerator: their file pages leave the host */
+        pn_gguf_release(a->dit_f, not_host_read, NULL);
     return 0;
 }
 

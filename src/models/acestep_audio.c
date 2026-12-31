@@ -18,6 +18,7 @@
 
 #include "../audio/audio_post.h"
 #include "../core/pn_log.h"
+#include "../formats/gguf_ingot.h"
 
 int pn_acestep_open_vae(pn_acestep *a, const char *vae_path, int threads)
 {
@@ -31,6 +32,8 @@ int pn_acestep_open_vae(pn_acestep *a, const char *vae_path, int threads)
         pn_logf("acestep: %s is not an Oobleck VAE for this DiT\n", vae_path);
         return -1;
     }
+    if (a->be.vae)   /* the VAE's weights are on the accelerator */
+        pn_gguf_release(a->vae_f, NULL, NULL);
     return 0;
 }
 
