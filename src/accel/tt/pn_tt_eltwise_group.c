@@ -658,6 +658,16 @@ void pn_tt_eltwise_group_defer_next(pn_tt_device *device)
         device->eltwise_defer_next = true;
 }
 
+/** Drop every member's unused hand-off gate (pn_tt_eltwise_group_gate_next). */
+static void eltwise_clear_gates(pn_tt_device *device)
+{
+    pn_tt_residency *set[PN_TT_ELTWISE_MAX_MEMBERS];
+    const uint32_t members = eltwise_member_set(device, set);
+
+    for (uint32_t index = 0; index < members; index++)
+        set[index]->gate_set = false;
+}
+
 uint64_t pn_tt_eltwise_group_deferred(const pn_tt_device *device)
 {
     return device ? device->eltwise_deferred : 0u;
@@ -677,6 +687,42 @@ int pn_tt_eltwise_group_settle(pn_tt_device *device)
                                   device->eltwise_pending_words, members,
                                   device->eltwise_pending_pulled, bad,
                                   device->eltwise_pending_started);
+}
+
+int pn_tt_eltwise_group_gate_next(pn_tt_device *device, uint32_t tile_count, uint32_t function,
+                                  const pn_tt_residency *producer)
+{
+    pn_tt_residency *set[PN_TT_ELTWISE_MAX_MEMBERS];
+    uint32_t members, table, index;
+
+    if (!device || !producer || !producer->running)
+        return -1;
+    members = pn_tt_eltwise_group_members_used(device, tile_count, function);
+    table = eltwise_member_set(device, set);
+    if (members == 0u || members > table)
+        return -1;
+    /* The submit decides the same way at the same moment: a pull it would not carry leaves
+     * member 0's count covering member 0 only, and the consumer would outrun the others. */
+    if (members > 1u && !pn_tt_group_pull_decide(&device->eltwise_pull, pn_tt_group_pull_decode(device),
+                                                  set, table, members, "eltwise"))
+        return 0;
+    for (index = 0; index < members; index++)
+        if (!pn_tt_residency_enqueue_ready(set[index]))
+            return -1;
+    for (index = 0; index < members; index++)
+        if (pn_tt_residency_gate_next(set[index], producer) != 0) {
+            while (index-- > 0u)
+                set[index]->gate_set = false;
+            return -1;
+        }
+    pn_tt_eltwise_group_defer_next(device);
+    device->eltwise_gated = members;
+    return (int)members;
+}
+
+bool pn_tt_eltwise_group_pending_vouched(const pn_tt_device *device)
+{
+    return device && device->eltwise_pending_members != 0u && device->eltwise_pending_vouched;
 }
 
 uint32_t pn_tt_eltwise_group_members_used(const pn_tt_device *device, uint32_t tile_count,
@@ -724,7 +770,7 @@ int pn_tt_eltwise_group_submit(pn_tt_device *device, const ft_tt_op_eltwise_requ
     uint32_t words[PN_TT_ELTWISE_MAX_MEMBERS][FT_TT_OP_VECTOR_WORDS];
     pn_tt_residency *set[PN_TT_ELTWISE_MAX_MEMBERS];
     bool bad[PN_TT_ELTWISE_MAX_MEMBERS];
-    uint32_t members, index, table;
+    uint32_t members, index, table, gated;
     double started;
     bool defer, pulled, enqueue_failed;
 
@@ -732,6 +778,8 @@ int pn_tt_eltwise_group_submit(pn_tt_device *device, const ft_tt_op_eltwise_requ
         return -1;
     defer = device->eltwise_defer_next;
     device->eltwise_defer_next = false;
+    gated = device->eltwise_gated;
+    device->eltwise_gated = 0u;
     /* The ring is FIFO, but the bookkeeping is not: a pending descriptor is awaited first. */
     if (pn_tt_eltwise_group_settle(device) != 0)
         return -1;
@@ -744,8 +792,10 @@ int pn_tt_eltwise_group_submit(pn_tt_device *device, const ft_tt_op_eltwise_requ
 
     /* RED `eltwise_defer_drop`: a deferred descriptor is never enqueued — its output is
      * whatever the strip held. Must DIFFER: proves the gate scores the deferred op. */
-    if (defer && pn_tt_red("eltwise_defer_drop"))
+    if (defer && pn_tt_red("eltwise_defer_drop")) {
+        eltwise_clear_gates(device);
         return 0;
+    }
     /* S1: the table names the whole set (decode then wide), so a decode split pulls its
      * first `members` and a wide one all of them. */
     table = eltwise_member_set(device, set);
@@ -754,6 +804,9 @@ int pn_tt_eltwise_group_submit(pn_tt_device *device, const ft_tt_op_eltwise_requ
     started = pn_tt_now_seconds();
     enqueue_failed = pn_tt_group_pull_enqueue(&device->eltwise_pull, pulled, set, members,
                                               FT_TT_QUEUE_OP_ELTWISE, words[0], bad) != 0;
+    /* A gate the enqueue did not take (a member this split did not use, or a failed enqueue)
+     * must not gate a later descriptor on a count it never meant. */
+    eltwise_clear_gates(device);
     /* THE RESIDENCY CLOCKS RUN ON THIS PATH TOO (class 28: `ops != 0 && seconds == 0` read
      * as a free family). The enqueue is booked on member 0 and each member's serial await on
      * that member, so the rows SUM to the set's wall and no time is booked twice. */
@@ -766,6 +819,7 @@ int pn_tt_eltwise_group_submit(pn_tt_device *device, const ft_tt_op_eltwise_requ
         device->eltwise_pending_started = started;
         device->eltwise_pending_members = members;
         device->eltwise_pending_pulled = pulled;
+        device->eltwise_pending_vouched = gated != 0u && gated == members && (members == 1u || pulled);
         device->eltwise_deferred++;
         return 0;
     }

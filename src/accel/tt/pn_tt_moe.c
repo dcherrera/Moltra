@@ -154,7 +154,7 @@ struct pn_tt_moe {
      *  descriptor gated on it (`down_gate`); the await settles it. `bridged` visits, `unbridged` refused. */
     const pn_tt_residency *down_gate;
     uint64_t bridged, unbridged;
-    uint64_t refused[3]; /**< [0] no pull this phase, [1] the multiply splits, [2] eltwise not ready */
+    uint64_t refused[3]; /**< [0] no pull this phase, [1] the scale split would go out unpulled, [2] eltwise not ready */
     uint64_t routes, expert_descriptors, awaits;
     double route_seconds, issue_seconds, await_seconds;
     /** BUSY-CLOCK CENSUS (`PN_TT_MOE_CENSUS=1`): after every await, each member's writer clock
@@ -1582,6 +1582,16 @@ int pn_tt_moe_down(pn_tt_device *device, const pn_tt_moe_stack *down,
         if (nvfp4)
             words[m][0][FT_TT_QUEUE_MATMUL_COLUMN_BLOCK] = 1u | (mx ? FT_TT_MXFP8_FLAG : 0u);
     }
+    /* The bridge: down waits on eltwise member 0 only if the scale went out as gated (its count
+     * covers the split); otherwise the scale is awaited here and down runs ungated. */
+    if (moe->down_gate && !pn_tt_eltwise_group_pending_vouched(device)) {
+        moe->down_gate = NULL;
+        moe->bridged--;
+        moe->unbridged++;
+        moe->refused[1]++;
+        if (pn_tt_eltwise_group_settle(device) != 0)
+            return -1;
+    }
     sequence = moe_begin_phase(moe, count);
     moe->phase_kind = 2u;
     moe_red_done_stale(device, moe, sequence);
@@ -2145,21 +2155,21 @@ int pn_tt_moe_bridge_scale(pn_tt_device *device, uint32_t tile_count, uint32_t f
 
     if (!moe)
         return -1;
-    /* One producer each way, or no bridge: member 0's count covers every member only when it
-     * carries the PULL, and the down members can wait on one eltwise residency only. */
-    const int why = !moe->phase_pulled || moe->phase_kind != 1u || moe->member_issued[0] == 0u ? 0
-                    : pn_tt_eltwise_group_members_used(device, tile_count, function) != 1u ? 1
-                    : !pn_tt_residency_enqueue_ready(&device->eltwise)                      ? 2
-                                                                                            : -1;
+    /* One producer each way, or no bridge: member 0's count covers every MoE member only when it
+     * carries the PULL, and eltwise member 0's covers the scale's members only when the split goes
+     * out pulled (or runs on member 0 alone): pn_tt_eltwise_group_gate_next is that join. */
+    int why = !moe->phase_pulled || moe->phase_kind != 1u || moe->member_issued[0] == 0u ? 0 : -1;
 
+    if (why < 0) {
+        const int gated = pn_tt_eltwise_group_gate_next(device, tile_count, function, &moe->member[0]);
+
+        why = gated > 0 ? -1 : gated == 0 ? 1 : 2;
+    }
     if (why >= 0) {
         moe->unbridged++;
         moe->refused[why]++;
         return 1;
     }
-    if (pn_tt_residency_gate_next(&device->eltwise, &moe->member[0]) != 0)
-        return -1;
-    pn_tt_eltwise_group_defer_next(device);
     moe->down_gate = &device->eltwise;
     moe->bridged++;
     return 0;
