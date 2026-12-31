@@ -63,6 +63,8 @@
  *         e.g. another layout's) each point prints "TAPS at=.. first_layer=.. max_rel=..": the
  *         first layer that is not bit-identical (-1: none) and "TAPS_DIFF .." (where it differs),
  *         and "TAPS_RULE PASS|FAIL". $QWEN4EXP_WHASH=1: first "WHASH il=.. p=.." (weight digests).
+ *         $PN_QWEN4_WKEEP="il:p": "WKEEP .." (those experts now vs at upload); $QWEN4EXP_WKEEP_WATCH=S: then
+ *         restored and checked once a second for S seconds, "WWATCH t=.." on each change.
  * Every mode prints the per-sequence bytes on the fullest trunk die and each die's used MiB.
  * Argus Assay lines: gate_bits_rows / gate_rows / gate_flips / gate_ties / gate_lp_max (results);
  * agg_tps / slot_tps / step_ms at step=N; solo_tps; fit_seqs, seq_mib, die<i>_mib (results);
@@ -81,6 +83,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "../src/formats/gguf.h"
 #include "../src/formats/gguf_ingot.h"
@@ -1047,14 +1050,28 @@ static int run_taps(run_ctx *r, const int *lens) {
                    (unsigned long long)d[3], (unsigned long long)d[4]);
         }
     const char *wk = getenv("PN_QWEN4_WKEEP");   /* "il:p": that layer-rank's experts now vs at upload */
+    const char *ww = getenv("QWEN4EXP_WKEEP_WATCH");   /* seconds: restore, then check once a second */
+    const int watch = ww ? atoi(ww) : 0;
     int ki = -1, kp = -1;
-    size_t kd[3][4];
-    if (wk && sscanf(wk, "%d:%d", &ki, &kp) == 2 && pn_qwen4exp_cuda_expert_check(r->g, ki, kp, kd) == 0)
+    size_t kd[3][6];
+    if (wk && sscanf(wk, "%d:%d", &ki, &kp) == 2 && pn_qwen4exp_cuda_expert_check(r->g, ki, kp, kd, watch > 0) == 0) {
         for (int i = 0; i < 3; i++)
-            printf("WKEEP il=%d p=%d %s: %zu bytes differ (first %zu last %zu of %zu)\n", ki, kp,
-                   i == 0 ? "gate" : i == 1 ? "up" : "down", kd[i][0], kd[i][1], kd[i][2], kd[i][3]);
-    else if (wk)
+            printf("WKEEP il=%d p=%d %s: %zu bytes differ (first %zu last %zu of %zu; kept 0x%02zx now 0x%02zx)\n",
+                   ki, kp, i == 0 ? "gate" : i == 1 ? "up" : "down", kd[i][0], kd[i][1], kd[i][2], kd[i][3],
+                   kd[i][4], kd[i][5]);
+        for (int t = 1; t <= watch; t++) {   /* idle: nothing of ours runs on the dies */
+            sleep(1);
+            if (pn_qwen4exp_cuda_expert_check(r->g, ki, kp, kd, 1) != 0)
+                break;
+            if (kd[0][0] + kd[1][0] + kd[2][0])
+                printf("WWATCH t=%d s: differ again: gate %zu up %zu (first %zu, 0x%02zx -> 0x%02zx) down %zu\n", t,
+                       kd[0][0], kd[1][0], kd[1][1], kd[1][4], kd[1][5], kd[2][0]);
+        }
+        if (watch)
+            printf("WWATCH done (%d s)\n", watch);
+    } else if (wk) {
         printf("WKEEP %s: nothing kept\n", wk);
+    }
     int ok = out && (!rpath || ref) && ids && lg && buf && pn_qwen4exp_cuda_seqs(r->g, 1) == 0 &&
              prefill_seq(r, 0, 0, lens[0], ids, lg) == 0;
     int diff = 0;

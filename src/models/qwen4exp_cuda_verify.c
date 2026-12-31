@@ -536,7 +536,7 @@ uint64_t pn_qwen4exp_cuda_weight_digest(pn_qwen4exp_cuda *g, int il, int p, int 
     return rc == 0 ? h : 0;
 }
 
-int pn_qwen4exp_cuda_expert_check(pn_qwen4exp_cuda *g, int il, int p, size_t diff[3][4]) {
+int pn_qwen4exp_cuda_expert_check(pn_qwen4exp_cuda *g, int il, int p, size_t diff[3][6], int restore) {
     if (!g || il < 0 || il >= g->m->hp.n_layer || p < 0 || p >= g->n_rank)
         return -1;
     const pn_q4c_layer *l = &g->layers[p][il];
@@ -554,9 +554,14 @@ int pn_qwen4exp_cuda_expert_check(pn_qwen4exp_cuda *g, int il, int p, size_t dif
                 first = nd++ ? first : j;
                 last = j;
             }
-        free(now);
         diff[i][0] = nd, diff[i][1] = first, diff[i][2] = last, diff[i][3] = n;
+        diff[i][4] = n ? l->moe.keep[i][first] : 0, diff[i][5] = n ? now[first] : 0;
+        free(now);
+        if (restore && nd)
+            fc_buffer_from_cpu_n(b[i], l->moe.keep[i], n);
     }
+    if (restore)
+        fc_sync_ctx(l->ctx);
     return 0;
 }
 

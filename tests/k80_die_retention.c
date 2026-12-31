@@ -3,11 +3,13 @@
 /*
  * Retention check of K80 die memory (ECC off): every listed die's free memory in 256 MiB chunks,
  * filled with a pattern, left for wait_s seconds, read back; each changed byte is a flip. Patterns
- * 0xFF, 0x00, 0xAA, 0x55. Prints "FLIP dev=.. pattern=.. chunk=.. off=.. got=.. xor=.." (the first 64),
- * "RETENTION dev=.. pattern=.. bytes=.. flips=..", then "RETENTION_RULE PASS|FAIL". Assay: retention_flips
- * (result), per die and pattern retention_flips_dev<d>_p<pattern>.
- * A bank job: argus schedule submit --k80 N ... -- tests/k80_die_retention 0,1,.. 300
- * Usage: k80_die_retention <devices a,b,..> <wait_s> [leave_mib=192]
+ * (a comma list, default ff,00,aa,55): a hex byte, or rN = seeded random bytes (xorshift64 per die,
+ * chunk and seed N: a different fill everywhere, like weights). Prints "FLIP dev=.. pattern=.. chunk=..
+ * off=.. want=.. got=.. xor=.." (the first 64), "RETENTION dev=.. pattern=.. bytes=.. flips=..", then
+ * "RETENTION_RULE PASS|FAIL". Assay: retention_flips (result), per die and pattern
+ * retention_flips_dev<d>_p<pattern>.
+ * A bank job: argus schedule submit --k80 N ... -- tests/k80_die_retention 0,1,.. 300 [patterns]
+ * Usage: k80_die_retention <devices a,b,..> <wait_s> [patterns=ff,00,aa,55] [leave_mib=192]
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -17,7 +19,7 @@
 
 #include "cuda/fc_cuda.h"
 
-enum { MAX_DEV = 12, MAX_CHUNK = 64, PRINT = 64 };
+enum { MAX_DEV = 12, MAX_CHUNK = 64, MAX_PAT = 32, PRINT = 64 };
 #define CHUNK ((size_t)256 << 20)
 
 typedef struct {
@@ -27,13 +29,38 @@ typedef struct {
     int n;
 } die;
 
+/* Pattern k's bytes for die i, chunk c: one byte repeated, or (seed > 0) xorshift64 words. */
+static void fill(uint8_t *buf, int byte, int seed, int i, int c) {
+    if (seed <= 0) {
+        memset(buf, byte, CHUNK);
+        return;
+    }
+    uint64_t x = 0x9E3779B97F4A7C15ull * (uint64_t)(seed * 4096 + i * 64 + c + 1), *w = (uint64_t *)buf;
+    for (size_t j = 0; j < CHUNK / 8; j++) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        w[j] = x;
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s <devices a,b,..> <wait_s> [leave_mib=192]\n", argv[0]);
+        fprintf(stderr, "usage: %s <devices a,b,..> <wait_s> [patterns=ff,00,aa,55] [leave_mib=192]\n", argv[0]);
         return 2;
     }
     const int wait_s = atoi(argv[2]);
-    const size_t leave = (size_t)(argc > 3 ? atoi(argv[3]) : 192) << 20;
+    char pats[256];
+    snprintf(pats, sizeof(pats), "%s", argc > 3 ? argv[3] : "ff,00,aa,55");
+    const size_t leave = (size_t)(argc > 4 ? atoi(argv[4]) : 192) << 20;
+    int byte[MAX_PAT], seed[MAX_PAT], np = 0;
+    char name[MAX_PAT][8];
+    for (char *s = pats, *end; np < MAX_PAT && *s; s = *end ? end + 1 : end) {
+        seed[np] = *s == 'r' ? (int)strtol(s + 1, &end, 10) : 0;
+        byte[np] = *s == 'r' ? 0 : (int)strtol(s, &end, 16);
+        snprintf(name[np], sizeof(name[np]), *s == 'r' ? "r%d" : "%02x", *s == 'r' ? seed[np] : byte[np]);
+        np++;
+    }
     die d[MAX_DEV];
     int nd = 0;
     /* not strtok: with it the list stopped after the first die (driver init) */
@@ -52,36 +79,37 @@ int main(int argc, char **argv) {
                (size_t)d[nd].n * (CHUNK >> 20), total_b >> 20);
         nd++;
     }
-    uint8_t *buf = malloc(CHUNK);
-    if (!buf)
+    uint8_t *buf = malloc(CHUNK), *want = malloc(CHUNK);
+    if (!buf || !want)
         return 1;
-    static const uint8_t pattern[] = { 0xFF, 0x00, 0xAA, 0x55 };
     long total = 0;
     int printed = 0;
-    for (size_t k = 0; k < sizeof(pattern); k++) {
-        memset(buf, pattern[k], CHUNK);
+    for (int k = 0; k < np; k++) {
         for (int i = 0; i < nd; i++)
-            for (int c = 0; c < d[i].n; c++)
+            for (int c = 0; c < d[i].n; c++) {
+                fill(buf, byte[k], seed[k], i, c);
                 fc_buffer_from_cpu_n(d[i].chunk[c], buf, CHUNK);
+            }
         for (int i = 0; i < nd; i++)
             fc_sync_ctx(d[i].ctx);
         sleep((unsigned)wait_s);
         for (int i = 0; i < nd; i++) {
             long flips = 0;
             for (int c = 0; c < d[i].n; c++) {
+                fill(want, byte[k], seed[k], i, c);
                 fc_buffer_to_cpu_n(d[i].chunk[c], buf, CHUNK);
                 for (size_t j = 0; j < CHUNK; j++) {
-                    if (buf[j] == pattern[k])
+                    if (buf[j] == want[j])
                         continue;
                     flips++;
                     if (printed++ < PRINT)
-                        printf("FLIP dev=%d pattern=0x%02x chunk=%d off=%zu got=0x%02x xor=0x%02x\n", d[i].device,
-                               pattern[k], c, j, buf[j], buf[j] ^ pattern[k]);
+                        printf("FLIP dev=%d pattern=%s chunk=%d off=%zu want=0x%02x got=0x%02x xor=0x%02x\n",
+                               d[i].device, name[k], c, j, want[j], buf[j], buf[j] ^ want[j]);
                 }
             }
-            printf("RETENTION dev=%d pattern=0x%02x bytes=%zu flips=%ld\n", d[i].device, pattern[k],
+            printf("RETENTION dev=%d pattern=%s bytes=%zu flips=%ld\n", d[i].device, name[k],
                    (size_t)d[i].n * CHUNK, flips);
-            printf("@assay result retention_flips_dev%d_p%02x=%ld\n", d[i].device, pattern[k], flips);
+            printf("@assay result retention_flips_dev%d_p%s=%ld\n", d[i].device, name[k], flips);
             fflush(stdout);
             total += flips;
         }
@@ -89,6 +117,7 @@ int main(int argc, char **argv) {
     printf("@assay result retention_flips=%ld\n", total);
     printf("RETENTION_RULE %s (flips=%ld)\n", total == 0 ? "PASS" : "FAIL", total);
     free(buf);
+    free(want);
     for (int i = 0; i < nd; i++) {
         for (int c = 0; c < d[i].n; c++)
             fc_buffer_free(d[i].chunk[c]);

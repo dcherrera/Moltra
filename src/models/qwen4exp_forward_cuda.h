@@ -394,11 +394,12 @@ uint64_t pn_qwen4exp_cuda_weight_digest(pn_qwen4exp_cuda *g, int il, int p, int 
 /**
  * Test probe: layer il rank p's grouped experts (gate_all, up_all, down_all) now against the bytes
  * kept at upload (PN_QWEN4_WKEEP="il:p"): for each, diff[i] = { bytes differing, first, last
- * differing offset, buffer bytes }.
+ * differing offset, buffer bytes, kept byte at first, byte now at first }. restore: then write the
+ * kept bytes back to the device.
  * @return  0, or -1 when nothing was kept for il, p (or host memory)
  * Thread-safe: no. Reentrant: no. Signal-safe: no
  */
-int pn_qwen4exp_cuda_expert_check(pn_qwen4exp_cuda *g, int il, int p, size_t diff[3][4]);
+int pn_qwen4exp_cuda_expert_check(pn_qwen4exp_cuda *g, int il, int p, size_t diff[3][6], int restore);
 
 /** 1 when the handle has the MTP head (opts.mtp), else 0. */
 int pn_qwen4exp_cuda_has_mtp(const pn_qwen4exp_cuda *g);
