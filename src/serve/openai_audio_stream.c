@@ -17,6 +17,12 @@
  * the answer (still holding the routed entry): append what is queued, one catch-up re-decode, again while audio
  * comes. dictate and finish wait for the pass that runs, then hand the queued audio to the stream first. A session
  * dropped while its decode runs is closed by that decode when it ends.
+ *
+ * Several live sessions on one model (the target's pool, mr_asr_pool_size): each session takes a pool state no other
+ * session holds (a dropped one whose decode still runs keeps its own), so each one's live cache and KV stay its own.
+ * Their passes take turns in arrival order (turn_lock: a FIFO ticket per model lock, then the lock), so a session
+ * whose decode loop relocks right away queues behind the one that waits. Without a pool, one live session borrows the
+ * entry's state (429 for a second).
  */
 #include "openai_audio_stream.h"
 
@@ -41,7 +47,8 @@ typedef struct {
     char id[SID_MAX];
     char model_name[128];
     pn_model *model;
-    pn_state *state;
+    pn_state *state;              /* the entry's state: who the session belongs to (a reload changes it) */
+    pn_state *own;                /* the state its stream decodes on (state, or a pool state) */
     void *stream;
     int rate, f32, mode, busy;
     double interval_s, last;
@@ -56,6 +63,55 @@ typedef struct {
 static tx_session g_sessions[PN_AUDIO_MAX_SESSIONS];
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_decoded = PTHREAD_COND_INITIALIZER;   /* a background decode ended */
+
+/* Pass turns, one queue per model lock (g_lock): tickets in arrival order. */
+typedef struct {
+    pthread_mutex_t *lock;
+    unsigned long next, serving;
+} pass_turn;
+
+static pass_turn g_turns[PN_AUDIO_MAX_SESSIONS];
+static pthread_cond_t g_turn = PTHREAD_COND_INITIALIZER;
+
+/* Wait for this request's turn on t's model, then take its lock. */
+static void turn_lock(const oai_audio_target *t)
+{
+    pthread_mutex_lock(&g_lock);
+    pass_turn *q = NULL, *idle = NULL;
+    for (int i = 0; i < PN_AUDIO_MAX_SESSIONS && !q; i++) {
+        if (g_turns[i].lock == t->lock)
+            q = &g_turns[i];
+        else if (!idle && g_turns[i].next == g_turns[i].serving)
+            idle = &g_turns[i];   /* nobody holds or waits for a ticket on it */
+    }
+    if (!q && idle) {
+        q = idle;
+        q->lock = t->lock;
+    }
+#if defined(PN_AUDIO_STREAM_RED) && PN_AUDIO_STREAM_RED == 2   /* red: no turns, the plain model lock */
+    q = NULL;
+#endif
+    if (q) {
+        unsigned long me = q->next++;
+        while (q->serving != me)
+            pthread_cond_wait(&g_turn, &g_lock);
+    }
+    pthread_mutex_unlock(&g_lock);
+    pthread_mutex_lock(t->lock);
+}
+
+static void turn_unlock(const oai_audio_target *t)
+{
+    pthread_mutex_unlock(t->lock);
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < PN_AUDIO_MAX_SESSIONS; i++)
+        if (g_turns[i].lock == t->lock && g_turns[i].serving != g_turns[i].next) {
+            g_turns[i].serving++;
+            break;
+        }
+    pthread_cond_broadcast(&g_turn);
+    pthread_mutex_unlock(&g_lock);
+}
 
 static double now_s(void)
 {
@@ -241,30 +297,47 @@ static void do_open(int fd, const oai_audio_target *t, const hs_request *req)
     pthread_mutex_lock(&g_lock);
     sweep_locked();
     tx_session *slot = NULL;
-    int taken = 0;
+    int live = 0, limit = t->pool && t->n_pool > 0 ? t->n_pool : 1;
     for (int i = 0; i < PN_AUDIO_MAX_SESSIONS; i++) {
         if (g_sessions[i].id[0] && !g_sessions[i].doomed && g_sessions[i].model == t->model)
-            taken = 1;   /* a dropped one whose last decode still runs does not count */
+            live++;   /* a dropped one whose last decode still runs does not count */
         if (!g_sessions[i].id[0] && !slot)
             slot = &g_sessions[i];
     }
-    if (taken || !slot) {
+    pn_state *own = NULL;   /* a state no session of this model holds (a doomed one's decode still uses its own) */
+    for (int p = 0; p < limit && !own; p++) {
+        pn_state *c = t->pool && t->n_pool > 0 ? t->pool[p] : t->state;
+        int held = 0;
+        for (int i = 0; i < PN_AUDIO_MAX_SESSIONS && !held; i++)
+            held = g_sessions[i].id[0] && g_sessions[i].model == t->model && g_sessions[i].own == c;
+#if defined(PN_AUDIO_STREAM_RED) && PN_AUDIO_STREAM_RED == 1   /* red: every session on the pool's first state */
+        held = p > 0;
+#endif
+        own = held ? NULL : c;
+    }
+    if (live >= limit || !own || !slot) {
         pthread_mutex_unlock(&g_lock);
-        bad(fd, 429, "session_limit", NULL, taken ? "this model already has a live session (finish or delete it)"
-                                                  : "too many live sessions");
+        bad(fd, 429, "session_limit", NULL, live >= limit || !own
+                                                ? (limit > 1 ? "this model's live sessions are all taken (finish or "
+                                                               "delete one)"
+                                                             : "this model already has a live session (finish or "
+                                                               "delete it)")
+                                                : "too many live sessions");
         return;
     }
     slot->busy = 1;
+    slot->model = t->model;   /* held from here: another open picks another state */
+    slot->own = own;
     pn_request_id_new("asr-", slot->id, sizeof(slot->id));
     pthread_mutex_unlock(&g_lock);
 
     pn_audio_asr_opts opts = { language, prompt[0] ? prompt : NULL };
-    pthread_mutex_lock(t->lock);
-    void *stream = b->stream_open(t->model, t->state, rate, &opts, &so, err, sizeof err);
+    turn_lock(t);
+    void *stream = b->stream_open(t->model, own, rate, &opts, &so, err, sizeof err);
     pn_asr_stream_info info;
     if (stream)
         b->stream_get(stream, &info);
-    pthread_mutex_unlock(t->lock);
+    turn_unlock(t);
 
     pthread_mutex_lock(&g_lock);
     if (!stream) {
@@ -417,13 +490,13 @@ static void decode_loop(const oai_audio_target *t, tx_session *s)
         size_t n = pend_take_locked(s, &pcm);
         pthread_mutex_unlock(&g_lock);
         pn_asr_stream_info info;
-        pthread_mutex_lock(t->lock);
+        turn_lock(t);
         int rc = b->stream_append(s->stream, pcm, n);
         if (rc == 0)
             rc = b->stream_update(s->stream);
         b->stream_get(s->stream, &info);
         char *text = strdup(info.text ? info.text : "");
-        pthread_mutex_unlock(t->lock);
+        turn_unlock(t);
         free(pcm);
         pthread_mutex_lock(&g_lock);
         if (text)
@@ -456,9 +529,9 @@ static void bg_settle(const oai_audio_target *t, tx_session *s)
     size_t n = pend_take_locked(s, &pcm);
     pthread_mutex_unlock(&g_lock);
     if (n) {
-        pthread_mutex_lock(t->lock);
+        turn_lock(t);
         b->stream_append(s->stream, pcm, n);   /* past the longest pass: the rest is not kept (finish what is) */
-        pthread_mutex_unlock(t->lock);
+        turn_unlock(t);
     }
     free(pcm);
 }
@@ -532,12 +605,12 @@ static void do_audio(int fd, const oai_audio_target *t, tx_session *s, const hs_
         return;
     }
     pn_asr_stream_info info;
-    pthread_mutex_lock(t->lock);
+    turn_lock(t);
     int rc = b->stream_push(s->stream, pcm, n);
     b->stream_get(s->stream, &info);
     if (rc >= 0)
         send_info(fd, &info);   /* text is the stream's: send before anything else touches it */
-    pthread_mutex_unlock(t->lock);
+    turn_unlock(t);
     free(pcm);
     give_back(s, 0);
     if (rc == PN_AUDIO_ETOOLONG)
@@ -561,11 +634,11 @@ static void do_dictate(int fd, const oai_audio_target *t, tx_session *s, const h
     if (s->bg)
         bg_settle(t, s);
     pn_asr_stream_info info;
-    pthread_mutex_lock(t->lock);
+    turn_lock(t);
     int rc = b->stream_dictate(s->stream, start);
     b->stream_get(s->stream, &info);
     char *text = s->bg ? strdup(info.text ? info.text : "") : NULL;
-    pthread_mutex_unlock(t->lock);
+    turn_unlock(t);
     if (text) {
         pthread_mutex_lock(&g_lock);
         snap_store_locked(s, &info, text);   /* a dictation starts with no text */
@@ -589,9 +662,9 @@ static void do_finish(int fd, const oai_audio_target *t, tx_session *s)
     char err[ERR_MAX] = "";
     if (s->bg)
         bg_settle(t, s);
-    pthread_mutex_lock(t->lock);
+    turn_lock(t);
     int rc = b->stream_finish(s->stream, &r, err, sizeof err);
-    pthread_mutex_unlock(t->lock);
+    turn_unlock(t);
     give_back(s, 1);
     json_writer jw;
     if (rc != PN_AUDIO_OK || !jw_init(&jw)) {
@@ -666,7 +739,8 @@ void oai_handle_transcription_sessions(int client_fd, mr_registry *reg, const hs
     mr_entry *entry = oai_audio_route(client_fd, reg, name);
     if (!entry)
         return;
-    oai_audio_target target = { entry->name, entry->model, entry->state, &entry->gen_lock };
+    oai_audio_target target = { entry->name, entry->model, entry->state, &entry->gen_lock, entry->asr_states,
+                                entry->n_asr_states };
     oai_audio_session_request(client_fd, &target, req);
     mr_release(reg, entry);
 }

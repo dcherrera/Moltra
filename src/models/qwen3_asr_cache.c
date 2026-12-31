@@ -220,7 +220,12 @@ int pn_asr_cache_keep(pn_asr_cache *c, const pn_state *st, const uint32_t *token
     if (!c)
         return 0;
     c->kept = 0;
-    if (!st || !tokens || audio_at <= 0 || st->asr_tag != c->tag || c->n_head != audio_at ||
+#if defined(PN_ASR_CACHE_RED) && PN_ASR_CACHE_RED == 1   /* red: trust that the state still holds this cache's rows */
+    int theirs = 0;
+#else
+    int theirs = st && st->asr_tag != c->tag;   /* another decode ran on the state since */
+#endif
+    if (!st || !tokens || audio_at <= 0 || theirs || c->n_head != audio_at ||
         memcmp(c->head, tokens, (size_t)audio_at * sizeof(uint32_t)) != 0)
         return 0;
     int k = audio_at + (stable < c->dec_audio ? stable : c->dec_audio);

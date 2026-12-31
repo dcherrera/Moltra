@@ -143,7 +143,7 @@ static char *post(pn_model *m, pn_state *st, pthread_mutex_t *lock, char *body, 
     }
     pn_tx_request *tx = malloc(sizeof *tx);
     if (tx && oai_audio_parse(sv[1], &req, tx) == 0) {
-        oai_audio_target target = { "tiny", m, st, lock };
+        oai_audio_target target = { "tiny", m, st, lock, NULL, 0 };
         int tokens = 0;
         oai_audio_answer(sv[1], &target, tx, &tokens);
     }

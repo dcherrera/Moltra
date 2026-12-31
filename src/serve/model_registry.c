@@ -44,6 +44,7 @@
 #include "../core/mem/pn_ladder.h"
 #include "../formats/gguf_ingot.h"
 #include "../formats/gguf_layer_bytes.h"
+#include "../models/llama.h"
 #include "../models/qwen4exp.h"
 #include "../models/qwen4exp_serve.h"
 #include "batch_sched.h"
@@ -254,6 +255,50 @@ static void set_host_refusal_err(char *err, size_t errlen)
  * share a name, and a by-name release freed the first replica's binding while
  * the failed load's stayed budgeted (K80 bank 2026-11-03: "die 8 has 792 MiB
  * free, needs 10261 MiB" with die 8 empty). */
+static mr_transcriber_fn g_transcriber_fn;
+
+int mr_asr_pool_size(int max_sessions)
+{
+    return max_sessions > 1 ? (max_sessions < 16 ? max_sessions : 16) : 1;
+}
+
+/* The pool's own states ([0] is the entry's, freed with it). */
+static void asr_pool_free(pn_state **pool, int n)
+{
+    for (int i = 1; pool && i < n; i++)
+        pn_state_free(pool[i]);
+    free(pool);
+}
+
+/* A transcriber with more than one live session: a state per session, each one's KV kept on the die. 0 (*pool NULL
+ * when one session borrows `state`), or -1 with the reason in err. */
+static int asr_pool_new(pn_model *model, pn_state *state, int max_sessions, pn_state ***pool, int *n,
+                        char *err, size_t errlen)
+{
+    *pool = NULL;
+    *n = 0;
+    int want = mr_asr_pool_size(max_sessions);
+    if (want < 2 || !g_transcriber_fn || !g_transcriber_fn(model))
+        return 0;
+    pn_state **p = calloc((size_t)want, sizeof(*p));
+    int ok = p != NULL;
+    if (ok)
+        p[0] = state;
+    for (int i = 1; ok && i < want; i++)
+        ok = (p[i] = pn_state_new(model)) != NULL;
+    if (ok && pn_llama_kv_sets(model, want) != 0)
+        ok = 0;
+    if (!ok) {
+        asr_pool_free(p, want);
+        set_err(err, errlen, "the live-session states do not fit (lower --max-sessions)");
+        return -1;
+    }
+    *pool = p;
+    *n = want;
+    fprintf(stderr, "registry: %d live dictation sessions, a state each\n", want);
+    return 0;
+}
+
 static void mr_load_abandon(mr_registry *reg, mr_entry *e, pn_dm_binding_ref *binding,
                             pn_batch_sched *sched, pn_state *state, pn_model *model)
 {
@@ -620,14 +665,24 @@ int mr_load_replica(mr_registry *reg, const char *path, const char *name,
                 resolved_max_concurrent, resolved_max_sessions);
     }
 
+    /* A transcriber's live dictation sessions: a state each (asr_pool_new). */
+    pn_state **asr_states = NULL;
+    int n_asr_states = 0;
+    if (asr_pool_new(model, state, max_sessions, &asr_states, &n_asr_states, err, errlen) != 0) {
+        mr_load_abandon(reg, e, &binding, sched, state, model);
+        return -1;
+    }
+
     /* --- publish ---------------------------------------------------------- */
     if (pthread_mutex_init(&e->gen_lock, NULL) != 0) {
+        asr_pool_free(asr_states, n_asr_states);
         mr_load_abandon(reg, e, &binding, sched, state, model);
         set_err(err, errlen, "failed to init generation lock");
         return -1;
     }
     if (pthread_mutex_init(&e->pc_lock, NULL) != 0) {
         pthread_mutex_destroy(&e->gen_lock);
+        asr_pool_free(asr_states, n_asr_states);
         mr_load_abandon(reg, e, &binding, sched, state, model);
         set_err(err, errlen, "failed to init prefix-cache lock");
         return -1;
@@ -636,6 +691,8 @@ int mr_load_replica(mr_registry *reg, const char *path, const char *name,
     e->path = strdup(path);
     e->model = model;
     e->state = state;
+    e->asr_states = asr_states;
+    e->n_asr_states = n_asr_states;
     e->sched = sched;        /* C3: created above, before publish */
     e->prefix_cache = NULL;  /* PC1: initialised below after unlock */
     memcpy(e->dies, placed, (size_t)n_placed * sizeof(int));
@@ -986,6 +1043,8 @@ static int mr_unload_drain(mr_registry *reg, const char *name, int first_die,
      * model free can be slow — munmap + GPU buffer teardown). */
     pn_model *model = e->model;
     pn_state *state = e->state;
+    pn_state **asr_states = e->asr_states;
+    int n_asr_states = e->n_asr_states;
     pn_batch_sched *sched = e->sched;
     pn_prefix_cache *prefix_cache = e->prefix_cache;
     char *path = e->path;
@@ -1019,6 +1078,7 @@ static int mr_unload_drain(mr_registry *reg, const char *name, int first_die,
         fprintf(stderr, "registry: WARNING unload '%s' found no die binding to "
                 "release — %d die(s) may stay budgeted until restart\n",
                 freed_name, had_dies);
+    asr_pool_free(asr_states, n_asr_states);   /* the live sessions' states, before the model */
     pn_state_free(state);
     pn_model_free(model);
     free(path);
@@ -1097,8 +1157,6 @@ bool mr_model_is_minicpm(const pn_model *model)
 {
     return model && model->config.arch == PN_ARCH_LLAMA && model->chat_add_bos;
 }
-
-static mr_transcriber_fn g_transcriber_fn;
 
 void mr_set_transcriber_fn(mr_transcriber_fn fn)
 {
