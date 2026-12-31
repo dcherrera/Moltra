@@ -3668,6 +3668,11 @@ tests/test_qwen3_asr_stream: tests/test_qwen3_asr_stream.c $(QWEN3_ASR_TINY_SRC)
 tests/test_asr_multi_session: tests/test_asr_multi_session.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_asr_multi_session.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# pn_llama_kv_drop on one CUDA die (the tiny decoder, two KV sets): nothing left on the die, rows back on the host
+# (SKIP without CUDA). LC_RED=10 or 11 builds the mutations that must fail.
+tests/test_llama_kv_drop: tests/test_llama_kv_drop.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) $(if $(LC_RED),-DPN_LLAMA_CUDA_RED=$(LC_RED)) -o $@ tests/test_llama_kv_drop.c \
+		$(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # The live re-decode cache: kept mel frames, encoder windows and decoder rows equal a full re-feed (tiny model, CPU).
 tests/test_qwen3_asr_cache: tests/test_qwen3_asr_cache.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_cache.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \

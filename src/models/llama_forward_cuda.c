@@ -391,6 +391,14 @@ int pn_llama_cuda_kv_sets(pn_model *model, int n)
     return g->on_die ? llama_cuda_kv_sets(g, n) : 0;   /* the host arm reads each state's ring */
 }
 
+int pn_llama_cuda_kv_drop(pn_model *model)
+{
+    if (!model || !model->gpu)
+        return -1;
+    pn_llama_gpu *g = (pn_llama_gpu *)model->gpu;
+    return g->on_die ? llama_cuda_kv_drop(g) : 0;
+}
+
 int pn_llama_cuda_attention_on_die(const pn_model *model)
 {
     return pn_llama_model_gpu_loaded(model) && ((const pn_llama_gpu *)model->gpu)->on_die;

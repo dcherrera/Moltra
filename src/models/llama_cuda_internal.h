@@ -155,6 +155,7 @@ int  llama_cuda_kv_bind(pn_model *model, pn_llama_gpu *g, pn_state *state, int n
 int  llama_cuda_kv_release(pn_model *model, pn_llama_gpu *g);
 /* Keep up to n states' KV on the die (1..LLAMA_CUDA_KV_SETS_MAX); fewer hands the extra back. 0, or -1. */
 int  llama_cuda_kv_sets(pn_llama_gpu *g, int n);
+int  llama_cuda_kv_drop(pn_llama_gpu *g);
 /* One decode step on the die (embedding already in d_hidden, pos in d_pos): every layer,
  * the final norm and the LM head into d_logits. Async; no host sync inside. */
 void llama_cuda_decode_step(pn_model *model, pn_llama_gpu *g);

@@ -214,6 +214,9 @@ void pn_llama_cuda_kv_stats(const pn_model *model, int *resident, long *handback
 /* pn_llama_kv_sets on the CUDA forward. 0, or -1. */
 int pn_llama_cuda_kv_sets(pn_model *model, int n);
 
+/* pn_llama_kv_drop on the CUDA forward. 0, or -1. */
+int pn_llama_cuda_kv_drop(pn_model *model);
+
 /**
  * Single-die GPU forward for one token. Requires pn_llama_gpu_upload() to have
  * attached a GPU handle. Returns a freshly-allocated logits tm_tensor [n_vocab]
@@ -289,6 +292,17 @@ int pn_llama_prefill_argmax_cuda(pn_model *model, const uint32_t *tokens, const 
  * Thread-safe: no (the model's lock)  Reentrant: no  Signal-safe: no
  */
 int pn_llama_kv_sets(pn_model *model, int n);
+
+/**
+ * Give the accelerator's KV room back: every state's KV handed back to its host ring, the device caches and
+ * decode graphs freed (the next forward allocates and captures them again; the pn_llama_kv_sets count stays).
+ * For a model that sits idle while another part uses the die. No-op on the CPU and Metal paths. Call with no
+ * forward running on the model.
+ * @return 0, or -1
+ *
+ * Thread-safe: no (the model's lock)  Reentrant: no  Signal-safe: no
+ */
+int pn_llama_kv_drop(pn_model *model);
 
 #ifdef USE_TT
 /* ============================================================

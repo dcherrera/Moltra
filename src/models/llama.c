@@ -2456,6 +2456,15 @@ int pn_llama_kv_sets(pn_model *model, int n) {
     return 0;
 }
 
+int pn_llama_kv_drop(pn_model *model) {
+    if (!model) return -1;
+#ifdef USE_CUDA
+    if (model->forward == pn_llama_forward_cuda && model->gpu)
+        return pn_llama_cuda_kv_drop(model);
+#endif
+    return 0;
+}
+
 tm_tensor* pn_llama_prefill(pn_model *model, const uint32_t *tokens,
                             const float *const *embd_rows, int n_tokens,
                             pn_state *state) {

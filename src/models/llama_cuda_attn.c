@@ -474,6 +474,30 @@ int llama_cuda_kv_sets(pn_llama_gpu *g, int n)
     return 0;
 }
 
+/* Every KV off the die: the parked sets and the active one back to their host rings, the device caches and
+ * decode graphs freed (the next bind allocates and captures afresh). The set count stays. 0, or -1. */
+int llama_cuda_kv_drop(pn_llama_gpu *g)
+{
+    if (!g)
+        return -1;
+    const int n = g->kv_sets > 1 ? g->kv_sets : 1;
+    if (llama_cuda_kv_sets(g, 1) != 0)
+        return -1;
+#if !defined(PN_LLAMA_CUDA_RED) || PN_LLAMA_CUDA_RED != 11   /* red 11: no rows handed back */
+    llama_cuda_kv_release(NULL, g);
+#endif
+#if !defined(PN_LLAMA_CUDA_RED) || PN_LLAMA_CUDA_RED != 10   /* red 10: the device caches stay */
+    free_kv_buffers(g);
+#endif
+    if (g->graph) {
+        fc_graph_free(g->graph);
+        g->graph = NULL;
+        pn_graph_capture_dropped(&g->graph_track);
+    }
+    g->graph_kv_cap = 0;
+    return n > 1 ? llama_cuda_kv_sets(g, n) : 0;
+}
+
 /* Called with model NULL from kv_move (grow for a restore): only the cap changes. */
 int llama_cuda_kv_bind(pn_model *model, pn_llama_gpu *g, pn_state *state, int need)
 {

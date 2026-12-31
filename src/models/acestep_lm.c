@@ -435,8 +435,11 @@ int pn_ace_lm_plan(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o,
     *n_codes = 0;
     if (!has_all_metas(meta)) {
         const int rc = plan_cot(lm, meta, o, cancel, user);
-        if (rc != 0)
+        if (rc != 0) {
+            if (lm->on_die)
+                pn_llama_kv_drop(lm->model);
             return rc;
+        }
     }
     const int target = (int)(meta->duration_s * PN_ACE_LM_CODES_PER_SECOND);
     int *pc = NULL, *pu = NULL, nc = 0, nu = 0, rc = -1;
@@ -476,6 +479,8 @@ int pn_ace_lm_plan(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o,
 out:
     row_close(&c);
     row_close(&u);
+    if (lm->on_die)   /* the die's room for the DiT and the VAE; the next song's rows allocate their KV again */
+        pn_llama_kv_drop(lm->model);
     free(pc);
     free(pu);
     free(rows);
