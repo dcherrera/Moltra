@@ -196,7 +196,7 @@ static const pn_ik_probe_variant pn_ik_probe_variants[] = {
     {"ctlf3", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(16), 0},
     {"ctlf2", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(2 | 8 | 16), 0},
     {"ctlh2", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(2 | 8), 0},
-    /* build 20 (6e): the attention side's q / k / v inputs under a card form (PN_IK_CF_* as build 19's; off the loop
+    /* build 20: the attention side's q / k / v inputs under a card form (PN_IK_CF_* as build 19's; off the loop
      * visits only the x bits act: the mix output's format into the attention norm), the fp64 attention, mixc32's FFN.
      * aself (form 0) must equal mixc32; acard is the card today on every role, acard-q / -k / -v on one role alone. */
     {"aself", 8, PN_IK_AF_QKV, 0},
