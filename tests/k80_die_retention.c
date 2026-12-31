@@ -35,9 +35,10 @@ int main(int argc, char **argv) {
     const size_t leave = (size_t)(argc > 3 ? atoi(argv[3]) : 192) << 20;
     die d[MAX_DEV];
     int nd = 0;
-    for (char *s = argv[1], *t; nd < MAX_DEV && (t = strtok(s, ",")); s = NULL) {
+    /* not strtok: with it the list stopped after the first die (driver init) */
+    for (char *s = argv[1], *end; nd < MAX_DEV && *s; s = *end ? end + 1 : end) {
         memset(&d[nd], 0, sizeof(d[nd]));
-        d[nd].device = atoi(t);
+        d[nd].device = (int)strtol(s, &end, 10);
         if (!(d[nd].ctx = fc_cuda_init_device(d[nd].device))) {
             fprintf(stderr, "device %d: no context\n", d[nd].device);
             return 1;
