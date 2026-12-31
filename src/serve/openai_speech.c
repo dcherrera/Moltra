@@ -255,9 +255,13 @@ const char *oai_speech_answer(int client_fd, const oai_speech_target *target, co
                        .seed = sreq->has_seed ? sreq->seed : draw_seed(),
                        .pause_sentence_ms = sreq->pause_sentence_ms, .pause_paragraph_ms = sreq->pause_paragraph_ms,
                        .normalize_text = sreq->normalize, .lang = sreq->lang, .low_latency = sreq->low_latency };
-    pthread_mutex_lock(target->lock);
+    /* a model that runs several requests admits and interleaves them itself; else one at a time here */
+    int whole = !be->sessions || be->sessions(target->model, target->sessions > 0 ? target->sessions : 1) <= 1;
+    if (whole)
+        pthread_mutex_lock(target->lock);
     rc = be->synthesize(target->model, sreq->input, &o, on_chunk, &s, &r, err, sizeof(err));
-    pthread_mutex_unlock(target->lock);
+    if (whole)
+        pthread_mutex_unlock(target->lock);
     *sum = (pn_sp_summary){ sreq->format, r.rate, r.rate > 0 ? (double)r.n / r.rate : 0.0, r.chunks,
                             r.oov_words, r.retries, sreq->input_chars, o.seed, r.synth_s };
     if (rc == 1 || s.gone) {
@@ -320,7 +324,7 @@ void oai_handle_speech(int client_fd, mr_registry *reg, const hs_request *req)
         pn_sp_request_free(&sreq);
         return;
     }
-    oai_speech_target target = { entry->name, entry->model, &entry->gen_lock };
+    oai_speech_target target = { entry->name, entry->model, &entry->gen_lock, entry->max_sessions };
     finish = oai_speech_answer(client_fd, &target, &sreq, &sum);
     usage.prompt = (int)sum.input_chars;   /* speech meters characters in, chunks out */
     usage.completion = sum.chunks;

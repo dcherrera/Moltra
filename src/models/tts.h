@@ -23,6 +23,10 @@
  * (at least first_chunk, at most the model's limit; with sentence_style the pieces of a cut sentence
  * are styled for the whole sentence), so speech starts after a short chunk and every
  * next chunk renders while the one before plays.
+ * Sessions (a backend with session_new and turns): up to the turns' cap requests run at once, each on its
+ * own state; every chunk renders alone under the model's turn, the request whose listener runs out of audio
+ * first going next (a new request's first chunk is due PN_TTS_FIRST_AUDIO_S after it arrives), so each
+ * request's audio is byte-identical to the same request alone.
  */
 #ifndef PN_MODELS_TTS_H
 #define PN_MODELS_TTS_H
@@ -67,6 +71,12 @@ struct pn_tts_backend {
     /** Preset voice ids (borrowed); may be NULL. */
     int (*voices)(void *self, const char ***ids, size_t *n);
     void (*close)(void *self);
+    /** Several requests at once: session_new makes one request's own state (voice, lexicon), which begin,
+     *  phonemize and synth then get as self; session_free drops it. NULL: one request at a time on self. */
+    void *(*session_new)(void *self, char *err, size_t cap);
+    void (*session_free)(void *session);
+    /** The model's turns (tts_turns.h): admission per request, the device per chunk. NULL: none taken. */
+    struct pn_tts_turns *turns;
 };
 
 /** splitmix64(x): the per-chunk seed rule. */
@@ -108,6 +118,9 @@ int pn_tts_presets(const pn_tts *t, const char ***ids, size_t *n);
 pn_tts_backend *pn_tts_kokoro_backend(const char *path, const struct pn_voc_ops *ops, char *err, size_t cap);
 
 struct pn_model;
+/** Requests a model pn_load opened runs at once (tts_model.c): a Kokoro model sets its cap to want (clamped to
+ *  [1, PN_TTS_MAX_SESSIONS]) and returns it; any other model 1 (one request at a time). */
+int pn_tts_model_sessions(struct pn_model *m, int want);
 /** Qwen3-TTS backend over a model pn_load opened (model->tts; tts_qwen3tts.c): x-vector voices from its voices
  *  dir. Borrows the model. NULL with a reason. */
 pn_tts_backend *pn_tts_qwen3tts_backend(struct pn_model *m, char *err, size_t cap);

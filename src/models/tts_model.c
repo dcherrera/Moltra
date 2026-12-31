@@ -17,6 +17,7 @@
 
 #include "../core/engine.h"
 #include "tts.h"
+#include "tts_turns.h"
 
 static double now_s(void)
 {
@@ -47,6 +48,14 @@ static void release(pn_tts_backend *b, int owned)
     if (b->close)
         b->close(b->self);
     free(b);
+}
+
+int pn_tts_model_sessions(pn_model *m, int want)
+{
+    if (!m || m->config.arch != PN_ARCH_KOKORO || !m->weights)
+        return 1;
+    const pn_tts_backend *b = pn_tts_backend_of((pn_tts *)m->weights);
+    return b && b->turns && b->session_new ? pn_tts_turns_cap(b->turns, want) : 1;
 }
 
 int pn_tts_synthesize(pn_model *m, const char *text, const pn_tts_opts *o, pn_tts_chunk_fn on_chunk, void *user,
