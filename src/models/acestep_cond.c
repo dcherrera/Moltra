@@ -116,6 +116,17 @@ int pn_ace_cond_load(pn_ace_cond *c, pn_gguf_file *f, const pn_dit_ops *ops)
         pn_ace_cond_free(c);
         return -1;
     }
+    if (pn_gguf_find_tensor(f, "tokenizer.attention_pooler.special_token")) {
+        if (load_encoder(c, f, "tokenizer.attention_pooler", n_detok, c->hidden, &c->tok) ||
+            pn_ace_w_linear(&c->own, f, "tokenizer.audio_acoustic_proj", c->hidden, c->latent_ch, 1, &c->tok_proj) ||
+            pn_ace_w_linear(&c->own, f, "tokenizer.quantizer.project_in", PN_ACE_FSQ_DIMS, c->hidden, 1, &c->tok_in) ||
+            !(c->tok_cls = pn_ace_w_host(&c->own, f, "tokenizer.attention_pooler.special_token", (uint64_t)c->hidden,
+                                         1, 1))) {
+            pn_ace_cond_free(c);
+            return -1;
+        }
+        c->has_tok = 1;
+    }
     return 0;
 }
 

@@ -46,7 +46,10 @@ char *pn_ace_caption_prompt(const pn_ace_prompt_in *in)
         snprintf(bpm, sizeof(bpm), "%d", in->bpm);
     return format_alloc("# Instruction\n%s\n\n# Caption\n%s\n\n# Metas\n- bpm: %s\n- timesignature: %s\n"
                         "- keyscale: %s\n- duration: %d seconds\n<|endoftext|>\n",
-                        in->from_codes ? PN_ACE_INSTR_FROM_CODES : PN_ACE_INSTR_TEXT2MUSIC, in->caption, bpm,
+                        in->instruction  ? in->instruction
+                        : in->from_codes ? PN_ACE_INSTR_FROM_CODES
+                                         : PN_ACE_INSTR_TEXT2MUSIC,
+                        in->caption, bpm,
                         or_na(in->time_sig), or_na(in->key), (int)in->duration_s);
 }
 

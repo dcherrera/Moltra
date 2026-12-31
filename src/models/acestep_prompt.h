@@ -22,6 +22,8 @@ extern "C" {
 #define PN_ACE_INSTR_FROM_CODES "Generate audio semantic tokens based on the given conditions:"
 /** Instruction for a DiT-only request (silence context). */
 #define PN_ACE_INSTR_TEXT2MUSIC "Fill the audio semantic mask based on the given conditions:"
+/** Instruction for a repaint (the masked region regenerated). */
+#define PN_ACE_INSTR_REPAINT "Repaint the mask area based on the given conditions:"
 /** Lyrics of an instrumental song. */
 #define PN_ACE_INSTRUMENTAL "[Instrumental]"
 
@@ -35,6 +37,7 @@ typedef struct {
     int bpm;
     double duration_s;        /* written as an int (truncated), as the reference does */
     int from_codes;           /* 1: the LM planned this song (its codes give the context) */
+    const char *instruction;  /* the caption prompt's instruction; NULL: by from_codes */
 } pn_ace_prompt_in;
 
 /**
