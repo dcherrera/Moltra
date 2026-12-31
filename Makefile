@@ -1191,6 +1191,7 @@ TEST_RUNS_test_tt_timeline_e2e = ./tests/test_tt_timeline_e2e off && ./tests/tes
 TEST_RUNS_test_graph_capture_retry = ./tests/test_graph_capture_retry && ./tests/test_graph_capture_retry --latch
 TEST_RUNS_test_attn_ring_retry = ./tests/test_attn_ring_retry && ./tests/test_attn_ring_retry --latch
 TEST_RUNS_test_mtp_ring_clear = ./tests/test_mtp_ring_clear && ./tests/test_mtp_ring_clear --no-clear
+TEST_RUNS_test_zimage_stage = ./tests/test_zimage_stage && ./tests/test_zimage_stage --red-drop 2>&1 | grep -q 'FAIL: C: DiT + HTTP stage' && ./tests/test_zimage_stage --red-stuck 2>&1 | grep -q 'FAIL: C: the stage server stops'
 
 test_runs = $(or $(TEST_RUNS_$(notdir $(1))),./$(1))
 define newline

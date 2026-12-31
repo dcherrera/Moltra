@@ -9,9 +9,11 @@
  *      for byte: text-to-image, image-to-image, inpaint;
  *   C. the same over HTTP: the stage behind oai_handle_zimage_stage on a localhost socket, the DiT through
  *      oai_zimage_stage_http, byte for byte; a body of the wrong size is 400; a stage that is gone fails cleanly.
+ *      Every reply is bounded (PN_ZIMAGE_STAGE_TIMEOUT_MS), and so is the server's join: a lost reply fails fast.
  *
  * Red proof (by hand): make vae_decode's reply one float short and C fails; let a stage load its DiT
- * (zimage_load.c) and A fails.
+ * (zimage_load.c) and A fails. In the suite: --red-drop (the server swallows one encode's reply) and --red-stuck
+ * (the server ignores the stop) must each fail within seconds.
  */
 #include <netinet/in.h>
 #include <pthread.h>
@@ -20,6 +22,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../include/moltra.h"
@@ -98,22 +101,53 @@ static int same_images(pn_model *a, pn_model *b, const char *what) {
 /* ---- the HTTP stage: a localhost listener answering through oai_handle_zimage_stage ---- */
 
 static mr_registry g_reg;
-static int g_listen = -1, g_stop;
+static int g_listen = -1, g_stop, g_red;   /* g_red: 0, 1 --red-drop, 2 --red-stuck */
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
+static int g_done;
 
 static void *server(void *arg) {
     (void)arg;
+    int encodes = 0;
     while (!g_stop) {
         int fd = hs_accept(g_listen);
         if (fd < 0)
             continue;
         hs_request req;
         if (hs_read_request(fd, &req) == 0) {
-            oai_handle_zimage_stage(fd, &g_reg, &req);
+            char c;
+            if (g_red == 1 && req.path && strcmp(req.path, "/internal/zimage/encode") == 0 && ++encodes == 2)
+                while (recv(fd, &c, 1, 0) > 0) {   /* the reply is lost: hold the socket until the client gives up */
+                }
+            else
+                oai_handle_zimage_stage(fd, &g_reg, &req);
             hs_request_free(&req);
         }
         close(fd);
     }
+    while (g_red == 2)
+        sleep(1);
+    pthread_mutex_lock(&g_mu);
+    g_done = 1;
+    pthread_cond_signal(&g_cv);
+    pthread_mutex_unlock(&g_mu);
     return NULL;
+}
+
+/* Join the server within `s` seconds: 1, or 0 when it is still running (left behind). */
+static int join_server(pthread_t th, int s) {
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    t.tv_sec += s;
+    pthread_mutex_lock(&g_mu);
+    int rc = 0;
+    while (!g_done && rc == 0)
+        rc = pthread_cond_timedwait(&g_cv, &g_mu, &t);
+    const int done = g_done;
+    pthread_mutex_unlock(&g_mu);
+    if (done)
+        pthread_join(th, NULL);
+    return done;
 }
 
 static int sink(const char *b, size_t n, void *u) {
@@ -122,8 +156,17 @@ static int sink(const char *b, size_t n, void *u) {
     return 0;
 }
 
-int main(void) {
-    printf("test_zimage_stage\n");
+int main(int argc, char **argv) {
+    g_red = argc > 1 ? !strcmp(argv[1], "--red-drop") ? 1 : !strcmp(argv[1], "--red-stuck") ? 2 : -1 : 0;
+    if (g_red < 0) {
+        fprintf(stderr, "usage: test_zimage_stage [--red-drop | --red-stuck]\n");
+        return 2;
+    }
+    const int io_ms = g_red ? 2000 : 20000;   /* a reply silent this long is lost; the tiny stage answers in ms */
+    char io[16];
+    snprintf(io, sizeof io, "%d", io_ms);
+    setenv("PN_ZIMAGE_STAGE_TIMEOUT_MS", io, 1);
+    printf("test_zimage_stage%s\n", g_red == 1 ? " --red-drop" : g_red == 2 ? " --red-stuck" : "");
     mkdir("build", 0755);
     mkdir(DIR, 0755);
     (void)tz_get, (void)tz_write_qwen3;
@@ -186,12 +229,19 @@ int main(void) {
         size_t got = 0;
         int status = 0;
         const float junk[3] = { 0 };
-        hc_post_stream(ep, "/internal/zimage/decode?lh=8&lw=8", (const char *)junk, sizeof junk, NULL, 2000, sink, &got,
-                       &status);
+        hc_post_stream_timed(ep, "/internal/zimage/decode?lh=8&lw=8", (const char *)junk, sizeof junk, NULL, 2000,
+                             io_ms, sink, &got, &status);
         CHECK(status == 400, "C: a body of the wrong size is 400");
         g_stop = 1;
-        hc_post_stream(ep, "/internal/zimage/encode", "x", 1, NULL, 2000, sink, &got, &status);   /* wake accept */
-        pthread_join(th, NULL);
+        /* wake the accept */
+        hc_post_stream_timed(ep, "/internal/zimage/encode", "x", 1, NULL, 2000, io_ms, sink, &got, &status);
+        const int joined = join_server(th, 2 * io_ms / 1000 + 1);
+        CHECK(joined, "C: the stage server stops (a bounded join)");
+        if (!joined) {   /* a server thread still running: leave it, do not free what it holds */
+            printf("FAILED: %d\n", g_failed);
+            fflush(stdout);
+            _exit(1);
+        }
         close(g_listen);
         CHECK(pn_image_generate(dit, &o, NULL, NULL, &r, err, sizeof err) == -1 && !r.rgb,
               "C: a stage that is gone fails cleanly");
