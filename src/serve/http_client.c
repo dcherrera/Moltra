@@ -32,6 +32,7 @@
 #include <string.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 /* Portable memmem (avoid relying on the GNU/BSD extension across platforms). */
@@ -141,7 +142,7 @@ static int write_all(int fd, const char *buf, size_t len)
  * `sink`. All the public entry points funnel through this. */
 static hc_result hc_do(const char *method, const char *endpoint,
                        const char *path, const char *body, size_t body_len,
-                       const char *extra_hdrs, int connect_ms,
+                       const char *extra_hdrs, int connect_ms, int io_ms,
                        hc_sink_fn sink, void *user, int *status_out)
 {
     if (status_out) *status_out = 0;
@@ -154,6 +155,11 @@ static hc_result hc_do(const char *method, const char *endpoint,
 
     int fd = connect_timeout(host, port, connect_ms);
     if (fd < 0) return HC_CONNECT_FAILED;
+    if (io_ms > 0) {   /* a read or write idle this long fails the call (EAGAIN) */
+        struct timeval tv = { io_ms / 1000, (io_ms % 1000) * 1000 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    }
 
     /* Build + send the request. Connection: close so the response ends at EOF
      * (no chunked-decode needed on our side; we relay raw bytes). */
@@ -254,7 +260,16 @@ hc_result hc_post_stream(const char *endpoint, const char *path,
                          hc_sink_fn sink, void *user, int *status_out)
 {
     return hc_do("POST", endpoint, path, body, body_len, extra_hdrs,
-                 connect_ms, sink, user, status_out);
+                 connect_ms, 0, sink, user, status_out);
+}
+
+hc_result hc_post_stream_timed(const char *endpoint, const char *path,
+                               const char *body, size_t body_len,
+                               const char *extra_hdrs, int connect_ms, int io_ms,
+                               hc_sink_fn sink, void *user, int *status_out)
+{
+    return hc_do("POST", endpoint, path, body, body_len, extra_hdrs,
+                 connect_ms, io_ms, sink, user, status_out);
 }
 
 /* Discarding sink for hc_request_simple — we only care about the status code. */
@@ -269,5 +284,5 @@ hc_result hc_request_simple(const char *method, const char *endpoint,
                             int connect_ms, int *status_out)
 {
     return hc_do(method, endpoint, path, body, body_len, NULL,
-                 connect_ms, discard_sink, NULL, status_out);
+                 connect_ms, 0, discard_sink, NULL, status_out);
 }

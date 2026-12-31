@@ -452,6 +452,8 @@ PN_SRC = \
 	src/models/inkling2_forward.c \
 	src/models/inkling2_sumorder.c \
 	src/models/inkling2_attnprobe.c \
+	src/models/inkling2_ctlform.c \
+	src/models/inkling2_ctlattn.c \
 	src/models/inkling2_engine.c \
 	src/models/inkling2_tt.c \
 	src/models/qwen4exp_load.c \
@@ -569,7 +571,7 @@ DIFFUSION_CFLAGS = $(ORACLE_CFLAGS) $(ARCH_FLAGS) $(filter -DUSE_BLAS -DACCELERA
 # DIFFUSION_LIB, whose symbols it uses.
 ZIMAGE_OBJDIR = build/zimage
 ZIMAGE_LIB    = $(ZIMAGE_OBJDIR)/libpn_zimage.a
-ZIMAGE_SRC    = $(filter-out %_cuda.c %_metal.c,$(wildcard src/models/zimage*.c))
+ZIMAGE_SRC    = $(filter-out %_cuda.c %_metal.c %zimage_api.c,$(wildcard src/models/zimage*.c))
 ZIMAGE_OBJS   = $(addprefix $(ZIMAGE_OBJDIR)/,$(notdir $(ZIMAGE_SRC:.c=.o)))
 ZIMAGE_CFLAGS = $(filter-out -ffast-math -Ofast -O3,$(CFLAGS)) -O2 -fno-fast-math -ffp-contract=off
 # ACE-Step 1.5 (src/models/acestep*.c): the song model's CPU oracle, planner and CLI, with the same strict FP flags.
@@ -583,6 +585,9 @@ PN_SRC += src/models/acestep_backend.c $(ACESTEP_LIB)
 # The DiT op table and Z-Image's VAE ops on a CUDA die (stubs without USE_CUDA); fc_cuda through FOUNDRY_SRC.
 ZIMAGE_CUDA_SRC = src/diffusion/pn_dit_ops_cuda.c src/models/zimage_ops_cuda.c
 PN_SRC += $(ZIMAGE_CUDA_SRC)
+# pn_image_generate (the public API) is an engine object, not in the strict-FP archive: serve objects call it, and a
+# Linux link scans that archive before them.
+PN_SRC += src/models/zimage_api.c
 PN_SRC += $(ZIMAGE_LIB)
 # RIFE (src/models/rife*.c; rife_ops_cuda.c in a CUDA build): frame interpolation, with the strict FP
 # flags of its C reference (RIFE_CFLAGS below: products rounded before their adds) and the build's feature
@@ -709,6 +714,10 @@ FRAMES_ROUTE_SRC ?= src/serve/openai_frames.c
 FRAMES_ENGINE_SRC ?= src/serve/frames_engine.c
 VIDEO_SERVE_SRC = src/serve/frames_backend.c $(FRAMES_ENGINE_SRC) $(FRAMES_REQUEST_SRC) $(FRAMES_ROUTE_SRC)
 SERVE_SRC += $(VIDEO_SERVE_SRC)
+# POST /v1/images/generations and /v1/images/edits (Z-Image): request / reply pieces, the route, the engine's backend.
+IMAGES_SERVE_SRC = src/serve/images_backend.c src/serve/images_engine.c src/serve/images_request.c src/serve/openai_images.c \
+	src/serve/zimage_stage.c
+SERVE_SRC += $(IMAGES_SERVE_SRC)
 SERVE_SRC += $(ACESTEP_SERVE_SRC)
 SERVE_SRC += $(LOCAL_SRC) $(MONOCYPHER_SRC) $(INGOT_LIB)
 # The frames route calls pn_png_* (src/image/, in DIFFUSION_LIB): listed again after the serve sources for GNU ld.
@@ -1123,6 +1132,7 @@ TESTS_NOT_IN_SUITE = \
 	test_qmv_threads \
 	test_qwen35_slots_fused \
 	test_qwen4exp_forward_cuda \
+	test_qwen4exp_forward_cuda_wide \
 	test_qwen4exp_hc_cuda \
 	test_qwen4exp_mtp_cuda \
 	test_qwen4exp_ple_cuda \
@@ -1202,6 +1212,7 @@ TEST_RUNS_test_tt_timeline_e2e = ./tests/test_tt_timeline_e2e off && ./tests/tes
 TEST_RUNS_test_graph_capture_retry = ./tests/test_graph_capture_retry && ./tests/test_graph_capture_retry --latch
 TEST_RUNS_test_attn_ring_retry = ./tests/test_attn_ring_retry && ./tests/test_attn_ring_retry --latch
 TEST_RUNS_test_mtp_ring_clear = ./tests/test_mtp_ring_clear && ./tests/test_mtp_ring_clear --no-clear
+TEST_RUNS_test_zimage_stage = ./tests/test_zimage_stage && ./tests/test_zimage_stage --red-drop 2>&1 | grep -q 'FAIL: C: DiT + HTTP stage' && ./tests/test_zimage_stage --red-stuck 2>&1 | grep -q 'FAIL: C: the stage server stops'
 
 test_runs = $(or $(TEST_RUNS_$(notdir $(1))),./$(1))
 define newline
@@ -1232,6 +1243,10 @@ tests/test_pn_image: tests/test_pn_image.c $(DIFFUSION_LIB) $(ALL_HDR)
 # Strict FP (no contraction): the test re-runs the sampler's Euler loop by hand and compares bytes.
 tests/test_zimage_model: tests/test_zimage_model.c tests/zimage_tiny.h $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tests/test_zimage_model.c $(PN_SRC) $(FOUNDRY_SRC) $(FOUNDRY)/tt/convert/ft_gguf_write.c \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+tests/test_llama_view_lazy: tests/test_llama_view_lazy.c tests/zimage_tiny.h $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_llama_view_lazy.c $(PN_OBJ) $(FOUNDRY_OBJ) $(FOUNDRY)/tt/convert/ft_gguf_write.c \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 tests/test_llama_hidden_rows: tests/test_llama_hidden_rows.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
@@ -2311,6 +2326,21 @@ tests/test_ik_attn_probe: tests/test_ik_attn_probe.c src/models/inkling2_attnpro
 		src/models/inkling2_sumorder.c src/models/inkling2_sumorder.h
 	$(CC) $(filter-out -ffast-math -Ofast,$(CFLAGS)) -fno-fast-math -ffp-contract=off -o $@ tests/test_ik_attn_probe.c \
 		src/models/inkling2_attnprobe.c src/models/inkling2_sumorder.c -lm
+# The shadow's card replays (kind 7) with CPU stand-ins for the card on the tiny model; `--red` must fail.
+tests/test_ik_shadow_replay: tests/test_ik_shadow_replay.c tests/inkling2_tiny.c tests/qwen4exp_tiny_meta.c $(PN_OBJ) \
+		$(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -o $@ tests/test_ik_shadow_replay.c tests/inkling2_tiny.c tests/qwen4exp_tiny_meta.c \
+		$(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_OBJ) $(FOUNDRY_OBJ) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# The FFN controller under a card form (inkling2_ctlform.h) and the shadow's build-19 variants; `--red` must fail.
+tests/test_ik_ctl_form: tests/test_ik_ctl_form.c tests/inkling2_tiny.c tests/qwen4exp_tiny_meta.c $(PN_OBJ) \
+		$(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -o $@ tests/test_ik_ctl_form.c tests/inkling2_tiny.c tests/qwen4exp_tiny_meta.c \
+		$(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_OBJ) $(FOUNDRY_OBJ) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# The attention side's controllers under a card form (inkling2_ctlattn.h, the shadow's kind 8); `--red` must fail.
+tests/test_ik_ctl_attn: tests/test_ik_ctl_attn.c tests/inkling2_tiny.c tests/qwen4exp_tiny_meta.c $(PN_OBJ) \
+		$(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -o $@ tests/test_ik_ctl_attn.c tests/inkling2_tiny.c tests/qwen4exp_tiny_meta.c \
+		$(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_OBJ) $(FOUNDRY_OBJ) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # The card stream's mix and conv (foundry tt/tests/ft_tt_ikres_model.h) against the CPU reference's.
 tests/test_ik_mix_card: tests/test_ik_mix_card.c src/models/inkling2_ops.c src/models/inkling2.h \
 		$(FOUNDRY)/tt/tests/ft_tt_ikres_model.h
@@ -2375,6 +2405,12 @@ tests/test_qwen4exp_hc_cuda: tests/test_qwen4exp_hc_cuda.c $(QWEN4EXP_TINY_SRC) 
 tests/test_qwen4exp_forward_cuda: tests/test_qwen4exp_forward_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_forward_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The same gate on the wide tiny model (six GDN k-heads), with a six-rank layout over three boards when
+# QWEN4EXP_G3_DEVICES lists six dies (each board's two dies in pairs).
+tests/test_qwen4exp_forward_cuda_wide: tests/test_qwen4exp_forward_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -DQWEN4EXP_TINY_WIDE -o $@ tests/test_qwen4exp_forward_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) \
+		$(FOUNDRY_OBJ) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # The CPU reference forward on the tiny model's two layouts (merged / split pairs): identical.
 # The CPU reference's f16 indexer keys (the K80's idx_f16 = 1) on the tiny model.
@@ -2666,8 +2702,8 @@ tests/test_die_manager: tests/test_die_manager.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_
 # run everywhere; the model-backed part (two names resident, generation,
 # unload-drain) uses models/qwen3-0.6b-Q8_0.gguf and skips if it is absent
 # (override with PN_TEST_MODEL).
-tests/test_model_registry: tests/test_model_registry.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_model_registry.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
+tests/test_model_registry: tests/test_model_registry.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/images_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_model_registry.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/images_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
 		$(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
@@ -2676,8 +2712,8 @@ tests/test_model_registry: tests/test_model_registry.c src/serve/model_registry.
 # process, on a die sized to fit exactly one — and that an unload which cannot
 # drain REFUSES instead of reporting success and stranding the dies. Same link
 # set as test_model_registry; logical dies only, so it runs on the Mac.
-tests/test_model_unload_reclaim: tests/test_model_unload_reclaim.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_model_unload_reclaim.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
+tests/test_model_unload_reclaim: tests/test_model_unload_reclaim.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/images_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_model_unload_reclaim.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/images_backend.c src/serve/model_session.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
 		$(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
@@ -2685,8 +2721,8 @@ tests/test_model_unload_reclaim: tests/test_model_unload_reclaim.c src/serve/mod
 # open). Real registry + real watch manager + poll thread over a socketpair: an
 # idle or in-grace watch never blocks an unload and gets `model_unloaded`; a
 # live turn is waited for, then cancelled; a turn that will not stop refuses.
-tests/test_unload_closes_watch: tests/test_unload_closes_watch.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/session_watch.c src/serve/model_session.c src/serve/http_server.c src/serve/http_body.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_unload_closes_watch.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/session_watch.c src/serve/model_session.c src/serve/http_server.c src/serve/http_body.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
+tests/test_unload_closes_watch: tests/test_unload_closes_watch.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/images_backend.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/session_watch.c src/serve/model_session.c src/serve/http_server.c src/serve/http_body.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_unload_closes_watch.c src/serve/model_registry.c src/serve/music_backend.c src/serve/speech_backend.c src/serve/frames_backend.c src/serve/images_backend.c src/serve/model_replica_route.c src/serve/replica_affinity.c src/serve/session_watch.c src/serve/model_session.c src/serve/http_server.c src/serve/http_body.c src/serve/batch_sched.c src/serve/batch_sched_turn_checkpoint.c src/serve/batch_sched_admission.c src/serve/batch_sched_watchdog.c src/serve/batch_sched_slots.c src/serve/batch_sched_spec.c src/serve/serve_spec_mtp_cuda.c src/serve/request_profile.c src/serve/serve_backend_guard.c \
 		$(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
@@ -2726,6 +2762,21 @@ tests/test_openai_speech: tests/test_openai_speech.c $(PN_OBJ) $(SERVE_OBJ) $(FO
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # POST /v1/frames/interpolations through the real handler with a fake frames backend (no model).
+# The k80-stage layout (roles, a loopback stage, the HTTP stage on localhost) on a tiny Z-Image, the CPU.
+tests/test_zimage_stage: tests/test_zimage_stage.c tests/zimage_tiny.h $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -iquote src/serve -o $@ tests/test_zimage_stage.c $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) \
+		$(FOUNDRY)/tt/convert/ft_gguf_write.c -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The engine's image path (pn_image_generate, the route's engine backend) on a tiny Z-Image, the CPU.
+tests/test_images_serve_zimage: tests/test_images_serve_zimage.c tests/zimage_tiny.h $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -iquote src/serve -o $@ tests/test_images_serve_zimage.c $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) \
+		$(FOUNDRY)/tt/convert/ft_gguf_write.c -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# POST /v1/images/generations and /edits through the real handlers with a fake image backend (no model).
+tests/test_openai_images: tests/test_openai_images.c tests/frames_test_form.h $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -iquote src/serve -o $@ tests/test_openai_images.c $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 tests/test_openai_frames: tests/test_openai_frames.c tests/frames_test_form.h $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -iquote src/serve -o $@ tests/test_openai_frames.c $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
@@ -3721,6 +3772,11 @@ tests/test_acestep_engine: tests/test_acestep_engine.c $(PN_SRC) $(FOUNDRY_SRC) 
 	$(CC) $(CFLAGS) -o $@ tests/test_acestep_engine.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# `moltra music --request`: the fields, audio_codes, DCW (red proof: tests/host/acestep_song_red.sh)
+tests/test_acestep_song: tests/test_acestep_song.c src/serve/json_reader.c src/serve/json_writer.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_acestep_song.c $(PN_SRC) $(FOUNDRY_SRC) src/serve/json_reader.c src/serve/json_writer.c \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # Desktop mode with a real model over the socket: refusal, cancel (held open by the test-only hook), serving.
 tests/test_local_desktop_load: CFLAGS += -DPN_LOCAL_TEST_CATALOG_KEY -DPN_LOCAL_TEST_LOAD_HOLD
 tests/test_local_desktop_load: tests/test_local_desktop_load.c tests/local_test_support.h $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
@@ -3733,9 +3789,15 @@ tests/test_http_cloexec: tests/test_http_cloexec.c $(PN_OBJ) $(SERVE_OBJ) $(FOUN
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # Z-Image on one CUDA die vs the CPU, op by op and stage by stage on a tiny model (needs one die and
 # USE_CUDA=1; SKIP without CUDA; not in `test`). Links libmoltra.a, so a red build (ZC_RED=N) recompiles only
-# the two CUDA files.
+# the two CUDA files; LC_RED=N also compiles the dense CUDA forward's upload and prefill with PN_LLAMA_CUDA_RED=N
+# (the text encoder's reds), ZE_RED=N the engine with PN_ZIMAGE_ENGINE_RED=N, ZA_RED=N the image API with
+# PN_ZIMAGE_API_RED=N, ahead of the archive.
+ZC_LLAMA_RED_SRC = src/models/llama_forward_cuda.c src/models/llama_cuda_prefill.c
 tests/test_zimage_cuda: tests/test_zimage_cuda.c tests/zimage_tiny.h libmoltra.a $(ZIMAGE_CUDA_SRC) $(ALL_HDR)
-	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off $(if $(ZC_RED),-DZC_RED=$(ZC_RED)) -o $@ $< \
+	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off $(if $(ZC_RED),-DZC_RED=$(ZC_RED)) \
+		$(if $(LC_RED),-DPN_LLAMA_CUDA_RED=$(LC_RED) $(ZC_LLAMA_RED_SRC)) \
+		$(if $(ZE_RED),-DPN_ZIMAGE_ENGINE_RED=$(ZE_RED) src/core/engine.c) \
+		$(if $(ZA_RED),-DPN_ZIMAGE_API_RED=$(ZA_RED) src/models/zimage_api.c) -o $@ $< \
 		$(ZIMAGE_CUDA_SRC) $(FOUNDRY)/tt/convert/ft_gguf_write.c libmoltra.a -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Moltra Local desktop mode over a unix socket (curl --unix-socket).

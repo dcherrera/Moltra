@@ -27,8 +27,10 @@ extern "C" {
 #endif
 
 #define PN_Q4C_MAX_STAGES 8
+#define PN_Q4C_MAX_RANK   6    /* tensor-parallel ranks of a stage */
 #define PN_Q4C_MAX_TOPK   32
 #define PN_Q4C_N_XCHG     4    /* exchange sites per layer: E1 core, E2 out, E3 hid, E4 down */
+#define PN_Q4C_HC_SLOT    PN_Q4C_N_XCHG   /* the pair-split mixers' slot, after the exchange sites */
 #define PN_Q4C_VROWS      16   /* rows of one verify pass (all its sequences) */
 #define PN_Q4C_VSEQ_ROWS  4    /* rows of one sequence in a verify: the seed + 3 drafts */
 #define PN_Q4C_MTP_QUEUE  8    /* MTP rows that ride the next draft's first pass */
@@ -126,8 +128,8 @@ typedef struct {
  * engram hash history, the position and the failed-step mark. A batched step runs one token
  * of several sequences together (qwen4exp_cuda_slots.c). */
 typedef struct {
-    pn_q4c_layer_state *st[2];              /* [rank][n_layer (+ 1: the MTP block's, with g->mtp)] */
-    fc_buffer *ring[2];                     /* rank p of the PLE stage: the PLE conv ring */
+    pn_q4c_layer_state *st[PN_Q4C_MAX_RANK]; /* [rank][n_layer (+ 1: the MTP block's, with g->mtp)] */
+    fc_buffer *ring[PN_Q4C_MAX_RANK];       /* rank p of the PLE stage: the PLE conv ring */
     pn_qwen4exp_ple_ctx ple_ctx;
     int n, broken;
     /* MTP (g->mtp): the head's filled KV slots and the trunk residual of position n - 1 (the
@@ -151,14 +153,21 @@ typedef struct {
 
 #define PN_Q4C_MAX_SEQ 16
 
-/** A rank's share of the dims TP splits (the whole model when n_rank = 1). */
+/** A rank's share of the dims TP splits (the whole model when n_rank = 1) and where it starts. A split
+ * that does not divide gives the first ranks one more unit (a k-head; 4 rows or columns, so every
+ * exchange run is a 16-byte multiple); with an even split every rank's share is the same. */
 typedef struct {
-    int n_head, n_head_kv;      /* QSA heads */
     int nk, nv, conv;           /* GDN k-heads, v-heads, conv channels */
     int ff, sff;                /* expert / shared ff rows */
-    int out;                    /* output rows of o_proj / ssm_out / down: n_embd / n_rank */
+    int out;                    /* output rows of o_proj / ssm_out / down */
     int vocab;                  /* lm_head rows */
+    int nk0, ff0, out0, vocab0; /* first k-head, ff row, output row, vocab row */
 } pn_q4c_local;
+
+/** The QSA heads of a rank that holds a QSA layer (pn_q4c_qsa_slot); the same on every such rank. */
+typedef struct {
+    int n_head, n_head_kv;
+} pn_q4c_qloc;
 
 /** Scratch shared by every layer of the die (all fully overwritten per use), sized for a
  * prefill pass of g->rows tokens (token-major rows; a step uses row 0). The exchange pairs
@@ -185,7 +194,7 @@ typedef struct {
  * landing buffers of every shard's partial. */
 typedef struct {
     fc_cuda_ctx *ctx;
-    int device;
+    int device, rank;
     pn_q4c_scratch sc;
     fc_buffer *part[FC_PLE_MAX_SHARDS], *mask[FC_PLE_MAX_SHARDS];
     int top_idx[PN_Q4C_MAX_TOPK];       /* the expert fallback's selection, read back */
@@ -227,25 +236,28 @@ struct pn_qwen4exp_cuda {
     int n_stage, n_rank, ple_stage;
     int layer_lo[PN_Q4C_MAX_STAGES + 1];    /* stage s runs layers [layer_lo[s], layer_lo[s+1]) */
     int peer[PN_Q4C_MAX_STAGES];            /* 1: the stage's rank pair exchanges on device */
-    pn_q4c_local loc;
-    pn_q4c_die die[PN_Q4C_MAX_STAGES][2];
+    fc_xb_group *xb[PN_Q4C_MAX_STAGES];     /* a stage of more than two ranks: its cross-board group */
+    pn_q4c_local loc[PN_Q4C_MAX_RANK];      /* rank p's share */
+    pn_q4c_local lmax;                      /* each field's largest share (scratch sizes) */
+    pn_q4c_qloc qloc;
+    pn_q4c_die die[PN_Q4C_MAX_STAGES][PN_Q4C_MAX_RANK];
     int n_shard;
     pn_q4c_shard shard[FC_PLE_MAX_SHARDS];
-    pn_q4c_layer *layers[2];                /* [rank][n_layer] */
+    pn_q4c_layer *layers[PN_Q4C_MAX_RANK];  /* [rank][n_layer] */
     pn_q4c_seq seq[PN_Q4C_MAX_SEQ];         /* sequences [0, n_seq) */
     int n_seq;
     pn_q4c_seq *sq;                         /* the sequence a step / prefill / reset runs on */
     const int *row_seq;                     /* batched step: row t is sequence row_seq[t]; else NULL */
-    pn_q4c_hc head[2];                      /* last stage, whole on each rank */
-    pn_q4c_weight lm_head[2];               /* last stage, a rank's vocab rows (not with side) */
+    pn_q4c_hc head[PN_Q4C_MAX_RANK];        /* last stage, whole on each rank */
+    pn_q4c_weight lm_head[PN_Q4C_MAX_RANK]; /* last stage, a rank's vocab rows (not with side) */
     fc_buffer *embd;                        /* stage 0 rank 0: token_embd raw rows (not with side) */
     int side;                               /* 1: token_embd + lm_head on the engram dies */
     int hc_widen;                           /* 1: Q8_0 HC mixers as F32 */
     int moe_q80_wide;                       /* 1: Q8_0 experts in the 288-B layout, not 272-B */
     int ctx_flags;                          /* fc_cuda_init_device_flags of every die */
     struct pn_q4c_ingot *ingot;             /* a coded trunk decoding on the dies (load only) */
-    pn_q4c_ledger mem_die[PN_Q4C_MAX_STAGES][2], mem_shard[FC_PLE_MAX_SHARDS];
-    pn_q4c_ple ple[2];                      /* ple_stage */
+    pn_q4c_ledger mem_die[PN_Q4C_MAX_STAGES][PN_Q4C_MAX_RANK], mem_shard[FC_PLE_MAX_SHARDS];
+    pn_q4c_ple ple[PN_Q4C_MAX_RANK];        /* ple_stage */
     float *taps_host;                       /* [n_layer][hc * n_embd] when taps */
     float *xfer_host;                       /* staging for cross-die copies */
     int topk;                               /* > 0: logits rows read back as their topk largest */
@@ -272,9 +284,9 @@ struct pn_qwen4exp_cuda {
      * index n_layer; on the engram dies with side (it shares their embedding and lm_head), else on
      * the last stage's dies. Its head mixer and input projection whole on each rank. */
     int mtp;
-    pn_q4c_hc mtp_head[2];
-    pn_q4c_weight mtp_eh[2];
-    fc_buffer *mtp_enorm[2], *mtp_hnorm[2];   /* hnorm: tiled over g->rows rows */
+    pn_q4c_hc mtp_head[PN_Q4C_MAX_RANK];
+    pn_q4c_weight mtp_eh[PN_Q4C_MAX_RANK];
+    fc_buffer *mtp_enorm[PN_Q4C_MAX_RANK], *mtp_hnorm[PN_Q4C_MAX_RANK];   /* hnorm: tiled over g->rows rows */
     float *mtp_host;                          /* a pass's h input rows [rows][hc * n_embd] */
     float *mtp_hbuf;                          /* a trunk pass's residuals read back for the head */
     float *mtp_hpin;                          /* page-locked [PN_Q4C_MAX_SEQ][hc * n_embd]: a step's
@@ -301,17 +313,37 @@ int pn_q4c_xfer(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *src_ctx, fc_buffer *src
                 fc_cuda_ctx *dst_ctx, fc_buffer *dst, size_t bytes);
 
 /**
- * Exchange of stage s's rank pair (qwen4exp_cuda_tp.c): rank p's src holds, per row,
- * `chunks` runs of `width` floats; run r of rank p lands at column r * (row / chunks) +
- * p * width of the `row`-float rows of both ranks' dst. On device (a counter-ordered
- * kernel per rank) when the pair has a peer link, else through the host. A no-op with
- * one rank (dst is src). 0 or -1.
+ * Exchange of stage s's ranks (qwen4exp_cuda_tp.c): rank p's src holds, per row, `chunks` runs of
+ * width[p] floats; run r of rank p lands at column r * (row / chunks) + off[p] of the `row`-float
+ * rows of every rank's dst. On device (a counter-ordered kernel per rank) when the ranks have
+ * device links, else through the host. A no-op with one rank (dst is src). 0 or -1.
  */
-int pn_q4c_gather(struct pn_qwen4exp_cuda *g, int s, int slot, fc_buffer *const src[2],
-                  fc_buffer *const dst[2], int width, int chunks, int row, int n);
+int pn_q4c_gather(struct pn_qwen4exp_cuda *g, int s, int slot, fc_buffer *const *src,
+                  fc_buffer *const *dst, const int *width, const int *off, int chunks, int row, int n);
 
-/** Enable the peer link of every rank pair and zero the exchange counters. 0 or -1. */
+/** Rank p's position in layer il's QSA rank set (its q / KV heads: slot x qloc counts), or -1 when
+ * rank p holds none of the layer's QSA. */
+int pn_q4c_qsa_slot(const struct pn_qwen4exp_cuda *g, int il, int p);
+
+/** Bytes of one die's share of a sequence at g->cap: rank p of stage s (qwen4exp_cuda_slots.c). */
+size_t pn_q4c_seq_bytes_die(const struct pn_qwen4exp_cuda *g, int s, int p);
+
+/** The engram on the trunk dies (opts.engram_ranks): its rows wait until the trunk, the side
+ * pieces and the scratch are on the dies, so the plan sees each die's real room. */
+int pn_q4c_engram_on_trunk(const struct pn_qwen4exp_cuda *g);
+/** Re-plan the engram rows on the trunk dies by their free memory now and their per-sequence
+ * bytes (pn_qwen4exp_engram_fill), then upload the shards. 0 or -1. */
+int pn_q4c_engram_trunk_upload(struct pn_qwen4exp_cuda *g);
+/** Each shard's engram rows onto its die (qwen4exp_cuda_weights.c). 0 or -1. */
+int pn_q4c_shards_upload(struct pn_qwen4exp_cuda *g);
+
+/** Enable the peer link of every rank pair (or the cross-board group of a stage with more ranks) and
+ * zero the exchange counters. 0 or -1. */
 int pn_q4c_tp_init(struct pn_qwen4exp_cuda *g);
+/** Zero the cross-board groups' counters (every die idle). 0 or -1. */
+int pn_q4c_tp_reset(struct pn_qwen4exp_cuda *g);
+/** Free the cross-board groups. */
+void pn_q4c_tp_free(struct pn_qwen4exp_cuda *g);
 
 /* n tokens (positions pos .. pos + n - 1) through the phases of a block on die dv, rank p
  * (qwen4exp_cuda_blocks.c). n = 1 runs the step kernels (QSA decode, single matvecs); n > 1
@@ -367,8 +399,9 @@ void pn_q4c_seq_free(struct pn_qwen4exp_cuda *g, pn_q4c_seq *q);
 
 /** The engram row ids of n tokens (host) and every shard's gather on its die. */
 int pn_q4c_engram_issue(struct pn_qwen4exp_cuda *g, const uint32_t *tokens, int n);
-/** Shard partials to dv, owner select, the PLE layer on X's n rows (rank p's PLE weights). */
-int pn_q4c_ple_layer(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, int p, fc_buffer *X, int n);
+/** Shard partials to every PLE-stage rank, owner select, the PLE layer on X[cur]'s n rows
+ * (rank p's PLE weights). */
+int pn_q4c_ple_layer(struct pn_qwen4exp_cuda *g, int cur, int n);
 /** The PLE layer's inputs (every shard's partial and mask, err = 0) on each PLE-stage die for a
  * pass of n rows, ahead of the stage's segment; sets g->ple_fetched. 0 or -1. */
 int pn_q4c_ple_fetch(struct pn_qwen4exp_cuda *g, int n);
@@ -383,6 +416,13 @@ int pn_q4c_embed(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *ctx, fc_buffer *embd, 
  * X[1 - cur] (the caller makes it current). inject_out NULL for the head mixer. */
 int pn_q4c_mix(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, const pn_q4c_hc *w, int cur,
                fc_buffer *inject_prev, fc_buffer *inject_out, int n);
+/** One HC mixer on every rank of stage s (w[p]: rank p's copy of the mixer). inj_prev / inj_out
+ * index each die's sc.inject (-1: none), as pn_q4c_mix's inject_prev / inject_out. A board's
+ * rank pair splits U by m's columns, each die pulling the other's half in the same launch
+ * (fc_hc_mix_pair_ctx, slot PN_Q4C_HC_SLOT): same bits. Only for n <= 4 lanes-layout rows with
+ * the peer link, megakernels off and PN_QWEN4_HC_PAIR not 0; else pn_q4c_mix on every rank. */
+int pn_q4c_mix_ranks(struct pn_qwen4exp_cuda *g, int s, const pn_q4c_hc *const *w, int cur,
+                     int inj_prev, int inj_out, int n);
 
 /** Row runs of a tensor: a rank's rows, concatenated in run order. */
 #define PN_Q4C_MAX_RUNS 512   /* one per expert at most */
@@ -544,6 +584,13 @@ int pn_q4c_dx_copy(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *src_ctx, fc_buffer *
  * blocking copy. 0 or -1. */
 int pn_q4c_upload(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *ctx, fc_buffer *dst, const void *src,
                   size_t bytes);
+/** 1: stage s's rank pair takes the on-board fan-out (devxfer.c): rank 0 takes the host copy,
+ * rank 1 pulls it over the board. Use: the copies to rank 0, pn_q4c_fan_begin, pn_q4c_fan_copy
+ * per buffer (rank 1's dst <- rank 0's src), pn_q4c_fan_end. Each returns 0 or -1. */
+int pn_q4c_fan_on(const struct pn_qwen4exp_cuda *g, int s);
+int pn_q4c_fan_begin(struct pn_qwen4exp_cuda *g, int s);
+int pn_q4c_fan_copy(struct pn_qwen4exp_cuda *g, int s, fc_buffer *dst, fc_buffer *src, size_t bytes);
+int pn_q4c_fan_end(struct pn_qwen4exp_cuda *g, int s);
 
 /** Drain every die, then zero every die's exchange counters (a pass stopped part way: the ranks
  * of a pair may have stopped at different counts). Every sequence stays valid but the stopped

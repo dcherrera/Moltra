@@ -228,6 +228,39 @@ tm_tensor* pn_llama_forward_cuda(pn_model *model, uint32_t token,
  */
 tm_tensor *pn_llama_prefill_cuda(pn_model *model, const uint32_t *tokens,
                                  const float *const *embd_rows, int n_tokens, pn_state *state);
+
+/**
+ * Upload for hidden rows only (an encoder use of a decoder, e.g. a text encoder): every layer and
+ * its norms on the die, no LM head and no final norm; the lookups read token_embd on the host. The
+ * model's forward and prefill then refuse (no logits); pn_llama_hidden_rows runs on the die. ctx:
+ * an fc_cuda_ctx another part of the model owns on the same die (shared, not freed here), or NULL
+ * for the model's own on its die. Each layer's tensors are acquired, uploaded and released, so a
+ * coded file or a lazy view holds one layer on the host. Needs the on-die attention arm.
+ * @return 0, or -1 (nothing attached)
+ *
+ * Thread-safe: no  Reentrant: no  Signal-safe: no
+ */
+int pn_llama_gpu_upload_rows(pn_model *model, pn_llama_gpu_format fmt, void *ctx);
+
+/**
+ * pn_llama_hidden_rows on the die (pn_llama_hidden_rows routes here for a model on the CUDA
+ * forward): the batched on-die prefill through layers [0, n_layers), every row's residual stream
+ * out, before the final norm. Commits state->pos.
+ * @return 0, or -1 (state untouched) without the on-die arm
+ *
+ * Thread-safe: no  Reentrant: no  Signal-safe: no
+ */
+int pn_llama_hidden_rows_cuda(pn_model *model, const uint32_t *tokens, int n_tokens, int n_layers,
+                              pn_state *state, float *out_rows);
+
+/**
+ * n token rows on the die (the contract of pn_llama_prefill_argmax), or -1 when this model does not run
+ * attention on the die.
+ *
+ * Thread-safe: no  Reentrant: no  Signal-safe: no
+ */
+int pn_llama_prefill_argmax_cuda(pn_model *model, const uint32_t *tokens, const float *const *embd_rows,
+                                 int n_tokens, int from, pn_state *state, int *argmax);
 #endif /* USE_CUDA */
 
 #ifdef USE_TT
@@ -447,6 +480,17 @@ int pn_llama_verify_batch(pn_model *model, const uint32_t *tokens,
 int pn_llama_verify(pn_model *model, const uint32_t *tokens,
                     const float *const *embd_rows, int n_tokens,
                     pn_state *state, float *out_logits);
+
+/* Greedy rows: n_tokens rows appended at state->pos in one batched forward (as pn_llama_prefill; row i is
+ * embd_rows[i] when embd_rows and it are non-NULL, else tokens[i]'s embedding), with argmax[i - from] = the
+ * greedy token after row i (the first largest logit) for every row i in [from, n_tokens); state->pos advances by
+ * n_tokens. So one pass both prefills a prompt and checks a draft appended to it. A drafted continuation is checked in one pass: the caller keeps the rows whose next row matches
+ * argmax and sets state->pos back to the last kept row (the rows past it are overwritten later and never read).
+ * The batched rows are the prefill's arithmetic, not the step's, so a near tie may come out the other way.
+ * The Metal and CUDA dense forwards run it on the GPU, the quantized CPU path in blocks of 16 rows.
+ * Returns 0, or -1 when the forward has no such pass (state->pos may have moved: the caller sets it back). */
+int pn_llama_prefill_argmax(pn_model *model, const uint32_t *tokens, const float *const *embd_rows, int n_tokens,
+                            int from, pn_state *state, int *argmax);
 
 /* ============================================================
  * Weight loading

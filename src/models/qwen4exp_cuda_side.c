@@ -129,6 +129,20 @@ int pn_q4c_side_embed(pn_q4c *g, const uint32_t *tokens, int n, int cur) {
     const size_t bytes = (size_t)n * (size_t)hp->hc_count * (size_t)hp->n_embd * sizeof(float);
     if (pn_q4c_embed(g, sh->ctx, sh->embd, sh->tok, sh->mask1, sh->e, tokens, n, sh->X) != 0)
         return -1;
+    if (pn_q4c_fan_on(g, 0)) {   /* one host copy to rank 0 (one token: stream 0, copied to the
+                                  * others on the die), then rank 1 pulls it over the board */
+        pn_q4c_die *d0 = &g->die[0][0];
+        fc_buffer *X0 = d0->sc.X[cur];
+        const size_t eb = (size_t)hp->n_embd * sizeof(float);
+        if (pn_q4c_xfer(g, sh->ctx, sh->X, d0->ctx, X0, n == 1 ? eb : bytes) != 0)
+            return -1;
+        for (int st = 1; n == 1 && st < hp->hc_count; st++)
+            fc_buffer_copy_d2d_ctx(d0->ctx, X0, (size_t)st * eb, X0, 0, eb);
+        return pn_q4c_fan_begin(g, 0) != 0 ||
+                       pn_q4c_fan_copy(g, 0, g->die[0][1].sc.X[cur], X0, bytes) != 0
+                   ? -1
+                   : pn_q4c_fan_end(g, 0);
+    }
     if (pn_q4c_dx_on(g)) {   /* ordered on the streams (qwen4exp_cuda_devxfer.c) */
         for (int p = 0; p < g->n_rank; p++)
             if (pn_q4c_xfer(g, sh->ctx, sh->X, g->die[0][p].ctx, g->die[0][p].sc.X[cur], bytes) != 0)

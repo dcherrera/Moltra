@@ -181,6 +181,8 @@ unsigned pn_model_caps(const pn_model *model)
         return PN_CAP_MUSIC;
     if (model->config.arch == PN_ARCH_RIFE)
         return PN_CAP_INTERPOLATE;
+    if (model->config.arch == PN_ARCH_ZIMAGE)
+        return PN_CAP_IMAGE;
     if (model->asr)
         return PN_CAP_TRANSCRIBE;
     return pn_embed_dim(model) > 0 ? PN_CAP_EMBED : PN_CAP_CHAT;

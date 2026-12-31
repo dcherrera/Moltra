@@ -59,6 +59,16 @@ hc_result hc_post_stream(const char *endpoint, const char *path,
                          hc_sink_fn sink, void *user, int *status_out);
 
 /**
+ * hc_post_stream with an idle timeout: a read or write that waits more than
+ * `io_ms` ends the call (HC_UPSTREAM_ERROR before any body, HC_MIDSTREAM_FAILED
+ * after), so a lost reply cannot hang the caller. io_ms <= 0: no timeout.
+ */
+hc_result hc_post_stream_timed(const char *endpoint, const char *path,
+                               const char *body, size_t body_len,
+                               const char *extra_hdrs, int connect_ms, int io_ms,
+                               hc_sink_fn sink, void *user, int *status_out);
+
+/**
  * Simple request/response helper (no streaming) used by the serve-side
  * registry client for register/heartbeat/deregister. Sends `method`
  * (e.g. "POST"/"DELETE") with a JSON body and discards the response body,

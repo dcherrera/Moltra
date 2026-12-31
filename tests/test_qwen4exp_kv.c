@@ -192,6 +192,25 @@ static void test_stage_state_bytes(void) {
     ASSERT_TRUE(pn_qwen4exp_stage_state_bytes(&hp, 2, 2, 0, 5, 1, cap) == 0);
 }
 
+/* Per die: 2 ranks share alike; 6 ranks in one stage hold their board pair's QSA layers (layer q
+ * on pair q % 3: 4, 3, 3 of the 10), one KV head a die; rank 0 is the stage's figure. */
+static void test_rank_state_bytes(void) {
+    pn_qwen4exp_hparams hp;
+    real_hparams(&hp);
+    const int cap = 131072;
+    const uint64_t per = 2 * (uint64_t)cap * 512 + 4 * 128 * 2 + (uint64_t)(cap / 4 + 1) * 128 * 2;
+    for (int s = 0; s < 2; s++)
+        for (int p = 0; p < 2; p++)
+            ASSERT_TRUE(pn_qwen4exp_rank_state_bytes(&hp, 2, 2, s, p, 1, 1, cap) ==
+                        pn_qwen4exp_stage_state_bytes(&hp, 2, 2, s, 1, 1, cap));
+    const uint64_t want[6] = { 4 * per, 4 * per, 3 * per, 3 * per, 3 * per, 3 * per };
+    for (int p = 0; p < 6; p++)
+        ASSERT_TRUE(pn_qwen4exp_rank_state_bytes(&hp, 1, 6, 0, p, 1, 1, cap) == want[p]);
+    ASSERT_TRUE(pn_qwen4exp_stage_state_bytes(&hp, 1, 6, 0, 1, 1, cap) == want[0]);
+    ASSERT_TRUE(pn_qwen4exp_rank_state_bytes(&hp, 1, 6, 0, 6, 1, 1, cap) == 0);
+    ASSERT_TRUE(pn_qwen4exp_rank_state_bytes(&hp, 1, 6, 0, -1, 1, 1, cap) == 0);
+}
+
 typedef struct {
     float logits[N_GEN][TINY_N_VOCAB];
     uint32_t gen[N_GEN];
@@ -431,6 +450,7 @@ int main(void) {
     RUN_TEST(round_row);
     RUN_TEST(names_and_rows);
     RUN_TEST(stage_state_bytes);
+    RUN_TEST(rank_state_bytes);
     RUN_TEST(load_options);
     if (load() != 0) {
         printf("  tiny model load failed\n");

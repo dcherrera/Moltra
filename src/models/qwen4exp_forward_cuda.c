@@ -88,9 +88,10 @@ static int scratch_views(pn_q4c *g, pn_q4c_die *dv) {
     const size_t core = max_sz((size_t)hp->n_head * (size_t)hp->head_dim_k,
                                (size_t)hp->ssm_dt_rank * (size_t)hp->ssm_state);
     const size_t n = (size_t)g->rows;
-    if (g->n_rank == 2) {
+    const pn_q4c_local *L = &g->loc[dv->rank];
+    if (g->n_rank > 1) {
         s->core_f = fc_buffer_alloc_ctx(dv->ctx, n * core * F);
-        s->half = fc_buffer_alloc_ctx(dv->ctx, n * (size_t)g->loc.out * F);
+        s->half = fc_buffer_alloc_ctx(dv->ctx, n * (size_t)L->out * F);
         s->hidf = fc_buffer_alloc_ctx(dv->ctx, n * (k + 1) * (size_t)hp->expert_ff * F);
         s->mof = fc_buffer_alloc_ctx(dv->ctx, n * 2 * e * F);
         if (!s->core_f || !s->half || !s->hidf || !s->mof)
@@ -102,12 +103,12 @@ static int scratch_views(pn_q4c *g, pn_q4c_die *dv) {
         s->mof = s->mol;
     }
     for (size_t j = 0; j <= k; j++) {
-        s->hidl_row[j] = fc_buffer_offset_view(s->hidl, j * (size_t)g->loc.ff * F);
+        s->hidl_row[j] = fc_buffer_offset_view(s->hidl, j * (size_t)L->ff * F);
         s->hidf_row[j] = fc_buffer_offset_view(s->hidf, j * (size_t)hp->expert_ff * F);
         if (!s->hidl_row[j] || !s->hidf_row[j])
             return -1;
     }
-    s->mol_sh = fc_buffer_offset_view(s->mol, (size_t)g->loc.out * F);
+    s->mol_sh = fc_buffer_offset_view(s->mol, (size_t)L->out * F);
     s->mof_sh = fc_buffer_offset_view(s->mof, e * F);
     return s->mol_sh && s->mof_sh ? 0 : -1;
 }
@@ -116,13 +117,13 @@ static int scratch_views(pn_q4c *g, pn_q4c_die *dv) {
  * share; the decode-only pieces (split partials, the step's scores) for one token. */
 static int scratch_alloc(pn_q4c *g, pn_q4c_die *dv) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
-    const pn_q4c_local *L = &g->loc;
+    const pn_q4c_local *L = &g->loc[dv->rank];
     pn_q4c_scratch *s = &dv->sc;
     const size_t F = sizeof(float), e = (size_t)hp->n_embd, hcd = (size_t)hp->hc_count * e;
     const size_t S = (size_t)hp->ssm_state, hd = (size_t)hp->head_dim_k, vh = (size_t)L->nv * S;
-    const size_t nq = (size_t)L->n_head * hd, nkv = (size_t)L->n_head_kv * hd;
+    const size_t nq = (size_t)g->qloc.n_head * hd, nkv = (size_t)g->qloc.n_head_kv * hd;
     const size_t ku = (size_t)hp->n_expert_used, budget = (size_t)(hp->idx_top_k / hp->compress_ratio);
-    const size_t sp = (size_t)L->n_head * (size_t)g->splits, ffl = (size_t)L->ff;
+    const size_t sp = (size_t)g->qloc.n_head * (size_t)g->splits, ffl = (size_t)L->ff;
     const size_t n = (size_t)g->rows, ld = (size_t)g->cap / (size_t)hp->compress_ratio + 1;
     const size_t sr = n > 1 ? (size_t)g->score_rows : 1;
     const size_t bytes[Q4C_N_SCRATCH] = {
@@ -166,7 +167,7 @@ static void scratch_free(pn_q4c_scratch *s, int n_rank) {
     }
     fc_buffer_free_view(s->mol_sh);
     fc_buffer_free_view(s->mof_sh);
-    if (n_rank == 2) {
+    if (n_rank > 1) {
         fc_buffer_free(s->core_f);
         fc_buffer_free(s->half);
         fc_buffer_free(s->hidf);
@@ -261,23 +262,25 @@ static int seq_layers_alloc(pn_q4c *g, pn_q4c_layer_state *layer_st, int p) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     const size_t F = sizeof(float), ie = g->idx_f16 ? 2 : F;
     const size_t S = (size_t)hp->ssm_state;
-    const size_t kv = (size_t)g->loc.n_head_kv * pn_qwen4exp_kv_row_bytes(g->kv_type, hp->head_dim_k);
+    const size_t kv = (size_t)g->qloc.n_head_kv * pn_qwen4exp_kv_row_bytes(g->kv_type, hp->head_dim_k);
     for (int il = 0; il < hp->n_layer + g->mtp; il++) {
         pn_q4c_layer_state *st = &layer_st[il];
         fc_cuda_ctx *c = g->layers[p][il].ctx;
         const size_t mark = pn_q4c_ledger_mark(c);
         if (hp->is_recurrent[il]) {
-            st->conv_state = zeros(c, (size_t)g->loc.conv * (size_t)(hp->ssm_conv - 1) * F);
-            st->ssm_state = zeros(c, S * S * (size_t)g->loc.nv * F);
+            st->conv_state = zeros(c, (size_t)g->loc[p].conv * (size_t)(hp->ssm_conv - 1) * F);
+            st->ssm_state = zeros(c, S * S * (size_t)g->loc[p].nv * F);
             if (!st->conv_state || !st->ssm_state)
                 return -1;
             pn_q4c_ledger_add(g, c, PN_Q4C_MEM_STATE, mark);
             continue;
         }
+        if (pn_q4c_qsa_slot(g, il, p) < 0)   /* this rank holds none of the layer's QSA */
+            continue;
         st->k_cache = zeros(c, kv * (size_t)g->cap);
         st->v_cache = zeros(c, kv * (size_t)g->cap);
         if (pn_qwen4exp_kv_shadowed(g->kv_type)) {   /* fp16 sink + window ring per KV head */
-            const size_t hb = (size_t)g->loc.n_head_kv * (size_t)hp->head_dim_k * 2;
+            const size_t hb = (size_t)g->qloc.n_head_kv * (size_t)hp->head_dim_k * 2;
             st->k_sink = zeros(c, hb * PN_KVQ4_SINKMAX);
             st->v_sink = zeros(c, hb * PN_KVQ4_SINKMAX);
             st->k_win = zeros(c, hb * PN_KVQ4_WMAX);
@@ -323,7 +326,7 @@ fail:
 void pn_q4c_seq_free(pn_q4c *g, pn_q4c_seq *q) {
     free(q->mtp_h);
     free(q->mtp_qh);
-    for (int p = 0; p < 2; p++) {
+    for (int p = 0; p < PN_Q4C_MAX_RANK; p++) {
         for (int il = 0; q->st[p] && il < g->m->hp.n_layer + g->mtp; il++) {
             fc_buffer *b[] = { q->st[p][il].conv_state, q->st[p][il].ssm_state, q->st[p][il].k_cache,
                                q->st[p][il].v_cache, q->st[p][il].raw_ring, q->st[p][il].pool,
@@ -338,24 +341,68 @@ void pn_q4c_seq_free(pn_q4c *g, pn_q4c_seq *q) {
     memset(q, 0, sizeof(*q));
 }
 
-/* A rank's share of every split dim; 0 when a split does not divide evenly. */
-static int local_dims(const pn_qwen4exp_hparams *hp, int R, pn_q4c_local *L) {
-    L->n_head = hp->n_head / R;
-    L->n_head_kv = hp->n_head_kv / R;
-    L->nk = hp->ssm_n_group / R;
-    L->nv = hp->ssm_dt_rank / R;
-    L->conv = 2 * hp->ssm_state * L->nk + L->nv * hp->ssm_state;
-    L->ff = hp->expert_ff / R;
-    L->sff = hp->shared_ff / R;
-    L->out = hp->n_embd / R;
-    L->vocab = hp->n_vocab / R;
-    return hp->n_head % R == 0 && hp->n_head_kv % R == 0 && hp->ssm_n_group % R == 0 &&
-           hp->ssm_dt_rank % hp->ssm_n_group == 0 && hp->expert_ff % R == 0 &&
-           hp->n_embd % R == 0 && hp->n_vocab % R == 0 && hp->shared_ff == hp->expert_ff &&
-           (L->n_head / (L->n_head_kv ? L->n_head_kv : 1)) == hp->n_head / hp->n_head_kv;
+/* total units over R ranks, the first ranks one more when it does not divide: rank p's count and
+ * first unit. */
+static void split_units(int total, int R, int p, int *count, int *first) {
+    const int base = total / R, extra = total % R;
+    *count = base + (p < extra ? 1 : 0);
+    *first = p * base + (p < extra ? p : extra);
 }
 
-static int shapes_ok(const pn_qwen4exp_hparams *hp, const pn_qwen4exp_cuda_opts *o, pn_q4c_local *L) {
+/* The ranks of a QSA layer: every rank with one or two; with more, one board pair (pn_q4c_qsa_slot). */
+static int qsa_ranks(int R) { return R <= 2 ? R : 2; }
+
+/* Every rank's share of every split dim (L[0..R-1]), each field's largest (mx) and the QSA heads of a
+ * rank holding a QSA layer (Q). 0 when the shapes do not split (an odd v-head grouping, a QSA head
+ * count the QSA ranks do not divide, rows that are not 4-float runs). */
+static int local_dims(const pn_qwen4exp_hparams *hp, int R, pn_q4c_local *L, pn_q4c_local *mx,
+                      pn_q4c_qloc *Q) {
+    const int QR = qsa_ranks(R);
+    if (R < 1 || R > PN_Q4C_MAX_RANK || hp->ssm_n_group < R || hp->ssm_dt_rank % hp->ssm_n_group ||
+        hp->expert_ff % 4 || hp->n_embd % 4 || hp->expert_ff / 4 < R || hp->shared_ff != hp->expert_ff ||
+        hp->n_head % QR || hp->n_head_kv % QR)
+        return 0;
+    const int rr = hp->ssm_dt_rank / hp->ssm_n_group;
+    memset(mx, 0, sizeof(*mx));
+    for (int p = 0; p < R; p++) {
+        pn_q4c_local *l = &L[p];
+        int c = 0, f = 0;
+        split_units(hp->ssm_n_group, R, p, &l->nk, &l->nk0);
+        l->nv = l->nk * rr;
+        l->conv = 2 * hp->ssm_state * l->nk + l->nv * hp->ssm_state;
+        split_units(hp->expert_ff / 4, R, p, &c, &f);
+        l->ff = l->sff = 4 * c;
+        l->ff0 = 4 * f;
+        split_units(hp->n_embd / 4, R, p, &c, &f);
+        l->out = 4 * c;
+        l->out0 = 4 * f;
+        split_units(hp->n_vocab, R, p, &l->vocab, &l->vocab0);
+        mx->nk = l->nk > mx->nk ? l->nk : mx->nk;
+        mx->nv = l->nv > mx->nv ? l->nv : mx->nv;
+        mx->conv = l->conv > mx->conv ? l->conv : mx->conv;
+        mx->ff = mx->sff = l->ff > mx->ff ? l->ff : mx->ff;
+        mx->out = l->out > mx->out ? l->out : mx->out;
+        mx->vocab = l->vocab > mx->vocab ? l->vocab : mx->vocab;
+    }
+    Q->n_head = hp->n_head / QR;
+    Q->n_head_kv = hp->n_head_kv / QR;
+    return 1;
+}
+
+int pn_q4c_qsa_slot(const pn_q4c *g, int il, int p) {
+    if (p < 0 || p >= g->n_rank)
+        return -1;
+    if (g->n_rank <= 2)
+        return p;
+    int q = 0;   /* the layer's index among the QSA layers: its board pair, round robin */
+    for (int j = 0; j < il && j < g->m->hp.n_layer; j++)
+        q += !g->m->hp.is_recurrent[j];
+    const int b = q % (g->n_rank / 2);
+    return p / 2 == b ? p % 2 : -1;
+}
+
+static int shapes_ok(const pn_qwen4exp_hparams *hp, const pn_qwen4exp_cuda_opts *o, pn_q4c_local *L,
+                     pn_q4c_local *mx, pn_q4c_qloc *Q) {
     if (hp->head_dim_v != hp->head_dim_k || hp->hc_count < 1 || hp->hc_count > 4 ||
         hp->rope_dim > 256 || hp->ple_n_heads > 32 || hp->n_expert_used > PN_Q4C_MAX_TOPK) {
         fprintf(stderr, "qwen4exp cuda: unsupported shape (head dims %d/%d, hc %d)\n",
@@ -363,8 +410,9 @@ static int shapes_ok(const pn_qwen4exp_hparams *hp, const pn_qwen4exp_cuda_opts 
         return 0;
     }
     if (o->n_stage < 1 || o->n_stage > PN_Q4C_MAX_STAGES || o->n_stage > hp->n_layer ||
-        (o->n_rank != 1 && o->n_rank != 2) || o->n_engram < 0 ||
-        o->n_engram > FC_PLE_MAX_SHARDS || o->cap < 1 || !local_dims(hp, o->n_rank, L)) {
+        (o->n_rank > 2 && (o->n_rank % 2 || o->n_stage != 1 || o->mtp || o->n_engram)) ||
+        o->n_rank < 1 || o->n_rank > PN_Q4C_MAX_RANK || o->n_engram < 0 ||
+        o->n_engram > FC_PLE_MAX_SHARDS || o->cap < 1 || !local_dims(hp, o->n_rank, L, mx, Q)) {
         fprintf(stderr, "qwen4exp cuda: bad layout (%d stages x %d ranks, %d engram dies, cap %d)\n",
                 o->n_stage, o->n_rank, o->n_engram, o->cap);
         return 0;
@@ -424,6 +472,33 @@ static void dpos_init(pn_q4c *g) {
         g->ple_piece &= fc_ple_dpos_available_ctx(g->die[g->ple_stage][p].ctx);
 }
 
+/* What a trunk die keeps free beyond the engram and its sequences: the sequences' launch-time
+ * reserve and the decode graphs' (64 MiB each). */
+#define Q4C_TRUNK_RESERVE ((uint64_t)128 << 20)
+
+/* Bytes per engram row on a die: raw Q8_0, or a coded table's mean (rounded up); *rpb the rows
+ * per coded block (1 raw). */
+static uint64_t engram_row_bytes(const pn_q4c *g, uint64_t *rpb) {
+    *rpb = 1;
+    if (!g->m->engram.coded)
+        return pn_gguf_type_size(g->m->engram.type, (size_t)g->m->hp.ple_head_dim);
+    uint64_t blocks = 0;
+    const uint8_t *area = ingot_qrow_reader_area(g->m->engram.coded, &blocks);
+    const uint64_t bytes = 8 * (blocks + 1) + ingot_load_u64(area + 8 * blocks);
+    *rpb = ingot_qrow_reader_rows_per_block(g->m->engram.coded);
+    return (bytes + g->m->engram.ne[1] - 1) / g->m->engram.ne[1];
+}
+
+/* The shards' row ranges from a plan; a coded shard starts at a coded block. */
+static void shards_set(pn_q4c *g, uint64_t *begin, uint64_t rpb) {
+    for (int i = 1; i < g->n_shard; i++)
+        begin[i] = begin[i] / rpb * rpb;
+    for (int i = 0; i < g->n_shard; i++) {
+        g->shard[i].row_begin = begin[i];
+        g->shard[i].row_end = begin[i + 1];
+    }
+}
+
 static int dies_init(pn_q4c *g, const pn_qwen4exp_cuda_opts *o) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     g->n_stage = o->n_stage;
@@ -434,6 +509,7 @@ static int dies_init(pn_q4c *g, const pn_qwen4exp_cuda_opts *o) {
         for (int p = 0; p < g->n_rank; p++) {
             pn_q4c_die *dv = &g->die[s][p];
             dv->device = o->stage_device[s * g->n_rank + p];
+            dv->rank = p;
             dv->ctx = fc_cuda_init_device_flags(dv->device, g->ctx_flags);
             if (!dv->ctx || !fc_hc_available_ctx(dv->ctx) || !fc_qsa_decode_available_ctx(dv->ctx)) {
                 fprintf(stderr, "qwen4exp cuda: device %d or the HC / QSA kernels are not available\n",
@@ -454,25 +530,17 @@ static int dies_init(pn_q4c *g, const pn_qwen4exp_cuda_opts *o) {
     if (hp->ple_layer < 0)
         return 0;
     g->ple_stage = pn_q4c_stage_of(g, hp->ple_layer);
-    g->n_shard = o->n_engram ? o->n_engram : 1;
-    uint64_t cap[FC_PLE_MAX_SHARDS], begin[FC_PLE_MAX_SHARDS + 1];
-    /* bytes per row on a die: raw Q8_0, or a coded table's mean (rounded up) */
-    uint64_t row_bytes = pn_gguf_type_size(g->m->engram.type, (size_t)hp->ple_head_dim);
-    uint64_t rpb = 1;
-    if (g->m->engram.coded) {
-        uint64_t blocks = 0;
-        const uint8_t *area = ingot_qrow_reader_area(g->m->engram.coded, &blocks);
-        const uint64_t bytes = 8 * (blocks + 1) + ingot_load_u64(area + 8 * blocks);
-        row_bytes = (bytes + g->m->engram.ne[1] - 1) / g->m->engram.ne[1];
-        rpb = ingot_qrow_reader_rows_per_block(g->m->engram.coded);
-    }
+    g->n_shard = o->n_engram ? o->n_engram : o->engram_ranks ? g->n_rank : 1;
+    uint64_t cap[FC_PLE_MAX_SHARDS], begin[FC_PLE_MAX_SHARDS + 1], rpb = 1;
+    const uint64_t row_bytes = engram_row_bytes(g, &rpb);
     for (int i = 0; i < g->n_shard; i++) {
         pn_q4c_shard *sh = &g->shard[i];
         size_t free_b = 0, total_b = 0;
+        const int r = o->n_engram == 0 && o->engram_ranks ? i : 0;   /* the PLE stage's die it sits on */
         sh->own_ctx = o->n_engram > 0;
-        sh->device = sh->own_ctx ? o->engram_device[i] : g->die[g->ple_stage][0].device;
+        sh->device = sh->own_ctx ? o->engram_device[i] : g->die[g->ple_stage][r].device;
         sh->ctx = sh->own_ctx ? fc_cuda_init_device_flags(sh->device, g->ctx_flags)
-                              : g->die[g->ple_stage][0].ctx;
+                              : g->die[g->ple_stage][r].ctx;
         if (!sh->ctx || fc_mem_info_ctx(sh->ctx, &free_b, &total_b) != 0)
             return -1;
         const uint64_t side = pn_q4c_side_bytes(g, i);   /* embedding / lm_head share */
@@ -480,13 +548,36 @@ static int dies_init(pn_q4c *g, const pn_qwen4exp_cuda_opts *o) {
     }
     if (pn_qwen4exp_engram_plan(g->m->engram.ne[1], g->n_shard, cap, begin) != 0)
         return -1;
-    for (int i = 1; i < g->n_shard; i++)   /* a coded shard starts at a coded block */
-        begin[i] = begin[i] / rpb * rpb;
-    for (int i = 0; i < g->n_shard; i++) {
-        g->shard[i].row_begin = begin[i];
-        g->shard[i].row_end = begin[i + 1];
-    }
+    shards_set(g, begin, rpb);
     return 0;
+}
+
+int pn_q4c_engram_on_trunk(const pn_q4c *g) {
+    return g->m->hp.ple_layer >= 0 && g->n_shard > 1 && !g->shard[0].own_ctx;
+}
+
+int pn_q4c_engram_trunk_upload(pn_q4c *g) {
+    uint64_t room[FC_PLE_MAX_SHARDS], cost[FC_PLE_MAX_SHARDS], begin[FC_PLE_MAX_SHARDS + 1], rpb = 1;
+    const uint64_t row_bytes = engram_row_bytes(g, &rpb);
+    const int s = g->ple_stage;
+    for (int i = 0; i < g->n_shard; i++) {
+        size_t free_b = 0, total_b = 0;
+        if (fc_mem_info_ctx(g->shard[i].ctx, &free_b, &total_b) != 0)
+            return -1;
+        const uint64_t pad = state_pad(g, s) + Q4C_TRUNK_RESERVE;
+        room[i] = (free_b > pad ? free_b - pad : 0) / row_bytes;
+        cost[i] = ((uint64_t)pn_q4c_seq_bytes_die(g, s, i) + row_bytes - 1) / row_bytes;
+    }
+    if (pn_qwen4exp_engram_fill(g->m->engram.ne[1], g->n_shard, room, cost, rpb, begin) != 0)
+        return -1;
+    shards_set(g, begin, rpb);
+    for (int i = 0; i < g->n_shard; i++)
+        fprintf(stderr, "qwen4exp cuda: engram shard %d on die %d: %llu rows (%llu MiB), room for "
+                "%.2f sequences after it\n", i, g->shard[i].device,
+                (unsigned long long)(begin[i + 1] - begin[i]),
+                (unsigned long long)((begin[i + 1] - begin[i]) * row_bytes >> 20),
+                cost[i] ? ((double)room[i] - (double)(begin[i + 1] - begin[i])) / (double)cost[i] : 0.0);
+    return pn_q4c_shards_upload(g);
 }
 
 /* Scratch on every trunk die; shard outputs; landing buffers on the PLE stage's dies. */
@@ -551,14 +642,17 @@ int pn_qwen4exp_cuda_max_cap(const pn_qwen4exp_cuda *g) {
 
 pn_qwen4exp_cuda *pn_qwen4exp_cuda_new(const pn_qwen4exp_model *m, const pn_qwen4exp_cuda_opts *o) {
     const pn_qwen4exp_hparams *hp = &m->hp;
-    pn_q4c_local loc;
-    if (!shapes_ok(hp, o, &loc))
+    pn_q4c_local loc[PN_Q4C_MAX_RANK], lmax;
+    pn_q4c_qloc qloc;
+    if (!shapes_ok(hp, o, loc, &lmax, &qloc))
         return NULL;
     pn_q4c *g = calloc(1, sizeof(*g));
     if (!g)
         return NULL;
     g->m = m;
-    g->loc = loc;
+    memcpy(g->loc, loc, sizeof(loc));
+    g->lmax = lmax;
+    g->qloc = qloc;
     g->cap = o->cap;
     g->idx_f16 = o->idx_f16 ? 1 : 0;
     g->kv_type = o->kv_type;
@@ -618,10 +712,14 @@ pn_qwen4exp_cuda *pn_qwen4exp_cuda_new(const pn_qwen4exp_model *m, const pn_qwen
         (g->mtp && pn_q4c_mtp_dies(g) != 0))
         goto fail;
     pn_q4c_ledger_init(g);
+    /* The engram on the trunk dies goes up after the trunk and the scratch (its plan needs their
+     * room) but before the release, which drops the engram file's pages too. */
+    const int trunk_engram = pn_q4c_engram_on_trunk(g);
     const int uploaded = pn_q4c_trunk_acquire(g) == 0 && pn_q4c_weights_upload(g) == 0 &&
-                         pn_q4c_side_upload(g) == 0;
+                         pn_q4c_side_upload(g) == 0 &&
+                         (!trunk_engram || (buffers_alloc(g) == 0 && pn_q4c_engram_trunk_upload(g) == 0));
     pn_q4c_trunk_release(g);   /* a coded trunk's bytes now live on the dies only */
-    if (!uploaded || (g->mtp && pn_q4c_mtp_upload(g) != 0) || buffers_alloc(g) != 0)
+    if (!uploaded || (g->mtp && pn_q4c_mtp_upload(g) != 0) || (!trunk_engram && buffers_alloc(g) != 0))
         goto fail;
     if (state_fit(g) != 0 || pn_q4c_seq_alloc(g, &g->seq[0]) != 0) {
         pn_q4c_ledger_print(g);
@@ -652,6 +750,7 @@ void pn_qwen4exp_cuda_free(pn_qwen4exp_cuda *g) {
         for (int p = 0; p < g->n_rank; p++)
             if (g->die[s][p].ctx)
                 fc_sync_ctx(g->die[s][p].ctx);
+    pn_q4c_tp_free(g);
     pn_q4c_gr_free(g);            /* graphs and events live on the dies: before the contexts go */
     pn_q4c_dx_free(g);
     pn_q4c_slog_close(g->slog);
@@ -662,7 +761,7 @@ void pn_qwen4exp_cuda_free(pn_qwen4exp_cuda *g) {
         pn_q4c_seq_free(g, &g->seq[i]);
     /* every die's buffers, then the contexts (the MTP stage's dies borrow theirs) */
     for (int s = 0; s < PN_Q4C_MAX_STAGES; s++)
-        for (int p = 0; p < 2; p++) {
+        for (int p = 0; p < PN_Q4C_MAX_RANK; p++) {
             pn_q4c_die *dv = &g->die[s][p];
             if (!dv->ctx)
                 continue;
@@ -689,7 +788,7 @@ void pn_qwen4exp_cuda_free(pn_qwen4exp_cuda *g) {
         for (int p = 0; p < g->n_rank; p++)
             if (g->die[s][p].ctx)
                 fc_cuda_ctx_free(g->die[s][p].ctx);
-    for (int p = 0; p < 2; p++)
+    for (int p = 0; p < PN_Q4C_MAX_RANK; p++)
         free(g->layers[p]);
     free(g->taps_host);
     free(g->xfer_host);
@@ -728,7 +827,7 @@ size_t pn_qwen4exp_cuda_kv_bytes(const pn_qwen4exp_cuda *g, int rank, int il, in
         return 0;
     const pn_q4c_layer_state *st = &g->sq->st[rank][il];
     fc_buffer *b = which ? st->v_cache : st->k_cache;
-    const size_t bytes = (size_t)g->loc.n_head_kv * (size_t)g->cap *
+    const size_t bytes = (size_t)g->qloc.n_head_kv * (size_t)g->cap *
                          pn_qwen4exp_kv_row_bytes(g->kv_type, g->m->hp.head_dim_k);
     if (!b || !dst || bytes > max)
         return 0;
@@ -757,35 +856,56 @@ static void tap(pn_q4c *g, pn_q4c_die *dv, int il, fc_buffer *X, int row) {
 }
 
 /* Stage s - 1 -> s, every rank: n rows of the residual X[cur] and, when pending, of the block
- * output y and its inject logits, into the same buffers of the next stage's die. */
+ * output y and its inject logits, into the same buffers of the next stage's die. The ranks of a
+ * stage hold the same rows, so with the on-board fan-out only rank 0's cross the host and stage
+ * s's rank 1 pulls them from its rank 0. */
 static int stage_handoff(pn_q4c *g, int s, int cur, int pending, int n) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     const size_t F = sizeof(float), hcd = (size_t)hp->hc_count * (size_t)hp->n_embd;
-    const size_t rows = (size_t)n;
-    for (int p = 0; p < g->n_rank; p++) {
+    const size_t rows = (size_t)n, xb = rows * hcd * F, yb = rows * (size_t)hp->n_embd * F;
+    const size_t ib = rows * (size_t)hp->hc_count * F;
+    const int fan = pn_q4c_fan_on(g, s);
+    for (int p = 0; p < (fan ? 1 : g->n_rank); p++) {
         pn_q4c_die *a = &g->die[s - 1][p], *b = &g->die[s][p];
-        if (pn_q4c_xfer(g, a->ctx, a->sc.X[cur], b->ctx, b->sc.X[cur], rows * hcd * F) != 0)
+        if (pn_q4c_xfer(g, a->ctx, a->sc.X[cur], b->ctx, b->sc.X[cur], xb) != 0)
             return -1;
-        if (pending && (pn_q4c_xfer(g, a->ctx, a->sc.y, b->ctx, b->sc.y, rows * (size_t)hp->n_embd * F) ||
-                        pn_q4c_xfer(g, a->ctx, a->sc.inject[1], b->ctx, b->sc.inject[1],
-                                    rows * (size_t)hp->hc_count * F)))
+        if (pending && (pn_q4c_xfer(g, a->ctx, a->sc.y, b->ctx, b->sc.y, yb) ||
+                        pn_q4c_xfer(g, a->ctx, a->sc.inject[1], b->ctx, b->sc.inject[1], ib)))
             return -1;
     }
-    return 0;
+    if (!fan)
+        return 0;
+    pn_q4c_scratch *b0 = &g->die[s][0].sc, *b1 = &g->die[s][1].sc;
+    if (pn_q4c_fan_begin(g, s) != 0 || pn_q4c_fan_copy(g, s, b1->X[cur], b0->X[cur], xb) != 0)
+        return -1;
+    if (pending && (pn_q4c_fan_copy(g, s, b1->y, b0->y, yb) != 0 ||
+                    pn_q4c_fan_copy(g, s, b1->inject[1], b0->inject[1], ib) != 0))
+        return -1;
+    return pn_q4c_fan_end(g, s);
 }
 
-/* buf of rank p's die of stage s */
-#define RANKS(s, field) { g->die[s][0].sc.field, g->die[s][1].sc.field }
+/* buf of every rank's die of stage s, into a[PN_Q4C_MAX_RANK] */
+#define RANKS(s, field, a)                                       \
+    for (int rk_ = 0; rk_ < g->n_rank; rk_++)                    \
+        (a)[rk_] = g->die[s][rk_].sc.field
+
+/* Each rank's run width and offset (floats) of an exchange of a split: shares share[p] from
+ * first[p], unit floats per element. */
+static void runs_of(const pn_q4c *g, const int *share, const int *first, int unit, int *w, int *o) {
+    for (int p = 0; p < g->n_rank; p++) {
+        w[p] = share[p] * unit;
+        o[p] = first[p] * unit;
+    }
+}
 
 /* The pieces of a layer (pn_q4c_gr_piece: a decode graph may cover them). Each runs on every
  * rank of stage a->s. */
 static int pc_hc_attn(pn_q4c *g, const pn_q4c_piece_arg *a) {
-    for (int p = 0; p < g->n_rank; p++) {
-        pn_q4c_scratch *sc = &g->die[a->s][p].sc;
-        if (pn_q4c_mix(g, &g->die[a->s][p], &g->layers[p][a->il].hc_attn, a->cur,
-                       a->pending ? sc->inject[1] : NULL, sc->inject[0], a->n) != 0)
-            return -1;
-    }
+    const pn_q4c_hc *w[PN_Q4C_MAX_RANK];
+    for (int p = 0; p < g->n_rank; p++)
+        w[p] = &g->layers[p][a->il].hc_attn;
+    if (pn_q4c_mix_ranks(g, a->s, w, a->cur, a->pending ? 1 : -1, 0, a->n) != 0)
+        return -1;
     pn_q4c_slog_lap(g, PN_Q4L_HC);
     return 0;
 }
@@ -801,7 +921,8 @@ static int pc_gdn(pn_q4c *g, const pn_q4c_piece_arg *a) {
 /* The QSA core (with g->dpos its decode RoPE / KV append read the device position). */
 static int pc_qsa(pn_q4c *g, const pn_q4c_piece_arg *a) {
     for (int p = 0; p < g->n_rank; p++)
-        if (pn_q4c_qsa_core(g, &g->die[a->s][p], p, a->il, a->pos, a->n) != 0)
+        if (pn_q4c_qsa_slot(g, a->il, p) >= 0 &&
+            pn_q4c_qsa_core(g, &g->die[a->s][p], p, a->il, a->pos, a->n) != 0)
             return -1;
     pn_q4c_slog_lap(g, PN_Q4L_QSA);
     return 0;
@@ -810,14 +931,23 @@ static int pc_qsa(pn_q4c *g, const pn_q4c_piece_arg *a) {
 /* E1 -> output rows -> E2 (y). */
 static int pc_attn_out(pn_q4c *g, const pn_q4c_piece_arg *a) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
-    const int s = a->s, n = a->n;
-    fc_buffer *const c_l[2] = RANKS(s, core_l), *const c_f[2] = RANKS(s, core_f);
-    const int rc = hp->is_recurrent[a->il]
-                       ? pn_q4c_gather(g, s, 0, c_l, c_f, g->loc.nk * hp->ssm_state,
-                                       hp->ssm_dt_rank / hp->ssm_n_group,
+    const int s = a->s, n = a->n, R = g->n_rank;
+    fc_buffer *c_l[PN_Q4C_MAX_RANK], *c_f[PN_Q4C_MAX_RANK], *h_l[PN_Q4C_MAX_RANK], *y_f[PN_Q4C_MAX_RANK];
+    int share[PN_Q4C_MAX_RANK], first[PN_Q4C_MAX_RANK], w[PN_Q4C_MAX_RANK], o[PN_Q4C_MAX_RANK];
+    RANKS(s, core_l, c_l);
+    RANKS(s, core_f, c_f);
+    RANKS(s, half, h_l);
+    RANKS(s, y, y_f);
+    for (int p = 0; p < R; p++) {
+        const int q = pn_q4c_qsa_slot(g, a->il, p);
+        share[p] = hp->is_recurrent[a->il] ? g->loc[p].nk : q < 0 ? 0 : g->qloc.n_head;
+        first[p] = hp->is_recurrent[a->il] ? g->loc[p].nk0 : q < 0 ? 0 : q * g->qloc.n_head;
+    }
+    const int rec = hp->is_recurrent[a->il];
+    runs_of(g, share, first, rec ? hp->ssm_state : hp->head_dim_k, w, o);
+    const int rc = rec ? pn_q4c_gather(g, s, 0, c_l, c_f, w, o, hp->ssm_dt_rank / hp->ssm_n_group,
                                        hp->ssm_dt_rank * hp->ssm_state, n)
-                       : pn_q4c_gather(g, s, 0, c_l, c_f, g->loc.n_head * hp->head_dim_k, 1,
-                                       hp->n_head * hp->head_dim_k, n);
+                       : pn_q4c_gather(g, s, 0, c_l, c_f, w, o, 1, hp->n_head * hp->head_dim_k, n);
     if (rc != 0)
         return -1;
     pn_q4c_slog_lap(g, PN_Q4L_XCHG);
@@ -825,19 +955,22 @@ static int pc_attn_out(pn_q4c *g, const pn_q4c_piece_arg *a) {
         if (pn_q4c_out_rows(g, &g->die[s][p], p, a->il, n) != 0)
             return -1;
     pn_q4c_slog_lap(g, PN_Q4L_OUT);
-    fc_buffer *const h_l[2] = RANKS(s, half), *const y_f[2] = RANKS(s, y);
-    const int rx = pn_q4c_gather(g, s, 1, h_l, y_f, g->loc.out, 1, hp->n_embd, n);
+    for (int p = 0; p < R; p++) {
+        share[p] = g->loc[p].out;
+        first[p] = g->loc[p].out0;
+    }
+    runs_of(g, share, first, 1, w, o);
+    const int rx = pn_q4c_gather(g, s, 1, h_l, y_f, w, o, 1, hp->n_embd, n);
     pn_q4c_slog_lap(g, PN_Q4L_XCHG);
     return rx;
 }
 
 static int pc_hc_ffn(pn_q4c *g, const pn_q4c_piece_arg *a) {
-    for (int p = 0; p < g->n_rank; p++) {
-        pn_q4c_scratch *sc = &g->die[a->s][p].sc;
-        if (pn_q4c_mix(g, &g->die[a->s][p], &g->layers[p][a->il].hc_ffn, a->cur, sc->inject[0],
-                       sc->inject[1], a->n) != 0)
-            return -1;
-    }
+    const pn_q4c_hc *w[PN_Q4C_MAX_RANK];
+    for (int p = 0; p < g->n_rank; p++)
+        w[p] = &g->layers[p][a->il].hc_ffn;
+    if (pn_q4c_mix_ranks(g, a->s, w, a->cur, 0, 1, a->n) != 0)
+        return -1;
     pn_q4c_slog_lap(g, PN_Q4L_HC);
     return 0;
 }
@@ -850,16 +983,30 @@ static int pc_moe(pn_q4c *g, const pn_q4c_piece_arg *a) {
         if (pn_q4c_moe_up(g, &g->die[s][p], p, a->il, n) != 0)
             return -1;
     pn_q4c_slog_lap(g, PN_Q4L_MOE_UP);
-    fc_buffer *const hl[2] = RANKS(s, hidl), *const hf[2] = RANKS(s, hidf);
-    if (pn_q4c_gather(g, s, 2, hl, hf, g->loc.ff, 1, hp->expert_ff, n * (k + 1)) != 0)
+    fc_buffer *hl[PN_Q4C_MAX_RANK], *hf[PN_Q4C_MAX_RANK], *ml[PN_Q4C_MAX_RANK], *mf[PN_Q4C_MAX_RANK];
+    int share[PN_Q4C_MAX_RANK], first[PN_Q4C_MAX_RANK], w[PN_Q4C_MAX_RANK], o[PN_Q4C_MAX_RANK];
+    RANKS(s, hidl, hl);
+    RANKS(s, hidf, hf);
+    RANKS(s, mol, ml);
+    RANKS(s, mof, mf);
+    for (int p = 0; p < R; p++) {
+        share[p] = g->loc[p].ff;
+        first[p] = g->loc[p].ff0;
+    }
+    runs_of(g, share, first, 1, w, o);
+    if (pn_q4c_gather(g, s, 2, hl, hf, w, o, 1, hp->expert_ff, n * (k + 1)) != 0)
         return -1;
     pn_q4c_slog_lap(g, PN_Q4L_XCHG);
     for (int p = 0; p < R; p++)
         if (pn_q4c_moe_down(g, &g->die[s][p], p, a->il, n) != 0)
             return -1;
     pn_q4c_slog_lap(g, PN_Q4L_MOE_DOWN);
-    fc_buffer *const ml[2] = RANKS(s, mol), *const mf[2] = RANKS(s, mof);
-    if (pn_q4c_gather(g, s, 3, ml, mf, g->loc.out, 1, hp->n_embd, 2 * n) != 0)
+    for (int p = 0; p < R; p++) {
+        share[p] = g->loc[p].out;
+        first[p] = g->loc[p].out0;
+    }
+    runs_of(g, share, first, 1, w, o);
+    if (pn_q4c_gather(g, s, 3, ml, mf, w, o, 1, hp->n_embd, 2 * n) != 0)
         return -1;
     pn_q4c_slog_lap(g, PN_Q4L_XCHG);
     for (int p = 0; p < R; p++)
@@ -915,9 +1062,8 @@ static int layer_attn(pn_q4c *g, int il, int *cur, int pending, int pos, int n) 
         }
         if (pending)
             tap(g, &g->die[s][0], il - 1, g->die[s][0].sc.X[*cur], last);
-        for (int p = 0; p < R; p++)
-            if (pn_q4c_ple_layer(g, &g->die[s][p], p, g->die[s][p].sc.X[*cur], n) != 0)
-                return -1;
+        if (pn_q4c_ple_layer(g, *cur, n) != 0)
+            return -1;
         pending = 0;
         pn_q4c_slog_lap(g, PN_Q4L_PLE);
     }
@@ -957,7 +1103,7 @@ void pn_q4c_sync_all(pn_q4c *g) {
         fc_sync_ctx(g->shard[i].ctx);
 }
 
-/* Embedding of n tokens (on shard 0 with side, else on stage 0 rank 0 and a copy to rank 1). */
+/* Embedding of n tokens (on shard 0 with side, else on stage 0 rank 0 and a copy to every other rank). */
 int pn_q4c_embed_rows(pn_q4c *g, const uint32_t *tokens, int n, int cur) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     const size_t hcd = (size_t)hp->hc_count * (size_t)hp->n_embd * sizeof(float);
@@ -967,9 +1113,16 @@ int pn_q4c_embed_rows(pn_q4c *g, const uint32_t *tokens, int n, int cur) {
     if (pn_q4c_embed(g, d0->ctx, g->embd, d0->sc.tok, d0->sc.mask1, d0->sc.e, tokens, n,
                      d0->sc.X[cur]) != 0)
         return -1;
-    return g->n_rank == 2 ? pn_q4c_xfer(g, d0->ctx, d0->sc.X[cur], g->die[0][1].ctx,
-                                        g->die[0][1].sc.X[cur], (size_t)n * hcd)
-                          : 0;
+    if (pn_q4c_fan_on(g, 0))   /* rank 1 pulls the rows over the board */
+        return pn_q4c_fan_begin(g, 0) != 0 ||
+                       pn_q4c_fan_copy(g, 0, g->die[0][1].sc.X[cur], d0->sc.X[cur], (size_t)n * hcd) != 0
+                   ? -1
+                   : pn_q4c_fan_end(g, 0);
+    for (int p = 1; p < g->n_rank; p++)
+        if (pn_q4c_xfer(g, d0->ctx, d0->sc.X[cur], g->die[0][p].ctx, g->die[0][p].sc.X[cur],
+                        (size_t)n * hcd) != 0)
+            return -1;
+    return 0;
 }
 
 /* Every layer over the pass rows (embedded here without side; with side the caller embeds first).
@@ -1041,6 +1194,7 @@ int pn_q4c_xchg_zero(pn_q4c *g) {
     for (int s = 0; s < pn_q4c_stages(g); s++)
         for (int p = 0; p < g->n_rank; p++)
             rc |= zero_buffer(g->die[s][p].sc.sync);
+    rc |= pn_q4c_tp_reset(g);
     pn_q4c_sync_all(g);
     return rc ? -1 : 0;
 }
@@ -1074,6 +1228,7 @@ int pn_qwen4exp_cuda_reset(pn_qwen4exp_cuda *g) {
         for (int p = 0; p < g->n_rank; p++)
             rc |= zero_buffer(g->die[s][p].sc.sync);
     pn_q4c_sync_all(g);
+    rc |= pn_q4c_tp_reset(g);
     if (rc != 0) {
         fprintf(stderr, "qwen4exp cuda: reset failed\n");
         q->broken = 1;
@@ -1115,10 +1270,13 @@ static int pass(pn_q4c *g, const uint32_t *tokens, int n, float *logits, float *
     if (pn_q4c_trunk(g, tokens, n, pos, &cur, 1) != 0)
         goto fail;
     pn_q4c_slog_gpu(g, last, 1);
+    const pn_q4c_hc *hw[PN_Q4C_MAX_RANK];
+    for (int p = 0; p < g->n_rank; p++)
+        hw[p] = &g->head[p];
+    if (pn_q4c_mix_ranks(g, last, hw, cur, 1, -1, n) != 0)
+        goto fail;
     for (int p = 0; p < g->n_rank; p++) {
         pn_q4c_die *dv = &g->die[last][p];
-        if (pn_q4c_mix(g, dv, &g->head[p], cur, dv->sc.inject[1], NULL, n) != 0)
-            goto fail;
         if (!logits || g->side)
             continue;
         fc_buffer *m_last = n == 1 ? dv->sc.m
@@ -1148,8 +1306,8 @@ static int pass(pn_q4c *g, const uint32_t *tokens, int n, float *logits, float *
     if (logits && g->side)
         pn_q4c_side_read_logits(g, logits);
     for (int p = 0; logits && !g->side && p < g->n_rank; p++)
-        fc_buffer_to_cpu_n(g->die[last][p].sc.logits, logits + (size_t)p * (size_t)g->loc.vocab,
-                           (size_t)g->loc.vocab * sizeof(float));
+        fc_buffer_to_cpu_n(g->die[last][p].sc.logits, logits + (size_t)g->loc[p].vocab0,
+                           (size_t)g->loc[p].vocab * sizeof(float));
     pn_q4c_slog_lap(g, PN_Q4L_READ);
     if (pn_q4c_mk_check(g) != 0)   /* every die drained: a megakernel abort fails the pass */
         goto fail;

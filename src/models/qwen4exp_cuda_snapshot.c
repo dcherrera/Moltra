@@ -53,9 +53,9 @@ uint64_t pn_qwen4exp_cuda_layout(const pn_qwen4exp_cuda *g) {
     f[n++] = g->kv_win;
     f[n++] = g->n_rank;
     f[n++] = g->n_stage;
-    f[n++] = g->loc.n_head_kv;
-    f[n++] = g->loc.nv;
-    f[n++] = g->loc.conv;
+    f[n++] = g->qloc.n_head_kv;
+    f[n++] = g->loc[0].nv;
+    f[n++] = g->loc[0].conv;
     for (int s = 0; s <= g->n_stage; s++)
         f[n++] = g->layer_lo[s];
     return pn_qwen4exp_snap_layout_key(f, n);
@@ -123,7 +123,7 @@ static int walk_rows(pn_q4c *g, walk *w, pn_q4c_layer_state *st, int pos) {
     const size_t row = pn_qwen4exp_kv_row_bytes(g->kv_type, hp->head_dim_k);
     const size_t ie = g->idx_f16 ? 2 : sizeof(float);
     int rc = 0;
-    for (int h = 0; rc == 0 && h < g->loc.n_head_kv; h++) {
+    for (int h = 0; rc == 0 && h < g->qloc.n_head_kv; h++) {
         const size_t off = (size_t)h * (size_t)g->cap * row;
         rc = seg(w, st->k_cache, off, (size_t)pos * row) | seg(w, st->v_cache, off, (size_t)pos * row);
     }
@@ -142,6 +142,8 @@ static int walk_state(pn_q4c *g, walk *w, int full, int pos) {
                      seg(w, st->ssm_state, 0, fc_buffer_size(st->ssm_state));
                 continue;
             }
+            if (pn_q4c_qsa_slot(g, il, p) < 0)   /* this rank holds none of the layer's QSA */
+                continue;
             rc = seg(w, st->raw_ring, 0, fc_buffer_size(st->raw_ring));
             if (rc == 0 && pn_qwen4exp_kv_shadowed(g->kv_type))   /* the fp16 sink + window ring */
                 rc = seg(w, st->k_sink, 0, fc_buffer_size(st->k_sink)) |

@@ -156,7 +156,7 @@ static int parse_output(const jr_value *root, pn_sp_request *req, pn_sp_refusal 
 
 static int parse_numbers(const jr_value *root, pn_sp_request *req, pn_sp_refusal *why)
 {
-    const jr_value *seed = field(root, "seed"), *norm = field(root, "normalize");
+    const jr_value *seed = field(root, "seed"), *norm = field(root, "normalize"), *fast = field(root, "low_latency");
     double d;
 
     if (number_field(root, "speed", 0.5, 2.0, &req->speed, why, "'speed' must be a number from 0.5 to 2.0") != 0 ||
@@ -182,6 +182,11 @@ static int parse_numbers(const jr_value *root, pn_sp_request *req, pn_sp_refusal
         if (jr_kind(norm) != JR_BOOL)
             return refuse(why, 400, "invalid_type", "normalize", "'normalize' must be true or false");
         req->normalize = jr_as_bool(norm, false) ? PN_TTS_NORM_ON : PN_TTS_NORM_OFF;
+    }
+    if (fast) {
+        if (jr_kind(fast) != JR_BOOL)
+            return refuse(why, 400, "invalid_type", "low_latency", "'low_latency' must be true or false");
+        req->low_latency = jr_as_bool(fast, false);
     }
     return 0;
 }

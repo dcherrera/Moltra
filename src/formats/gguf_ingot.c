@@ -276,7 +276,7 @@ static void run_lanes(acquire_job *j, int lanes) {
 int pn_gguf_acquire(pn_gguf_file *file, pn_gguf_tensor_pick pick, void *ctx, int threads) {
     coded_gguf *c = file ? file->coded : NULL;
     if (!c)
-        return 0;
+        return file && file->lazy_acquire ? file->lazy_acquire(file->lazy, pick, ctx) : 0;
     if (threads <= 0) {
         const long n = sysconf(_SC_NPROCESSORS_ONLN);
         threads = n > 0 ? (int)n : 1;
@@ -364,6 +364,8 @@ void pn_gguf_release(pn_gguf_file *file, pn_gguf_tensor_pick pick, void *ctx) {
     if (!c) {
         if (file)
             release_plain(file, pick, ctx);
+        if (file && file->lazy_release)
+            file->lazy_release(file->lazy, pick, ctx);
         return;
     }
     uint8_t *base = file->mmap_base;

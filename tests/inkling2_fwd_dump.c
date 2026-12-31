@@ -11,7 +11,7 @@
  *                   the best unchosen key (fp32; 0 on the card, which does not report them).
  *
  *   inkling2_fwd_dump MODEL.gguf TOKENS OUT POSITIONS [--threads N] [--bf16-moe] [--bf16-dense] [--bf16-attn MASK]
- *                     [--sum-order N] [--probe-attn FLAGS] [--mix-card] [--shadow FILE] [--card] [--dense] [--topn N] [--attn] [--proj] [--pre] [--stream N]
+ *                     [--sum-order N] [--probe-attn FLAGS] [--mix-card] [--shadow FILE] [--replay] [--card] [--dense] [--topn N] [--attn] [--proj] [--pre] [--stream N]
  *
  * MODEL: the metadata GGUF with PN_FTTW_ORACLE=<release .fttw>. TOKENS: ids or a ".txt" prompt
  * (inkling2_tokens.h). --bf16-moe: the CPU forward rounds the MoE operands as the card does (the bf16-operand
@@ -24,6 +24,8 @@
  * (foundry tt/tests/ft_tt_ikres_model.h): the card stream's emulation.
  * --shadow FILE (CPU only): at every visit, each inkling2_attnprobe.h variant's attention carried to that visit's
  * router, one record a visit to FILE; the trajectory and the three files are unchanged by it.
+ * --replay with --shadow (USE_TT builds): the card open for the shadow's kind-7 variants only (pn_ik_tt_replay: the
+ * FFN mix and the router replayed there on the shadow's own states); the forward stays the CPU's.
  * --card: the MoE of every
  * visit runs on the p150 (inkling2_tt.h; USE_TT builds), over the same FTTW; --dense with it: the dense matmuls
  * too (PN_IK_TT_DENSE); --topn N with both: the head on the card too (PN_IK_TT_HEAD), only its top N crossing (the
@@ -134,7 +136,7 @@ int main(int argc, char **argv) {
     pn_ik_state *s;
     route_sink route = {0};
     FILE *shadow = NULL;
-    int n = 0, *tokens, positions, card = 0, dense = 0, topn = 0, attn = 0, proj = 0, pre = 0, stream = 0, threads = 1, failed = 0;
+    int n = 0, *tokens, positions, card = 0, replay = 0, dense = 0, topn = 0, attn = 0, proj = 0, pre = 0, stream = 0, threads = 1, failed = 0;
     float *logits;
     uint64_t h = 0xcbf29ce484222325ull, ha = 0xcbf29ce484222325ull;
     struct timespec t0, t1;
@@ -146,7 +148,7 @@ int main(int argc, char **argv) {
 
     if (argc < 5) {
         fprintf(stderr, "usage: %s MODEL.gguf TOKENS OUT POSITIONS [--threads N] [--bf16-moe] [--bf16-dense] [--bf16-attn MASK] "
-                        "[--sum-order N] [--probe-attn FLAGS] [--mix-card] [--shadow FILE] [--card] [--dense] "
+                        "[--sum-order N] [--probe-attn FLAGS] [--mix-card] [--shadow FILE] [--replay] [--card] [--dense] "
                         "[--topn N] [--attn] [--proj] [--pre]\n", argv[0]);
         return 2;
     }
@@ -182,6 +184,8 @@ int main(int argc, char **argv) {
         }
         else if (strcmp(argv[a], "--card") == 0)
             card = 1;
+        else if (strcmp(argv[a], "--replay") == 0)
+            replay = 1;
         else if (strcmp(argv[a], "--dense") == 0)
             dense = 1;
         else if (strcmp(argv[a], "--topn") == 0 && a + 1 < argc)
@@ -225,6 +229,14 @@ int main(int argc, char **argv) {
             return fprintf(stderr, "--shadow: CPU only\n"), 2;
     } else if (topn || attn || proj || pre || stream) {
         return fprintf(stderr, "--topn / --attn: need --card --dense\n"), 2;
+    }
+    if (replay) {
+#ifdef USE_TT
+        if (!shadow || card || !(tt = pn_ik_tt_open(m, getenv("PN_FTTW_ORACLE"), 0u)) || pn_ik_tt_replay(tt) != 0)
+            return fprintf(stderr, "--replay: needs --shadow, no --card, PN_FTTW_ORACLE and the card\n"), 1;
+#else
+        return fprintf(stderr, "--replay: built without USE_TT\n"), 2;
+#endif
     }
     tokens = inkling2_tokens(m, argv[2], &n);
     if (!tokens || n == 0)

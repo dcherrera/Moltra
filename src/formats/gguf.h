@@ -130,6 +130,13 @@ typedef struct {
      * data is PROT_NONE until pn_gguf_acquire decodes it. NULL for a plain GGUF. */
     void *coded;
     void (*coded_close)(void *coded);
+    /* A plain in-memory file whose tensors are written on demand (a lazy llama_view.c view):
+     * pn_gguf_acquire calls lazy_acquire with its pick, pn_gguf_release calls lazy_release after
+     * dropping the pages, pn_gguf_close calls lazy_close. NULL otherwise. */
+    void *lazy;
+    int (*lazy_acquire)(void *lazy, bool (*pick)(const char *name, void *ctx), void *ctx);
+    void (*lazy_release)(void *lazy, bool (*pick)(const char *name, void *ctx), void *ctx);
+    void (*lazy_close)(void *lazy);
     int fd;                         /* File descriptor */
 } pn_gguf_file;
 

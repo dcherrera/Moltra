@@ -144,7 +144,7 @@ static void attach_models(pn_hw_unit *u, const mr_info *models, int n_models)
             if (u->n_models++ == 0)
                 snprintf(u->model, sizeof(u->model), "%s", models[m].name);
             u->n_llm += !(models[m].speech || models[m].transcription || models[m].music ||
-                          models[m].interpolation);
+                          models[m].interpolation || models[m].image);
         }
     }
 }

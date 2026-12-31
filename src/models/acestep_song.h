@@ -43,6 +43,8 @@ void pn_acestep_model_close(pn_acestep_model *m);
 typedef struct {
     pn_ace_prompt_in prompt;  /* caption, lyrics ("" = instrumental), language, key, time signature, bpm, duration */
     int plan;                 /* 1: the LM plans (needs the LM); 0: DiT-only */
+    const int *codes;         /* given 5 Hz codes (0 .. 63,999): the DiT uses them and no LM runs; NULL: none */
+    int n_codes;
     pn_ace_lm_opts lm;
     pn_ace_sample_opts sample;
     int vae_chunk, vae_overlap;  /* 0: the defaults */
@@ -50,6 +52,19 @@ typedef struct {
 
 /** Defaults: plan on, LM and sampler defaults, seed 0. */
 void pn_acestep_song_defaults(pn_acestep_song_req *r);
+
+struct jr_value;
+
+/**
+ * Fields of an acestep.cpp request JSON (`moltra music --request`) into r: caption, lyrics, vocal_language, keyscale,
+ * timesignature, duration, bpm, seed, thinking, inference_steps, shift, dcw_mode / dcw_scaler / dcw_high_scaler, and
+ * audio_codes (the reference LM's codes: they turn the plan off). *codes gets them malloc'd (NULL without); strings
+ * stay owned by j. 0, or -1 (not an object, a bad code, an unknown DCW mode).
+ */
+int pn_acestep_song_req_read(const struct jr_value *j, pn_acestep_song_req *r, int **codes);
+
+/** "off", "low", "high", "double" or "pix" into *mode. 0 or -1. */
+int pn_acestep_dcw_mode_parse(const char *name, pn_ace_dcw_mode *mode);
 
 typedef struct {
     float *pcm;             /* interleaved [frames][channels] */

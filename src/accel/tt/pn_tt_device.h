@@ -1589,6 +1589,10 @@ void pn_tt_device_idle_clock(pn_tt_device *device, int stage, double tokens);
 /** The census: the dense group's members' busy clocks (control words 12-15: last end stamp, busy, idle,
  *  count; cycles >> 4) into w, at most max. The count read. */
 uint32_t pn_tt_device_group_busy(pn_tt_device *device, uint32_t (*w)[4], uint32_t max);
+/** CENSUS: the reduce residencies' (the norms) and the eltwise residencies' busy words (control words 12-15), member
+ *  0 first; how many were read. */
+uint32_t pn_tt_device_reduce_busy(pn_tt_device *device, uint32_t (*w)[4], uint32_t max);
+uint32_t pn_tt_device_eltwise_busy(pn_tt_device *device, uint32_t (*w)[4], uint32_t max);
 
 struct ft_tt_queue;
 

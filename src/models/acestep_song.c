@@ -121,17 +121,28 @@ int pn_acestep_song_make(pn_acestep_model *m, const pn_acestep_song_req *r, pn_a
                          pn_acestep_progress_fn progress, void *user)
 {
     memset(out, 0, sizeof(*out));
-    if (r->plan && !m->lm_f) {
+    const int given = r->codes && r->n_codes > 0;
+    if (r->plan && !given && !m->lm_f) {
         pn_logf("acestep: a planned song needs the LM (open the model with it, or plan off)\n");
         return -1;
     }
     if (pn_ace_lm_meta_from(&out->plan, &r->prompt) != 0)
         return -1;
+    if (given && out->plan.duration_s <= 0)
+        out->plan.duration_s = (double)r->n_codes / PN_ACE_LM_CODES_PER_SECOND;
     if (!r->plan && out->plan.duration_s <= 0)
         out->plan.duration_s = PN_ACE_DEFAULT_DURATION;
     relay_t rl = { progress, user, "plan", 0, (int)(out->plan.duration_s * PN_ACE_LM_CODES_PER_SECOND) };
     int rc = 0;
-    if (r->plan) {
+    if (given) {
+        if (!(out->codes = malloc(sizeof(int) * (size_t)r->n_codes))) {
+            rc = -1;
+            goto fail;
+        }
+        memcpy(out->codes, r->codes, sizeof(int) * (size_t)r->n_codes);
+        out->n_codes = r->n_codes;
+    }
+    else if (r->plan) {
         rc = pn_ace_lm_plan(&m->lm, &out->plan, &r->lm, &out->codes, &out->n_codes, relay_count, &rl);
         if (rc != 0)
             goto fail;

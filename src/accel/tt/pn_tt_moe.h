@@ -306,8 +306,25 @@ int pn_tt_moe_down_rows(pn_tt_device *device, const pn_tt_moe_stack *down,
 /** The rows-mode scale buffer (resident_matmul_moe_protocol.h layout). */
 const pn_tt_activation *pn_tt_moe_scale_buffer(const pn_tt_device *device);
 
-/** Wait for every issued expert descriptor. @return 0, or -1 (the token is failed). */
+/** Wait for every issued expert descriptor (and settle a bridged scale). @return 0, or -1 (the
+ *  token is failed). */
 int pn_tt_moe_await(pn_tt_device *device);
+
+/**
+ * THE MoE BRIDGE, between an unawaited gate/up phase and the scale multiply (`function`,
+ * `tile_count` tiles) the caller issues next: that eltwise descriptor waits on the card for
+ * member 0 (whose PULL covers every member), it is deferred, and every member's next down
+ * descriptor waits on the card for it. pn_tt_moe_await() after down then proves and settles
+ * all of it: one host wait a visit in place of three. Same bytes at the same addresses.
+ * @return 0 (gated), 1 (not bridgeable now: the phase carried no pull, the multiply splits
+ *         over several members, or the eltwise residency is about to idle-retire; the caller
+ *         awaits gate/up first, as without the bridge), or -1
+ */
+int pn_tt_moe_bridge_scale(pn_tt_device *device, uint32_t tile_count, uint32_t function);
+
+/** Visits bridged so far, and refused (the 1 above) by reason: [0] the phase carried no pull,
+ *  [1] the multiply splits over several members, [2] the eltwise residency was not ready. */
+void pn_tt_moe_bridge_counts(const pn_tt_device *device, uint64_t *bridged, uint64_t refused[3]);
 
 /**
  * Read the routing slot back (gates and diagnostics only; the forward never does).
@@ -325,6 +342,10 @@ const char *pn_tt_moe_core_holder(const pn_tt_device *device, uint32_t core,
 
 /** One line: routes, expert descriptors, host wall in each phase. */
 void pn_tt_moe_report(const pn_tt_device *device, double tokens);
+
+/** CENSUS: every expert member's busy words (control words 12-15) into w (how many were read), and the router's
+ *  into `router` (*have_router 1 when read). */
+uint32_t pn_tt_moe_busy(pn_tt_device *device, uint32_t (*w)[4], uint32_t max, uint32_t router[4], int *have_router);
 
 #endif /* USE_TT */
 #endif /* PN_TT_MOE_H */
