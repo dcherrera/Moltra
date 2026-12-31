@@ -377,6 +377,20 @@ int pn_qwen4exp_cuda_commit(pn_qwen4exp_cuda *g, int seq, int n_accept);
  */
 uint64_t pn_qwen4exp_cuda_seq_digest(pn_qwen4exp_cuda *g, int seq);
 
+/** Parts of pn_qwen4exp_cuda_weight_digest. */
+enum { PN_Q4C_WD_HC, PN_Q4C_WD_GDN, PN_Q4C_WD_QSA, PN_Q4C_WD_MOE, PN_Q4C_WD_EXPERTS, PN_Q4C_WD_PARTS };
+
+/**
+ * Test probe: a digest (FNV-1a 64) of the device bytes of one part of trunk layer il's weights on
+ * rank p (HC mixers, GDN, QSA, router + shared expert, routed experts); il == n_layer: the head
+ * (its HC mixer under PN_Q4C_WD_HC, lm_head under PN_Q4C_WD_MOE). Two loads with equal digests
+ * hold equal weights.
+ * @return  The digest (the empty digest when the rank holds none of that part), or 0 (bad il / p,
+ *          host memory)
+ * Thread-safe: no. Reentrant: no. Signal-safe: no
+ */
+uint64_t pn_qwen4exp_cuda_weight_digest(pn_qwen4exp_cuda *g, int il, int p, int part);
+
 /** 1 when the handle has the MTP head (opts.mtp), else 0. */
 int pn_qwen4exp_cuda_has_mtp(const pn_qwen4exp_cuda *g);
 

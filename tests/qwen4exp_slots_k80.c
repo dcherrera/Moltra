@@ -61,7 +61,8 @@
  *         steps; after the prefill and after each step every trunk layer's residual and the logits
  *         go to the file $QWEN4EXP_TAPS (raw floats). With $QWEN4EXP_TAPS_REF (an earlier taps file,
  *         e.g. another layout's) each point prints "TAPS at=.. first_layer=.. max_rel=..": the
- *         first layer that is not bit-identical (-1: none), and "TAPS_RULE PASS|FAIL".
+ *         first layer that is not bit-identical (-1: none) and "TAPS_DIFF .." (where it differs),
+ *         and "TAPS_RULE PASS|FAIL". $QWEN4EXP_WHASH=1: first "WHASH il=.. p=.." (weight digests).
  * Every mode prints the per-sequence bytes on the fullest trunk die and each die's used MiB.
  * Argus Assay lines: gate_bits_rows / gate_rows / gate_flips / gate_ties / gate_lp_max (results);
  * agg_tps / slot_tps / step_ms at step=N; solo_tps; fit_seqs, seq_mib, die<i>_mib (results);
@@ -995,8 +996,26 @@ static int taps_point(run_ctx *r, int at, const float *lg, FILE *out, FILE *ref,
             dmax = fmax(dmax, fabs((double)x[i] - (double)buf[i]));
             xmax = fmax(xmax, fabs((double)buf[i]));
         }
-        if (first < 0 && memcmp(x, buf, n * sizeof(float)) != 0)
-            first = il;
+        if (first < 0 && memcmp(x, buf, n * sizeof(float)) != 0) {
+            first = il;   /* where it differs: the count, then up to 8 runs of float positions */
+            size_t nd = 0;
+            char runs[256] = "";
+            int nr = 0;
+            for (size_t i = 0; i < n; i++) {
+                if (memcmp(&x[i], &buf[i], sizeof(float)) == 0)
+                    continue;
+                size_t j = i;
+                while (j + 1 < n && memcmp(&x[j + 1], &buf[j + 1], sizeof(float)) != 0)
+                    j++;
+                if (nr++ < 8) {
+                    const size_t ln = strlen(runs);
+                    snprintf(runs + ln, sizeof(runs) - ln, " %zu-%zu", i, j);
+                }
+                nd += j - i + 1;
+                i = j;
+            }
+            printf("TAPS_DIFF at=%d layer=%d n=%zu of %zu runs=%d:%s\n", at, il, nd, n, nr, runs);
+        }
         rel = fmax(rel, xmax > 0 ? dmax / xmax : dmax);
     }
     if (ref)
@@ -1015,6 +1034,18 @@ static int run_taps(run_ctx *r, const int *lens) {
     FILE *out = path ? fopen(path, "wb") : NULL, *ref = rpath ? fopen(rpath, "rb") : NULL;
     uint32_t *ids = malloc((size_t)lens[0] * sizeof(uint32_t));
     float *lg = malloc((size_t)r->V * sizeof(float)), *buf = malloc(big * sizeof(float));
+    const char *wh = getenv("QWEN4EXP_WHASH");   /* 1: every layer's weight digests first, per rank */
+    for (int il = 0; wh && wh[0] == '1' && il <= hp->n_layer; il++)
+        for (int p = 0; p < 2 * PN_QWEN4EXP_CUDA_MAX_STAGES; p++) {
+            uint64_t d[PN_Q4C_WD_PARTS];
+            for (int part = 0; part < PN_Q4C_WD_PARTS; part++)
+                d[part] = pn_qwen4exp_cuda_weight_digest(r->g, il, p, part);
+            if (!d[0])
+                break;   /* past the last rank */
+            printf("WHASH il=%d p=%d hc=%016llx gdn=%016llx qsa=%016llx moe=%016llx exp=%016llx\n", il, p,
+                   (unsigned long long)d[0], (unsigned long long)d[1], (unsigned long long)d[2],
+                   (unsigned long long)d[3], (unsigned long long)d[4]);
+        }
     int ok = out && (!rpath || ref) && ids && lg && buf && pn_qwen4exp_cuda_seqs(r->g, 1) == 0 &&
              prefill_seq(r, 0, 0, lens[0], ids, lg) == 0;
     int diff = 0;

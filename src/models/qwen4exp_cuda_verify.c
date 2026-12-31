@@ -472,4 +472,68 @@ uint64_t pn_qwen4exp_cuda_seq_digest(pn_qwen4exp_cuda *g, int seq) {
     return rc == 0 ? h : 0;
 }
 
+/* Every byte of buffer b (NULL: nothing), hashed in pieces of `piece` bytes. 0 or -1. */
+static int hash_buf(uint64_t *h, fc_cuda_ctx *c, fc_buffer *b, uint8_t *tmp, size_t piece) {
+    const size_t n = fc_buffer_size(b);
+    for (size_t at = 0; at < n; at += piece)
+        if (hash_dev(h, c, b, at, n - at < piece ? n - at : piece, tmp) != 0)
+            return -1;
+    return 0;
+}
+
+uint64_t pn_qwen4exp_cuda_weight_digest(pn_qwen4exp_cuda *g, int il, int p, int part) {
+    if (!g || il < 0 || il > g->m->hp.n_layer || p < 0 || p >= g->n_rank || part < 0 || part >= PN_Q4C_WD_PARTS)
+        return 0;
+    enum { PIECE = 64 << 20, MAXB = 16 };
+    fc_buffer *b[MAXB] = { NULL };
+    int nb = 0;
+    fc_cuda_ctx *c;
+    if (il == g->m->hp.n_layer) {   /* the head */
+        const pn_q4c_hc *hc = &g->head[p];
+        c = g->die[pn_q4c_stages(g) - 1][p].ctx;
+        if (part == PN_Q4C_WD_HC) {
+            b[nb++] = hc->gamma, b[nb++] = hc->down, b[nb++] = hc->inject, b[nb++] = hc->up;
+        } else if (part == PN_Q4C_WD_MOE) {
+            b[nb++] = g->lm_head[p].buf;
+        }
+    } else {
+        const pn_q4c_layer *l = &g->layers[p][il];
+        c = l->ctx;
+        switch (part) {
+        case PN_Q4C_WD_HC:
+            b[nb++] = l->hc_attn.gamma, b[nb++] = l->hc_attn.down, b[nb++] = l->hc_attn.inject;
+            b[nb++] = l->hc_attn.up, b[nb++] = l->hc_ffn.gamma, b[nb++] = l->hc_ffn.down;
+            b[nb++] = l->hc_ffn.inject, b[nb++] = l->hc_ffn.up;
+            break;
+        case PN_Q4C_WD_GDN:
+            b[nb++] = l->gdn.qkv.buf, b[nb++] = l->gdn.z.buf, b[nb++] = l->gdn.beta.buf;
+            b[nb++] = l->gdn.alpha.buf, b[nb++] = l->gdn.out.buf, b[nb++] = l->gdn.conv1d;
+            b[nb++] = l->gdn.dt, b[nb++] = l->gdn.a, b[nb++] = l->gdn.norm;
+            break;
+        case PN_Q4C_WD_QSA:
+            b[nb++] = l->qsa.q.buf, b[nb++] = l->qsa.k.buf, b[nb++] = l->qsa.v.buf, b[nb++] = l->qsa.o.buf;
+            b[nb++] = l->qsa.idx_q.buf, b[nb++] = l->qsa.idx_k.buf, b[nb++] = l->qsa.q_norm;
+            b[nb++] = l->qsa.k_norm, b[nb++] = l->qsa.idx_q_norm, b[nb++] = l->qsa.idx_k_norm;
+            break;
+        case PN_Q4C_WD_MOE:
+            b[nb++] = l->moe.router.buf, b[nb++] = l->moe.gate_shexp.buf, b[nb++] = l->moe.up_shexp.buf;
+            b[nb++] = l->moe.down_shexp.buf, b[nb++] = l->moe.gate_inp_shexp;
+            break;
+        default:   /* PN_Q4C_WD_EXPERTS: the grouped form (the dense fallback is not hashed) */
+            b[nb++] = l->moe.gate_all, b[nb++] = l->moe.up_all, b[nb++] = l->moe.down_all;
+            break;
+        }
+    }
+    uint64_t h = 1469598103934665603ull;
+    uint8_t *tmp = nb ? malloc(PIECE) : NULL;
+    int rc = nb == 0 || (tmp && c) ? 0 : -1;
+    for (int i = 0; rc == 0 && i < nb; i++) {
+        const uint64_t n = fc_buffer_size(b[i]);
+        h = fnv(h, &n, sizeof(n));
+        rc = hash_buf(&h, c, b[i], tmp, PIECE);
+    }
+    free(tmp);
+    return rc == 0 ? h : 0;
+}
+
 #endif /* USE_CUDA */
