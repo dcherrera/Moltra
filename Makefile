@@ -3687,6 +3687,10 @@ tests/gate_qwen3_asr_metal: tests/gate_qwen3_asr_metal.c $(PN_OBJ) $(FOUNDRY_OBJ
 tests/test_asr_stream_route_e2e: tests/test_asr_stream_route_e2e.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_asr_stream_route_e2e.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# `moltra serve --model <speech model> --max-sessions N`: a state per live dictation (forked serve, tiny model, CPU).
+tests/test_asr_serve_pool: tests/test_asr_serve_pool.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_asr_serve_pool.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # The zero-on-demand KV ring (a die-resident speech model's host ring): residency, zeroing, admission,
 # and the tiny Qwen3-ASR model transcribing the same with it.
 tests/test_llama_kv_lazy: tests/test_llama_kv_lazy.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
