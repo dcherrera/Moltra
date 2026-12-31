@@ -6,7 +6,9 @@
  *         hidden matches llama.c's own logits; the row-restricted head equals the full head on its rows (bit for
  *         bit); the codes phase gives exactly int(duration * 5) codes in 0 .. 63,999, the same for the same seed
  *         and not for another; teacher forcing's first row is the codes prompt's logits; the plan phase under the
- *         state machine fills the missing fields with values from their sets and keeps the given ones.
+ *         state machine fills the missing fields with values from their sets and keeps the given ones. On a CUDA
+ *         build, the LM on die 0: a zero-on-demand host KV ring, only the arena admitted, logits as the CPU's.
+ *         Red proof: ACE_RED=2 (the attach keeps the eager ring) fails the die part.
  *
  * @status Done.
  * @issues None
@@ -21,8 +23,10 @@
 #include "tt/convert/ft_gguf_write.h"
 
 #include "../src/core/engine.h"
+#include "../src/core/mem/pn_session_host_fit.h"
 #include "../src/formats/gguf.h"
 #include "../src/formats/gguf_kv_write.h"
+#include "../src/models/acestep.h"
 #include "../src/models/acestep_lm.h"
 #include "../src/models/llama.h"
 
@@ -163,6 +167,46 @@ static void test_bf16_view(pn_gguf_file *f, const pn_ace_lm_meta *m)
     pn_ace_lm_free(&b);
 }
 
+/* The LM attached to a CUDA die (pn_ace_backend_cuda's lm_attach): each row's host KV ring is zero-on-demand and
+ * host admission charges only the arena, and its codes-prompt logits match the CPU's. CPU builds: skipped. */
+static void test_die_lm(pn_gguf_file *f, const pn_ace_lm_meta *m)
+{
+#ifdef USE_CUDA
+    char why[256] = "";
+    pn_ace_backend be;
+    pn_ace_lm d;
+    if (pn_ace_backend_cuda(0, &be, why, sizeof(why)) != 0 ||
+        pn_ace_lm_load_ex(&d, f, 1024, PN_LLAMA_VIEW_BF16, be.lm_attach) != 0) {
+        printf("test_acestep_lm: die part skipped (%s)\n", *why ? why : "the LM did not attach");
+        return;
+    }
+    const pn_config *cfg = &d.model->config;
+    CHECK(cfg->host_kv_lazy == 1, "the LM on the die keeps an eager host KV ring");
+    CHECK(pn_session_host_bytes(cfg) == (uint64_t)pn_dense_arena_bytes(cfg),
+          "host admission charges %llu bytes, not just the arena's %zu", (unsigned long long)pn_session_host_bytes(cfg),
+          pn_dense_arena_bytes(cfg));
+    pn_state *st = pn_state_new(d.model);
+    const pn_llama_kv_cache *kv = st ? (const pn_llama_kv_cache *)st->kv_cache : NULL;
+    CHECK(kv && kv->lazy_map, "a row's host KV ring is not zero-on-demand");
+    if (st)
+        pn_state_free(st);
+    int *ids = NULL, n = 0;
+    pn_ace_lm_prompt(LM.tok, m, PN_ACE_LM_CODES, &ids, &n);
+    float *x = malloc(sizeof(float) * TINY_VOCAB), *y = malloc(sizeof(float) * TINY_VOCAB);
+    CHECK(pn_ace_lm_prompt_logits(&LM, ids, n, x) == 0 && pn_ace_lm_prompt_logits(&d, ids, n, y) == 0, "die logits");
+    double e = 0, mag = 0;
+    for (int v = 0; v < TINY_VOCAB; v++)
+        e = fmax(e, fabs(x[v] - y[v])), mag = fmax(mag, fabs(x[v]));
+    CHECK(e <= 1e-3 * fmax(1.0, mag), "die vs CPU logits: %.3g (magnitude %.3g)", e, mag);
+    printf("test_acestep_lm: die LM: lazy ring, %zu bytes admitted, logits vs CPU max diff %.3g\n",
+           (size_t)pn_session_host_bytes(cfg), e);
+    free(x), free(y), free(ids);
+    pn_ace_lm_free(&d);
+#else
+    (void)f, (void)m;
+#endif
+}
+
 int main(void)
 {
     const char *dir = "build/test_acestep_lm";
@@ -182,6 +226,7 @@ int main(void)
     pn_ace_lm_meta_from(&m, &in);
     test_head(&m);
     test_bf16_view(f, &m);
+    test_die_lm(f, &m);
     test_codes(&m);
     pn_ace_lm_meta_free(&m);
     test_plan_fills();

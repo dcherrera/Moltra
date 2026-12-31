@@ -64,6 +64,9 @@ static int lm_attach(pn_model *lm)
         !pn_llama_cuda_attention_on_die(lm) || pn_llama_kv_sets(lm, ACE_LM_KV_SETS) != 0)
         return -1;
     lm->forward = pn_llama_forward_cuda;
+#if !defined(PN_ACE_CUDA_RED) || PN_ACE_CUDA_RED != 2   /* red 2: the eager ring stays */
+    lm->config.host_kv_lazy = 1;   /* the KV lives on the die: each row's host ring is zero-on-demand, not charged */
+#endif
     pn_dit_cuda_mem(&free1, &total);
     fprintf(stderr, "acestep: LM on the die: %.0f MiB, %.0f of %.0f MiB free\n", (double)(free0 - free1) / 1048576.0,
             (double)free1 / 1048576.0, (double)total / 1048576.0);
