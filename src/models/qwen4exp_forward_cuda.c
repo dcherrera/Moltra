@@ -856,21 +856,32 @@ static void tap(pn_q4c *g, pn_q4c_die *dv, int il, fc_buffer *X, int row) {
 }
 
 /* Stage s - 1 -> s, every rank: n rows of the residual X[cur] and, when pending, of the block
- * output y and its inject logits, into the same buffers of the next stage's die. */
+ * output y and its inject logits, into the same buffers of the next stage's die. The ranks of a
+ * stage hold the same rows, so with the on-board fan-out only rank 0's cross the host and stage
+ * s's rank 1 pulls them from its rank 0. */
 static int stage_handoff(pn_q4c *g, int s, int cur, int pending, int n) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     const size_t F = sizeof(float), hcd = (size_t)hp->hc_count * (size_t)hp->n_embd;
-    const size_t rows = (size_t)n;
-    for (int p = 0; p < g->n_rank; p++) {
+    const size_t rows = (size_t)n, xb = rows * hcd * F, yb = rows * (size_t)hp->n_embd * F;
+    const size_t ib = rows * (size_t)hp->hc_count * F;
+    const int fan = pn_q4c_fan_on(g, s);
+    for (int p = 0; p < (fan ? 1 : g->n_rank); p++) {
         pn_q4c_die *a = &g->die[s - 1][p], *b = &g->die[s][p];
-        if (pn_q4c_xfer(g, a->ctx, a->sc.X[cur], b->ctx, b->sc.X[cur], rows * hcd * F) != 0)
+        if (pn_q4c_xfer(g, a->ctx, a->sc.X[cur], b->ctx, b->sc.X[cur], xb) != 0)
             return -1;
-        if (pending && (pn_q4c_xfer(g, a->ctx, a->sc.y, b->ctx, b->sc.y, rows * (size_t)hp->n_embd * F) ||
-                        pn_q4c_xfer(g, a->ctx, a->sc.inject[1], b->ctx, b->sc.inject[1],
-                                    rows * (size_t)hp->hc_count * F)))
+        if (pending && (pn_q4c_xfer(g, a->ctx, a->sc.y, b->ctx, b->sc.y, yb) ||
+                        pn_q4c_xfer(g, a->ctx, a->sc.inject[1], b->ctx, b->sc.inject[1], ib)))
             return -1;
     }
-    return 0;
+    if (!fan)
+        return 0;
+    pn_q4c_scratch *b0 = &g->die[s][0].sc, *b1 = &g->die[s][1].sc;
+    if (pn_q4c_fan_begin(g, s) != 0 || pn_q4c_fan_copy(g, s, b1->X[cur], b0->X[cur], xb) != 0)
+        return -1;
+    if (pending && (pn_q4c_fan_copy(g, s, b1->y, b0->y, yb) != 0 ||
+                    pn_q4c_fan_copy(g, s, b1->inject[1], b0->inject[1], ib) != 0))
+        return -1;
+    return pn_q4c_fan_end(g, s);
 }
 
 /* buf of every rank's die of stage s, into a[PN_Q4C_MAX_RANK] */
@@ -1053,9 +1064,8 @@ static int layer_attn(pn_q4c *g, int il, int *cur, int pending, int pos, int n) 
         }
         if (pending)
             tap(g, &g->die[s][0], il - 1, g->die[s][0].sc.X[*cur], last);
-        for (int p = 0; p < R; p++)
-            if (pn_q4c_ple_layer(g, &g->die[s][p], p, g->die[s][p].sc.X[*cur], n) != 0)
-                return -1;
+        if (pn_q4c_ple_layer(g, *cur, n) != 0)
+            return -1;
         pending = 0;
         pn_q4c_slog_lap(g, PN_Q4L_PLE);
     }
@@ -1105,6 +1115,11 @@ int pn_q4c_embed_rows(pn_q4c *g, const uint32_t *tokens, int n, int cur) {
     if (pn_q4c_embed(g, d0->ctx, g->embd, d0->sc.tok, d0->sc.mask1, d0->sc.e, tokens, n,
                      d0->sc.X[cur]) != 0)
         return -1;
+    if (pn_q4c_fan_on(g, 0))   /* rank 1 pulls the rows over the board */
+        return pn_q4c_fan_begin(g, 0) != 0 ||
+                       pn_q4c_fan_copy(g, 0, g->die[0][1].sc.X[cur], d0->sc.X[cur], (size_t)n * hcd) != 0
+                   ? -1
+                   : pn_q4c_fan_end(g, 0);
     for (int p = 1; p < g->n_rank; p++)
         if (pn_q4c_xfer(g, d0->ctx, d0->sc.X[cur], g->die[0][p].ctx, g->die[0][p].sc.X[cur],
                         (size_t)n * hcd) != 0)
