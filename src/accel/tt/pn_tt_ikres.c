@@ -24,12 +24,14 @@
 #define IKRES_PROGRAM "ikres"
 #define IKRES_CORE_ENV "PN_IK_TT_STREAM_CORE"
 #define IKRES_CORE_DEFAULT 63u /* beside the MoE (0-47), the eltwise split (48, 49, 58-62, 112), ikattn (50-57) */
+#define IKRES_MIX32_ENV "PN_IK_TT_MIX32" /* 1: every depth mix at three pieces throughout (kIrFlagMix32) */
 
 struct pn_tt_ikres {
     pn_tt_device *device;
     uint32_t strip_tiles, vector_tiles, vectors;
     pn_tt_residency member;
     uint32_t core;   /* the member's core (its re-arm) */
+    uint32_t mix32;  /* PN_IK_TT_MIX32 at arm */
     uint64_t rearms; /* re-arms after an idle retire */
     ft_tt_buffer pool, constants, vbuf; /* vbuf: ADD's uploaded v */
     uint16_t *host;                     /* one vector's (or the largest constant's) tiles */
@@ -71,6 +73,7 @@ static ft_tt_op_ikres_common ikr_common(const pn_tt_ikres *r) {
     /* RED PROOFS: ikres_lo the mix's rows at bf16 (their lo pieces zeroed); ikres_mask every mix over the pool's
      * stale rows too (the mask of eight rows whatever the row count) */
     c.red = (pn_tt_red("ikres_lo") ? 1u : 0u) | (pn_tt_red("ikres_mask") ? 4u : 0u);
+    c.mix32 = r->mix32;
     return c;
 }
 
@@ -159,6 +162,9 @@ pn_tt_ikres *pn_tt_ikres_arm(pn_tt_device *device, uint32_t strip_tiles, uint32_
         return NULL;
     r->device = device;
     r->strip_tiles = strip_tiles;
+    r->mix32 = getenv(IKRES_MIX32_ENV) && strcmp(getenv(IKRES_MIX32_ENV), "0") != 0 ? 1u : 0u;
+    if (r->mix32)
+        fprintf(stderr, "pn_tt: ikres: the depth mixes at three pieces (%s)\n", IKRES_MIX32_ENV);
     r->vector_tiles = ft_tt_op_ikres_vector_tiles(strip_tiles);
     r->vectors = vectors;
     r->host_values = (size_t)3u * strip_tiles * FT_TT_OP_IKRES_TILE_VALUES; /* >= the taps, queries, gamma */
@@ -305,6 +311,43 @@ int pn_tt_ikres_mix(pn_tt_ikres *r, const uint32_t *rows, uint32_t nr, uint32_t 
                                  words) != FT_TT_OK)
         return -1;
     return ikr_run(r, words);
+}
+
+int pn_tt_ikres_mix_pool(pn_tt_ikres *r, const uint32_t *rows, uint32_t nr, uint32_t nq, const pn_tt_ikres_buffer *queries,
+                         const pn_tt_activation *outputs, uint32_t pool_out) {
+    const ft_tt_op_ikres_common c = ikr_common(r);
+    const ft_tt_op_operand qo = ikr_operand(r, queries->bank, queries->address), oo = pn_tt_operand(r->device, outputs);
+    uint32_t words[FT_TT_OP_IKRES_WORDS];
+
+    for (uint32_t i = 0; i < nr; i++)
+        if (rows[i] >= r->vectors)
+            return -1;
+    if (pool_out + nq > r->vectors || outputs->tile_count < nq * r->strip_tiles ||
+        ft_tt_op_ikres_mix_pool_words(&c, rows, nr, nq, &qo, &oo, r->strip_tiles * PN_TT_TILE_BF16, pool_out, words) !=
+            FT_TT_OK)
+        return -1;
+    return ikr_run(r, words);
+}
+
+int pn_tt_ikres_ctl(pn_tt_ikres *r, uint32_t x, uint32_t msg, const pn_tt_activation *gates,
+                    const pn_tt_ikres_buffer *gamma, int three, const pn_tt_activation *out) {
+    ft_tt_op_ikres_common c = ikr_common(r);
+    const ft_tt_op_operand go = pn_tt_operand(r->device, gates), mo = ikr_operand(r, gamma->bank, gamma->address),
+                           oo = pn_tt_operand(r->device, out);
+    uint32_t words[FT_TT_OP_IKRES_WORDS];
+
+    c.mix32 = three ? 1u : 0u;
+    /* RED PROOF: ikres_ctl_gain the gain gate dropped (kIrRedCtlGain) */
+    c.red |= pn_tt_red("ikres_ctl_gain") ? 16u : 0u;
+    if (x >= r->vectors || msg >= r->vectors || gates->tile_count < 2u * r->strip_tiles ||
+        out->tile_count < r->strip_tiles || ft_tt_op_ikres_ctl_words(&c, x, msg, &go, &mo, &oo, words) != FT_TT_OK)
+        return -1;
+    return ikr_run(r, words);
+}
+
+void pn_tt_ikres_set_mix32(pn_tt_ikres *r, int on) {
+    if (r)
+        r->mix32 = on ? 1u : 0u;
 }
 
 void pn_tt_ikres_stats(const pn_tt_ikres *r, uint64_t *runs, double *seconds) {

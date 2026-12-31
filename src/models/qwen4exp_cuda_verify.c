@@ -63,13 +63,15 @@ static int red_arm(void) {
     return arm;
 }
 
-static size_t conv_bytes(const pn_q4c *g) {
-    return (size_t)g->loc.conv * (size_t)(g->m->hp.ssm_conv - 1) * sizeof(float);
+/* Rank p's GDN conv / recurrent state bytes of a layer (p < 0: the largest rank's). */
+static size_t conv_bytes(const pn_q4c *g, int p) {
+    const pn_q4c_local *L = p < 0 ? &g->lmax : &g->loc[p];
+    return (size_t)L->conv * (size_t)(g->m->hp.ssm_conv - 1) * sizeof(float);
 }
 
-static size_t ssm_bytes(const pn_q4c *g) {
+static size_t ssm_bytes(const pn_q4c *g, int p) {
     const size_t S = (size_t)g->m->hp.ssm_state;
-    return S * S * (size_t)g->loc.nv * sizeof(float);
+    return S * S * (size_t)(p < 0 ? g->lmax.nv : g->loc[p].nv) * sizeof(float);
 }
 
 static size_t raw_bytes(const pn_q4c *g) {
@@ -106,7 +108,7 @@ void pn_q4c_verify_keep(pn_q4c *g, pn_q4c_die *dv, int p, int il, int t, int whi
     if (!g->v_snap || g->v_slot[t] < 0)
         return;
     const int s = pn_q4c_stage_of(g, il);
-    const size_t cb = conv_bytes(g), sb = ssm_bytes(g);
+    const size_t cb = conv_bytes(g, p), sb = ssm_bytes(g, p);
     const size_t off = ((size_t)g->v_slot[t] * (size_t)stage_layers(g, s, 1) +
                         (size_t)pn_q4c_gdn_index(g, s, il)) * (cb + sb) + (which ? cb : 0);
     const pn_q4c_layer_state *st = &g->seq[g->row_seq[t]].st[p][il];
@@ -121,7 +123,7 @@ static int rollback_alloc(pn_q4c *g, int slots) {
         for (int p = 0; p < g->n_rank; p++) {
             pn_q4c_die *dv = &g->die[s][p];
             const size_t snap = (size_t)slots * (size_t)stage_layers(g, s, 1) *
-                                (conv_bytes(g) + ssm_bytes(g));
+                                (conv_bytes(g, p) + ssm_bytes(g, p));
             if (slots > g->v_cap && snap > 0) {
                 fc_buffer_free(dv->vsnap);
                 if (!(dv->vsnap = fc_buffer_alloc_ctx(dv->ctx, snap)))
@@ -189,8 +191,8 @@ static int rows_top1(pn_q4c *g, int n, int *top1) {
     for (int i = 0; i < parts; i++) {
         fc_cuda_ctx *c = g->side ? g->shard[i].ctx : g->die[last][i].ctx;
         fc_buffer *lg = g->side ? g->shard[i].slot_logits : g->die[last][i].slot_logits;
-        const int v0 = g->side ? g->shard[i].vocab_begin : i * g->loc.vocab;
-        const int vn = g->side ? g->shard[i].vocab_end - v0 : g->loc.vocab;
+        const int v0 = g->side ? g->shard[i].vocab_begin : g->loc[i].vocab0;
+        const int vn = g->side ? g->shard[i].vocab_end - v0 : g->loc[i].vocab;
         if (fc_topk_logits_slots_ctx(c, lg, n, vn, 1, idx, val) != 0)
             return -1;
         for (int t = 0; t < n; t++)
@@ -340,7 +342,7 @@ int pn_qwen4exp_cuda_commit(pn_qwen4exp_cuda *g, int seq, int n_accept) {
     pn_q4c_seq *q = &g->seq[seq];
     const int red = red_arm();
     if (n_accept < q->v_rows) {
-        const size_t cb = conv_bytes(g), sb = ssm_bytes(g), rb = raw_bytes(g), hb = hcd_bytes(g);
+        const size_t rb = raw_bytes(g), hb = hcd_bytes(g);
         const size_t rs = rb / (size_t)hp->compress_ratio;
         const int keep = g->v_slot[q->v_row[n_accept - 1]];
         for (int il = 0; il < hp->n_layer; il++) {
@@ -348,6 +350,7 @@ int pn_qwen4exp_cuda_commit(pn_qwen4exp_cuda *g, int seq, int n_accept) {
             for (int p = 0; p < g->n_rank; p++) {
                 pn_q4c_die *dv = &g->die[s][p];
                 pn_q4c_layer_state *st = &q->st[p][il];
+                const size_t cb = conv_bytes(g, p), sb = ssm_bytes(g, p);
                 if (hp->is_recurrent[il]) {
                     if (red == RED_NO_GDN)
                         continue;
@@ -430,7 +433,7 @@ uint64_t pn_qwen4exp_cuda_seq_digest(pn_qwen4exp_cuda *g, int seq) {
     const size_t kvr = pn_qwen4exp_kv_row_bytes(g->kv_type, hp->head_dim_k);
     const size_t ie = g->idx_f16 ? 2 : sizeof(float), key = (size_t)hp->idx_head_dim * ie;
     const size_t hb = hcd_bytes(g);
-    size_t most = conv_bytes(g) + ssm_bytes(g) + hb + (size_t)g->cap * kvr +
+    size_t most = conv_bytes(g, -1) + ssm_bytes(g, -1) + hb + (size_t)g->cap * kvr +
                   ((size_t)g->cap / (size_t)cr + 1) * key;
     uint8_t *tmp = malloc(most);
     uint64_t h = 1469598103934665603ull;
@@ -442,11 +445,13 @@ uint64_t pn_qwen4exp_cuda_seq_digest(pn_qwen4exp_cuda *g, int seq) {
             fc_cuda_ctx *c = g->die[s][p].ctx;
             const pn_q4c_layer_state *st = &q->st[p][il];
             if (hp->is_recurrent[il]) {
-                rc = hash_dev(&h, c, st->conv_state, 0, conv_bytes(g), tmp) ||
-                     hash_dev(&h, c, st->ssm_state, 0, ssm_bytes(g), tmp);
+                rc = hash_dev(&h, c, st->conv_state, 0, conv_bytes(g, p), tmp) ||
+                     hash_dev(&h, c, st->ssm_state, 0, ssm_bytes(g, p), tmp);
                 continue;
             }
-            for (int kh = 0; rc == 0 && kh < g->loc.n_head_kv; kh++) {   /* rows [0, n) per head */
+            if (pn_q4c_qsa_slot(g, il, p) < 0)
+                continue;
+            for (int kh = 0; rc == 0 && kh < g->qloc.n_head_kv; kh++) {   /* rows [0, n) per head */
                 const size_t off = (size_t)kh * (size_t)g->cap * kvr;
                 rc = hash_dev(&h, c, st->k_cache, off, (size_t)n * kvr, tmp) ||
                      hash_dev(&h, c, st->v_cache, off, (size_t)n * kvr, tmp);

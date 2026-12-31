@@ -525,6 +525,30 @@ static void test_reasoning_reserve(void)
     free(m);
 }
 
+/* load.stage_role (the k80-stage layout): stage / dit land on the profile, absent = "", anything else refuses. */
+static void test_stage_role(void)
+{
+    pn_catalog_manifest *m = calloc(1, sizeof(*m));
+    char err[256];
+    char *fx = slurp("catalog/catalog.json", NULL);
+    const char *from = "\"reasoning_budget\": 2000,\n            \"mtp\": true";
+
+    printf("stage_role:\n");
+    CHECK(fx && pn_cat_manifest_parse(fx, m, err, sizeof(err)) == 0, "catalog/catalog.json parses");
+    const pn_cat_model *q = pn_cat_find_model(m, "qwen3.6-35b-a3b-q3km");
+    const pn_cat_profile *p = q ? pn_cat_find_profile(q, "k80-pair") : NULL;
+    CHECK(p && p->stage_role[0] == '\0', "absent stage_role = the whole model");
+    CHECK(parse_swapped(fx, from, "\"reasoning_budget\": 2000, \"stage_role\": \"dit\",\n            \"mtp\": true", m,
+                        err) == 0, "stage_role dit parses");
+    q = pn_cat_find_model(m, "qwen3.6-35b-a3b-q3km");
+    p = q ? pn_cat_find_profile(q, "k80-pair") : NULL;
+    CHECK(p && strcmp(p->stage_role, "dit") == 0, "stage_role lands on the profile");
+    CHECK(parse_swapped(fx, from, "\"reasoning_budget\": 2000, \"stage_role\": \"vae\",\n            \"mtp\": true", m,
+                        err) == -1 && strstr(err, "stage_role"), "another stage_role refuses the catalog");
+    free(fx);
+    free(m);
+}
+
 /* A transcription model's profiles ship with RTF p50 / p95 and WER clean / other in place of the chat
  * numbers (decode tok/s, TTFT, context window): those alone are refused, RTF + WER parse and land on the
  * profile, p95 below p50 or a missing WER is refused. Chat models keep their rule (the fixture). */
@@ -826,6 +850,7 @@ int main(void)
 {
     test_accept_and_rollback();
     test_reasoning_reserve();
+    test_stage_role();
     test_refresh_file_url();
     test_refresh_fallback();
     test_validation();

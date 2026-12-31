@@ -254,7 +254,7 @@ const char *oai_speech_answer(int client_fd, const oai_speech_target *target, co
                        .cfg_weight = (float)sreq->cfg_weight, .temperature = (float)sreq->temperature,
                        .seed = sreq->has_seed ? sreq->seed : draw_seed(),
                        .pause_sentence_ms = sreq->pause_sentence_ms, .pause_paragraph_ms = sreq->pause_paragraph_ms,
-                       .normalize_text = sreq->normalize, .lang = sreq->lang };
+                       .normalize_text = sreq->normalize, .lang = sreq->lang, .low_latency = sreq->low_latency };
     pthread_mutex_lock(target->lock);
     rc = be->synthesize(target->model, sreq->input, &o, on_chunk, &s, &r, err, sizeof(err));
     pthread_mutex_unlock(target->lock);

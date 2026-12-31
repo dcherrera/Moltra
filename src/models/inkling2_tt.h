@@ -68,6 +68,14 @@ int pn_ik_tt_projections(pn_ik_tt *t);
  */
 int pn_ik_tt_stream(pn_ik_tt *t, int mode);
 
+/**
+ * The shadow's card replays (inkling2_fwd_dump --shadow --replay): an ikres of its own with every layer's FFN query and
+ * norm, the model's replay hooks installed (the FFN mix there at hi / lo or three pieces, the router there) and its MoE
+ * backend removed, so the forward stays the CPU's. Needs pn_ik_tt_open without PN_IK_TT_DENSE and nothing else armed.
+ * PN_IK_TT_REPLAY_RED=1 (red): each mix runs in the other form. 0, or -1.
+ */
+int pn_ik_tt_replay(pn_ik_tt *t);
+
 /** The last token's whole logit row from the card (PN_IK_TT_HEAD), softcapped as pn_ik_step writes it:
  *  `n` = vocab floats. 0, or -1 (no head on the card). */
 int pn_ik_tt_dense_row(pn_ik_tt *t, float *out, int n);

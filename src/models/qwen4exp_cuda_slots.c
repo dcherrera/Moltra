@@ -47,11 +47,11 @@ static void free_views(fc_buffer **v, int count) {
 static int gdn_conv_row(pn_q4c *g, pn_q4c_die *dv, const pn_q4c_gdn *d, const pn_q4c_layer_state *st,
                         int t) {
     pn_q4c_scratch *s = &dv->sc;
-    const size_t conv = (size_t)g->loc.conv;
+    const size_t conv = (size_t)g->loc[dv->rank].conv;
     fc_buffer *v[2] = { row_view(s->qkv, t, conv), row_view(s->conv_out, t, conv) };
     const int rc = v[0] && v[1] ? 0 : -1;
     if (rc == 0)
-        fc_ssm_conv1d_silu_ctx(dv->ctx, v[0], d->conv1d, st->conv_state, v[1], g->loc.conv,
+        fc_ssm_conv1d_silu_ctx(dv->ctx, v[0], d->conv1d, st->conv_state, v[1], g->loc[dv->rank].conv,
                                g->m->hp.ssm_conv);
     free_views(v, 2);
     return rc;
@@ -64,7 +64,7 @@ int pn_q4c_row_pos(const pn_q4c *g, int t) {
 /* Row t of the GDN recurrence on sequence q's state. */
 static int gdn_recurrence_row(pn_q4c *g, pn_q4c_die *dv, const pn_q4c_layer_state *st, int t) {
     pn_q4c_scratch *s = &dv->sc;
-    const int S = g->m->hp.ssm_state, nv = g->loc.nv;
+    const int S = g->m->hp.ssm_state, nv = g->loc[dv->rank].nv;
     const size_t vh = (size_t)nv * (size_t)S;
     fc_buffer *v[6] = { row_view(s->qg, t, vh), row_view(s->kg, t, vh), row_view(s->vg, t, vh),
                         row_view(s->gdec, t, (size_t)nv), row_view(s->beta, t, (size_t)nv),
@@ -84,7 +84,7 @@ int pn_q4c_gdn_core_rows(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     const pn_q4c_gdn *d = &g->layers[p][il].gdn;
     pn_q4c_scratch *s = &dv->sc;
     fc_cuda_ctx *c = dv->ctx;
-    const int S = hp->ssm_state, nk = g->loc.nk, nv = g->loc.nv;
+    const int S = hp->ssm_state, nk = g->loc[dv->rank].nk, nv = g->loc[dv->rank].nv;
     if (pn_q4c_gdn_proj(g, c, d, s, n) != 0)
         return -1;
     /* beta, alpha and each row's qkv feed one of these; rows are different sequences (a verify
@@ -133,7 +133,7 @@ static int qsa_row(pn_q4c *g, pn_q4c_die *dv, int p, int il, int t) {
     const pn_q4c_layer_state *st = &q->st[p][il];
     pn_q4c_scratch *s = &dv->sc;
     fc_cuda_ctx *c = dv->ctx;
-    const int hd = hp->head_dim_k, nh = g->loc.n_head, nkv = g->loc.n_head_kv;
+    const int hd = hp->head_dim_k, nh = g->qloc.n_head, nkv = g->qloc.n_head_kv;
     const int pos = pn_q4c_row_pos(g, t);
     const int cr = hp->compress_ratio, budget = hp->idx_top_k / cr;
     const size_t nq = (size_t)nh * (size_t)hd, nk = (size_t)nkv * (size_t)hd;
@@ -176,7 +176,7 @@ int pn_q4c_qsa_core_rows(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     if (pn_q4c_matvec_parts(g, c, 4, w, s->m, out, n) ||
         (selects && pn_q4c_matvec_n(c, &d->idx_q, s->m, s->qi, n) != 0))
         return -1;
-    fc_attn_qz_split_ctx(c, s->qfull, s->q, s->zq, g->loc.n_head, hp->head_dim_k, n);
+    fc_attn_qz_split_ctx(c, s->qfull, s->q, s->zq, g->qloc.n_head, hp->head_dim_k, n);
     for (int t = 0; t < n; t++)
         if (qsa_row(g, dv, p, il, t) != 0)
             return -1;
@@ -216,7 +216,7 @@ int pn_q4c_slot_buffers(pn_q4c *g) {
                 return -1;
             if (s >= g->n_stage - 1 && !g->side && !dv->slot_logits &&
                 !(dv->slot_logits = fc_buffer_alloc_ctx(dv->ctx, (size_t)PN_Q4C_MAX_SEQ *
-                                                                     (size_t)g->loc.vocab *
+                                                                     (size_t)g->loc[dv->rank].vocab *
                                                                      sizeof(float))))
                 return -1;
         }
@@ -290,18 +290,16 @@ int pn_qwen4exp_cuda_select(pn_qwen4exp_cuda *g, int i) {
     return 0;
 }
 
-/* Bytes of one die's share of a sequence: rank p of stage s. */
-static size_t seq_bytes_die(const pn_q4c *g, int s, int p) {
+size_t pn_q4c_seq_bytes_die(const pn_q4c *g, int s, int p) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     const size_t F = sizeof(float), S = (size_t)hp->ssm_state;
     /* the QSA caches in g->kv_type's format (+ the Q4 / Q8W fp16 sink / window), as cuda_new
      * checks the first sequence */
-    size_t b = (size_t)pn_qwen4exp_stage_state_bytes(hp, g->n_stage, g->n_rank, s, g->kv_type,
+    size_t b = (size_t)pn_qwen4exp_rank_state_bytes(hp, g->n_stage, g->n_rank, s, p, g->kv_type,
                                                      g->idx_f16, g->cap);
-    (void)p;
     for (int il = g->layer_lo[s]; il < g->layer_lo[s + 1]; il++)
         if (hp->is_recurrent[il])
-            b += (size_t)g->loc.conv * (size_t)(hp->ssm_conv - 1) * F + S * S * (size_t)g->loc.nv * F;
+            b += (size_t)g->loc[p].conv * (size_t)(hp->ssm_conv - 1) * F + S * S * (size_t)g->loc[p].nv * F;
     if (hp->ple_layer >= 0 && s == g->ple_stage)
         b += (size_t)FC_PLE_RING_TOKENS * (size_t)hp->hc_count * (size_t)hp->n_embd * F;
     return b;
@@ -311,7 +309,7 @@ size_t pn_qwen4exp_cuda_seq_bytes(const pn_qwen4exp_cuda *g) {
     size_t most = 0;
     for (int s = 0; g && s < g->n_stage; s++)
         for (int p = 0; p < g->n_rank; p++) {
-            const size_t b = seq_bytes_die(g, s, p);
+            const size_t b = pn_q4c_seq_bytes_die(g, s, p);
             most = b > most ? b : most;
         }
     return most;
@@ -343,10 +341,13 @@ static int slots_check(const pn_q4c *g, const int *seqs, const uint32_t *tokens,
  * the lm_head is on the engram dies: slots_side_logits). */
 int pn_q4c_slots_head(pn_q4c *g, int cur, int n, int want_logits) {
     const int last = g->n_stage - 1;
+    const pn_q4c_hc *w[PN_Q4C_MAX_RANK];
+    for (int p = 0; p < g->n_rank; p++)
+        w[p] = &g->head[p];
+    if (pn_q4c_mix_ranks(g, last, w, cur, 1, -1, n) != 0)
+        return -1;
     for (int p = 0; p < g->n_rank; p++) {
         pn_q4c_die *dv = &g->die[last][p];
-        if (pn_q4c_mix(g, dv, &g->head[p], cur, dv->sc.inject[1], NULL, n) != 0)
-            return -1;
         if (want_logits && !g->side &&
             pn_q4c_matvec_n(dv->ctx, &g->lm_head[p], dv->sc.m, dv->slot_logits, n) != 0)
             return -1;
@@ -356,11 +357,10 @@ int pn_q4c_slots_head(pn_q4c *g, int cur, int n, int want_logits) {
 
 /* Side: the rows' logits from the engram dies' lm_head, all rows in one batched matvec per shard
  * (each column's bits are the single matvec's, so each row's are its step's): one copy of the
- * head mixer's rows up, one weight pass, one read per row. 0 or -1. */
-static int slots_side_logits(pn_q4c *g, int n, float *logits) {
-    const pn_qwen4exp_hparams *hp = &g->m->hp;
+ * head mixer's rows up, one weight pass (side_issue), one read per row (side_read). 0 or -1. */
+static int side_issue(pn_q4c *g, int n) {
     pn_q4c_die *dv = &g->die[g->n_stage - 1][0];
-    const size_t mb = (size_t)n * (size_t)hp->n_embd * sizeof(float);
+    const size_t mb = (size_t)n * (size_t)g->m->hp.n_embd * sizeof(float);
     const int dx = pn_q4c_dx_on(g);
     if (!dx) {
         fc_sync_ctx(dv->ctx);
@@ -377,6 +377,11 @@ static int slots_side_logits(pn_q4c *g, int n, float *logits) {
         if (pn_q4c_matvec_n(sh->ctx, &sh->lm_head, sh->slot_m, sh->slot_logits, n) != 0)
             return -1;
     }
+    return 0;
+}
+
+static int side_read(pn_q4c *g, int n, float *logits) {
+    const pn_qwen4exp_hparams *hp = &g->m->hp;
     if (g->topk && pn_q4c_side_topk(g, n, 1, logits) == 0)
         return 0;
     g->tk_n = 0;   /* full rows: nothing to refill */
@@ -430,7 +435,7 @@ int pn_q4c_slots_finish(pn_q4c *g, int cur, int n, float *logits, int all) {
     if (hasync_red())
         mtp_h_issue(g, cur, n);
     if (pn_q4c_slots_head(g, cur, n, logits != NULL) != 0 ||
-        (logits && g->side && slots_side_logits(g, n, logits) != 0))
+        (logits && g->side && (side_issue(g, n) != 0 || side_read(g, n, logits) != 0)))
         return -1;
     if (!hasync_red())
         mtp_h_issue(g, cur, n);
@@ -446,13 +451,13 @@ int pn_q4c_slots_finish(pn_q4c *g, int cur, int n, float *logits, int all) {
             fc_sync_ctx(g->shard[i].ctx);
     }
     pn_q4c_slog_lap(g, PN_Q4L_DRAIN);
-    const size_t vl = (size_t)g->loc.vocab;
     for (int p = 0; logits && !g->side && p < g->n_rank; p++)
         for (int t = 0; t < n; t++) {
+            const size_t vl = (size_t)g->loc[p].vocab;
             fc_buffer *row = row_view(g->die[last][p].slot_logits, t, vl);
             if (!row)
                 return -1;
-            fc_buffer_to_cpu_n(row, logits + (size_t)t * (size_t)hp->n_vocab + (size_t)p * vl,
+            fc_buffer_to_cpu_n(row, logits + (size_t)t * (size_t)hp->n_vocab + (size_t)g->loc[p].vocab0,
                                vl * sizeof(float));
             fc_buffer_free_view(row);
         }
@@ -548,13 +553,61 @@ static void pipe_pos(pn_q4c *g, const int *seqs, int n, int s0, int s1) {
             pn_q4c_upload(g, g->die[s][p].ctx, g->die[s][p].slot_pos, pos, (size_t)n * sizeof(int));
 }
 
+#define PN_Q4_PIPE_RED 0   /* 1 (red builds only): Y's last stage issued ahead of X's head */
+
+/* 1: the pipelined step's group runs every stage in its call, and the group in flight only its
+ * head, issued between the new group's stages (PN_QWEN4_PIPE_FULL=0: the new group stops before
+ * the last stage, as before). Needs the engram dies' lm_head and the device hand-off (stream-
+ * ordered copies and uploads: the last stage's dies take the new group's positions and residual
+ * behind the old group's head), MTP off (its history copy reads the last stage's residual after
+ * the drain) and megakernels off. Each row runs the same kernels on the same inputs: same bits.
+ * Groups of equal rows only (or a call with one group): with 1 + 2 rows each call then waits for
+ * the larger group's whole pass (engine 12-29: 55.25 -> 51.22 tok/s at 3 rows, 41.27 -> 49.98 at
+ * 2, 56.62 -> 69.19 at 4), so uneven groups keep the old order. */
+static int pipe_full(const pn_q4c *g) {
+    static int env = -1;
+    if (env < 0) {
+        const char *v = getenv("PN_QWEN4_PIPE_FULL");
+        env = !(v && strcmp(v, "0") == 0);
+    }
+    return env && g->side && pn_q4c_dx_on(g) && !g->mtp && !pn_q4c_mk_on(g);
+}
+
+/* The group in flight's head in full mode: issued (the mixer on the last stage, lm_head on the
+ * engram dies), then read after the new group's last stage is issued. last: also drain the last
+ * stage (nothing queued behind the head). 0 or -1. */
+static int pipe_head_issue(pn_q4c *g, int cur, int n) {
+    const int last = g->n_stage - 1;
+    pn_q4c_slog_gpu(g, last, 1);
+    if (pn_q4c_slots_head(g, cur, n, 1) != 0 || side_issue(g, n) != 0)
+        return -1;
+    pn_q4c_slog_gpu(g, last, 2);
+    return 0;
+}
+
+static int pipe_head_read(pn_q4c *g, int n, float *logits, int last) {
+    if (side_read(g, n, logits) != 0)
+        return -1;
+    pn_q4c_slog_lap(g, PN_Q4L_HEAD);
+    for (int p = 0; last && p < g->n_rank; p++)
+        fc_sync_ctx(g->die[g->n_stage - 1][p].ctx);
+    for (int i = 0; i < g->n_shard; i++)
+        fc_sync_ctx(g->shard[i].ctx);
+    pn_q4c_slog_lap(g, PN_Q4L_DRAIN);
+    pn_q4c_slog_lap(g, PN_Q4L_READ);
+    return 0;
+}
+
 /* The group in flight (X) finishes its last stage and head while the call's group (Y) runs every
  * stage before it. Issue order: X's hand-off (its sync waits for X's earlier stages, so Y's
  * blocking position upload after it finds those dies idle), Y's embedding and engram gathers, then
  * X's and Y's layers alternately so both stages' dies have work from the start; then X's head.
  * With decode graphs each group keys its own stages, and X's layers all go before Y's setup: a
  * segment is captured whole before another opens (and before Y's blocking uploads), and a
- * replayed stage is one launch per segment, so the dies still overlap. */
+ * replayed stage is one launch per segment, so the dies still overlap. Full mode (pipe_full): X's
+ * layers were all issued in the call that started it, so this call issues Y's stages before the
+ * last, X's head, then Y's last stage, and returns once X's logits are read: Y's last stage runs
+ * while the host samples X, instead of starting in the next call. */
 int pn_qwen4exp_cuda_step_pipe(pn_qwen4exp_cuda *g, const int *seqs, const uint32_t *tokens, int n,
                                int *done, int *n_done, float *logits) {
     if (!g || !n_done || !done || n < 0 || (n > 0 && (!seqs || !tokens)))
@@ -584,13 +637,15 @@ int pn_qwen4exp_cuda_step_pipe(pn_qwen4exp_cuda *g, const int *seqs, const uint3
     if (n > 0)
         memcpy(ys, seqs, (size_t)n * sizeof(int));
     pn_q4c_tcur y = { 0, g->layer_lo[last], n, 0, 0, 0, 0, ys };
+    const int xl = nx > 0 && x->il < x->end;   /* X still has last-stage layers to issue */
+    const int full = pipe_full(g) && !xl && logits && (nx == 0 || n == 0 || nx == n);
     pn_q4c_slog_begin(g, "pipe", nx + n, n > 0 ? g->seq[ys[0]].n : g->seq[g->pipe_seqs[0]].n);
-    if (nx > 0)
+    if (xl)
         pn_q4c_gr_pass_begin(g, g->pipe_seqs, nx, last, last + 1);
     if (n > 0)
-        pn_q4c_gr_pass_begin(g, ys, n, 0, last);
+        pn_q4c_gr_pass_begin(g, ys, n, 0, full ? g->n_stage : last);
     const int whole = pn_q4c_gr_active(g, last) || (n > 0 && pn_q4c_gr_active(g, 0));
-    if (nx > 0) {
+    if (xl) {
         pipe_pos(g, g->pipe_seqs, nx, last, last + 1);
         if (pn_q4c_trunk_layer(g, x) != 0)   /* the hand-off, then X's first last-stage layer */
             goto fail;
@@ -615,10 +670,24 @@ int pn_qwen4exp_cuda_step_pipe(pn_qwen4exp_cuda *g, const int *seqs, const uint3
         if (n > 0 && y.il < y.end && pn_q4c_trunk_layer(g, &y) != 0)
             goto fail;
     }
+    for (int k = 0; full && k < 2; k++) {   /* X's head ahead of Y's last stage on those dies */
+        if (k == PN_Q4_PIPE_RED && nx > 0) {
+            g->row_seq = g->pipe_seqs;
+            if (pipe_head_issue(g, x->cur, nx) != 0)
+                goto fail;
+        }
+        if (k != PN_Q4_PIPE_RED && n > 0) {
+            pipe_pos(g, ys, n, last, g->n_stage);
+            for (y.end = hp->n_layer; y.il < y.end;)
+                if (pn_q4c_trunk_layer(g, &y) != 0)
+                    goto fail;
+        }
+    }
     if (nx > 0) {
         g->row_seq = g->pipe_seqs;
         g->mtp_h_want = g->mtp != 0;
-        if (pn_q4c_slots_finish(g, x->cur, nx, logits, 0) != 0)
+        if (full ? pipe_head_read(g, nx, logits, n == 0) != 0
+                 : pn_q4c_slots_finish(g, x->cur, nx, logits, 0) != 0)
             goto fail;
         for (int t = 0; t < nx; t++)
             g->seq[g->pipe_seqs[t]].n++;
@@ -627,7 +696,8 @@ int pn_qwen4exp_cuda_step_pipe(pn_qwen4exp_cuda *g, const int *seqs, const uint3
         memcpy(done, g->pipe_seqs, (size_t)nx * sizeof(int));
         *n_done = nx;
     }
-    /* X's dies are drained (its hand-off and head); Y's replays are seen by the next call */
+    /* X's dies are drained (its hand-off and head; full mode: the engram dies); Y's replays are seen
+     * by the next call */
     if (pn_q4c_mk_check(g) != 0)
         goto fail;
     pn_q4c_slog_end(g);

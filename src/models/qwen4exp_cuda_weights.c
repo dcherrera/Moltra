@@ -463,10 +463,48 @@ static void ple_free(pn_q4c_ple *d) {
     memset(d, 0, sizeof(*d));
 }
 
+/* A coded shard's checkpoints (PN_QWEN4_PLE_CKPT=N: every N rows, 0: none; default 4): each
+ * group decoded once at load, its decoder state kept every N rows, so a gathered row decodes at
+ * most N rows of its group, not up to all 16 (the gather is on stage 0's path at one seat). The
+ * same chain from the same state: the same bytes. No room on the die: the gather runs without
+ * them. 0, or -1 for a corrupt stream. */
+static int shard_ckpt(pn_q4c_shard *sh, int nblk) {
+    const char *e = getenv("PN_QWEN4_PLE_CKPT");
+    const unsigned int every = e ? (unsigned int)atoi(e) : 4u;
+    const unsigned long long rows = sh->row_end - sh->row_begin;
+    const size_t bytes = fc_q80r_ckpt_bytes(&sh->q80r, rows, every);
+    if (!bytes || !fc_q80r_ckpt_available_ctx(sh->ctx))
+        return 0;
+    const int zero = 0;
+    int flag = 1;
+    fc_buffer *ck = fc_buffer_alloc_ctx(sh->ctx, bytes);
+    fc_buffer *err = fc_buffer_from_ptr_ctx(sh->ctx, &zero, sizeof(zero));
+    int rc = ck && err ? fc_q80r_ckpt_build_ctx(sh->ctx, &sh->q80r, rows, every, nblk, ck, err) : 1;
+    if (rc == 0) {
+        fc_sync_ctx(sh->ctx);
+        fc_buffer_to_cpu_n(err, &flag, sizeof(flag));
+    }
+    fc_buffer_free(err);
+    if (rc == 0 && flag == 0) {
+        sh->q80r.ckpt = ck;
+        sh->q80r.ckpt_every = every;
+        return 0;
+    }
+    fc_buffer_free(ck);
+    if (rc == 0) {
+        fprintf(stderr, "qwen4exp cuda: engram shard rows %llu..%llu: a corrupt coded stream\n",
+                (unsigned long long)sh->row_begin, (unsigned long long)sh->row_end);
+        return -1;
+    }
+    fprintf(stderr, "qwen4exp cuda: engram shard: no room for %zu MiB of row checkpoints; "
+            "rows decode from their group's start\n", bytes >> 20);
+    return 0;
+}
+
 /* A coded engram shard on its die: the block area of its coded blocks (offsets rebased to its
- * first block, then the blocks, from the .ingot mapping) and the table image. */
+ * first block, then the blocks, from the .ingot mapping), the table image and the checkpoints. */
 static int shard_upload_coded(pn_q4c_shard *sh, const struct ingot_qrow_reader *r,
-                              const uint8_t *image) {
+                              const uint8_t *image, int nblk) {
     uint64_t blocks = 0;
     const uint8_t *area = ingot_qrow_reader_area(r, &blocks);
     const uint64_t rpb = ingot_qrow_reader_rows_per_block(r);
@@ -487,13 +525,14 @@ static int shard_upload_coded(pn_q4c_shard *sh, const struct ingot_qrow_reader *
                               (size_t)(hi - lo));
     }
     free(off);
-    sh->q80r = (fc_q80r_shard){sh->table, nb, sh->image, rpb, ingot_qrow_reader_group_rows(r)};
-    return sh->table && sh->image ? 0 : -1;
+    sh->q80r = (fc_q80r_shard){sh->table, nb, sh->image, rpb, ingot_qrow_reader_group_rows(r),
+                               NULL, 0};
+    return sh->table && sh->image ? shard_ckpt(sh, nblk) : -1;
 }
 
 /* Each shard's rows of the engram table on the shard's die: raw Q8_0 rows, or (an .ingot
  * engram) its coded blocks, decoded per gathered row. */
-static int shards_upload(pn_q4c *g) {
+int pn_q4c_shards_upload(pn_q4c *g) {
     const pn_qwen4exp_tensor *t = &g->m->engram;
     const size_t rb = raw_row_bytes(t);
     uint8_t *image = t->coded ? malloc(INGOT_Q8_ROW_IMAGE_BYTES) : NULL;
@@ -508,7 +547,7 @@ static int shards_upload(pn_q4c *g) {
         pn_q4c_shard *sh = &g->shard[s];
         const size_t mark = pn_q4c_ledger_mark(sh->ctx);
         if (t->coded) {
-            rc = shard_upload_coded(sh, t->coded, image);
+            rc = shard_upload_coded(sh, t->coded, image, g->m->hp.ple_head_dim / 32);
         } else {
             sh->table = fc_buffer_from_ptr_ctx(sh->ctx,
                                                (const uint8_t *)t->data + sh->row_begin * rb,
@@ -557,7 +596,7 @@ static int head_upload(pn_q4c *g) {
         fc_cuda_ctx *c = g->die[g->n_stage - 1][p].ctx;
         const size_t mark = pn_q4c_ledger_mark(c);
         pn_q4c_runs r = { 0 };
-        pn_q4c_runs_add(&r, (uint64_t)p * (uint64_t)g->loc.vocab, (uint64_t)g->loc.vocab);
+        pn_q4c_runs_add(&r, (uint64_t)g->loc[p].vocab0, (uint64_t)g->loc[p].vocab);
         if ((!g->side && pn_q4c_weight_runs(c, &m->output, &r, &g->lm_head[p], "output") != 0) ||
             hc_upload(c, &head, m->hp.hc_low_rank, g->hc_widen, &g->head[p]) != 0)
             return -1;
@@ -590,8 +629,8 @@ int pn_q4c_weights_upload(pn_q4c *g) {
             return -1;
         pn_q4c_ledger_add(g, c, PN_Q4C_MEM_PLE, mark);
     }
-    if (hp->ple_layer >= 0 && shards_upload(g) != 0)
-        return -1;
+    if (hp->ple_layer >= 0 && !pn_q4c_engram_on_trunk(g) && pn_q4c_shards_upload(g) != 0)
+        return -1;   /* on the trunk dies: pn_q4c_engram_trunk_upload, after the scratch */
     /* Layer by layer, every rank's share of it: a coded trunk decodes each layer once and
      * holds one layer in host memory (each die still receives its layers in order). */
     for (int il = 0; il < hp->n_layer; il++) {
@@ -716,7 +755,7 @@ int pn_q4c_mtp_weights_upload(pn_q4c *g) {
 }
 
 void pn_q4c_mtp_weights_free(pn_q4c *g) {
-    for (int p = 0; p < 2; p++) {
+    for (int p = 0; p < PN_Q4C_MAX_RANK; p++) {
         hc_free(&g->mtp_head[p]);
         pn_q4c_weight_free(&g->mtp_eh[p]);
         fc_buffer_free(g->mtp_enorm[p]);
@@ -726,7 +765,7 @@ void pn_q4c_mtp_weights_free(pn_q4c *g) {
 }
 
 void pn_q4c_weights_free(pn_q4c *g) {
-    for (int p = 0; p < 2; p++) {
+    for (int p = 0; p < PN_Q4C_MAX_RANK; p++) {
         for (int il = 0; g->layers[p] && il < g->m->hp.n_layer + g->mtp; il++) {
             pn_q4c_layer *d = &g->layers[p][il];
             hc_free(&d->hc_attn);
@@ -742,8 +781,10 @@ void pn_q4c_weights_free(pn_q4c *g) {
     for (int s = 0; s < g->n_shard; s++) {
         fc_buffer_free(g->shard[s].table);
         fc_buffer_free(g->shard[s].image);
+        fc_buffer_free(g->shard[s].q80r.ckpt);
         g->shard[s].table = NULL;
         g->shard[s].image = NULL;
+        g->shard[s].q80r.ckpt = NULL;
     }
     fc_buffer_free(g->embd);
     g->embd = NULL;

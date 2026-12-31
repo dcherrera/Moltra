@@ -210,6 +210,7 @@ int ma_load_model(mr_registry *reg, const ma_load_request *lr, char *err, size_t
         { "PN_TT_KV_TYPE", lr->tt_kv_type, NULL },
         { "PN_TT_KV_LONG", lr->tt_kv_long, NULL },
         { "PN_TT_SPEC", lr->tt_spec, NULL },
+        { "PN_ZIMAGE_ROLE", lr->zimage_role, NULL },
     };
     const size_t n_env = sizeof(env) / sizeof(env[0]);
     int rc = 0;

@@ -25,6 +25,14 @@
  * the host waits on the slot's `done` (the previous upload from it has run; normally long
  * since), writes the slot, queues the async write, records `done`. Same bytes in the same
  * stream order as the blocking path, so the same bits; only the host stops waiting.
+ *
+ * FAN-OUT (`PN_QWEN4_PEER_FAN=0`: off). Both dies of a TP2 stage take the same bytes at a stage
+ * hand-off, the embedding and the PLE rows, and both sit behind one host link (Gen2 x1, ~0.35
+ * GB/s down): two host copies share it (measured: the hand-off's two 31 KB rows took ~240 us each
+ * at once, one alone ~90 us). With a working peer link on the board, only rank 0 takes the host
+ * copy; rank 1's stream waits until rank 0 holds the bytes (`got`), pulls them over the board
+ * (~12 GB/s; the reader queues a cross-die copy), and rank 0's stream waits until rank 1 has
+ * pulled (`pulled`) before it may rewrite them. The same bytes land in the same buffers: the same bits.
  */
 #ifdef USE_CUDA
 
@@ -37,6 +45,7 @@
 typedef struct pn_qwen4exp_cuda pn_q4c;
 
 #define DX_SLOTS 96
+#define PN_Q4_FAN_RED 0   /* 1 (a red build): rank 1 skips the pull and keeps its stale bytes */
 
 typedef struct {
     fc_cuda_ctx *src_ctx;    /* NULL: an upload */
@@ -53,6 +62,9 @@ struct pn_q4c_dx {
     int on, warned;
     dx_slot s[DX_SLOTS];
     int n;
+    int fan;                                       /* on-board fan-out (PN_QWEN4_PEER_FAN=0: off) */
+    fc_event *got[PN_Q4C_MAX_STAGES];              /* on rank 0: it holds the bytes */
+    fc_event *pulled[PN_Q4C_MAX_STAGES];           /* on rank 1: it has pulled them */
 };
 
 static void slot_free(dx_slot *x) {
@@ -73,6 +85,12 @@ int pn_q4c_dx_init(pn_q4c *g) {
     if (!g->dx)
         return -1;
     g->dx->on = 1;
+    e = getenv("PN_QWEN4_PEER_FAN");
+    g->dx->fan = !(e && e[0] == '0') && g->n_rank == 2;
+    for (int s = 0; g->dx->fan && s < pn_q4c_stages(g); s++)
+        if (g->peer[s] && (!(g->dx->got[s] = fc_event_create_ctx(g->die[s][0].ctx)) ||
+                           !(g->dx->pulled[s] = fc_event_create_ctx(g->die[s][1].ctx))))
+            g->dx->fan = 0;   /* no events: every rank takes its own host copy */
     return 0;
 }
 
@@ -81,6 +99,10 @@ void pn_q4c_dx_free(pn_q4c *g) {
         return;
     for (int i = 0; i < g->dx->n; i++)
         slot_free(&g->dx->s[i]);
+    for (int s = 0; s < PN_Q4C_MAX_STAGES; s++) {
+        fc_event_free(g->dx->got[s]);
+        fc_event_free(g->dx->pulled[s]);
+    }
     free(g->dx);
     g->dx = NULL;
 }
@@ -165,6 +187,31 @@ int pn_q4c_dx_upload(pn_q4c *g, fc_cuda_ctx *ctx, fc_buffer *dst, const void *sr
         return -1;
     x->used = 1;
     return 0;
+}
+
+int pn_q4c_fan_on(const pn_q4c *g, int s) {
+    return pn_q4c_dx_on(g) && g->dx->fan && s >= 0 && s < PN_Q4C_MAX_STAGES && g->dx->got[s] &&
+           g->dx->pulled[s];
+}
+
+int pn_q4c_fan_begin(pn_q4c *g, int s) {
+    return fc_event_record_ctx(g->die[s][0].ctx, g->dx->got[s]) == 0 &&
+                   fc_event_wait_ctx(g->die[s][1].ctx, g->dx->got[s]) == 0
+               ? 0
+               : -1;
+}
+
+int pn_q4c_fan_copy(pn_q4c *g, int s, fc_buffer *dst, fc_buffer *src, size_t bytes) {
+    if (PN_Q4_FAN_RED)
+        return 0;
+    return fc_buffer_copy_peer_async(dst, src, bytes, g->die[s][1].ctx) == 0 ? 0 : -1;
+}
+
+int pn_q4c_fan_end(pn_q4c *g, int s) {
+    return fc_event_record_ctx(g->die[s][1].ctx, g->dx->pulled[s]) == 0 &&
+                   fc_event_wait_ctx(g->die[s][0].ctx, g->dx->pulled[s]) == 0
+               ? 0
+               : -1;
 }
 
 int pn_q4c_upload(pn_q4c *g, fc_cuda_ctx *ctx, fc_buffer *dst, const void *src, size_t bytes) {

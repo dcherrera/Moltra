@@ -929,7 +929,7 @@ static void test_dit_tap(void) {
     zim_close(m);
 }
 
-static void test_cli_dump_blocks(void) {
+static void test_cli_stop_early(void) {
     char p[256], last[64];
     remove(DIR "/bdump/prelude.txt.npy");
     remove(DIR "/bcli.png");
@@ -950,6 +950,18 @@ static void test_cli_dump_blocks(void) {
     free(got);
     ASSERT_TRUE(file_exists(DIR "/bdump/prelude.txt.npy"));
     ASSERT_INT_EQ(0, file_exists(DIR "/bcli.png"));   /* stopped after the first forward: no image */
+    /* --stop-after te: the dump's te.npy, equal to the encoder's own output, and nothing after it; needs --dump */
+    remove(DIR "/tdump/te.npy");
+    char *ta[] = { "image", "--model", ZPATH, "--prompt", "a red fox", "--stop-after", "te", "-o", DIR "/bcli.png",
+                   "--dump", DIR "/tdump" };
+    ASSERT_INT_EQ(2, pn_zimage_cli_main(9, ta));
+    ASSERT_INT_EQ(0, pn_zimage_cli_main(11, ta));
+    float *cap = NULL, *te = get_npy(DIR "/tdump/te.npy", &n);
+    int nc = 0;
+    ASSERT_TRUE((m = zim_open(ZPATH, ZIM_TE_F32)) && zim_te_encode(m, "a red fox", &cap, &nc) == 0);
+    ASSERT_TRUE(te && n == (size_t)nc * m->cap_dim && !memcmp(te, cap, n * sizeof(float)));
+    ASSERT_INT_EQ(0, file_exists(DIR "/bcli.png"));
+    free(te), free(cap), zim_close(m);
 }
 
 int main(void) {
@@ -978,7 +990,7 @@ int main(void) {
     RUN_TEST(engine_arch_hook);
     RUN_TEST(cli_init_resize);
     RUN_TEST(cli_modes_dump);
-    RUN_TEST(cli_dump_blocks);
+    RUN_TEST(cli_stop_early);
     tz_free(&TZ);
     TEST_REPORT();
     return __ft_failed > 0 ? 1 : 0;

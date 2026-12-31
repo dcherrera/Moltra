@@ -44,7 +44,7 @@
 
 typedef struct pn_qwen4exp_cuda pn_q4c;
 
-#define SLOG_LAP_EV 512                   /* GPU lap events per stage per pass (~14 per layer) */
+#define SLOG_LAP_EV 1024                  /* GPU lap events per stage per pass (~14 per layer; one stage may hold 40) */
 
 static const char *const PHASE[PN_Q4L_N] = { "setup", "embed", "engram", "ple", "hc", "gdn",
                                              "qsa", "xchg", "out", "moe_up", "moe_down",

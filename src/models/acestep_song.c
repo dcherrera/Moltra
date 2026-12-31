@@ -185,7 +185,9 @@ int pn_acestep_song_make(pn_acestep_model *m, const pn_acestep_song_req *r, pn_a
                          pn_acestep_progress_fn progress, void *user)
 {
     memset(out, 0, sizeof(*out));
-    const int edit = r->mode == PN_ACE_COVER || r->mode == PN_ACE_REPAINT, plan = r->plan && !edit;
+    /* edits run on the source's latents; given codes (not with an edit) skip the LM */
+    const int edit = r->mode == PN_ACE_COVER || r->mode == PN_ACE_REPAINT;
+    const int given = !edit && r->codes && r->n_codes > 0, plan = r->plan && !edit && !given;
     const int chunk = r->vae_chunk > 0 ? r->vae_chunk : PN_ACE_VAE_CHUNK;
     const int ov = r->vae_overlap > 0 ? r->vae_overlap : PN_ACE_VAE_OVERLAP;
     src_t s = { 0 };
@@ -202,11 +204,21 @@ int pn_acestep_song_make(pn_acestep_model *m, const pn_acestep_song_req *r, pn_a
     }
     if (edit)
         out->plan.duration_s = (double)s.n_lat / PN_ACE_FRAMES_PER_SECOND;
+    else if (given && out->plan.duration_s <= 0)
+        out->plan.duration_s = (double)r->n_codes / PN_ACE_LM_CODES_PER_SECOND;
     else if (!plan && out->plan.duration_s <= 0)
         out->plan.duration_s = PN_ACE_DEFAULT_DURATION;
     relay_t rl = { progress, user, "plan", 0, (int)(out->plan.duration_s * PN_ACE_LM_CODES_PER_SECOND) };
     int rc = 0;
-    if (plan) {
+    if (given) {
+        if (!(out->codes = malloc(sizeof(int) * (size_t)r->n_codes))) {
+            rc = -1;
+            goto fail;
+        }
+        memcpy(out->codes, r->codes, sizeof(int) * (size_t)r->n_codes);
+        out->n_codes = r->n_codes;
+    }
+    else if (plan) {
         rc = pn_ace_lm_plan(&m->lm, &out->plan, &r->lm, &out->codes, &out->n_codes, relay_count, &rl);
         if (rc != 0)
             goto fail;

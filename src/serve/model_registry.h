@@ -259,6 +259,8 @@ typedef struct {
                                          * /v1/audio/voices/encode): "voice_clone". */
     bool     interpolation;             /* the installed frames backend interpolates with
                                          * this model (openai_frames.h): "interpolation". */
+    bool     image;                     /* the installed image backend makes images with
+                                         * this model (openai_images.h): "image". */
     int      refs;                      /* live (in-flight) references */
     int      watch_refs;               /* open /session/watch pins */
     int      replica;                   /* copy number among its name (mr_entry) */

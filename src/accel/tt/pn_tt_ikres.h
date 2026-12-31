@@ -26,6 +26,7 @@ typedef struct {
 } pn_tt_ikres_buffer;
 
 /**
+ * PN_IK_TT_MIX32=1 runs every depth mix at three pieces throughout (foundry kIrFlagMix32).
  * Arm the program on one core (PN_IK_TT_STREAM_CORE, default 63), a pool of `vectors` stream vectors of
  * 32 * strip_tiles values, the constants (eps_mix 1e-6, `eps_norm`, `conv_scale`).
  * @return the handle, or NULL with the reason on stderr
@@ -59,6 +60,20 @@ int pn_tt_ikres_add(pn_tt_ikres *r, uint32_t cur, uint32_t out, const float *v);
  *  of nq * strip_tiles tiles); `gamma` NULL or the outputs' RMS norm. */
 int pn_tt_ikres_mix(pn_tt_ikres *r, const uint32_t *rows, uint32_t nr, uint32_t nq, const pn_tt_ikres_buffer *queries,
                     const pn_tt_ikres_buffer *gamma, const pn_tt_activation *outputs);
+
+/** pn_tt_ikres_mix without a norm, each output also as pool vector pool_out + j (its three pieces; the strips the same
+ *  bytes as pn_tt_ikres_mix's). The rows must not be among those vectors. */
+int pn_tt_ikres_mix_pool(pn_tt_ikres *r, const uint32_t *rows, uint32_t nr, uint32_t nq, const pn_tt_ikres_buffer *queries,
+                         const pn_tt_activation *outputs, uint32_t pool_out);
+
+/** A loop visit's FFN controller gates and FFN norm (build 19): ctl = (x - tanh(forget) x) + tanh(gain) msg from pool
+ *  vectors x and msg (three pieces with `three`, else h + m), `gates` two strips (forget, then gain), out = the norm of
+ *  ctl by `gamma` (pn_tt_ikres_gamma) into row 0 of `out`. */
+int pn_tt_ikres_ctl(pn_tt_ikres *r, uint32_t x, uint32_t msg, const pn_tt_activation *gates,
+                    const pn_tt_ikres_buffer *gamma, int three, const pn_tt_activation *out);
+
+/** The depth mixes from the next descriptor on at three pieces (on) or hi / lo (off): PN_IK_TT_MIX32 changed after arm. */
+void pn_tt_ikres_set_mix32(pn_tt_ikres *r, int on);
 
 /** Descriptors run and their host wall (issue + await). */
 void pn_tt_ikres_stats(const pn_tt_ikres *r, uint64_t *runs, double *seconds);

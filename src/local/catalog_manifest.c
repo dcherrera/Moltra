@@ -301,6 +301,13 @@ static int parse_profile(parse_ctx *pc, const jr_value *o, pn_cat_profile *p, co
     p->reasoning_reserve = (int)get_num(load, "reasoning_reserve", 0);
     p->mtp = jr_as_bool(jr_object_get(load, "mtp"), false);
     p->mtp_drafts = (int)get_num(load, "mtp_drafts", 0);
+    if (jr_object_get(load, "stage_role")) {   /* optional: the k80-stage layout's two parts */
+        get_str(pc, load, "stage_role", p->stage_role, sizeof(p->stage_role), CHARS_ID, true, where);
+        if (pc->failed)
+            return -1;
+        if (strcmp(p->stage_role, "stage") != 0 && strcmp(p->stage_role, "dit") != 0)
+            return bad(pc, where, "load.stage_role must be stage or dit");
+    }
     if (p->ctx_cap < 0 || p->ctx_cap > (1 << 20) || p->max_sessions < 0 ||
         p->max_concurrent < 0 || p->reasoning_budget < 0 || p->reasoning_reserve < 0 ||
         p->reasoning_reserve > (1 << 20))

@@ -27,6 +27,7 @@
 #include "metal/fm_metal.h"
 
 #define PREFILL_BLOCK 512   /* prompt rows per pass: bounds the scratch (~60 MB at 1.7B) */
+#define HEAD_SLICE 16384    /* vocabulary rows per head GEMM in pn_llama_prefill_argmax_metal (its widen scratch) */
 #define MAX_METAL_MODELS 8
 
 typedef struct {
@@ -50,6 +51,8 @@ typedef struct {
     fm_bufref head;
     metal_scratch s;
     fm_buffer *logits, *m_part, *l_part, *acc_part;
+    fm_buffer *head_rows;        /* pn_llama_prefill_argmax_metal: rows x HEAD_SLICE logits */
+    size_t head_rows_floats;
     size_t part_floats, acc_floats;
     const void *kv_bound;        /* the pn_llama_kv_cache whose rings kw / vw view */
     fm_buffer **kw, **vw;
@@ -126,6 +129,7 @@ static void ctx_free(llama_metal *c)
     scratch_free(&c->s);
     fm_buffer_free(c->out_norm);
     fm_buffer_free(c->logits);
+    fm_buffer_free(c->head_rows);
     fm_buffer_free(c->m_part);
     fm_buffer_free(c->l_part);
     fm_buffer_free(c->acc_part);
@@ -345,6 +349,67 @@ tm_tensor *pn_llama_prefill_metal(pn_model *model, const uint32_t *tokens, const
     return NULL;
 }
 
+/* The head over s->xn's n rows from row r0 in slices of HEAD_SLICE vocabulary rows (one GEMM each, so the widen
+ * scratch stays small): each row's first largest logit, the one argmax over the whole row picks. 0, or -1. */
+static int head_argmax(llama_metal *c, int r0, int n, int *argmax)
+{
+    size_t need = (size_t)n * HEAD_SLICE;
+    if (need > c->head_rows_floats) {
+        fm_sync();
+        fm_buffer_free(c->head_rows);
+        c->head_rows = fm_buffer_alloc(need * sizeof(float));
+        c->head_rows_floats = c->head_rows ? need : 0;
+        if (!c->head_rows)
+            return -1;
+    }
+    float *best = malloc((size_t)n * sizeof(float));
+    if (!best)
+        return -1;
+    const float *y = fm_buffer_data(c->head_rows);
+    for (int v0 = 0; v0 < c->n_vocab; v0 += HEAD_SLICE) {
+        int vn = c->n_vocab - v0 < HEAD_SLICE ? c->n_vocab - v0 : HEAD_SLICE;
+        fm_bufref w = c->head;
+        w.offset += (size_t)v0 * (size_t)c->d * 2;   /* BF16 rows */
+        fm_bufref xr = at(c->s.xn, (size_t)r0 * (size_t)c->d);
+        fm_gemm_bf16(xr, w, xr, at(c->head_rows, 0), n, vn, c->d, 0);
+        fm_sync();
+        for (int r = 0; r < n; r++) {
+            const float *row = y + (size_t)r * (size_t)vn;
+            int bi = v0 == 0 ? 0 : argmax[r];
+            float bv = v0 == 0 ? row[0] : best[r];
+            for (int i = 0; i < vn; i++)
+                if (row[i] > bv) {
+                    bv = row[i];
+                    bi = v0 + i;
+                }
+            argmax[r] = bi;
+            best[r] = bv;
+        }
+    }
+    free(best);
+    return 0;
+}
+
+int pn_llama_prefill_argmax_metal(pn_model *model, const uint32_t *tokens, const float *const *embd_rows,
+                                  int n_tokens, int from, pn_state *state, int *argmax)
+{
+    llama_metal *c = ctx_of(model);
+    if (!c || !state || !tokens || !argmax || n_tokens <= 0 || from < 0 || from >= n_tokens)
+        return -1;
+    for (int r0 = 0; r0 < n_tokens; r0 += PREFILL_BLOCK) {
+        int nb = n_tokens - r0 < PREFILL_BLOCK ? n_tokens - r0 : PREFILL_BLOCK;
+        if (run_rows(model, c, tokens + r0, embd_rows ? embd_rows + r0 : NULL, nb, state, 0) != 0)
+            return -1;
+        int lo = from > r0 ? from - r0 : 0;   /* the block's first row that wants its greedy token */
+        if (lo >= nb)
+            continue;
+        fm_rms_norm_nx(c->s.x, c->out_norm, c->s.xn, nb, c->d, c->eps);
+        if (head_argmax(c, lo, nb - lo, argmax + r0 + lo - from) != 0)
+            return -1;
+    }
+    return 0;
+}
+
 int pn_llama_metal_upload(pn_model *model, char *err, size_t err_cap)
 {
     const char *off = getenv("PN_METAL_DISABLE");
@@ -507,6 +572,20 @@ tm_tensor *pn_llama_prefill_metal(pn_model *model, const uint32_t *tokens, const
 void pn_llama_metal_kv_forget(const void *kv_cache)
 {
     (void)kv_cache;
+}
+
+
+int pn_llama_prefill_argmax_metal(pn_model *model, const uint32_t *tokens, const float *const *embd_rows,
+                                  int n_tokens, int from, pn_state *state, int *argmax)
+{
+    (void)model;
+    (void)tokens;
+    (void)embd_rows;
+    (void)n_tokens;
+    (void)from;
+    (void)state;
+    (void)argmax;
+    return -1;
 }
 
 #endif /* USE_METAL */
