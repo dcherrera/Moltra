@@ -682,6 +682,9 @@ static void test_speech_measured(void)
         const pn_cat_model *vp = k ? pn_cat_find_model(m, "voice-pair") : NULL;
         CHECK(kp && kp->hardware.share_die && kp->measured.rtf_p50 > 0 && kp->measured.rtf_p95 >= kp->measured.rtf_p50 &&
                   kp->measured.wer_clean > 0, "catalog.json: kokoro-82m k80-f32 shares a die, with its K80 RTF and WER");
+        CHECK(kp && kp->max_sessions == 4 && kp->options.sessions_max == 4 &&
+                  pn_load_option_need(&kp->options, kp->ctx_cap, 4) == pn_load_option_need(&kp->options, kp->ctx_cap, 1),
+              "catalog.json: kokoro-82m k80-f32 serves 4 talk-back users at once, no memory per extra user");
         CHECK(vp && vp->n_members == 2 && strcmp(vp->members[0].model, "qwen3-asr-1.7b") == 0 &&
                   strcmp(vp->members[1].model, "kokoro-82m") == 0 && pn_cat_model_has_capability(vp, "transcription") &&
                   pn_cat_model_has_capability(vp, "speech"), "catalog.json: voice-pair = Qwen3-ASR then Kokoro on one die");
