@@ -194,7 +194,8 @@ int pn_acestep_song_make(pn_acestep_model *m, const pn_acestep_song_req *r, pn_a
     /* edits run on the source's latents; given codes (not with an edit) skip the LM */
     const int edit = r->mode == PN_ACE_COVER || r->mode == PN_ACE_REPAINT;
     const int given = !edit && r->codes && r->n_codes > 0, plan = r->plan && !edit && !given;
-    const int chunk = r->vae_chunk > 0 ? r->vae_chunk : PN_ACE_VAE_CHUNK;
+    const int be_chunk = m->core.be.vae_chunk > 0 ? m->core.be.vae_chunk : PN_ACE_VAE_CHUNK;  /* a die's tile */
+    const int chunk = r->vae_chunk > 0 ? r->vae_chunk : be_chunk;
     const int ov = r->vae_overlap > 0 ? r->vae_overlap : PN_ACE_VAE_OVERLAP;
     src_t s = { 0 };
     if ((edit || r->ref) && prepare(m, r, edit, &s, chunk, ov) != 0)
