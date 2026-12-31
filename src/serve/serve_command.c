@@ -1270,6 +1270,9 @@ int pn_serve_main(int argc, char **argv)
         return 1;
     }
 
+    /* POST /v1/audio/transcriptions. Before the loads: the registry gives a speech model its live-session states
+     * only when it can tell it transcribes. */
+    oai_audio_set_backend(pn_asr_audio_backend());
     pn_load_opts opts = { .vocab_path = vocab_path, .config_path = config_path,
                           .quantize = (bool)quantize };
     for (int i = 0; i < n_specs; i++) {
@@ -1322,7 +1325,6 @@ int pn_serve_main(int argc, char **argv)
         zim_set_default_stage(st);
     }
     serve_ctx ctx = { .reg = &reg, .watch = watch };
-    oai_audio_set_backend(pn_asr_audio_backend());   /* POST /v1/audio/transcriptions */
 
     int listen_fd = unix_path ? hs_listen_unix(unix_path) : hs_listen(host, port);
     if (unix_path) {
