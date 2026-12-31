@@ -207,6 +207,13 @@ void *pn_llama_cuda_ctx(const pn_model *model);
 /* Free the GPU handle + all its device buffers (detaches from the model). */
 void pn_llama_gpu_free(pn_model *model);
 
+/* The die's KV now: states whose KV is resident (*resident), sequences handed back to a host ring for another
+ * state's so far (*handbacks), and the device bytes those KV caches hold (*bytes). Any pointer may be NULL. */
+void pn_llama_cuda_kv_stats(const pn_model *model, int *resident, long *handbacks, uint64_t *bytes);
+
+/* pn_llama_kv_sets on the CUDA forward. 0, or -1. */
+int pn_llama_cuda_kv_sets(pn_model *model, int n);
+
 /**
  * Single-die GPU forward for one token. Requires pn_llama_gpu_upload() to have
  * attached a GPU handle. Returns a freshly-allocated logits tm_tensor [n_vocab]
@@ -262,6 +269,17 @@ int pn_llama_hidden_rows_cuda(pn_model *model, const uint32_t *tokens, int n_tok
 int pn_llama_prefill_argmax_cuda(pn_model *model, const uint32_t *tokens, const float *const *embd_rows,
                                  int n_tokens, int from, pn_state *state, int *argmax);
 #endif /* USE_CUDA */
+
+/**
+ * Keep up to n states' KV on the accelerator at once (1-16; default 1): with n > 1 a switch between
+ * those states moves no KV (the CUDA dense forward on the die; the CPU and Metal paths read each
+ * state's host ring already, so there it is a no-op). A live-session server sets n to its session
+ * count. Call with no forward running on the model.
+ * @return 0, or -1 (n out of range, out of memory)
+ *
+ * Thread-safe: no (the model's lock)  Reentrant: no  Signal-safe: no
+ */
+int pn_llama_kv_sets(pn_model *model, int n);
 
 #ifdef USE_TT
 /* ============================================================
