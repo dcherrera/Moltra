@@ -9,7 +9,8 @@
  *   - a split that goes out PULLED: every used member gated (each one's next enqueue writes the
  *     producer's entry), so a consumer waiting on member 0 waits on the set;
  *   - a split that would go out unpulled (PN_TT_GROUP_PULL=0): nothing gated, 0 returned;
- *   - a member not enqueueable: nothing gated, 0; the producer not running: nothing gated, -1;
+ *   - a member not running, the producer not running, or a member due to idle-retire (left running: only
+ *     the submit retires): nothing gated, -1;
  *   - pn_tt_eltwise_group_pending_vouched: false with nothing pending.
  * Needs USE_TT=1, NOT a card.
  */
@@ -160,11 +161,17 @@ static void test_refusals(void)
     pn_tt_device *d = fake_device(&producer);
 
     d->eltwise_member[1].running = false;
-    /* the pull's own rule: a member that would refuse sends the split out unpulled */
-    check(pn_tt_eltwise_group_gate_next(d, 6u, FT_TT_OP_VECTOR_FN_MUL, &producer) == 0 && gated(d) == 0u &&
+    check(pn_tt_eltwise_group_gate_next(d, 6u, FT_TT_OP_VECTOR_FN_MUL, &producer) == -1 && gated(d) == 0u &&
               !d->eltwise_defer_next,
-          "refused: a member not enqueueable gates nothing (the split would go out unpulled)");
+          "refused: a member not running gates nothing");
     d->eltwise_member[1].running = true;
+    /* idle past the retire limit (5 s): refused, and NOT retired here (pn_tt_eltwise refuses
+     * outright once member 0 is stopped; only the submit retires and re-arms) */
+    d->eltwise.last_alive_seconds = pn_tt_now_seconds() - 60.0;
+    check(pn_tt_eltwise_group_gate_next(d, 6u, FT_TT_OP_VECTOR_FN_MUL, &producer) == -1 && gated(d) == 0u,
+          "refused: member 0 is due to idle-retire");
+    check(d->eltwise.running, "member 0 is left running for the submit to retire");
+    d->eltwise.last_alive_seconds = pn_tt_now_seconds();
     producer.running = false;
     check(pn_tt_eltwise_group_gate_next(d, 6u, FT_TT_OP_VECTOR_FN_MUL, &producer) == -1 && gated(d) == 0u,
           "refused: the producer is not running");

@@ -784,17 +784,23 @@ bool pn_tt_idle_retire_allowed(const char *name)
     return !only[0] || (name && strcmp(only, name) == 0);
 }
 
+bool pn_tt_residency_retire_due(const pn_tt_residency *residency)
+{
+    const long limit_ms = pn_tt_residency_idle_retire_limit_ms();
+
+    return limit_ms != 0 && residency && residency->running && residency->last_alive_seconds > 0.0 &&
+           pn_tt_idle_retire_allowed(residency->name) &&
+           (pn_tt_residency_now() - residency->last_alive_seconds) * 1000.0 >= (double)limit_ms;
+}
+
 static bool residency_idle_retire(pn_tt_residency *residency)
 {
     const long limit_ms = pn_tt_residency_idle_retire_limit_ms();
     double idle;
 
-    if (limit_ms == 0 || !residency || !residency->running || residency->last_alive_seconds <= 0.0 ||
-        !pn_tt_idle_retire_allowed(residency->name))
+    if (!pn_tt_residency_retire_due(residency))
         return false;
     idle = pn_tt_residency_now() - residency->last_alive_seconds;
-    if (idle * 1000.0 < (double)limit_ms)
-        return false;
     fprintf(stderr, "pn_tt: %s idle %.1f s (limit %ld ms) — retiring it by ASKING before a "
                     "descriptor can reach a half-exited triad\n",
             residency->name, idle, limit_ms);

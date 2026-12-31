@@ -701,14 +701,16 @@ int pn_tt_eltwise_group_gate_next(pn_tt_device *device, uint32_t tile_count, uin
     table = eltwise_member_set(device, set);
     if (members == 0u || members > table)
         return -1;
+    /* NOT pn_tt_residency_enqueue_ready, which retires an idle member: the submit is what retires
+     * and re-arms, and pn_tt_eltwise refuses outright once member 0 is stopped. Due: no bridge. */
+    for (index = 0; index < members; index++)
+        if (!set[index]->running || pn_tt_residency_retire_due(set[index]))
+            return -1;
     /* The submit decides the same way at the same moment: a pull it would not carry leaves
      * member 0's count covering member 0 only, and the consumer would outrun the others. */
     if (members > 1u && !pn_tt_group_pull_decide(&device->eltwise_pull, pn_tt_group_pull_decode(device),
                                                   set, table, members, "eltwise"))
         return 0;
-    for (index = 0; index < members; index++)
-        if (!pn_tt_residency_enqueue_ready(set[index]))
-            return -1;
     for (index = 0; index < members; index++)
         if (pn_tt_residency_gate_next(set[index], producer) != 0) {
             while (index-- > 0u)

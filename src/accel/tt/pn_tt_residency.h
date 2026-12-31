@@ -438,6 +438,10 @@ void pn_tt_residency_mark_settled(pn_tt_residency *residency);
  *         nothing issued, or its coordinates do not fit the sidecar's six bits
  */
 int pn_tt_residency_gate_next(pn_tt_residency *residency, const pn_tt_residency *producer);
+
+/** Would the next enqueue idle-retire `residency`? Pure: pn_tt_residency_enqueue_ready() answers
+ *  the same question by retiring it, which only the caller that re-arms may do. */
+bool pn_tt_residency_retire_due(const pn_tt_residency *residency);
 /** The same gate on a producer QUEUE (a matmul group member's, which is not a residency). */
 int pn_tt_residency_gate_queue(pn_tt_residency *residency, const ft_tt_queue *producer);
 /** A gate's sidecar words 1..3 for `producer` as it stands: its xy | tag, its issued count, its run nonce.
