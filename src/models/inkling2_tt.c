@@ -57,7 +57,7 @@ struct pn_ik_tt {
     int card_scale;        /* PN_IK_TT_SCALE: A = act x scale strip on the card, not staged on the host: 1 nearest-even
                             * (pn_tt_mul_rne), 2 the packer's rounding (pn_tt_mul) */
     int scale_check;       /* PN_IK_TT_SCALE_CHECK: the card's scale strip and A vs the host staging, every visit */
-    int moe_bridge;        /* PN_IK_TT_MOE_BRIDGE=1 (with the card scale): gate/up -> scale -> down handed off
+    int moe_bridge;        /* PN_IK_TT_MOE_BRIDGE (default on with the card scale): gate/up -> scale -> down handed off
                             * on the card, one await a visit (pn_tt_moe_bridge_scale) */
     uint64_t chk_n, chk_eq, chk_dn, chk_up, chk_other, chk_w_eq, chk_w_n;
     uint64_t chk_ties, chk_up_tie, chk_eq_tie; /* exact fp32 products halfway between two bf16 */
@@ -1622,6 +1622,24 @@ static int ik_tt_place_layer(pn_ik_tt *t, int il, int *format) {
                : pn_tt_moe_place_nvfp4_experts(t->device, gate_up, down, &t->gate_up[il], &t->down[il]);
 }
 
+void pn_ik_tt_env_defaults(void) {
+    /* Transport, measured bit-exact and fastest: streaming card reads, 84 register windows (the MoE + dense members'
+     * working set). The MoE's completion pull (each member's done word zeroed at arm) and the pull on every eltwise /
+     * reduce split (Inkling's stream never sets single_row, so the decode-only scope leaves them unpulled): bit-exact,
+     * -12 ms a token together (measured 2026-12-31). An operator's own value wins (=0 turns each off). */
+    setenv("FT_TT_STREAM_READS", "1", 0);
+    setenv("FT_TT_UDRV_REGISTER_WINDOWS", "84", 0);
+    setenv("PN_TT_MOE_PULL", "1", 0);
+    setenv("PN_TT_GROUP_PULL", "2", 0);
+}
+
+int pn_ik_tt_moe_bridge_on(int card_scale) {
+    const char *v = getenv("PN_IK_TT_MOE_BRIDGE");
+
+    /* default on: bit-exact, -3.4 ms a token (measured 2026-12-31); =0 awaits every step */
+    return card_scale && !(v && strcmp(v, "0") == 0);
+}
+
 pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags) {
     const pn_ik_hparams *hp = &m->hp;
     const uint32_t E_tiles = (uint32_t)(hp->expert_ff / IK_TT_TILE), H_tiles = (uint32_t)(hp->n_embd / IK_TT_TILE);
@@ -1642,10 +1660,7 @@ pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags) {
         goto fail;
     for (int e = 0; e < hp->n_expert; e++)
         t->ones[e] = 1.0f;
-    /* This model's transport defaults, measured bit-exact and fastest: streaming card reads, 84 register windows
-     * (the MoE + dense members' working set). An operator's own value wins (FT_TT_STREAM_READS=0 turns it off). */
-    setenv("FT_TT_STREAM_READS", "1", 0);
-    setenv("FT_TT_UDRV_REGISTER_WINDOWS", "84", 0);
+    pn_ik_tt_env_defaults();
     if (pn_tt_device_open(0, &t->device) != 0 || !t->device) {
         fprintf(stderr, "inkling2_tt: cannot open the card\n");
         goto fail;
@@ -1704,7 +1719,7 @@ pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags) {
             t->card_scale = scale && strcmp(scale, "plain") == 0 ? 2 : 1;
     }
     t->scale_check = t->card_scale && getenv("PN_IK_TT_SCALE_CHECK") != NULL;
-    t->moe_bridge = t->card_scale && getenv("PN_IK_TT_MOE_BRIDGE") && strcmp(getenv("PN_IK_TT_MOE_BRIDGE"), "0") != 0;
+    t->moe_bridge = pn_ik_tt_moe_bridge_on(t->card_scale);
     if (t->moe_bridge)
         fprintf(stderr, "inkling2_tt: the MoE bridge armed (gate/up -> scale -> down on the card, one await a "
                         "visit)\n");

@@ -815,8 +815,9 @@ static void moe_plant_pull_table(pn_tt_device *device, struct pn_tt_moe *moe)
      * at 5 of 63 argmaxes against the same code with the pull off, which is byte-identical to
      * the unpulled decode), while a host delay of ~30 us after the pulled gate/up await, or a single-RISC-V
      * expander, restores identity, and every member's completion was verified done when the
-     * leader posted. Cause not found; the pull bought no decode speed
-     * (12.32 vs 12.29 tok/s), so it stays off. */
+     * leader posted. The pull bought no decode speed there (12.32 vs 12.29 tok/s), so it stays off.
+     * The cause, found 2026-12-31: a done word left from the last process (moe_clear_done_word);
+     * Inkling turns the pull on by default (inkling2_tt.c). */
     moe->pull = false;
     /* the leader's table holds kPullMaxMembers (64, foundry resident_queue_protocol.h) */
     if (pn_tt_env_u32("PN_TT_MOE_PULL", 0u) == 0u || moe->member_count < 2u || moe->member_count > 64u ||
