@@ -7,11 +7,12 @@
  *         first 2 chunks, then the raw output's tokens minus the last 5, backed off past split UTF-8); a tail shorter
  *         than a chunk waits; finish equals pn_asr_transcribe of all the audio (so does pn_asr_finish with the offline
  *         ids as its draft, one of them wrong, or an unrelated draft); push sizes and a 48 kHz open do not change the
- *         samples; wake mode decodes only the last window and keeps no more, and dictate starts inside it;
+ *         samples; wake mode decodes the last window from its last pause (none across a cut word or over
+ *         silence, 12 tokens at most) and keeps no more, and dictate starts inside it, no earlier than that pause;
  *         live passes take the last pass's text as a draft; the longest pass refuses more audio (-2); trailing silence is reported; bad options are refused.
  *         append + update (the serve's background sessions): append only buffers; update runs ONE re-decode to the
  *         latest whole chunk (6 s of audio: one pass over 6 s, no prefix; the 3 chunks count, so the next pass has
- *         the reference prefix); decoded_s says how far the text reaches; wake: one pass over the last window.
+ *         the reference prefix); decoded_s says how far the text reaches; wake: one pass over the last window from its pause.
  *
  * No child processes. Red proof: mutants of the prefix rule, the wake window and the silence measure (see the PR).
  *
@@ -56,6 +57,30 @@ static float *make_audio(size_t n)
         x[i] = 0.3f * sinf(2.0f * 3.14159265f * 220.0f * (float)i / SR) +
                0.1f * sinf(2.0f * 3.14159265f * (700.0f + (float)(i / 8000) * 150.0f) * (float)i / SR);
     return x;
+}
+
+/* x with quiet (zeros) at [1.5, 2.0) and [3.8, 4.4) s and before 0.5 s: speech with pauses. */
+static float *make_bursts(const float *x, size_t n)
+{
+    float *y = malloc(n * sizeof(float));
+    for (size_t i = 0; y && i < n; i++) {
+        double t = (double)i / SR;
+        y[i] = t < 0.5 || (t >= 1.5 && t < 2.0) || (t >= 3.8 && t < 4.4) ? 0.0f : x[i];
+    }
+    return y;
+}
+
+/* A wake pass's text: at most 12 tokens (the stream's wake cap). */
+static char *wake_text(const float *x, size_t n)
+{
+    pn_asr_opts o = g_opts;
+    o.max_new_tokens = 12;
+    pn_asr_result r;
+    char *raw = NULL;
+    if (pn_asr_pass(g_m, g_st, x, n, &o, "", NULL, &r, &raw) != 0)
+        return NULL;
+    free(raw);
+    return r.text;
 }
 
 static char *pass_text(const float *x, size_t n, const char *prefix, char **raw)
@@ -216,35 +241,80 @@ static void test_rate_48k(const float *x, size_t n)
     free(x48);
 }
 
+/* Wake over speech with pauses (make_bursts): each pass starts 0.1 s before the first sound after a 0.3 s pause in
+ * the last window (the session's start counts as one), at most 12 tokens; dictate starts no earlier than that. */
 static void test_wake(const float *x, size_t n)
 {
     pn_asr_stream *s = open16(PN_ASR_STREAM_WAKE, 1.0, 3.0);
-    check(s != NULL, "a wake stream opens");
-    if (!s || n < 7 * SR)
+    float *y = make_bursts(x, n);
+    check(s != NULL && y != NULL, "a wake stream opens");
+    if (!s || !y || n < 7 * SR) {
+        pn_asr_stream_close(s);
+        free(y);
         return;
+    }
     pn_asr_stream_info info;
-    int u = 0;
-    for (size_t at = 0; at < 5 * SR; at += SR / 2)
-        u += pn_asr_stream_push(s, x + at, SR / 2);
+    int u = pn_asr_stream_push(s, y, SR), k = 0;
+    pn_asr_last_ids(&k);
     pn_asr_stream_get(s, &info);
-    char *raw = NULL, *want = pass_text(x + 2 * SR, 3 * SR, "", &raw);
+    char *want = wake_text(y + (size_t)(0.4 * SR), (size_t)(0.6 * SR));
+    check(u == 1 && want && strcmp(info.text, want) == 0,
+          "wake: the first pass starts 0.1 s before the first sound (the session's start counts as a pause)");
+    check(k > 0 && k <= 12, "wake: a pass writes at most 12 tokens");
+    free(want);
+    for (size_t at = SR; at < 5 * SR; at += SR / 2)
+        u += pn_asr_stream_push(s, y + at, SR / 2);
+    pn_asr_stream_get(s, &info);
+    want = wake_text(y + (size_t)(4.3 * SR), (size_t)(0.7 * SR));
     check(u == 5, "wake: one update per interval");
-    check(want && strcmp(info.text, want) == 0, "wake: the update decodes only the last window");
-    check(info.mode == PN_ASR_STREAM_WAKE && info.stable_bytes == 0, "wake: no prefix, nothing stable");
+    check(want && strcmp(info.text, want) == 0,
+          "wake: the pass at 5 s reads from the last pause's end in the window (4.3 s), not the window's start");
+    check(info.mode == PN_ASR_STREAM_WAKE && info.stable_bytes == 0 && fabs(info.decoded_s - 5.0) < 1e-9,
+          "wake: no prefix, nothing stable, decoded to the audio's end");
     check(pn_asr_stream_dictate(s, 1.0) == -1, "dictate before the kept window is refused");
     check(pn_asr_stream_dictate(s, 3.5) == 0, "dictate inside the window");
     check(pn_asr_stream_dictate(s, 3.5) == -1, "dictate twice is refused");
-    u = pn_asr_stream_push(s, x + 5 * SR, (size_t)(0.5 * SR));
+    u = pn_asr_stream_push(s, y + 5 * SR, (size_t)(0.5 * SR));
     pn_asr_stream_get(s, &info);
     free(want);
-    free(raw);
-    raw = NULL;
-    want = pass_text(x + (size_t)(3.5 * SR), 2 * SR, "", &raw);
-    check(u == 2 && info.mode == PN_ASR_STREAM_DICTATE && want && strcmp(info.text, want) == 0,
-          "after dictate: 1 s chunks from start_s (the stream's interval), no prefix yet");
+    char *raw = NULL;
+    want = pass_text(y + (size_t)(4.3 * SR), SR, "", &raw);
+    check(u == 1 && info.mode == PN_ASR_STREAM_DICTATE && want && strcmp(info.text, want) == 0,
+          "after dictate: from the last wake pass's start (4.3 s, not 3.5), 1 s chunks, no prefix yet");
     free(want);
     free(raw);
     pn_asr_stream_close(s);
+    free(y);
+}
+
+/* Wake windows that cannot start with the wake word are not decoded: speech across the window's start (its first
+ * word is cut), or no sound at all. The text is cleared and decoded_s reaches the audio's end. */
+static void test_wake_skips(const float *x, size_t n)
+{
+    pn_asr_stream *s = open16(PN_ASR_STREAM_WAKE, 1.0, 3.0);
+    if (!s || n < 6 * SR) {
+        check(0, "wake skips: a wake stream opens");
+        pn_asr_stream_close(s);
+        return;
+    }
+    pn_asr_stream_info info;
+    int u = 0;
+    for (size_t at = 0; at < 3 * SR; at += SR)
+        u += pn_asr_stream_push(s, x + at, SR);
+    pn_asr_stream_get(s, &info);
+    check(u == 3 && info.text[0], "wake skips: sound from the session's start: decoded while the window holds it");
+    u = pn_asr_stream_push(s, x + 3 * SR, SR);
+    pn_asr_stream_get(s, &info);
+    check(u == 0 && info.text[0] == 0 && fabs(info.decoded_s - 4.0) < 1e-9,
+          "wake skips: sound across the window's start: no pass, no text, decoded to the end");
+    pn_asr_stream_close(s);
+    float *quiet = calloc(SR, sizeof(float));
+    s = open16(PN_ASR_STREAM_WAKE, 1.0, 3.0);
+    u = s && quiet ? pn_asr_stream_push(s, quiet, SR) : -1;
+    pn_asr_stream_get(s, &info);
+    check(u == 0 && info.text[0] == 0 && fabs(info.decoded_s - 1.0) < 1e-9, "wake skips: no sound: no pass");
+    pn_asr_stream_close(s);
+    free(quiet);
 }
 
 /* The rollback on chosen text: plain words (exactly 5 tokens off), the first chunks (none), split multi-byte
@@ -333,20 +403,23 @@ static void test_catch_up(const float *x, size_t n)
     pn_asr_stream_close(s);
 
     s = open16(PN_ASR_STREAM_WAKE, 1.0, 3.0);
-    if (!s)
+    float *y = make_bursts(x, n);
+    if (!s || !y) {
+        pn_asr_stream_close(s);
+        free(y);
         return;
-    pn_asr_stream_append(s, x, 5 * SR);
+    }
+    pn_asr_stream_append(s, y, 5 * SR);
     u = pn_asr_stream_update(s);
     pn_asr_stream_get(s, &info);
-    raw = NULL;
-    want = pass_text(x + 2 * SR, 3 * SR, "", &raw);
+    want = wake_text(y + (size_t)(4.3 * SR), (size_t)(0.7 * SR));
     check(u == 1 && want && strcmp(info.text, want) == 0 && fabs(info.decoded_s - 5.0) < 1e-9 &&
               fabs(info.audio_s - 5.0) < 1e-9,
-          "wake: append keeps the window, update decodes it once (decoded_s = audio_s)");
-    check(pn_asr_stream_dictate(s, 2.5) == 0 && (pn_asr_stream_get(s, &info), info.decoded_s == 2.5),
-          "after dictate nothing of the dictation is decoded (decoded_s = its start)");
+          "wake: append keeps the window, update decodes it once from its pause (decoded_s = audio_s)");
+    check(pn_asr_stream_dictate(s, 2.5) == 0 && (pn_asr_stream_get(s, &info), fabs(info.decoded_s - 4.3) < 1e-9),
+          "after dictate nothing of the dictation is decoded (decoded_s = its start, the wake pass's)");
     free(want);
-    free(raw);
+    free(y);
     pn_asr_stream_close(s);
 }
 
@@ -758,6 +831,7 @@ int main(void)
         test_dictation(x, n);
         test_rate_48k(x, n);
         test_wake(x, n);
+        test_wake_skips(x, n);
         test_rollback();
         test_limits(x);
         test_catch_up(x, n);
