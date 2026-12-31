@@ -34,6 +34,12 @@ void pn_ace_lm_defaults(pn_ace_lm_opts *o)
 
 int pn_ace_lm_load(pn_ace_lm *lm, pn_gguf_file *f, int max_seq, pn_llama_view_format fmt)
 {
+    return pn_ace_lm_load_ex(lm, f, max_seq, fmt, NULL);
+}
+
+int pn_ace_lm_load_ex(pn_ace_lm *lm, pn_gguf_file *f, int max_seq, pn_llama_view_format fmt,
+                      int (*attach)(pn_model *))
+{
     memset(lm, 0, sizeof(*lm));
     const char *arch = pn_gguf_get_str(f, "general.architecture");
     lm->hidden = (int)pn_gguf_get_u32(f, "qwen3.embedding_length", 0);
@@ -54,13 +60,19 @@ int pn_ace_lm_load(pn_ace_lm *lm, pn_gguf_file *f, int max_seq, pn_llama_view_fo
         pn_ace_lm_free(lm);
         return -1;
     }
-    const pn_llama_view_opts o = { "qwen3.", "qwen3", NULL, NULL, fmt, max_seq, NULL, NULL, NULL };
+    const pn_llama_view_opts o = { "qwen3.", "qwen3", NULL, NULL, fmt, max_seq, NULL, NULL, NULL, attach != NULL };
     lm->model = pn_llama_view_model(pn_llama_view(f, &o), PN_ARCH_QWEN3);
-    if (!lm->model || lm->model->config.n_embd != lm->hidden) {
+    if (!lm->model || lm->model->config.n_embd != lm->hidden || lm->model->config.n_vocab != lm->vocab) {
         pn_logf("acestep lm: the LM does not load as Qwen3\n");
         pn_ace_lm_free(lm);
         return -1;
     }
+    if (attach && attach(lm->model) != 0) {
+        pn_logf("acestep lm: the LM did not move to the accelerator\n");
+        pn_ace_lm_free(lm);
+        return -1;
+    }
+    lm->on_die = attach != NULL;
     return 0;
 }
 
@@ -96,8 +108,32 @@ void pn_ace_lm_head(const pn_ace_lm *lm, const float *h, const int *rows, int n_
     }
 }
 
-/* Feed ids[n] into the row's state; the last position's final-normed hidden into h. 0 or -1. */
-static int feed(pn_ace_lm *lm, pn_state *st, const int *ids, int n, float *h)
+/* On an accelerator: ids[n] through the forward (one batched prefill, else token by token), the last position's
+ * full-vocabulary logits (the accelerator's head) into lg. 0 or -1. */
+static int feed_die(pn_ace_lm *lm, pn_state *st, const uint32_t *u, int n, float *lg)
+{
+    pn_model *m = lm->model;
+    tm_tensor *t = n > 1 ? pn_llama_prefill(m, u, NULL, n, st) : NULL;
+    for (int i = 0; !t && i < n; i++) {   /* the per-token path when the batched one declines */
+        tm_tensor *r = m->forward(m, u[i], st);
+        if (!r)
+            break;
+        if (i + 1 < n)
+            tm_free(r);
+        else
+            t = r;
+    }
+    const int ok = t && t->shape[0] == lm->vocab;
+    if (ok)
+        memcpy(lg, t->data, sizeof(float) * (size_t)lm->vocab);
+    if (t)
+        tm_free(t);
+    return ok ? 0 : -1;
+}
+
+/* Feed ids[n] into the row's state: on the CPU the last position's final-normed hidden into h, on an accelerator
+ * its logits into lg (lm->vocab floats). 0 or -1. */
+static int feed(pn_ace_lm *lm, pn_state *st, const int *ids, int n, float *h, float *lg)
 {
     if (!st || n <= 0 || st->pos + n > lm->max_seq)
         return -1;
@@ -106,17 +142,29 @@ static int feed(pn_ace_lm *lm, pn_state *st, const int *ids, int n, float *h)
         return -1;
     for (int i = 0; i < n; i++)
         u[i] = (uint32_t)ids[i];
-    const int rc = pn_llama_last_hidden(lm->model, u, n, st, h);
+    const int rc = lm->on_die ? feed_die(lm, st, u, n, lg) : pn_llama_last_hidden(lm->model, u, n, st, h);
     free(u);
     return rc;
+}
+
+/* The head's rows[n_rows] (NULL: every row) of the last fed position: the CPU head over h, or a pick of the
+ * accelerator's logits lg. */
+static void head_rows(const pn_ace_lm *lm, const float *h, const float *lg, const int *rows, int n_rows, float *out)
+{
+    if (!lm->on_die) {
+        pn_ace_lm_head(lm, h, rows, n_rows, out);
+        return;
+    }
+    for (int i = 0; i < n_rows; i++)
+        out[i] = lg[rows ? rows[i] : i];
 }
 
 int pn_ace_lm_prompt_logits(pn_ace_lm *lm, const int *ids, int n, float *logits)
 {
     pn_state *st = pn_state_new(lm->model);
     float *h = malloc(sizeof(float) * (size_t)lm->hidden);
-    const int rc = h && feed(lm, st, ids, n, h) == 0 ? 0 : -1;
-    if (!rc)
+    const int rc = h && feed(lm, st, ids, n, h, logits) == 0 ? 0 : -1;
+    if (!rc && !lm->on_die)
         pn_ace_lm_head(lm, h, NULL, lm->vocab, logits);
     free(h);
     if (st)
@@ -227,18 +275,19 @@ int pn_ace_lm_sample(float *lg, int V, float temperature, float top_p, int top_k
 
 /* ---- the two phases ---------------------------------------------------------------------------------------- */
 
-/* Rows state, hidden and logits of one prompt row. */
+/* Rows state, hidden (CPU) or full logits (accelerator) and the picked logits of one prompt row. */
 typedef struct {
     pn_state *st;
-    float *h, *lg;
+    float *h, *full, *lg;
 } row_t;
 
 static int row_open(pn_ace_lm *lm, row_t *r, int n_logits)
 {
     r->st = pn_state_new(lm->model);
     r->h = malloc(sizeof(float) * (size_t)lm->hidden);
+    r->full = lm->on_die ? malloc(sizeof(float) * (size_t)lm->vocab) : NULL;
     r->lg = malloc(sizeof(float) * (size_t)n_logits);
-    return r->st && r->h && r->lg ? 0 : -1;
+    return r->st && r->h && r->lg && (r->full || !lm->on_die) ? 0 : -1;
 }
 
 static void row_close(row_t *r)
@@ -246,8 +295,16 @@ static void row_close(row_t *r)
     if (r->st)
         pn_state_free(r->st);
     free(r->h);
+    free(r->full);
     free(r->lg);
     memset(r, 0, sizeof(*r));
+}
+
+static int row_feed(pn_ace_lm *lm, row_t *r, const int *ids, int n) { return feed(lm, r->st, ids, n, r->h, r->full); }
+
+static void row_head(const pn_ace_lm *lm, row_t *r, const int *rows, int n_rows)
+{
+    head_rows(lm, r->h, r->full, rows, n_rows, r->lg);
 }
 
 /* Text of generated tokens (think tags as text; chat markers and codes dropped). malloc'd. */
@@ -316,16 +373,16 @@ static int plan_cot(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o
         if (meta->timesig && *meta->timesig)
             pn_ace_fsm_force(&fsm, PN_ACE_F_TIMESIG, meta->timesig);
     }
-    if (feed(lm, c.st, pc, nc, c.h) != 0 || (u.st && feed(lm, u.st, pu, nu, u.h) != 0))
+    if (row_feed(lm, &c, pc, nc) != 0 || (u.st && row_feed(lm, &u, pu, nu) != 0))
         goto out;
     for (;;) {
         if (cancel && cancel(user)) {
             rc = -2;
             goto out;
         }
-        pn_ace_lm_head(lm, c.h, NULL, lm->vocab, c.lg);
+        row_head(lm, &c, NULL, lm->vocab);
         if (u.st) {
-            pn_ace_lm_head(lm, u.h, NULL, lm->vocab, u.lg);
+            row_head(lm, &u, NULL, lm->vocab);
             for (int v = 0; v < lm->vocab; v++)
                 c.lg[v] = u.lg[v] + cfg * (c.lg[v] - u.lg[v]);
         }
@@ -339,7 +396,7 @@ static int plan_cot(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o
         gen[n_gen++] = tok;
         if (tok == PN_ACE_TOK_THINK_END || n_gen == PN_ACE_LM_PLAN_BUDGET)
             break;
-        if (feed(lm, c.st, &tok, 1, c.h) != 0 || (u.st && feed(lm, u.st, &tok, 1, u.h) != 0))
+        if (row_feed(lm, &c, &tok, 1) != 0 || (u.st && row_feed(lm, &u, &tok, 1) != 0))
             goto out;
     }
     char *text = detok(lm, gen, n_gen);
@@ -392,16 +449,16 @@ int pn_ace_lm_plan(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o,
         row_open(lm, &c, N_ROWS2) != 0 ||
         (use_cfg && (pn_ace_lm_prompt(lm->tok, meta, PN_ACE_LM_CODES_UNCOND, &pu, &nu) != 0 ||
                      row_open(lm, &u, N_ROWS2) != 0)) ||
-        feed(lm, c.st, pc, nc, c.h) != 0 || (use_cfg && feed(lm, u.st, pu, nu, u.h) != 0))
+        row_feed(lm, &c, pc, nc) != 0 || (use_cfg && row_feed(lm, &u, pu, nu) != 0))
         goto out;
     for (int i = 0; i < target; i++) {
         if (cancel && cancel(user)) {
             rc = -2;
             goto out;
         }
-        pn_ace_lm_head(lm, c.h, rows, N_ROWS2, c.lg);
+        row_head(lm, &c, rows, N_ROWS2);
         if (use_cfg) {
-            pn_ace_lm_head(lm, u.h, rows, N_ROWS2, u.lg);
+            row_head(lm, &u, rows, N_ROWS2);
             for (int v = 0; v < N_ROWS2; v++)
                 c.lg[v] = u.lg[v] + o->cfg * (c.lg[v] - u.lg[v]);
         }
@@ -409,7 +466,7 @@ int pn_ace_lm_plan(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o,
         const int k = pn_ace_lm_sample(c.lg, N_ROWS2, o->temperature, o->top_p, o->top_k, &rng);
         out[i] = k > 0 ? k - 1 : 0;
         const int tok = PN_ACE_TOK_CODE0 + out[i];
-        if (i + 1 < target && (feed(lm, c.st, &tok, 1, c.h) != 0 || (use_cfg && feed(lm, u.st, &tok, 1, u.h) != 0)))
+        if (i + 1 < target && (row_feed(lm, &c, &tok, 1) != 0 || (use_cfg && row_feed(lm, &u, &tok, 1) != 0)))
             goto out;
     }
     *codes = out;
@@ -432,12 +489,12 @@ int pn_ace_lm_teacher(pn_ace_lm *lm, const pn_ace_lm_meta *meta, const int *code
     int *rows = phase2_rows();
     row_t c = { 0 };
     if (rows && pn_ace_lm_prompt(lm->tok, meta, PN_ACE_LM_CODES, &pc, &nc) == 0 && row_open(lm, &c, 1) == 0 &&
-        feed(lm, c.st, pc, nc, c.h) == 0) {
+        row_feed(lm, &c, pc, nc) == 0) {
         rc = 0;
         for (int i = 0; !rc && i <= n; i++) {
-            pn_ace_lm_head(lm, c.h, rows, N_ROWS2, out + (size_t)i * N_ROWS2);
+            head_rows(lm, c.h, c.full, rows, N_ROWS2, out + (size_t)i * N_ROWS2);
             const int tok = i < n ? PN_ACE_TOK_CODE0 + codes[i] : 0;
-            if (i < n && (codes[i] < 0 || codes[i] >= PN_ACE_LM_CODES_ALLOWED || feed(lm, c.st, &tok, 1, c.h) != 0))
+            if (i < n && (codes[i] < 0 || codes[i] >= PN_ACE_LM_CODES_ALLOWED || row_feed(lm, &c, &tok, 1) != 0))
                 rc = -1;
         }
     }

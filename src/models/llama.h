@@ -243,6 +243,15 @@ tm_tensor *pn_llama_prefill_cuda(pn_model *model, const uint32_t *tokens,
 int pn_llama_gpu_upload_rows(pn_model *model, pn_llama_gpu_format fmt, void *ctx);
 
 /**
+ * pn_llama_gpu_upload_fmt on a context another part of the model owns on the same die (an fc_cuda_ctx; shared,
+ * not freed here): the whole model, head included, on that context's stream.
+ * @return 0, or -1 (NULL ctx, or nothing attached)
+ *
+ * Thread-safe: no  Reentrant: no  Signal-safe: no
+ */
+int pn_llama_gpu_upload_on(pn_model *model, pn_llama_gpu_format fmt, void *ctx);
+
+/**
  * pn_llama_hidden_rows on the die (pn_llama_hidden_rows routes here for a model on the CUDA
  * forward): the batched on-die prefill through layers [0, n_layers), every row's residual stream
  * out, before the final norm. Commits state->pos.

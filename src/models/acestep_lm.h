@@ -50,11 +50,16 @@ typedef struct pn_ace_lm {
     const pn_gguf_tensor_info *head_ti;
     const void *head;                /* token_embd [vocab][hidden] of the source file (tied head), BF16 / F32 */
     int vocab, hidden, max_seq;
+    int on_die;                      /* the model runs on an accelerator: its head there, full logits back */
 } pn_ace_lm;
 
 /** Load from the LM GGUF (arch qwen3); `f` must stay open while the LM is used. max_seq sizes each row's KV; fmt
  *  as the text encoder's (F32 or BF16 matrices). */
 int pn_ace_lm_load(pn_ace_lm *lm, pn_gguf_file *f, int max_seq, pn_llama_view_format fmt);
+/** pn_ace_lm_load; attach non-NULL: a lazy view moved onto an accelerator by attach (its forward and head
+ *  there; the codes phase picks its rows from the full logits). */
+int pn_ace_lm_load_ex(pn_ace_lm *lm, pn_gguf_file *f, int max_seq, pn_llama_view_format fmt,
+                      int (*attach)(pn_model *));
 void pn_ace_lm_free(pn_ace_lm *lm);
 
 /** out[i] = head row rows[i] . h (h = the final-normed hidden). */

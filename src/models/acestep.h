@@ -58,6 +58,8 @@ typedef struct {
     const pn_voc_ops *vae;   /* the Oobleck VAE */
     /* the text encoder (loaded as a lazy view) moved onto the same accelerator: 0 or -1 */
     int (*te_attach)(pn_model *te);
+    /* the 5 Hz LM (a lazy view) moved onto it with its head, two KV sets resident (the CFG rows): 0 or -1 */
+    int (*lm_attach)(pn_model *lm);
     int vae_chunk;           /* the VAE tile in latent frames when the request gives none (0: PN_ACE_VAE_CHUNK) */
 } pn_ace_backend;
 

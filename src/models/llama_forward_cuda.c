@@ -210,6 +210,11 @@ int pn_llama_gpu_upload_rows(pn_model *model, pn_llama_gpu_format fmt, void *ctx
     return gpu_upload(model, fmt, 1, ctx);
 }
 
+int pn_llama_gpu_upload_on(pn_model *model, pn_llama_gpu_format fmt, void *ctx)
+{
+    return ctx ? gpu_upload(model, fmt, 0, ctx) : -1;
+}
+
 static int gpu_upload(pn_model *model, pn_llama_gpu_format fmt, int rows_only, fc_cuda_ctx *borrow)
 {
     if (!model || !model->weights)

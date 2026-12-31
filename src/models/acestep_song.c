@@ -54,7 +54,7 @@ int pn_acestep_model_open_on(pn_acestep_model *m, const char *dir, int with_lm, 
     }
     if (!rc && lm) {
         m->lm_f = pn_ace_open_gguf(lm, threads);
-        if (!m->lm_f || pn_ace_lm_load(&m->lm, m->lm_f, PN_ACE_LM_MAX_SEQ, fmt) != 0) {
+        if (!m->lm_f || pn_ace_lm_load_ex(&m->lm, m->lm_f, PN_ACE_LM_MAX_SEQ, fmt, be ? be->lm_attach : NULL) != 0) {
             if (m->lm_f)
                 pn_gguf_close(m->lm_f);
             m->lm_f = NULL;

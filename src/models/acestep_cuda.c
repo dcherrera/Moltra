@@ -5,8 +5,9 @@
  * @brief  ACE-Step 1.5 on one CUDA die (pn_ace_backend_cuda, acestep.h): the DiT, the condition encoder and the
  *         detokenizer on the CUDA DiT table with their BF16 weights kept as stored (each GEMM widens one into the
  *         table's scratch: exact, half the memory of F32), the text encoder's layers on the same context (a lazy
- *         BF16 view uploaded layer by layer, every row out of the on-die prefill), the Oobleck VAE on the CUDA
- *         vocoder table in 256-frame tiles.
+ *         BF16 view uploaded layer by layer, every row out of the on-die prefill), the 5 Hz LM there too (BF16 as
+ *         stored, its tied head on the die: full logits back per token), the Oobleck VAE on the CUDA vocoder table
+ *         in 256-frame tiles.
  *
  * @status None
  * @issues None
@@ -52,6 +53,22 @@ static int te_attach(pn_model *te)
     return 0;
 }
 
+/* The LM (BF16 as the lazy view holds it, its head included) onto the same context. */
+static int lm_attach(pn_model *lm)
+{
+    fc_cuda_ctx *fc = pn_dit_cuda_fc();
+    size_t free0 = 0, free1 = 0, total = 0;
+    pn_dit_cuda_mem(&free0, &total);
+    if (!fc || !lm || pn_llama_gpu_upload_on(lm, PN_LLAMA_GPU_NATIVE, fc) != 0 || !pn_llama_model_gpu_loaded(lm) ||
+        !pn_llama_cuda_attention_on_die(lm))
+        return -1;
+    lm->forward = pn_llama_forward_cuda;
+    pn_dit_cuda_mem(&free1, &total);
+    fprintf(stderr, "acestep: LM on the die: %.0f MiB, %.0f of %.0f MiB free\n", (double)(free0 - free1) / 1048576.0,
+            (double)free1 / 1048576.0, (double)total / 1048576.0);
+    return 0;
+}
+
 int pn_ace_backend_cuda(int die, pn_ace_backend *be, char *err, size_t cap)
 {
     memset(be, 0, sizeof(*be));
@@ -63,6 +80,7 @@ int pn_ace_backend_cuda(int die, pn_ace_backend *be, char *err, size_t cap)
     be->dit = dit;
     be->vae = vae;
     be->te_attach = te_attach;
+    be->lm_attach = lm_attach;
     be->vae_chunk = ACE_DIE_VAE_CHUNK;
     return 0;
 }

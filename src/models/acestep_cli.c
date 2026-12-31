@@ -49,7 +49,7 @@ static void usage(void)
             "  thinking, inference_steps, shift, dcw_mode, dcw_scaler, dcw_high_scaler and audio_codes (the LM's\n"
             "  codes: the song uses them and no LM runs); options after it override. --f32 keeps the LM and text\n"
             "  encoder matrices in f32 (the reference check; BF16 is the default: the same products, half the\n"
-            "  memory). --die runs the DiT, the text encoder and the VAE on that CUDA die (the LM on the CPU).\n"
+            "  memory). --die runs the whole song (LM, text encoder, DiT, VAE) on that CUDA die.\n"
             "  Edits (48 kHz WAV in): cover restyles --src (--strength: the share of steps on it); repaint\n"
             "  regenerates --start..--end of it (past its ends: extend; --task extend runs from its end to\n"
             "  --duration); --ref lends a song's timbre (its first 30 s). Given codes are not used by an edit.\n");
