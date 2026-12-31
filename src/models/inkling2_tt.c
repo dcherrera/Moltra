@@ -1822,7 +1822,7 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
 
         pn_tt_moe_bridge_counts(t->device, &bridged, refused);
         fprintf(stderr, "inkling2_tt: the MoE bridge: %llu visits bridged, %llu awaited unbridged (no pull %llu, the "
-                        "scale split %llu, eltwise not ready %llu)\n", (unsigned long long)bridged,
+                        "scale split unpulled %llu, eltwise not ready %llu)\n", (unsigned long long)bridged,
                 (unsigned long long)(refused[0] + refused[1] + refused[2]), (unsigned long long)refused[0],
                 (unsigned long long)refused[1], (unsigned long long)refused[2]);
     }

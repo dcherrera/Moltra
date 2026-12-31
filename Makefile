@@ -1153,6 +1153,7 @@ TESTS_NOT_IN_SUITE = \
 	test_topn_tail_sampler \
 	test_tt_boot_guard_leftover \
 	test_tt_bridge_gate \
+	test_tt_eltwise_join \
 	test_tt_family_guard \
 	test_tt_gdn_verify_slots \
 	test_tt_group_pull \
@@ -1724,6 +1725,12 @@ tests/test_tt_boot_guard_leftover: tests/test_tt_boot_guard_leftover.c $(PN_OBJ)
 # sidecar; its RED child (PN_TT_RED=bridge_gate_stale) must fail. Needs USE_TT=1, not a card.
 tests/test_tt_bridge_gate: tests/test_tt_bridge_gate.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_tt_bridge_gate.c $(PN_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The MoE bridge's K-producer join (pn_tt_eltwise_group_gate_next) on a fake card: every member
+# of a pulled eltwise split gated, nothing gated otherwise. Needs USE_TT=1, not a card.
+tests/test_tt_eltwise_join: tests/test_tt_eltwise_join.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_tt_eltwise_join.c $(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # The qwen35 TT accessors against a NON-qwen35 model: none may read its weights as a
