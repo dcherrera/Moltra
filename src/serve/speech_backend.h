@@ -46,6 +46,9 @@ typedef struct {
      * a 400); -1 on a failure (err). NULL = this backend clones no voices. */
     int (*encode)(pn_model *model, const pn_speech_voice_req *req, pn_bytes *voice_file, double *similarity,
                   char *err, size_t err_cap);
+    /* Requests this model runs at once, at most want (it sets the model's cap): above 1 the route takes
+     * no whole-request lock and the model admits and interleaves them itself. NULL = 1. */
+    int (*sessions)(pn_model *model, int want);
 } pn_speech_backend;
 
 /** Install (or clear, NULL) the process-wide backend. Call before serving. */

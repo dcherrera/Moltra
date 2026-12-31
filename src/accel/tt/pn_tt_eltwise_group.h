@@ -119,6 +119,8 @@
 
 #include "pn_tt_eltwise_split.h"
 
+struct pn_tt_residency;
+
 typedef struct pn_tt_device pn_tt_device;
 
 /** Elementwise residencies one split may hold, member 0 included. The device's array holds
@@ -231,6 +233,20 @@ void pn_tt_eltwise_group_defer_next(pn_tt_device *device);
 
 /** Descriptors deferred so far (the report's proof the deferral is live). */
 uint64_t pn_tt_eltwise_group_deferred(const pn_tt_device *device);
+
+/**
+ * The MoE bridge's K-producer join: gate every member the next `tile_count`-tile
+ * `function` descriptor runs on on `producer`'s work so far, and defer it. Over several members
+ * only when the split goes out PULLED, so member 0's completion covers the set and a consumer
+ * can wait on member 0 alone. @return the members gated; 0 when the split would go out
+ * unpulled, -1 when a member is not enqueueable (nothing gated either way).
+ */
+int pn_tt_eltwise_group_gate_next(pn_tt_device *device, uint32_t tile_count, uint32_t function,
+                                  const struct pn_tt_residency *producer);
+
+/** The pending deferred descriptor went out as pn_tt_eltwise_group_gate_next() gated it:
+ *  member 0's count covers every member that ran it. */
+bool pn_tt_eltwise_group_pending_vouched(const pn_tt_device *device);
 
 /** Await (and replay, if refused) the pending deferred descriptor. @return 0 when none. */
 int pn_tt_eltwise_group_settle(pn_tt_device *device);

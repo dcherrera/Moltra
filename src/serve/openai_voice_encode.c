@@ -181,7 +181,7 @@ void oai_handle_voice_encode(int client_fd, mr_registry *reg, const hs_request *
         oai_voice_fields_free(&f);
         return;
     }
-    oai_speech_target target = { entry->name, entry->model, &entry->gen_lock };
+    oai_speech_target target = { entry->name, entry->model, &entry->gen_lock, 1 };
     finish = oai_voice_encode_answer(client_fd, &target, &vreq);
     usage.choices = strcmp(finish, "stop") == 0;
     pn_usage_line_log(id, tenant, entry->name, &usage, finish);

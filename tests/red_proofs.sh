@@ -41,6 +41,8 @@ run_case() {
 HOST="PORTABLE=1 USE_BLAS=1"
 run_case "$HOST" tests/test_asr_backend PN_ASR_BACKEND_RED ""
 run_case "$HOST" tests/test_tts_qwen3tts PN_Q3T_TTS_RED=1 tests/test_qwen3tts_model
+run_case "$HOST" tests/test_tts_sessions TTS_SESSIONS_RED=1 ""   # one session shared: cross-request mixing
+run_case "$HOST" tests/test_tts_sessions TTS_TURNS_RED=1 ""      # turns by arrival, not earliest due
 
 # the CUDA-built cases: the CUDA host code is compiled and dlopen'd, no GPU is touched
 CFG_OBJS="build/lib build/diffusion build/ingot build/oracle build/rife build/zimage"

@@ -61,7 +61,8 @@ mr_entry *oai_speech_route(int client_fd, mr_registry *reg, const char *name);
 typedef struct {
     const char      *name;
     pn_model        *model;
-    pthread_mutex_t *lock;
+    pthread_mutex_t *lock;      /* held for a whole request when the model runs one at a time */
+    int              sessions;  /* requests the entry may run at once (its max_sessions; 0 = 1) */
 } oai_speech_target;
 
 /**

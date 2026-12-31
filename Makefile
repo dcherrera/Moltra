@@ -532,7 +532,7 @@ TEXT_SRC = src/text/text_num.c src/text/text_norm.c src/text/text_norm_words.c s
 G2P_SRC = src/text/g2p_en.c src/text/g2p_lex.c src/text/g2p_fallback.c src/text/g2p_nrl.c \
 	src/text/g2p_nrl_rules.c
 TTS_SRC = $(AUDIO_SRC) $(TEXT_SRC) src/models/vocoder_ops_cpu.c src/models/vocoder_ops_cpu_dsp.c src/models/vocoder_ops_cpu_seq.c \
-	src/models/tts.c
+	src/models/tts.c src/models/tts_turns.c
 KOKORO_SRC = src/models/kokoro_load.c src/models/kokoro_blocks.c src/models/kokoro_text.c \
 	src/models/kokoro_decoder.c src/models/tts_kokoro.c src/models/tts_open.c \
 	src/models/speak_command.c src/models/tts_model.c src/models/tts_qwen3tts.c
@@ -1155,6 +1155,7 @@ TESTS_NOT_IN_SUITE = \
 	test_topn_tail_sampler \
 	test_tt_boot_guard_leftover \
 	test_tt_bridge_gate \
+	test_tt_eltwise_join \
 	test_tt_family_guard \
 	test_tt_gdn_verify_slots \
 	test_tt_group_pull \
@@ -1726,6 +1727,12 @@ tests/test_tt_boot_guard_leftover: tests/test_tt_boot_guard_leftover.c $(PN_OBJ)
 # sidecar; its RED child (PN_TT_RED=bridge_gate_stale) must fail. Needs USE_TT=1, not a card.
 tests/test_tt_bridge_gate: tests/test_tt_bridge_gate.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_tt_bridge_gate.c $(PN_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The MoE bridge's K-producer join (pn_tt_eltwise_group_gate_next) on a fake card: every member
+# of a pulled eltwise split gated, nothing gated otherwise. Needs USE_TT=1, not a card.
+tests/test_tt_eltwise_join: tests/test_tt_eltwise_join.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_tt_eltwise_join.c $(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # The qwen35 TT accessors against a NON-qwen35 model: none may read its weights as a
@@ -3569,7 +3576,7 @@ tools/gen_bpe_unicode_classes: tools/gen_bpe_unicode_classes.c
 TTS_CORE_TESTS = tests/test_audio_fft tests/test_audio_stft tests/test_audio_mel \
 	tests/test_audio_log_mel \
 	tests/test_audio_encode tests/test_audio_mp3 tests/test_audio_post tests/test_text_norm \
-	tests/test_text_sentences tests/test_vocoder_ops tests/test_tts_driver
+	tests/test_text_sentences tests/test_vocoder_ops tests/test_tts_driver tests/test_tts_sessions
 $(TTS_CORE_TESTS): tests/%: tests/%.c $(TTS_SRC) $(TTS_HDR)
 	$(CC) $(CFLAGS) -o $@ $< $(TTS_SRC) -lm $(LDFLAGS_BLAS)
 
@@ -3657,6 +3664,10 @@ tests/test_qwen3_asr_ingot: tests/test_qwen3_asr_ingot.c $(QWEN3_ASR_TINY_SRC) $
 tests/test_qwen3_asr_stream: tests/test_qwen3_asr_stream.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_stream.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# Two live dictations on one model in turns = each alone (tiny model; CPU, Metal, or one die with two KV sets).
+tests/test_asr_multi_session: tests/test_asr_multi_session.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_asr_multi_session.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # The live re-decode cache: kept mel frames, encoder windows and decoder rows equal a full re-feed (tiny model, CPU).
 tests/test_qwen3_asr_cache: tests/test_qwen3_asr_cache.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_cache.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
@@ -3685,6 +3696,10 @@ tests/gate_qwen3_asr_metal: tests/gate_qwen3_asr_metal.c $(PN_OBJ) $(FOUNDRY_OBJ
 # /v1/audio/transcriptions/sessions end to end on the CPU core with the tiny Qwen3-ASR model.
 tests/test_asr_stream_route_e2e: tests/test_asr_stream_route_e2e.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_asr_stream_route_e2e.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# `moltra serve --model <speech model> --max-sessions N`: a state per live dictation (forked serve, tiny model, CPU).
+tests/test_asr_serve_pool: tests/test_asr_serve_pool.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_asr_serve_pool.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(SERVE_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # The zero-on-demand KV ring (a die-resident speech model's host ring): residency, zeroing, admission,
 # and the tiny Qwen3-ASR model transcribing the same with it.
@@ -3829,6 +3844,15 @@ tests/qwen3tts_cuda_check: tests/qwen3tts_cuda_check.c $(PN_OBJ) $(Q3T_RED_SRC) 
 	$(CC) $(CFLAGS) -o $@ tests/qwen3tts_cuda_check.c $(filter-out $(call lib_obj,$(Q3T_RED_SRC)),$(PN_OBJ)) \
 		$(Q3T_RED_SRC) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Kokoro: N requests at once on one model, each byte-identical to alone, + memory (CPU or --die D; needs the model).
+tests/kokoro_sessions_check: tests/kokoro_sessions_check.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/kokoro_sessions_check.c $(PN_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# N listeners at once against a speech serve (plain sockets, no engine code).
+tests/speech_sessions_bench: tests/speech_sessions_bench.c
+	$(CC) $(CFLAGS) -o $@ tests/speech_sessions_bench.c
 
 # Kokoro on one die vs the CPU oracle (by hand or as a job: needs the model and a die).
 tests/kokoro_cuda_check: tests/kokoro_cuda_check.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)

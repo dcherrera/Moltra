@@ -42,6 +42,7 @@ typedef struct {
     size_t bytes, peak;
     vc_cached *cache;
     size_t n_cache, cap_cache, cache_bytes;
+    size_t cache_max;          /* bytes of freed buffers kept (PN_VOC_CUDA_CACHE_MB, default 2 GiB) */
     unsigned long long launches;
     int failed;
     char err[256];

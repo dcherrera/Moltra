@@ -48,6 +48,8 @@ void pn_voc_cuda_sync(void);
  *  another table, as a song's LM and DiT). */
 void pn_voc_cuda_trim(void);
 
+/** PN_VOC_CUDA_CACHE_MB=<n> at the first pn_voc_ops_cuda call: keep at most n MiB of freed device buffers for
+ *  reuse (default 2048); the rest is freed (cuMemFree synchronises the die). */
 /** PN_VOC_CUDA_PROFILE=1 at the first pn_voc_ops_cuda call: every launch is synced and its wall time
  *  (with the host work before it) is credited to its op. Prints the ops, largest first, and resets. */
 void pn_voc_cuda_profile_report(FILE *f);

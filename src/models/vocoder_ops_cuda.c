@@ -50,7 +50,7 @@ void pn_voc_cuda_trim(void) {}
 #ifndef VC_RED
 #define VC_RED 0   /* red mutations for tests/test_vocoder_ops_cuda.c */
 #endif
-#define VC_CACHE_MAX ((size_t)2 << 30)   /* freed device bytes kept for reuse */
+#define VC_CACHE_MAX ((size_t)2 << 30)   /* freed device bytes kept for reuse (PN_VOC_CUDA_CACHE_MB overrides) */
 #define VC_PI 3.14159265358979323846
 
 vc_state vc_g;
@@ -224,10 +224,10 @@ static fc_buffer *vc_get(size_t cls)
     return b;
 }
 
-/* Back to the cache (up to VC_CACHE_MAX bytes), else freed. */
+/* Back to the cache (up to cache_max bytes), else freed. */
 static void vc_put_buf(fc_buffer *b, size_t cls)
 {
-    if (vc_g.cache_bytes + cls <= VC_CACHE_MAX) {
+    if (vc_g.cache_bytes + cls <= vc_g.cache_max) {
         if (vc_g.n_cache == vc_g.cap_cache) {
             size_t cap = vc_g.cap_cache ? 2 * vc_g.cap_cache : 256;
             vc_cached *c = realloc(vc_g.cache, cap * sizeof(*c));
@@ -645,6 +645,8 @@ const pn_voc_ops *pn_voc_ops_cuda(int device, char *err, size_t cap)
     vc_g.device = device;
     vc_g.next_base = VC_BASE;
     vc_g.prof = getenv("PN_VOC_CUDA_PROFILE") && atoi(getenv("PN_VOC_CUDA_PROFILE"));
+    const char *cache_mb = getenv("PN_VOC_CUDA_CACHE_MB");
+    vc_g.cache_max = cache_mb && *cache_mb ? (size_t)strtoull(cache_mb, NULL, 10) << 20 : VC_CACHE_MAX;
     vc_ops = (pn_voc_ops){
         .name = "cuda",
         .alloc = vc_alloc_fn, .release = vc_release_fn,

@@ -19,6 +19,13 @@
  *      the decode and the stream gets every pushed sample first; a failed append is answered on the next push
  *      (413); DELETE answers at once and the stream closes when its decode ends; a backend without append/update
  *      opens a plain session.
+ *   H. a pool of 3 states (a transcriber with max_sessions 3): three sessions open, each on its own pool state, the
+ *      fourth is 429; a deleted session's state goes to the next open; a session dropped while its decode runs keeps
+ *      its state until that decode ends; two background sessions' passes take turns in arrival order (A, B, A, B:
+ *      A's decode loop relocks with audio queued while B waits).
+ *
+ * Red proof: -DPN_AUDIO_STREAM_RED=1 (every session on the pool's first state) fails H's own-state checks;
+ * -DPN_AUDIO_STREAM_RED=2 (the plain model lock, no turns) fails H's order on Linux (glibc mutexes are not fair).
  *
  * No child processes.
  */
@@ -57,12 +64,18 @@ static size_t g_seen_n;
 
 typedef struct {
     double audio_s, decoded_s;
+    pn_state *state;
     int mode;
     size_t appended;   /* background: samples append took */
     int passes;
 } fake_stream;
 
 static int g_append_rc;
+static pn_state *g_seen_state;          /* the state the last open got */
+static pn_state *const *g_pool;         /* the target's pool (H), or NULL */
+static int g_n_pool;
+static char g_order[64];                /* H: the stream ('A' + its pool index) of each background pass */
+static size_t g_order_n;
 static useconds_t g_update_us;   /* a background decode's time */
 static size_t g_finish_appended;   /* what the stream had taken when finish ran */
 
@@ -79,8 +92,9 @@ static int fake_is_transcriber(const pn_model *m) { return m == k_asr || m == k_
 static void *fake_open(pn_model *model, pn_state *state, int rate, const pn_audio_asr_opts *opts,
                        const pn_asr_stream_opts *so, char *err, size_t err_cap)
 {
-    (void)model; (void)state;
+    (void)model;
     note_lock();
+    g_seen_state = state;
     g_seen_rate = rate;
     g_seen_so = *so;
     snprintf(g_seen_language, sizeof g_seen_language, "%s", opts->language ? opts->language : "");
@@ -91,6 +105,7 @@ static void *fake_open(pn_model *model, pn_state *state, int rate, const pn_audi
     }
     fake_stream *f = calloc(1, sizeof *f);
     f->mode = so->mode;
+    f->state = state;
     return f;
 }
 
@@ -138,6 +153,9 @@ static int fake_update(void *s)
     note_lock();
     fake_stream *f = s;
     usleep(g_update_us);
+    for (int i = 0; g_pool && i < g_n_pool; i++)
+        if (g_pool[i] == f->state && g_order_n + 1 < sizeof g_order)
+            g_order[g_order_n++] = (char)('A' + i);
     f->passes++;
     f->decoded_s = f->audio_s;
     return 1;
@@ -210,7 +228,7 @@ static char *call(pn_model *m, const char *method, const char *path, const void 
     }
     pthread_mutex_t *lock = m == k_asr2 ? &g_lock_b : &g_lock_a;
     g_lock_of_call = lock;
-    oai_audio_target t = { m == k_asr2 ? "b" : "a", m, (pn_state *)0x10, lock };
+    oai_audio_target t = { m == k_asr2 ? "b" : "a", m, (pn_state *)0x10, lock, g_pool, g_n_pool };
     oai_audio_session_request(sv[1], &t, &req);
     close(sv[1]);
     char *out = drain(sv[0]);
@@ -403,7 +421,7 @@ typedef struct {
 static void *async_main(void *arg)
 {
     async_call *c = arg;
-    oai_audio_target t = { "a", k_asr, (pn_state *)0x10, &g_lock_a };
+    oai_audio_target t = { "a", k_asr, (pn_state *)0x10, &g_lock_a, g_pool, g_n_pool };
     oai_audio_session_request(c->fd, &t, &c->req);
     close(c->fd);
     return NULL;
@@ -560,6 +578,109 @@ static void test_route(void)
     CHECK(ok, "F: the route matches only the session paths");
 }
 
+static void test_pool(void)
+{
+    static pn_state *const pool[3] = { (pn_state *)0x10, (pn_state *)0x20, (pn_state *)0x30 };
+    oai_audio_sessions_reset();
+    g_pool = pool;
+    g_n_pool = 3;
+    char id[4][64], p[128];
+    pn_state *got[4] = { NULL };
+    int opened = 0;
+    for (int i = 0; i < 3; i++) {
+        g_seen_state = NULL;
+        char *r = post_json(k_asr, PN_AUDIO_SESSION_PATH, NULL);
+        opened += strstr(r, " 201 ") != NULL;
+        reply_id(r, id[i], sizeof id[i]);
+        got[i] = g_seen_state;
+        free(r);
+    }
+    CHECK(opened == 3, "H: three sessions open on a pool of three");
+    int own = 1;
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++)
+            own &= i == j || got[i] != got[j];
+    CHECK(own && (got[0] == pool[0] || got[0] == pool[1] || got[0] == pool[2]), "H: each session on its own pool state");
+    char *r = post_json(k_asr, PN_AUDIO_SESSION_PATH, NULL);
+    CHECK(strstr(r, " 429 ") && strstr(r, "session_limit"), "H: the fourth open is 429 session_limit");
+    free(r);
+    path_of(p, sizeof p, id[1], NULL);
+    free(call(k_asr, "DELETE", p, NULL, 0));
+    g_seen_state = NULL;
+    r = post_json(k_asr, PN_AUDIO_SESSION_PATH, NULL);
+    reply_id(r, id[1], sizeof id[1]);
+    CHECK(strstr(r, " 201 ") && g_seen_state == got[1], "H: a deleted session's state goes to the next open");
+    free(r);
+
+    /* A background session dropped while its decode runs keeps its state until the decode ends. */
+    path_of(p, sizeof p, id[2], NULL);
+    free(call(k_asr, "DELETE", p, NULL, 0));
+    r = post_json(k_asr, PN_AUDIO_SESSION_PATH, "{\"background\":true}");
+    reply_id(r, id[2], sizeof id[2]);
+    pn_state *bg_state = g_seen_state;
+    free(r);
+    static int16_t pcm[1600];
+    g_update_us = 300 * 1000;
+    async_call c;
+    double ms;
+    path_of(p, sizeof p, id[2], "audio");
+    free(async_post(p, pcm, sizeof pcm, &c, &ms));   /* its decode runs 300 ms after the answer */
+    usleep(50 * 1000);
+    path_of(p, sizeof p, id[2], NULL);
+    free(call(k_asr, "DELETE", p, NULL, 0));
+    r = post_json(k_asr, PN_AUDIO_SESSION_PATH, NULL);
+    CHECK(strstr(r, " 429 ") != NULL, "H: a dropped session's state stays held while its decode runs");
+    free(r);
+    async_join(&c);
+    g_seen_state = NULL;
+    r = post_json(k_asr, PN_AUDIO_SESSION_PATH, NULL);
+    reply_id(r, id[2], sizeof id[2]);
+    CHECK(strstr(r, " 201 ") && g_seen_state == bg_state, "H: ... and goes to the next open once it ended");
+    free(r);
+
+    /* Turns: A decodes with audio queued behind it while B waits; B's pass comes before A's next. */
+    for (int i = 0; i < 3; i++) {
+        path_of(p, sizeof p, id[i], NULL);
+        free(call(k_asr, "DELETE", p, NULL, 0));
+    }
+    char ida[64], idb[64], pa[128], pb[128];
+    r = post_json(k_asr, PN_AUDIO_SESSION_PATH, "{\"background\":true}");
+    reply_id(r, ida, sizeof ida);
+    pn_state *sa = g_seen_state;
+    free(r);
+    r = post_json(k_asr, PN_AUDIO_SESSION_PATH, "{\"background\":true}");
+    reply_id(r, idb, sizeof idb);
+    pn_state *sb = g_seen_state;
+    free(r);
+    path_of(pa, sizeof pa, ida, "audio");
+    path_of(pb, sizeof pb, idb, "audio");
+    g_update_us = 150 * 1000;
+    g_order_n = 0;
+    async_call ca, cb, ca2, cb2;
+    free(async_post(pa, pcm, sizeof pcm, &ca, &ms));    /* A's pass 1 */
+    usleep(30 * 1000);
+    free(async_post(pb, pcm, sizeof pcm, &cb, &ms));    /* B waits for its turn */
+    usleep(30 * 1000);
+    free(async_post(pa, pcm, sizeof pcm, &ca2, &ms));   /* queued on A: A's loop goes round again */
+    usleep(200 * 1000);                                 /* B's pass runs */
+    free(async_post(pb, pcm, sizeof pcm, &cb2, &ms));   /* queued on B, or a new pass of B */
+    async_join(&ca2);
+    async_join(&cb2);
+    async_join(&ca);
+    async_join(&cb);
+    g_order[g_order_n] = 0;
+    char want[8];
+    snprintf(want, sizeof want, "%c%c%c%c", 'A' + (int)(sa == pool[1]) + 2 * (int)(sa == pool[2]),
+             'A' + (int)(sb == pool[1]) + 2 * (int)(sb == pool[2]), 'A' + (int)(sa == pool[1]) + 2 * (int)(sa == pool[2]),
+             'A' + (int)(sb == pool[1]) + 2 * (int)(sb == pool[2]));
+    printf("  pass order %s (want %s)\n", g_order, want);
+    CHECK(strcmp(g_order, want) == 0, "H: the two sessions' passes take turns in arrival order");
+    g_update_us = 0;
+    oai_audio_sessions_reset();
+    g_pool = NULL;
+    g_n_pool = 0;
+}
+
 int main(void)
 {
     printf("test_openai_audio_stream\n");
@@ -571,6 +692,7 @@ int main(void)
     test_drop();
     test_background();
     test_route();
+    test_pool();
     CHECK(g_unlocked_calls == 0, "F: every backend call ran under the model's lock");
     oai_audio_sessions_reset();
     printf(g_failed ? "test_openai_audio_stream: FAILED\n" : "test_openai_audio_stream: all passed\n");

@@ -222,7 +222,7 @@ void oai_handle_transcriptions(int client_fd, mr_registry *reg, const hs_request
         free(txreq);
         return;
     }
-    oai_audio_target target = { entry->name, entry->model, entry->state, &entry->gen_lock };
+    oai_audio_target target = { entry->name, entry->model, entry->state, &entry->gen_lock, NULL, 0 };
     const char *finish = oai_audio_answer(client_fd, &target, txreq, &usage.completion);
     usage.choices = strcmp(finish, "stop") == 0;
     pn_usage_line_log(id, tenant, entry->name, &usage, finish);

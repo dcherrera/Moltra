@@ -427,6 +427,11 @@ struct pn_tt_device {
     bool eltwise_defer_next;
     uint32_t eltwise_pending_members; /**< members of the pending descriptor, 0 = none */
     bool eltwise_pending_pulled;      /**< it went out with the S1 pull */
+    /** The MoE bridge's join (pn_tt_eltwise_group_gate_next): members gated for the next
+     *  descriptor, and whether the pending one went out as gated, so member 0's count covers
+     *  the set (one member, or a pulled split of exactly the gated members). */
+    uint32_t eltwise_gated;
+    bool eltwise_pending_vouched;
     uint32_t eltwise_pending_words[PN_TT_ELTWISE_SPLIT_MAX_MEMBERS][FT_TT_OP_VECTOR_WORDS];
     ft_tt_op_eltwise_request eltwise_pending_request;
     double eltwise_pending_started;

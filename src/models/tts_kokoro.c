@@ -4,12 +4,15 @@
  * @file   tts_kokoro.c
  * @brief  Kokoro as a pn_tts_backend: English G2P (US, or British for "en-gb" and the b*
  *         voices) -> phoneme ids (symbols outside the vocabulary dropped) -> pn_kokoro_synth
- *         with the voice pack's row for the chunk length, on the CPU op table.
+ *         with the voice pack's row for the chunk length, on the CPU op table. The model (weights, G2P,
+ *         turns) is shared; each request gets its own session (voice pack, lexicon), so several requests
+ *         run at once (tts.h, Sessions).
  *
  * @status None
  * @issues None
  * @todo   None
  */
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +20,7 @@
 #include "../text/g2p_en.h"
 #include "kokoro.h"
 #include "tts.h"
+#include "tts_turns.h"
 
 /* A low-latency request's first chunk: ~1.4 s of speech (Kokoro reads ~17 phonemes a second). */
 #define KK_FIRST_CHUNK 24
@@ -27,45 +31,84 @@
  * 200 lines: chunk rows 2.26 % WER, sentence rows 1.69 %, plain 1.64 %). */
 #define KK_SENTENCE_STYLE 1
 
+/* The model, shared by every request. */
 typedef struct {
     pn_kokoro *m;
     char *path;
     pn_g2p *g2p[2];       /* US, GB (loaded on first use) */
-    float *pack;          /* the request's voice pack [510][256] */
-    int british;          /* the request's lexicon */
+    pthread_mutex_t text_mu;   /* G2P (lexicon load, espeak) one request at a time */
+    pn_tts_turns *turns;
     const char **names;
 } kk_tts;
 
-static int kk_begin(void *self, const pn_tts_opts *o, char *err, size_t cap)
+/* One request's own state. */
+typedef struct {
+    kk_tts *k;
+    float *pack;          /* the request's voice pack [510][256] */
+    int british;          /* the request's lexicon */
+} kk_sess;
+
+static void *kk_session_new(void *self, char *err, size_t cap)
 {
     kk_tts *k = self;
+    kk_sess *s = calloc(1, sizeof(*s));
+
+    if (!s)
+        return snprintf(err, cap, "out of memory"), NULL;
+    s->k = k;
+    if (!(s->pack = malloc(sizeof(float) * PN_KOKORO_VOICE_ROWS * PN_KOKORO_STYLE))) {
+        free(s);
+        return snprintf(err, cap, "out of memory"), NULL;
+    }
+    return s;
+}
+
+static void kk_session_free(void *session)
+{
+    kk_sess *s = session;
+
+    if (!s)
+        return;
+    free(s->pack);
+    free(s);
+}
+
+static int kk_begin(void *self, const pn_tts_opts *o, char *err, size_t cap)
+{
+    kk_sess *s = self;
+    kk_tts *k = s->k;
     const char *voice = o->voice && *o->voice ? o->voice : "af_heart";
+    int rc = 0;
 
     if (o->speed < 0.5f || o->speed > 2.0f)
         return snprintf(err, cap, "speed must be between 0.5 and 2.0"), -1;
-    if (pn_kokoro_voice_pack(k->m, voice, k->pack, err, cap) != 0)
+    if (pn_kokoro_voice_pack(k->m, voice, s->pack, err, cap) != 0)
         return -1;
     if (o->lang && *o->lang) {
         if (strcmp(o->lang, "en-us") != 0 && strcmp(o->lang, "en-gb") != 0)
             return snprintf(err, cap, "language %s is not supported (en-us, en-gb)", o->lang), -1;
-        k->british = strcmp(o->lang, "en-gb") == 0;
+        s->british = strcmp(o->lang, "en-gb") == 0;
     } else {
-        k->british = voice[0] == 'b';
+        s->british = voice[0] == 'b';
     }
-    if (!k->g2p[k->british] &&
-        !(k->g2p[k->british] = pn_g2p_load(k->path, k->british, PN_G2P_FALLBACK_AUTO, err, cap)))
-        return -1;
-    return 0;
+    pthread_mutex_lock(&k->text_mu);
+    if (!k->g2p[s->british] &&
+        !(k->g2p[s->british] = pn_g2p_load(k->path, s->british, PN_G2P_FALLBACK_AUTO, err, cap)))
+        rc = -1;
+    pthread_mutex_unlock(&k->text_mu);
+    return rc;
 }
 
 static char *kk_phonemize(void *self, const char *sentence, const pn_tts_opts *o, int *oov)
 {
-    kk_tts *k = self;
+    kk_sess *s = self;
     pn_g2p_stats st = { 0 };
     char *ps;
 
     (void)o;
-    ps = pn_g2p_phonemize(k->g2p[k->british], sentence, &st);
+    pthread_mutex_lock(&s->k->text_mu);
+    ps = pn_g2p_phonemize(s->k->g2p[s->british], sentence, &st);
+    pthread_mutex_unlock(&s->k->text_mu);
     *oov += st.oov_words;
     return ps;
 }
@@ -73,7 +116,8 @@ static char *kk_phonemize(void *self, const char *sentence, const pn_tts_opts *o
 static int kk_synth(void *self, const char *ps, int style_n, const pn_tts_opts *o, uint64_t seed, float **pcm,
                     size_t *n, char *err, size_t cap)
 {
-    kk_tts *k = self;
+    kk_sess *s = self;
+    kk_tts *k = s->k;
     int ids[PN_KOKORO_MAX_IDS], nid = pn_kokoro_phoneme_ids(k->m, ps, ids, PN_KOKORO_MAX_IDS - 2);
     pn_kokoro_out out;
     int row = (style_n > nid ? (style_n < PN_KOKORO_VOICE_ROWS ? style_n : PN_KOKORO_VOICE_ROWS) : nid) - 1;
@@ -83,7 +127,7 @@ static int kk_synth(void *self, const char *ps, int style_n, const pn_tts_opts *
         *n = 0;
         return 0;
     }
-    if (pn_kokoro_synth(k->m, ids, nid, k->pack + (size_t)row * PN_KOKORO_STYLE, o->speed, seed, &out, err,
+    if (pn_kokoro_synth(k->m, ids, nid, s->pack + (size_t)row * PN_KOKORO_STYLE, o->speed, seed, &out, err,
                         cap) != 0)
         return -1;
     *pcm = out.pcm;
@@ -109,7 +153,8 @@ static void kk_close(void *self)
     pn_g2p_free(k->g2p[0]);
     pn_g2p_free(k->g2p[1]);
     pn_kokoro_free(k->m);
-    free(k->pack);
+    pn_tts_turns_free(k->turns);
+    pthread_mutex_destroy(&k->text_mu);
     free(k->names);
     free(k->path);
     free(k);
@@ -121,8 +166,13 @@ pn_tts_backend *pn_tts_kokoro_backend(const char *path, const struct pn_voc_ops 
     pn_tts_backend *b = calloc(1, sizeof(*b));
     int nv;
 
-    if (!k || !b || !(k->path = strdup(path)) ||
-        !(k->pack = malloc(sizeof(float) * PN_KOKORO_VOICE_ROWS * PN_KOKORO_STYLE))) {
+    if (!k || !b || pthread_mutex_init(&k->text_mu, NULL) != 0) {
+        free(k);
+        free(b);
+        snprintf(err, cap, "out of memory");
+        return NULL;
+    }
+    if (!(k->path = strdup(path)) || !(k->turns = pn_tts_turns_new())) {
         snprintf(err, cap, "out of memory");
         goto fail;
     }
@@ -140,7 +190,8 @@ pn_tts_backend *pn_tts_kokoro_backend(const char *path, const struct pn_voc_ops 
                            .sentence_style = KK_SENTENCE_STYLE,
                            .on_die = ops && strcmp(ops->name, "cpu") != 0,
                            .begin = kk_begin, .phonemize = kk_phonemize,
-                           .synth = kk_synth, .close = kk_close, .voices = kk_voices };
+                           .synth = kk_synth, .close = kk_close, .voices = kk_voices,
+                           .session_new = kk_session_new, .session_free = kk_session_free, .turns = k->turns };
     return b;
 fail:
     if (k)
