@@ -146,6 +146,7 @@ struct pn_tt_moe {
     /** `PN_TT_MOE_PULL_PROBE=N` (diagnostic): after a pulled await, each member's last output tile
      *  (64 B) is read, then again N us later; a change means the data landed after the pull. */
     uint32_t probe_us, probe_bank[PN_TT_MOE_MAX_MEMBERS], probe_address[PN_TT_MOE_MAX_MEMBERS];
+    uint32_t probe_shown;
     uint64_t probe_checked[3], probe_moved[3], probe_done_moved[3], probe_member_moved[PN_TT_MOE_MAX_MEMBERS];
     /** The MoE bridge (pn_tt_moe_bridge_scale): the scale multiply gated on member 0, every member's next down
      *  descriptor gated on it (`down_gate`); the await settles it. `bridged` visits, `unbridged` refused. */
@@ -1969,6 +1970,24 @@ static void moe_pull_probe(pn_tt_device *device, struct pn_tt_moe *moe)
         done[m] = ft_tt_queue_read_field(&device->runtime.noc, &moe->member[m].queue,
                                          FT_TT_QUEUE_FIELD_COMPLETED_COUNT, &completed) == FT_TT_OK &&
                   completed == moe->member[m].queue.issued;
+        /* A member short of its count after the leader posted: what the member's done word held,
+         * and what the leader's landing line and table entry for it held (8 shown a run). */
+        if (!done[m] && m != 0u && moe->probe_shown < 8u) {
+            const ft_tt_queue *q = &moe->member[m].queue, *lq = &moe->member[0].queue;
+            uint32_t word[4] = { 0u }, landing[4] = { 0u }, entry = 0u;
+
+            (void)device->runtime.noc.read(device->runtime.noc.user, q->x, q->y, q->control_address + 56u * 4u,
+                                           word, sizeof(word));
+            (void)device->runtime.noc.read(device->runtime.noc.user, lq->x, lq->y,
+                                           lq->control_address + 0xFB00u + 16u * m, landing, sizeof(landing));
+            (void)device->runtime.noc.read(device->runtime.noc.user, lq->x, lq->y,
+                                           lq->control_address + 0xF900u + 4u * (2u + m), &entry, sizeof(entry));
+            fprintf(stderr, "pn_tt: MoE PULL PROBE early m%u core (%u,%u) phase %u seq %u: completed %u of %u, "
+                            "done word %u, leader landing %u, table entry (%u,%u)\n",
+                    m, (unsigned)q->x, (unsigned)q->y, kind, moe->sequence, completed, q->issued, word[0],
+                    landing[0], entry & 0xFFFFu, entry >> 16);
+            moe->probe_shown++;
+        }
         if (moe->probe_address[m] &&
             pn_tt_read_dram(device, moe->probe_bank[m], moe->probe_address[m], first[m], sizeof(first[m])) != 0)
             moe->probe_address[m] = 0u;
