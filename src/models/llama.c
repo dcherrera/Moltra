@@ -2447,6 +2447,15 @@ static int llama_batch_forward_seq(pn_model *model, const uint32_t *tokens,
 
 /* Batched multi-token prefill: thin wrapper over the shared core that returns
  * the last token's logits and commits state->pos (see header contract). */
+int pn_llama_kv_sets(pn_model *model, int n) {
+    if (!model || n < 1 || n > 16) return -1;
+#ifdef USE_CUDA
+    if (model->forward == pn_llama_forward_cuda && model->gpu)
+        return pn_llama_cuda_kv_sets(model, n);
+#endif
+    return 0;
+}
+
 tm_tensor* pn_llama_prefill(pn_model *model, const uint32_t *tokens,
                             const float *const *embd_rows, int n_tokens,
                             pn_state *state) {
