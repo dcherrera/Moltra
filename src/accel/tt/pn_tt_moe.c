@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "pn_tt_device_internal.h"
+#include "pn_tt_eltwise_group.h"
 #include "pn_tt_replica_map.h"
 
 #include "tt/convert/ft_bfp.h"
@@ -142,6 +143,11 @@ struct pn_tt_moe {
     bool pull_verify;               /**< PN_TT_MOE_PULL_VERIFY=1 */
     uint32_t pull_delay_us, pull_delay_phase, phase_kind; /**< diagnostics (1 gate/up, 2 down) */
     uint64_t pull_checked, pull_early;
+    /** The MoE bridge (pn_tt_moe_bridge_scale): the scale multiply gated on member 0, every member's next down
+     *  descriptor gated on it (`down_gate`); the await settles it. `bridged` visits, `unbridged` refused. */
+    const pn_tt_residency *down_gate;
+    uint64_t bridged, unbridged;
+    uint64_t refused[3]; /**< [0] no pull this phase, [1] the multiply splits, [2] eltwise not ready */
     uint64_t routes, expert_descriptors, awaits;
     double route_seconds, issue_seconds, await_seconds;
     /** BUSY-CLOCK CENSUS (`PN_TT_MOE_CENSUS=1`): after every await, each member's writer clock
@@ -1173,7 +1179,8 @@ static int moe_rearm(pn_tt_device *device, struct pn_tt_moe *moe, pn_tt_residenc
  * @return 0, 1 when the PULL words could not be carried (rotating-slot fallback), or -1
  */
 static int moe_issue(pn_tt_device *device, struct pn_tt_moe *moe, uint32_t m,
-                     const uint32_t *words, uint32_t a3, uint32_t a4, uint32_t a5)
+                     const uint32_t *words, uint32_t a3, uint32_t a4, uint32_t a5,
+                     const pn_tt_residency *gate)
 {
     pn_tt_residency *r = &moe->member[m];
     uint32_t address;
@@ -1183,32 +1190,45 @@ static int moe_issue(pn_tt_device *device, struct pn_tt_moe *moe, uint32_t m,
         return -1;
     if (moe->member_issued[m] + 1u > r->queue.capacity)
         return -1;
+    /* `gate` (the MoE bridge): this descriptor waits on the card for `gate`'s work so far. Set
+     * before every enqueue attempt: a re-arm in between starts the residency afresh. */
     address = moe_cache_address(moe, m, words);
     if (address != 0u) {
-        rc = pn_tt_residency_enqueue_cached(r, FT_TT_QUEUE_OP_MATMUL, address, 0u, 0u, a3, a4, a5);
+        rc = gate && pn_tt_residency_gate_next(r, gate) != 0
+                 ? -1
+                 : pn_tt_residency_enqueue_cached(r, FT_TT_QUEUE_OP_MATMUL, address, 0u, 0u, a3, a4, a5);
         /* The idle retire fires INSIDE the enqueue (it stops the residency and refuses). */
         if (rc != 0 && moe->member_issued[m] == 0u && !r->running &&
             moe_rearm(device, moe, r) == 0) {
             address = moe_cache_address(moe, m, words);
-            rc = address ? pn_tt_residency_enqueue_cached(r, FT_TT_QUEUE_OP_MATMUL, address, 0u,
-                                                          0u, a3, a4, a5)
-                         : -1;
+            rc = !address || (gate && pn_tt_residency_gate_next(r, gate) != 0)
+                     ? -1
+                     : pn_tt_residency_enqueue_cached(r, FT_TT_QUEUE_OP_MATMUL, address, 0u, 0u, a3, a4,
+                                                      a5);
         }
-        if (rc != 0)
+        if (rc != 0) {
+            r->gate_set = false;
             return -1;
+        }
         moe->member_issued[m]++;
         moe->expert_descriptors++;
         return 0;
     }
     r->param_slot = moe->member_issued[m];
-    rc = pn_tt_residency_enqueue_group(r, FT_TT_QUEUE_OP_MATMUL, words, 1u, a5, NULL);
+    rc = gate && pn_tt_residency_gate_next(r, gate) != 0
+             ? -1
+             : pn_tt_residency_enqueue_group(r, FT_TT_QUEUE_OP_MATMUL, words, 1u, a5, NULL);
     if (rc != 0 && moe->member_issued[m] == 0u && !r->running && moe_rearm(device, moe, r) == 0) {
         r->param_slot = 0u;
-        rc = pn_tt_residency_enqueue_group(r, FT_TT_QUEUE_OP_MATMUL, words, 1u, a5, NULL);
+        rc = gate && pn_tt_residency_gate_next(r, gate) != 0
+                 ? -1
+                 : pn_tt_residency_enqueue_group(r, FT_TT_QUEUE_OP_MATMUL, words, 1u, a5, NULL);
     }
     r->param_slot = 0u;
-    if (rc != 0)
+    if (rc != 0) {
+        r->gate_set = false;
         return -1;
+    }
     moe->member_issued[m]++;
     moe->expert_descriptors++;
     return a3 != 0u ? 1 : 0;
@@ -1229,15 +1249,16 @@ static uint32_t moe_next_sequence(struct pn_tt_moe *moe)
  */
 static int moe_issue_phase(pn_tt_device *device, struct pn_tt_moe *moe, uint32_t m,
                            uint32_t (*words)[FT_TT_QUEUE_PARAM_WORDS], uint32_t count,
-                           uint32_t sequence)
+                           uint32_t sequence, const pn_tt_residency *gate)
 {
     for (uint32_t d = 0; d < count; d++) {
         const bool last = d + 1u == count;
         const bool pull = last && m == 0u && moe->phase_pulled;
         const uint32_t a3 =
             pull ? moe->member_count | (moe->red_pull_skip ? PN_TT_MOE_PULL_RED_SKIP : 0u) : 0u;
+        /* `gate` on the member's first descriptor of the phase only (its ring runs in order) */
         const int rc = moe_issue(device, moe, m, words[d], a3, pull ? sequence : 0u,
-                                 last && moe->phase_pulled ? sequence : 0u);
+                                 last && moe->phase_pulled ? sequence : 0u, d == 0u ? gate : NULL);
 
         if (rc < 0)
             return -1;
@@ -1379,7 +1400,7 @@ int pn_tt_moe_gate_up(pn_tt_device *device, const pn_tt_moe_stack *gate,
     sequence = moe_begin_phase(moe, count);
     moe->phase_kind = 1u;
     for (m = 0; m < moe->member_count; m++)
-        if (moe_issue_phase(device, moe, m, words[m], count[m], sequence) != 0)
+        if (moe_issue_phase(device, moe, m, words[m], count[m], sequence, NULL) != 0)
             return -1;
     moe->issue_seconds += pn_tt_now_seconds() - started;
     moe->census_phase = 1u;
@@ -1516,7 +1537,7 @@ int pn_tt_moe_down(pn_tt_device *device, const pn_tt_moe_stack *down,
     sequence = moe_begin_phase(moe, count);
     moe->phase_kind = 2u;
     for (m = 0; m < moe->member_count; m++)
-        if (moe_issue_phase(device, moe, m, words[m], count[m], sequence) != 0)
+        if (moe_issue_phase(device, moe, m, words[m], count[m], sequence, moe->down_gate) != 0)
             return -1;
     moe->issue_seconds += pn_tt_now_seconds() - started;
     moe->census_wbank = down->bank;
@@ -1916,7 +1937,7 @@ static void moe_census(pn_tt_device *device, struct pn_tt_moe *moe, double await
     moe->census_wbank = UINT32_MAX;
 }
 
-int pn_tt_moe_await(pn_tt_device *device)
+static int moe_await_members(pn_tt_device *device)
 {
     struct pn_tt_moe *moe = device ? device->moe : NULL;
     const double started = pn_tt_now_seconds();
@@ -1982,6 +2003,56 @@ int pn_tt_moe_await(pn_tt_device *device)
     if (moe->census && !failed)
         moe_census(device, moe, pn_tt_now_seconds() - started);
     return failed ? -1 : 0;
+}
+
+int pn_tt_moe_await(pn_tt_device *device)
+{
+    struct pn_tt_moe *moe = device ? device->moe : NULL;
+    int rc = moe_await_members(device);
+
+    /* The bridge: the down members ran after the gated scale, so it is complete; its settle
+     * reads that completion (and surfaces a refusal) without a wait on the card. */
+    if (moe && moe->down_gate) {
+        moe->down_gate = NULL;
+        if (pn_tt_eltwise_group_settle(device) != 0)
+            rc = -1;
+    }
+    return rc;
+}
+
+int pn_tt_moe_bridge_scale(pn_tt_device *device, uint32_t tile_count, uint32_t function)
+{
+    struct pn_tt_moe *moe = device ? device->moe : NULL;
+
+    if (!moe)
+        return -1;
+    /* One producer each way, or no bridge: member 0's count covers every member only when it
+     * carries the PULL, and the down members can wait on one eltwise residency only. */
+    const int why = !moe->phase_pulled || moe->phase_kind != 1u || moe->member_issued[0] == 0u ? 0
+                    : pn_tt_eltwise_group_members_used(device, tile_count, function) != 1u ? 1
+                    : !pn_tt_residency_enqueue_ready(&device->eltwise)                      ? 2
+                                                                                            : -1;
+
+    if (why >= 0) {
+        moe->unbridged++;
+        moe->refused[why]++;
+        return 1;
+    }
+    if (pn_tt_residency_gate_next(&device->eltwise, &moe->member[0]) != 0)
+        return -1;
+    pn_tt_eltwise_group_defer_next(device);
+    moe->down_gate = &device->eltwise;
+    moe->bridged++;
+    return 0;
+}
+
+void pn_tt_moe_bridge_counts(const pn_tt_device *device, uint64_t *bridged, uint64_t refused[3])
+{
+    const struct pn_tt_moe *moe = device ? device->moe : NULL;
+
+    *bridged = moe ? moe->bridged : 0u;
+    for (int i = 0; i < 3; i++)
+        refused[i] = moe ? moe->refused[i] : 0u;
 }
 
 int pn_tt_moe_read_slot(pn_tt_device *device, uint32_t *out_index, float *out_weight)

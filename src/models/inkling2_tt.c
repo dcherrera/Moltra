@@ -26,6 +26,7 @@
 #include "../accel/tt/pn_tt_late_mirrors.h"
 #include "../accel/tt/pn_tt_moe.h"
 #include "../accel/tt/pn_tt_replica_map.h"
+#include "tt/ft_tt_op_vector.h"
 #include "tt/tests/ft_tt_ikres_steps_model.h"
 
 #define IK_TT_TILE 32
@@ -56,6 +57,8 @@ struct pn_ik_tt {
     int card_scale;        /* PN_IK_TT_SCALE: A = act x scale strip on the card, not staged on the host: 1 nearest-even
                             * (pn_tt_mul_rne), 2 the packer's rounding (pn_tt_mul) */
     int scale_check;       /* PN_IK_TT_SCALE_CHECK: the card's scale strip and A vs the host staging, every visit */
+    int moe_bridge;        /* PN_IK_TT_MOE_BRIDGE=1 (with the card scale): gate/up -> scale -> down handed off
+                            * on the card, one await a visit (pn_tt_moe_bridge_scale) */
     uint64_t chk_n, chk_eq, chk_dn, chk_up, chk_other, chk_w_eq, chk_w_n;
     uint64_t chk_ties, chk_up_tie, chk_eq_tie; /* exact fp32 products halfway between two bf16 */
     uint64_t visits;
@@ -243,16 +246,47 @@ static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int
     float weight[64];
     double t0 = ik_now(), t1, t1a, t1b, t2, t3;
     const char *step;
+    int bridged = 0;
 
     (void)slot;
     if ((step = "upload", t->normed_ready ? 0 : pn_tt_activation_upload(t->device, &t->normed, x, (uint32_t)E)) != 0 ||
         (t->mirror_check && t->normed.replica_count > 1u && (step = ik_tt_mirror_check(t, &t->normed)) != NULL) ||
         (step = "route", pn_tt_moe_route(t->device, &t->router[il], &t->normed)) != 0 ||
-        (step = "gate/up", pn_tt_moe_gate_up_act(t->device, &t->gate_up[il], &t->normed, &t->act)) != 0 ||
-        (step = "gate/up await", pn_tt_moe_await(t->device)) != 0)
+        (step = "gate/up", pn_tt_moe_gate_up_act(t->device, &t->gate_up[il], &t->normed, &t->act)) != 0)
+        goto fail;
+    if (t->moe_bridge && !t->scale_check && !t->mirror_check) {
+        const uint32_t tiles = t->act.tile_count * (t->act.active_rows ? t->act.active_rows : 1u);
+
+        bridged = pn_tt_moe_bridge_scale(t->device, tiles,
+                                         t->card_scale == 2 ? FT_TT_OP_VECTOR_FN_MUL : FT_TT_OP_VECTOR_FN_MUL_RNE);
+        if (bridged < 0) {
+            step = "bridge";
+            goto fail;
+        }
+        bridged = bridged == 0;
+    }
+    if (!bridged && (step = "gate/up await", pn_tt_moe_await(t->device)) != 0)
         goto fail;
     t->normed_ready = 0;
     t1 = ik_now();
+    if (bridged) { /* the scale waits for gate/up on the card, down for the scale; the slot is read under them */
+        t1a = t1b = t1;
+        if ((step = "scale", (t->card_scale == 2 ? pn_tt_mul : pn_tt_mul_rne)(t->device, &t->act,
+                                                                             pn_tt_moe_scale_strip(t->device),
+                                                                             &t->scaled)) != 0 ||
+            (step = "down", pn_tt_moe_down(t->device, &t->down[il], &t->scaled, &t->out)) != 0 ||
+            (step = "read slot", pn_tt_moe_read_slot(t->device, index, weight)) != 0)
+            goto fail;
+        for (int r = 0; r < k; r++) {
+            if (index[r] >= (uint32_t)hp->n_expert) {
+                step = "slot index";
+                goto fail;
+            }
+            sel[r] = (int)index[r];
+        }
+        t2 = ik_now();
+        goto down_await;
+    }
     if ((step = "read slot", pn_tt_moe_read_slot(t->device, index, weight)) != 0)
         goto fail;
     t1a = ik_now();
@@ -293,8 +327,10 @@ static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int
     t2 = ik_now();
 down:
     if ((t->mirror_check && t->scaled.replica_count > 1u && (step = ik_tt_mirror_check(t, &t->scaled)) != NULL) ||
-        (step = "down", pn_tt_moe_down(t->device, &t->down[il], &t->scaled, &t->out)) != 0 ||
-        (step = "down await", pn_tt_moe_await(t->device)) != 0)
+        (step = "down", pn_tt_moe_down(t->device, &t->down[il], &t->scaled, &t->out)) != 0)
+        goto fail;
+down_await:
+    if ((step = "down await", pn_tt_moe_await(t->device)) != 0)
         goto fail;
     t3 = ik_now();
     if ((step = "download out", t->keep_out ? 0 : pn_tt_activation_download(t->device, &t->out, y, (uint32_t)E)) != 0)
@@ -1668,6 +1704,10 @@ pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags) {
             t->card_scale = scale && strcmp(scale, "plain") == 0 ? 2 : 1;
     }
     t->scale_check = t->card_scale && getenv("PN_IK_TT_SCALE_CHECK") != NULL;
+    t->moe_bridge = t->card_scale && getenv("PN_IK_TT_MOE_BRIDGE") && strcmp(getenv("PN_IK_TT_MOE_BRIDGE"), "0") != 0;
+    if (t->moe_bridge)
+        fprintf(stderr, "inkling2_tt: the MoE bridge armed (gate/up -> scale -> down on the card, one await a "
+                        "visit)\n");
     if ((flags & PN_IK_TT_HEAD) && t->head_w.out_features) {
         t->head = 1;
         t->head_check = getenv("PN_IK_TT_HEAD_CHECK") != NULL;
@@ -1777,6 +1817,15 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
     fprintf(stderr, "inkling2_tt: %llu visits, %.4f s/token card (route + gate/up + down awaited), %.4f s/token link "
                     "(slot, act down, A up, out down)\n",
             (unsigned long long)t->visits, t->card_s / tokens, t->link_s / tokens);
+    if (t->moe_bridge) {
+        uint64_t bridged, refused[3];
+
+        pn_tt_moe_bridge_counts(t->device, &bridged, refused);
+        fprintf(stderr, "inkling2_tt: the MoE bridge: %llu visits bridged, %llu awaited unbridged (no pull %llu, the "
+                        "scale split %llu, eltwise not ready %llu)\n", (unsigned long long)bridged,
+                (unsigned long long)(refused[0] + refused[1] + refused[2]), (unsigned long long)refused[0],
+                (unsigned long long)refused[1], (unsigned long long)refused[2]);
+    }
     if (t->mirror_check)
         fprintf(stderr, "inkling2_tt: mirror check: %llu strips read back, %llu with a mirror unequal to its primary\n",
                 (unsigned long long)t->mirror_checked, (unsigned long long)t->mirror_bad);
