@@ -169,7 +169,7 @@ void pn_q4c_tp_free(pn_q4c *g) {
 }
 
 int pn_q4c_tp_init(pn_q4c *g) {
-    static const uint8_t zero[PN_Q4C_N_XCHG * FC_XCHG_SYNC_BYTES];
+    static const uint8_t zero[(PN_Q4C_N_XCHG + 1) * FC_XCHG_SYNC_BYTES];   /* + PN_Q4C_HC_SLOT */
     if (g->n_rank == 1)
         return 0;
     for (int s = 0; g->n_rank > 2 && s < g->n_stage; s++)
