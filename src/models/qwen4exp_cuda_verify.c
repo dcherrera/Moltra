@@ -536,4 +536,28 @@ uint64_t pn_qwen4exp_cuda_weight_digest(pn_qwen4exp_cuda *g, int il, int p, int 
     return rc == 0 ? h : 0;
 }
 
+int pn_qwen4exp_cuda_expert_check(pn_qwen4exp_cuda *g, int il, int p, size_t diff[3][4]) {
+    if (!g || il < 0 || il >= g->m->hp.n_layer || p < 0 || p >= g->n_rank)
+        return -1;
+    const pn_q4c_layer *l = &g->layers[p][il];
+    fc_buffer *b[3] = { l->moe.gate_all, l->moe.up_all, l->moe.down_all };
+    for (int i = 0; i < 3; i++) {
+        const size_t n = fc_buffer_size(b[i]);
+        uint8_t *now = l->moe.keep[i] ? malloc(n ? n : 1) : NULL;
+        if (!now)
+            return -1;
+        fc_sync_ctx(l->ctx);
+        fc_buffer_to_cpu_n(b[i], now, n);
+        size_t nd = 0, first = 0, last = 0;
+        for (size_t j = 0; j < n; j++)
+            if (now[j] != l->moe.keep[i][j]) {
+                first = nd++ ? first : j;
+                last = j;
+            }
+        free(now);
+        diff[i][0] = nd, diff[i][1] = first, diff[i][2] = last, diff[i][3] = n;
+    }
+    return 0;
+}
+
 #endif /* USE_CUDA */

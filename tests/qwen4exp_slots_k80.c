@@ -1046,6 +1046,15 @@ static int run_taps(run_ctx *r, const int *lens) {
                    (unsigned long long)d[0], (unsigned long long)d[1], (unsigned long long)d[2],
                    (unsigned long long)d[3], (unsigned long long)d[4]);
         }
+    const char *wk = getenv("PN_QWEN4_WKEEP");   /* "il:p": that layer-rank's experts now vs at upload */
+    int ki = -1, kp = -1;
+    size_t kd[3][4];
+    if (wk && sscanf(wk, "%d:%d", &ki, &kp) == 2 && pn_qwen4exp_cuda_expert_check(r->g, ki, kp, kd) == 0)
+        for (int i = 0; i < 3; i++)
+            printf("WKEEP il=%d p=%d %s: %zu bytes differ (first %zu last %zu of %zu)\n", ki, kp,
+                   i == 0 ? "gate" : i == 1 ? "up" : "down", kd[i][0], kd[i][1], kd[i][2], kd[i][3]);
+    else if (wk)
+        printf("WKEEP %s: nothing kept\n", wk);
     int ok = out && (!rpath || ref) && ids && lg && buf && pn_qwen4exp_cuda_seqs(r->g, 1) == 0 &&
              prefill_seq(r, 0, 0, lens[0], ids, lg) == 0;
     int diff = 0;
