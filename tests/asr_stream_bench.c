@@ -6,13 +6,15 @@
  *         pieces, and over all the clips back to back as one long dictation (until the longest pass).
  *
  *   asr_stream_bench --model M --list L [--piece S (0.5)] [--interval S (2)] [--ctx N] [--tail S (0)]
- *       [--live F] [--finish F] [--clips-only]
+ *       [--live F] [--finish F] [--clips-only] [--pair]
  *       L: "<id>\t<WAV path>[\t<reference>]" lines (a relative path is the list's directory's). One load. Each clip
  *       is pushed, then S seconds of zeros (the quiet a dictation ends on). Per clip: "C <id> <audio_s> <updates>
  *       <live text> | <finish text>" (escaped); with --live / --finish a JSONL row {id, ref, hyp} of each for asr_wer,
  *       and at the end how many clips the finish text equals the live text. For every update of the long run: "U <audio_s> <decode_ms>". Then a summary: re-decode
  *       time p50 / max per audio-length band, the share of updates under interval_s (the stream keeps up), and how
  *       many live texts still carry the prompt tags (<asr_text>, "language ") — 0 when the prefix path parses.
+ *       --pair: the clips two at a time, each on its own state (two KV sets on a die), their pushes in turns (two
+ *       dictations at once); the rows are the same shape, in list order.
  * Not in the suite (a real model; ONE die or the CPU).
  *
  * @status Done.
@@ -26,6 +28,7 @@
 #include "../include/moltra.h"
 #include "../src/audio/resample.h"
 #include "../src/core/engine.h"
+#include "../src/models/llama.h"
 
 #define BANDS 5
 static const double k_band_top[BANDS] = { 10, 30, 60, 120, 1e9 };
@@ -77,6 +80,15 @@ static float *load_16k(const char *path, size_t *n)
     return out;
 }
 
+/* One clip of the list, as streamed. */
+typedef struct {
+    char *id, *ref;
+    float *x;
+    size_t n;
+    pn_asr_stream *s;
+    int updates;
+} clip;
+
 /* A JSON row {id, ref, hyp} (asr_wer's input). */
 static void json_row(FILE *f, const char *id, const char *ref, const char *hyp)
 {
@@ -100,12 +112,13 @@ int main(int argc, char **argv)
 {
     const char *model = NULL, *list = NULL, *live_path = NULL, *fin_path = NULL;
     double piece_s = 0.5, interval = 2.0, tail_s = 0;
-    int ctx = 0, clips_only = 0;
-    for (int i = 1; i < argc; i++)
-        if (!strcmp(argv[i], "--clips-only"))
-            clips_only = 1;
+    int ctx = 0, clips_only = 0, pair = 0;
+    for (int i = 1; i < argc; i++) {
+        clips_only |= !strcmp(argv[i], "--clips-only");
+        pair |= !strcmp(argv[i], "--pair");
+    }
     for (int i = 1; i + 1 < argc; i += 2) {
-        if (!strcmp(argv[i], "--clips-only")) {
+        if (!strcmp(argv[i], "--clips-only") || !strcmp(argv[i], "--pair")) {
             i--;
             continue;
         }
@@ -128,7 +141,7 @@ int main(int argc, char **argv)
     }
     if (!model || !list || piece_s <= 0 || tail_s < 0) {
         fprintf(stderr, "usage: asr_stream_bench --model M --list L [--piece S] [--interval S] [--ctx N] [--tail S]"
-                        " [--live F] [--finish F] [--clips-only]\n");
+                        " [--live F] [--finish F] [--clips-only] [--pair]\n");
         return 2;
     }
     FILE *lj = live_path ? fopen(live_path, "w") : NULL, *fj = fin_path ? fopen(fin_path, "w") : NULL;
@@ -155,55 +168,87 @@ int main(int argc, char **argv)
     char line[4096];
     int tagged = 0, clips = 0, same = 0;
     size_t tail = (size_t)(tail_s * 16000);
-    while (fgets(line, sizeof line, lf)) {
-        char *id = strtok(line, "\t\r\n"), *path = strtok(NULL, "\t\r\n"), *ref = strtok(NULL, "\r\n");
-        char full[4096];
-        if (path && path[0] != '/')
-            snprintf(full, sizeof full, "%s/%s", dir, path);
-        size_t n = 0;
-        float *x = id && path ? load_16k(path[0] == '/' ? path : full, &n) : NULL;
-        float *g = x && tail ? realloc(x, (n + tail) * sizeof(float)) : x;
-        if (!g) {
-            free(x);
-            continue;
-        }
-        x = g;
-        memset(x + n, 0, tail * sizeof(float));
-        n += tail;
-        if (all_n + n > all_cap) {
-            all_cap = (all_n + n) * 2;
-            all = realloc(all, all_cap * sizeof(float));
-        }
-        memcpy(all + all_n, x, n * sizeof(float));
-        all_n += n;
-        pn_asr_stream *s = pn_asr_stream_open(m, st, 16000, NULL, &so, err, sizeof err);
-        int updates = 0;
-        for (size_t at = 0; s && at < n; at += piece) {
-            int u = pn_asr_stream_push(s, x + at, n - at < piece ? n - at : piece);
-            updates += u > 0 ? u : 0;
-        }
-        pn_asr_stream_info info;
-        pn_asr_stream_get(s, &info);
-        pn_asr_result fin;
-        int f = s ? pn_asr_stream_finish(s, &fin) : -1;
-        printf("C %s %.2f %d ", id, (double)n / 16000, updates);
-        print_escaped(info.text);
-        printf(" | ");
-        print_escaped(f == 0 ? fin.text : "(finish failed)");
-        putchar('\n');
-        fflush(stdout);
-        if (lj)
-            json_row(lj, id, ref, info.text);
-        if (fj)
-            json_row(fj, id, ref, f == 0 ? fin.text : "");
-        same += f == 0 && info.text && strcmp(info.text, fin.text) == 0;
-        tagged += info.text && (strstr(info.text, "<asr_text>") || strncmp(info.text, "language ", 9) == 0);
-        clips++;
-        if (f == 0)
-            pn_asr_result_free(&fin);
-        pn_asr_stream_close(s);
-        free(x);
+    clip batch[2];
+    int width = pair ? 2 : 1, held = 0, eof = 0;
+    pn_state *sts[2] = { st, pair ? pn_state_new(m) : NULL };
+    if (pair && (!sts[1] || pn_llama_kv_sets(m, 2) != 0)) {
+        fprintf(stderr, "asr_stream_bench: no second state\n");
+        return 1;
     }
+    while (!eof || held > 0) {
+        if (!eof && fgets(line, sizeof line, lf)) {
+            char *id = strtok(line, "\t\r\n"), *path = strtok(NULL, "\t\r\n"), *ref = strtok(NULL, "\r\n");
+            char full[4096];
+            if (path && path[0] != '/')
+                snprintf(full, sizeof full, "%s/%s", dir, path);
+            size_t n = 0;
+            float *x = id && path ? load_16k(path[0] == '/' ? path : full, &n) : NULL;
+            float *g = x && tail ? realloc(x, (n + tail) * sizeof(float)) : x;
+            if (!g) {
+                free(x);
+                continue;
+            }
+            x = g;
+            memset(x + n, 0, tail * sizeof(float));
+            n += tail;
+            if (all_n + n > all_cap) {
+                all_cap = (all_n + n) * 2;
+                all = realloc(all, all_cap * sizeof(float));
+            }
+            memcpy(all + all_n, x, n * sizeof(float));
+            all_n += n;
+            batch[held++] = (clip){ strdup(id), strdup(ref ? ref : ""), x, n, NULL, 0 };
+            if (held < width)
+                continue;
+        } else {
+            eof = 1;
+            if (held == 0)
+                break;
+        }
+        for (int k = 0; k < held; k++)
+            batch[k].s = pn_asr_stream_open(m, sts[k], 16000, NULL, &so, err, sizeof err);
+        for (size_t at = 0;; at += piece) {   /* pushes in turns */
+            int more = 0;
+            for (int k = 0; k < held; k++) {
+                clip *c = &batch[k];
+                if (!c->s || at >= c->n)
+                    continue;
+                int u = pn_asr_stream_push(c->s, c->x + at, c->n - at < piece ? c->n - at : piece);
+                c->updates += u > 0 ? u : 0;
+                more = 1;
+            }
+            if (!more)
+                break;
+        }
+        for (int k = 0; k < held; k++) {
+            clip *c = &batch[k];
+            pn_asr_stream_info info;
+            pn_asr_stream_get(c->s, &info);
+            pn_asr_result fin;
+            int f = c->s ? pn_asr_stream_finish(c->s, &fin) : -1;
+            printf("C %s %.2f %d ", c->id, (double)c->n / 16000, c->updates);
+            print_escaped(info.text);
+            printf(" | ");
+            print_escaped(f == 0 ? fin.text : "(finish failed)");
+            putchar('\n');
+            fflush(stdout);
+            if (lj)
+                json_row(lj, c->id, c->ref, info.text);
+            if (fj)
+                json_row(fj, c->id, c->ref, f == 0 ? fin.text : "");
+            same += f == 0 && info.text && strcmp(info.text, fin.text) == 0;
+            tagged += info.text && (strstr(info.text, "<asr_text>") || strncmp(info.text, "language ", 9) == 0);
+            clips++;
+            if (f == 0)
+                pn_asr_result_free(&fin);
+            pn_asr_stream_close(c->s);
+            free(c->x);
+            free(c->id);
+            free(c->ref);
+        }
+        held = 0;
+    }
+    pn_state_free(sts[1]);
     fclose(lf);
     if (lj)
         fclose(lj);
