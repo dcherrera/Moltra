@@ -147,6 +147,7 @@ struct pn_tt_moe {
      *  (64 B) is read, then again N us later; a change means the data landed after the pull. */
     uint32_t probe_us, probe_bank[PN_TT_MOE_MAX_MEMBERS], probe_address[PN_TT_MOE_MAX_MEMBERS];
     uint32_t probe_shown;
+    uint64_t probe_short[3], probe_member_short[PN_TT_MOE_MAX_MEMBERS];
     uint64_t probe_checked[3], probe_moved[3], probe_done_moved[3], probe_member_moved[PN_TT_MOE_MAX_MEMBERS];
     /** The MoE bridge (pn_tt_moe_bridge_scale): the scale multiply gated on member 0, every member's next down
      *  descriptor gated on it (`down_gate`); the await settles it. `bridged` visits, `unbridged` refused. */
@@ -1955,43 +1956,51 @@ static void moe_census(pn_tt_device *device, struct pn_tt_moe *moe, double await
     moe->census_wbank = UINT32_MAX;
 }
 
-/** PN_TT_MOE_PULL_PROBE: right after the leader posted, each member's completion count and the
- *  first 64 B of its last output tile; the tiles again `probe_us` later. */
+/** PN_TT_MOE_PULL_PROBE: right after the leader posted, every other member's completion count, the
+ *  last-issued member first (the latest to finish); for the first few still short, what its done
+ *  word, the leader's landing line and the leader's table entry for it held. Then each member's
+ *  last output tile (64 B) twice, `probe_us` apart: a change is data landing after the pull. */
 static void moe_pull_probe(pn_tt_device *device, struct pn_tt_moe *moe)
 {
-    uint32_t first[PN_TT_MOE_MAX_MEMBERS][16], again[16];
+    uint32_t first[PN_TT_MOE_MAX_MEMBERS][16], again[16], completed[PN_TT_MOE_MAX_MEMBERS];
     bool done[PN_TT_MOE_MAX_MEMBERS];
     const uint32_t kind = moe->phase_kind < 3u ? moe->phase_kind : 0u;
+    const ft_tt_queue *lq = &moe->member[0].queue;
     double until;
 
-    for (uint32_t m = 0; m < moe->member_count; m++) {
-        uint32_t completed = 0u;
-
+    for (uint32_t m = moe->member_count; m-- > 1u;) {
+        completed[m] = 0u;
         done[m] = ft_tt_queue_read_field(&device->runtime.noc, &moe->member[m].queue,
-                                         FT_TT_QUEUE_FIELD_COMPLETED_COUNT, &completed) == FT_TT_OK &&
-                  completed == moe->member[m].queue.issued;
-        /* A member short of its count after the leader posted: what the member's done word held,
-         * and what the leader's landing line and table entry for it held (8 shown a run). */
-        if (!done[m] && m != 0u && moe->probe_shown < 8u) {
-            const ft_tt_queue *q = &moe->member[m].queue, *lq = &moe->member[0].queue;
-            uint32_t word[4] = { 0u }, landing[4] = { 0u }, entry = 0u;
+                                         FT_TT_QUEUE_FIELD_COMPLETED_COUNT, &completed[m]) == FT_TT_OK &&
+                  completed[m] == moe->member[m].queue.issued;
+    }
+    done[0] = true;
+    for (uint32_t m = moe->member_count; m-- > 1u;) {
+        const ft_tt_queue *q = &moe->member[m].queue;
+        uint32_t word[4] = { 0u }, landing[4] = { 0u }, entry = 0u;
 
-            (void)device->runtime.noc.read(device->runtime.noc.user, q->x, q->y, q->control_address + 56u * 4u,
-                                           word, sizeof(word));
-            (void)device->runtime.noc.read(device->runtime.noc.user, lq->x, lq->y,
-                                           lq->control_address + 0xFB00u + 16u * m, landing, sizeof(landing));
-            (void)device->runtime.noc.read(device->runtime.noc.user, lq->x, lq->y,
-                                           lq->control_address + 0xF900u + 4u * (2u + m), &entry, sizeof(entry));
-            fprintf(stderr, "pn_tt: MoE PULL PROBE early m%u core (%u,%u) phase %u seq %u: completed %u of %u, "
-                            "done word %u, leader landing %u, table entry (%u,%u)\n",
-                    m, (unsigned)q->x, (unsigned)q->y, kind, moe->sequence, completed, q->issued, word[0],
-                    landing[0], entry & 0xFFFFu, entry >> 16);
-            moe->probe_shown++;
-        }
+        if (done[m])
+            continue;
+        moe->probe_short[kind]++;
+        moe->probe_member_short[m]++;
+        if (moe->probe_shown >= 12u)
+            continue;
+        (void)device->runtime.noc.read(device->runtime.noc.user, q->x, q->y, q->control_address + 56u * 4u, word,
+                                       sizeof(word));
+        (void)device->runtime.noc.read(device->runtime.noc.user, lq->x, lq->y, lq->control_address + 0xFB00u + 16u * m,
+                                       landing, sizeof(landing));
+        (void)device->runtime.noc.read(device->runtime.noc.user, lq->x, lq->y,
+                                       lq->control_address + 0xF900u + 4u * (2u + m), &entry, sizeof(entry));
+        fprintf(stderr, "pn_tt: MoE PULL PROBE early m%u core (%u,%u) phase %u seq %u: completed %u of %u, "
+                        "done word %u, leader landing %u, table entry (%u,%u)\n",
+                m, (unsigned)q->x, (unsigned)q->y, kind, moe->sequence, completed[m], q->issued, word[0], landing[0],
+                entry & 0xFFFFu, entry >> 16);
+        moe->probe_shown++;
+    }
+    for (uint32_t m = 0; m < moe->member_count; m++)
         if (moe->probe_address[m] &&
             pn_tt_read_dram(device, moe->probe_bank[m], moe->probe_address[m], first[m], sizeof(first[m])) != 0)
             moe->probe_address[m] = 0u;
-    }
     until = pn_tt_now_seconds() + moe->probe_us * 1e-6;
     while (pn_tt_now_seconds() < until) {
     }
@@ -2235,14 +2244,17 @@ void pn_tt_moe_report(const pn_tt_device *device, double tokens)
 
         by[0] = '\0';
         for (uint32_t m = 0; m < moe->member_count && n >= 0 && n < (int)sizeof(by) - 16; m++)
-            if (moe->probe_member_moved[m])
-                n += snprintf(by + n, sizeof(by) - (size_t)n, " m%u:%llu", m,
+            if (moe->probe_member_moved[m] || moe->probe_member_short[m])
+                n += snprintf(by + n, sizeof(by) - (size_t)n, " m%u:%llu/%llu", m,
+                              (unsigned long long)moe->probe_member_short[m],
                               (unsigned long long)moe->probe_member_moved[m]);
         fprintf(stderr, "pn_tt: MoE PULL PROBE (%u us) — gate/up %llu tiles, %llu moved (%llu of a done member); "
-                        "down %llu, %llu moved (%llu done); by member%s\n",
+                        "down %llu, %llu moved (%llu done); members short at the post: gate/up %llu, down %llu; by member "
+                        "(short/moved)%s\n",
                 moe->probe_us, (unsigned long long)moe->probe_checked[1], (unsigned long long)moe->probe_moved[1],
                 (unsigned long long)moe->probe_done_moved[1], (unsigned long long)moe->probe_checked[2],
-                (unsigned long long)moe->probe_moved[2], (unsigned long long)moe->probe_done_moved[2], by);
+                (unsigned long long)moe->probe_moved[2], (unsigned long long)moe->probe_done_moved[2],
+                (unsigned long long)moe->probe_short[1], (unsigned long long)moe->probe_short[2], by);
     }
 }
 
