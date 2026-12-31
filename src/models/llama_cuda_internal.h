@@ -59,6 +59,20 @@ typedef struct {
     float *h_head;          /* those logits on the host */
 } llama_gpu_batch;
 
+#define LLAMA_CUDA_KV_SETS_MAX 16   /* pn_llama_kv_sets' limit */
+
+/* A state's device KV kept on the die while another state's is active (pn_llama_kv_sets): the
+ * active one lives in pn_llama_gpu's own fields, so every kernel call reads those unchanged. */
+typedef struct {
+    void *gpu;              /* the pn_llama_gpu it belongs to */
+    pn_llama_kv_cache *kv;  /* its owner; NULL = a free slot */
+    fc_buffer **k, **v;     /* [n_layers]: the owner's k_cache / v_cache */
+    int cap, valid, max;    /* its kv_cap, kv_valid, kv_max */
+    fc_graph *graph;        /* the decode graph captured on these buffers (or NULL) */
+    int graph_kv_cap;
+    unsigned long used;     /* when it stopped being active: the oldest is handed back first */
+} llama_gpu_kvset;
+
 typedef struct {
     fc_cuda_ctx *ctx;
     int n_layers;
@@ -96,6 +110,10 @@ typedef struct {
     pn_llama_kv_cache *kv_bound; /* the host cache whose sequence the device KV holds */
     int kv_valid;           /* positions [0, kv_valid) of it are on the device */
     int kv_max;             /* its max_seq: kv_cap grows up to this */
+    int kv_sets;            /* states whose KV stays on the die (0/1: one, handed back on a switch) */
+    llama_gpu_kvset *parked;/* [kv_sets - 1] the inactive ones */
+    unsigned long kv_clock; /* counts switches (llama_gpu_kvset.used) */
+    long kv_handbacks;      /* a sequence's rows copied back to its host ring for another's */
     fc_buffer *d_pos;       /* int32 [1]: the decode position (graph input) */
     fc_buffer *m_scr, *l_scr, *acc_scr;   /* flash-decode split scratch */
     int kps, splits_cap;    /* decode split plan (fixed grid: graph-stable) */
@@ -135,6 +153,8 @@ void llama_cuda_on_die_free(pn_llama_gpu *g);
 int  llama_cuda_kv_bind(pn_model *model, pn_llama_gpu *g, pn_state *state, int need);
 /* Hand the device KV back to its state's host tensors and stop using it. */
 int  llama_cuda_kv_release(pn_model *model, pn_llama_gpu *g);
+/* Keep up to n states' KV on the die (1..LLAMA_CUDA_KV_SETS_MAX); fewer hands the extra back. 0, or -1. */
+int  llama_cuda_kv_sets(pn_llama_gpu *g, int n);
 /* One decode step on the die (embedding already in d_hidden, pos in d_pos): every layer,
  * the final norm and the LM head into d_logits. Async; no host sync inside. */
 void llama_cuda_decode_step(pn_model *model, pn_llama_gpu *g);

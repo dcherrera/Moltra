@@ -6,7 +6,8 @@
  *         backend: a 48 kHz pcm16le dictation pushed in 0.2 s pieces ends with the same live text and the same
  *         finish text as pn_asr_stream_* called directly on the same samples; a wake session that turns into a
  *         dictation does too; so does a background session whose decode keeps up (each push's decode runs after its
- *         answer, so an empty push reads the text).
+ *         answer, so an empty push reads the text). Two background sessions on a pool of two states, their pushes in
+ *         turns, each end with the live text and finish of its own audio streamed alone.
  *
  * No child processes (a socketpair per request).
  *
@@ -35,6 +36,8 @@ static int g_failed;
 static pn_model *g_m;
 static pn_state *g_st;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static pn_state *g_pool[2];   /* the two-session part: [0] = g_st */
+static int g_n_pool;
 
 static void check(int ok, const char *what)
 {
@@ -68,7 +71,7 @@ static char *call(const char *method, const char *path, const void *body, size_t
     req.body_len = len;
     int sv[2];
     socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
-    oai_audio_target t = { "tiny", g_m, g_st, &g_lock };
+    oai_audio_target t = { "tiny", g_m, g_st, &g_lock, g_n_pool ? g_pool : NULL, g_n_pool };
     oai_audio_session_request(sv[1], &t, &req);
     close(sv[1]);
     char *out = drain(sv[0]);
@@ -245,6 +248,73 @@ int main(void)
     check(strstr(r, " 204 ") != NULL, "delete");
     free(r);
     free(last);
+
+    /* two background sessions on a pool of two, pushes in turns: B's audio is A's backwards */
+    int16_t *pcm_b = malloc(n * 2);
+    float *f_b = malloc(n * sizeof(float));
+    for (size_t i = 0; i < n; i++) {
+        pcm_b[i] = pcm[n - 1 - i];
+        f_b[i] = f[n - 1 - i];
+    }
+    s = pn_asr_stream_open(g_m, g_st, 48000, NULL, &so, NULL, 0);
+    for (size_t at = 0; s && at < n; at += piece)
+        pn_asr_stream_push(s, f_b + at, n - at < piece ? n - at : piece);
+    pn_asr_stream_get(s, &info);
+    char *want_live_b = strdup(info.text ? info.text : "");
+    frc = s ? pn_asr_stream_finish(s, &fin) : -1;
+    char *want_final_b = frc == 0 ? strdup(fin.text) : NULL;
+    if (frc == 0)
+        pn_asr_result_free(&fin);
+    pn_asr_stream_close(s);
+    g_pool[0] = g_st;
+    g_pool[1] = pn_state_new(g_m);
+    g_n_pool = 2;
+    char *ids[2] = { NULL, NULL }, pa[2][160];
+    for (int k = 0; k < 2; k++) {
+        r = post_json(PN_AUDIO_SESSION_PATH, "{\"sample_rate\":48000,\"format\":\"pcm16le\",\"background\":true}");
+        ids[k] = field(r, "id");
+        free(r);
+        snprintf(pa[k], sizeof pa[k], "%s/%s/audio", PN_AUDIO_SESSION_PATH, ids[k] ? ids[k] : "x");
+    }
+    r = post_json(PN_AUDIO_SESSION_PATH, "{\"sample_rate\":48000}");
+    check(ids[0] && ids[1] && strstr(r, " 429 "), "a pool of two: two sessions open, the third is 429");
+    free(r);
+    all200 = 1;
+    for (size_t at = 0; at < n; at += piece)
+        for (int k = 0; k < 2; k++) {
+            size_t len = n - at < piece ? n - at : piece;
+            r = call("POST", pa[k], (k ? pcm_b : pcm) + at, len * 2);
+            all200 &= strstr(r, " 200 ") != NULL;
+            free(r);
+        }
+    char *live2[2], *fin2[2];
+    for (int k = 0; k < 2; k++) {
+        r = call("POST", pa[k], NULL, 0);
+        live2[k] = field(r, "text");
+        free(r);
+        snprintf(p, sizeof p, "%s/%s/finish", PN_AUDIO_SESSION_PATH, ids[k] ? ids[k] : "x");
+        r = call("POST", p, NULL, 0);
+        fin2[k] = field(r, "text");
+        free(r);
+    }
+    printf("  two sessions: \"%.30s\" / \"%.30s\"\n", live2[0] ? live2[0] : "", live2[1] ? live2[1] : "");
+    check(all200 && live2[0] && live2[1] && strcmp(live2[0], want_live) == 0 && strcmp(live2[1], want_live_b) == 0,
+          "two sessions in turns: each one's live text = its audio streamed alone");
+    check(fin2[0] && fin2[1] && want_final_b && strcmp(fin2[0], want_final) == 0 && strcmp(fin2[1], want_final_b) == 0,
+          "two sessions in turns: each one's finish = its audio streamed alone");
+    check(strcmp(want_live, want_live_b) != 0, "(the two audios give different texts)");
+    for (int k = 0; k < 2; k++) {
+        free(ids[k]);
+        free(live2[k]);
+        free(fin2[k]);
+    }
+    g_n_pool = 0;
+    oai_audio_sessions_reset();
+    pn_state_free(g_pool[1]);
+    free(want_live_b);
+    free(want_final_b);
+    free(pcm_b);
+    free(f_b);
     free(got_wake);
     free(want_wake);
     free(got_live);

@@ -60,6 +60,9 @@ typedef struct {
     char            *path;                      /* owned */
     pn_model        *model;
     pn_state        *state;         /* single-user state (sched==NULL path) */
+    pn_state       **asr_states;    /* a transcriber's live-session states (mr_asr_pool_size of
+                                     * them; [0] is `state`), or NULL: one session borrows `state` */
+    int              n_asr_states;
     pthread_mutex_t  gen_lock;      /* single-user generation serializer */
     pn_batch_sched  *sched;         /* C3: multi-slot batch scheduler (may be NULL) */
     pn_prefix_cache *prefix_cache;  /* PC1: session prefix cache (may be NULL);
@@ -567,5 +570,9 @@ int mr_snapshot(mr_registry *reg, mr_info *out, int max);
  *  with its backend; NULL = none). Set before serving. */
 typedef int (*mr_transcriber_fn)(const pn_model *model);
 void mr_set_transcriber_fn(mr_transcriber_fn fn);
+
+/** Live dictation sessions a transcriber loaded with `max_sessions` holds at once: max_sessions when it was given
+ *  (capped at 16), else 1. Each one gets its own state (and, on a die, its own resident KV: pn_llama_kv_sets). */
+int mr_asr_pool_size(int max_sessions);
 
 #endif /* PN_SERVE_MODEL_REGISTRY_H */
