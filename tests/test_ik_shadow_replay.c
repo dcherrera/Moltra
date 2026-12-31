@@ -8,8 +8,8 @@
  *     card's bf16 pack), rrt's == ref64's, rmix32rt's == rmix32's on every record;
  *   - the mix output equal to its model's bf16 (and within 1 ulp) on every record, the router sets equal on every one;
  *   - the trajectory's logits with the replays == without a shadow, byte for byte;
- *   - a CPU-only shadow (no hooks) writes the kind-7 variants ids -1; PN_IK_SHADOW_MIXONLY runs only ref64, base and
- *     the mix variants.
+ *   - a CPU-only shadow (no hooks) writes the kind-7 variants ids -1; PN_IK_SHADOW_MIXONLY runs only ref64, base,
+ *     the mix variants and the kind-8 attention-side forms (build 20).
  * --red: the stand-ins run each mix in the other form and shift the router's ids: the replay checks must fail.
  * --red-ulp: the mix stand-in moves one element 2 ulp: the equal and within-1-ulp checks must fail.
  */
@@ -205,10 +205,10 @@ int main(int argc, char **argv) {
                     routes &= rp[i].rec[v][4] == 1.0f;
             }
             for (int v = 0; v < NV; v++) {
-                const int kind = pn_ik_probe_variants[v].kind, run_it = v == 0 || kind == 3 || kind == 4 || kind == 7;
+                const int kind = pn_ik_probe_variants[v].kind, run_it = v == 0 || kind == 3 || kind >= 7 || kind == 4;
 
                 mixonly &= run_it ? mo[i].ids[v][0] >= 0 || kind == 7 : mo[i].ids[v][0] == -1;
-                if (kind == 4 || kind == 3 || v == 0)
+                if (kind == 4 || kind == 8 || kind == 3 || v == 0)
                     mixonly &= same_set(mo[i].ids[v], rp[i].ids[v], k);
             }
         }

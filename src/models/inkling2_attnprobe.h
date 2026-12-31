@@ -76,7 +76,16 @@ enum {
  * then the card itself under PN_IK_RP_* `flags` (the mix there, the router there, or both); its record's three error
  * slots hold the mix output's elements not equal to its CPU model's (mixcard or mixc32) packed bf16 nearest-even, its
  * elements beyond one bf16 ulp of it (counts), and 1 / 0 for the card router's set == the CPU router's on the same
- * input. */
+ * input. kind 8 (build 20): the attention side's roles in PN_IK_AF_* `flags` recomputed under the PN_IK_CF_* form
+ * in its bits 0-5 (inkling2_ctlattn.h: the controllers and attention norms, the projections, the fp64 attention), then
+ * mixc32's FFN mix and the FFN controller (form 0) to the router; its three error slots count the recomputed elements
+ * unequal to the trajectory's (the q role's q, r, sink and gate; k; v). */
+enum {
+    PN_IK_AF_Q = 64u,  /* kind 8: the q role (q, rel, sink, gate) takes the form */
+    PN_IK_AF_K = 128u, /* the k role (k, k_dyn) */
+    PN_IK_AF_V = 256u, /* the v role (v, v_dyn) */
+    PN_IK_AF_QKV = 448u
+};
 enum {
     PN_IK_RP_MIX = 1u,   /* the FFN mix (+ norm) on the card at hi / lo (its model: mixcard) */
     PN_IK_RP_MIX32 = 2u, /* the FFN mix (+ norm) on the card at three pieces (its model: mixc32) */
@@ -187,6 +196,20 @@ static const pn_ik_probe_variant pn_ik_probe_variants[] = {
     {"ctlf3", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(16), 0},
     {"ctlf2", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(2 | 8 | 16), 0},
     {"ctlh2", 4, PN_IK_MIX_CARD | PN_IK_MIX_X(15) | PN_IK_MIX_CF(2 | 8), 0},
+    /* build 20: the attention side's q / k / v inputs under a card form (PN_IK_CF_* as build 19's; off the loop
+     * visits only the x bits act: the mix output's format into the attention norm), the fp64 attention, mixc32's FFN.
+     * aself (form 0) must equal mixc32; acard is the card today on every role, acard-q / -k / -v on one role alone. */
+    {"aself", 8, PN_IK_AF_QKV, 0},
+    {"acard", 8, PN_IK_AF_QKV | 1 | 4 | 16 | 32, 0},
+    {"acard-q", 8, PN_IK_AF_Q | 1 | 4 | 16 | 32, 0},
+    {"acard-k", 8, PN_IK_AF_K | 1 | 4 | 16 | 32, 0},
+    {"acard-v", 8, PN_IK_AF_V | 1 | 4 | 16 | 32, 0},
+    {"axb", 8, PN_IK_AF_QKV | 1, 0},
+    {"amsg", 8, PN_IK_AF_QKV | 4, 0},
+    {"af3", 8, PN_IK_AF_QKV | 16, 0},
+    {"agate", 8, PN_IK_AF_QKV | 32, 0},
+    {"ax2", 8, PN_IK_AF_QKV | 2, 0},
+    {"ah2", 8, PN_IK_AF_QKV | 2 | 8, 0},
 };
 #define PN_IK_PROBE_NV ((int)(sizeof pn_ik_probe_variants / sizeof pn_ik_probe_variants[0]))
 

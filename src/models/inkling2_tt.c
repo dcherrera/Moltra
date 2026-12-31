@@ -26,6 +26,7 @@
 #include "../accel/tt/pn_tt_late_mirrors.h"
 #include "../accel/tt/pn_tt_moe.h"
 #include "../accel/tt/pn_tt_replica_map.h"
+#include "tt/tests/ft_tt_ikres_steps_model.h"
 
 #define IK_TT_TILE 32
 #define IK_TT_TILE_BYTES 2048u
@@ -118,6 +119,14 @@ struct pn_ik_tt {
      * two norms from the pieces too (a one-row ikres mix: the row's rms norm) */
     int ikctl, ikctl_norms;
     pn_tt_activation fg, fg_v[2]; /* forget, then gain: CTL's gates operand */
+    /* PN_IK_TT_ACTL=1 (build 20; with CTL and its norms): a loop visit's attention mix also to the pool, each q / k / v
+     * controller's norms one-row mixes of the pieces and its gates + the role's attention norm one CTL (gamma g_attn);
+     * PN_IK_TT_ACTL_CHECK=1 checks every such CTL against its model (ft_iks_ctl) on the values read back.
+     * ACTL=2: off the loop visits too, each role's attention norm fused into its mix (one query a descriptor: q_attn1
+     * on a global layer) */
+    int actl, actl_check, nrm_ready;
+    pn_tt_ikres_buffer g_attn[PN_IK_MAX_LAYERS][3], q_attn1[PN_IK_MAX_LAYERS][3];
+    uint64_t actl_n, actl_equal, actl_calls;
     int keep_out;                                             /* the MoE leaves its output on the card */
     int head_in_ready;                                        /* the head's input is on the card (head_in) */
     float *host_e;                                            /* [n_embd] */
@@ -432,8 +441,59 @@ static const char *ik_tt_control(pn_ik_tt *t, int il, int c, const pn_tt_activat
 }
 
 #define IK_TT_POOL 128u /* stream vectors a token: the embedding, then two a visit (bump-allocated per token) */
+#define IK_TT_AXV (IK_TT_POOL - 8u)  /* PN_IK_TT_ACTL: the loop visit's attention mix outputs (q, k, v; one if SWA) */
 #define IK_TT_XV (IK_TT_POOL - 5u)   /* PN_IK_TT_CTL: the loop visit's FFN mix output (its pieces) */
-#define IK_TT_MSGV (IK_TT_POOL - 4u) /* and its four messages; the bump allocation stops below IK_TT_XV */
+#define IK_TT_MSGV (IK_TT_POOL - 4u) /* and its four messages; the bump allocation stops below IK_TT_AXV */
+
+/* PN_IK_TT_ACTL_CHECK: the CTL just run (pool x / msg, the gates fg, gamma) against ft_iks_ctl on the values read
+ * back; out the CTL's strip. Tallies actl_equal of actl_n. NULL, or the failed read. */
+static const char *ik_tt_attn_ctl_check(pn_ik_tt *t, uint32_t xv, uint32_t mv, const float *gamma,
+                                        const pn_tt_activation *out) {
+    const int E = t->m->hp.n_embd;
+    const ft_iks_config cfg = {{FT_IKS_EXACT, 24}, 0u, FT_IKS_KIND_F32, 1};
+    float *x = calloc((size_t)(6 * E), sizeof(float));
+    const char *step = NULL;
+
+    if (!x)
+        return "check buffers";
+    if (pn_tt_ikres_get(t->ikr, xv, x) != 0 || pn_tt_ikres_get(t->ikr, mv, x + E) != 0 ||
+        pn_tt_activation_download(t->device, &t->fg_v[0], x + 2 * E, (uint32_t)E) != 0 ||
+        pn_tt_activation_download(t->device, &t->fg_v[1], x + 3 * E, (uint32_t)E) != 0 ||
+        pn_tt_activation_download(t->device, out, x + 4 * E, (uint32_t)E) != 0) {
+        step = "check reads";
+    } else {
+        ft_iks_ctl(&cfg, x, x + E, x + 2 * E, x + 3 * E, E, t->ikctl == 3 ? 3 : 2, gamma, t->m->hp.eps, 0, x + 5 * E);
+        for (int i = 0; i < E; i++)
+            t->actl_equal += memcmp(&x[4 * E + i], &x[5 * E + i], sizeof(float)) == 0;
+        t->actl_n += (uint64_t)E;
+    }
+    free(x);
+    return step;
+}
+
+/* PN_IK_TT_ACTL, a loop visit's role j from the stream: the controller's norms as one-row mixes of the pool's pieces
+ * (the attention mix's output and the message), its three matvecs as ik_tt_control's (forget and gain into fg), then
+ * one CTL with the role's attention norm into nrm[j]. NULL, or the failed step. */
+static const char *ik_tt_attn_ctl(pn_ik_tt *t, int il, int j) {
+    const pn_ik_layer *L = &t->m->layers[il];
+    const int swa = t->m->hp.is_swa[il];
+    const uint32_t xv = IK_TT_AXV + (uint32_t)(swa ? 0 : j), mv = IK_TT_MSGV + (uint32_t)j;
+    const float *gamma = swa ? L->attn_norm : j == 0 ? L->q_norm : j == 1 ? L->k_norm : L->v_norm;
+
+    if (pn_tt_ikres_mix(t->ikr, &xv, 1u, 1u, &t->q_ffn[il], NULL, &t->g0) != 0 ||
+        pn_tt_ikres_mix(t->ikr, &mv, 1u, 1u, &t->q_ffn[il], NULL, &t->g1) != 0)
+        return "attention control norms";
+    if (pn_tt_matvec_resident(t->device, &t->w_down[il][j], &t->g, &t->d) != 0)
+        return "attention control down";
+    if (pn_tt_matvec_enqueue(t->device, &t->w_gain[il][j], &t->d, &t->fg_v[1]) != 0 ||
+        pn_tt_matvec_enqueue(t->device, &t->w_forget[il][j], &t->d, &t->fg_v[0]) != 0 ||
+        pn_tt_matvec_flush(t->device) != 0)
+        return "attention control gain / forget";
+    if (pn_tt_ikres_ctl(t->ikr, xv, mv, &t->fg, &t->g_attn[il][swa ? 0 : j], t->ikctl == 3, &t->nrm[j]) != 0)
+        return "attention control gates (ikres)";
+    t->actl_calls++;
+    return t->actl_check ? ik_tt_attn_ctl_check(t, xv, mv, gamma, &t->nrm[j]) : NULL;
+}
 
 /* pn_ik_tt_projections: the visit's three mixed inputs (and messages) up; the controllers, the attention norms
  * (attn_norm on a sliding-window layer, q / k / v norms on a global one) and every projection on the card; only the
@@ -441,18 +501,25 @@ static const char *ik_tt_control(pn_ik_tt *t, int il, int c, const pn_tt_activat
 /* The controllers, the attention norms and the projections of one visit into `dst` [7] (q, k, v, rel, sink,
  * k_dyn, v_dyn), all on the card, flushed. NULL, or the failed step. */
 /* in3 NULL: the inputs are on the card already (the stream's mix: in_s[j], or in_s[0] for every role of a
- * sliding-window layer, whose mix has one query); msgs NULL with has_msgs: the messages too (msg_v). */
+ * sliding-window layer, whose mix has one query); msgs NULL with has_msgs: the messages too (msg_v). With
+ * PN_IK_TT_ACTL a stream loop visit's role is ik_tt_attn_ctl (the pool's pieces, its norm inside). */
 static const char *ik_tt_project(pn_ik_tt *t, int il, const float *in3, const float *msgs, int has_msgs,
                                  const pn_tt_activation *dst) {
     const pn_ik_hparams *hp = &t->m->hp;
     const int E = hp->n_embd, swa = hp->is_swa[il], roles = (swa && !has_msgs) ? 1 : 3;
     static const int input_of[7] = {0, 1, 2, 0, 0, 1, 2};
     const char *step = NULL;
+    const int normed = !in3 && t->nrm_ready; /* ACTL 2 off the loop visits: the mixes wrote nrm[] */
 
-    for (int j = 0; j < roles && !step; j++) {
+    t->nrm_ready = 0;
+    for (int j = 0; j < roles && !step && !normed; j++) {
         const pn_tt_activation *in = &t->in_s[in3 || !swa ? j : 0], *src = in;
         const pn_tt_activation *msg = msgs ? &t->msg_s : &t->msg_v[j];
 
+        if (!in3 && has_msgs && t->actl && t->m->layers[il].attn_query) {
+            step = ik_tt_attn_ctl(t, il, j);
+            continue;
+        }
         if (in3 && pn_tt_activation_upload(t->device, &t->in_s[j], in3 + (size_t)j * (size_t)E, (uint32_t)E) != 0)
             step = "input up";
         else if (has_msgs) {
@@ -850,12 +917,20 @@ static const char *ik_tt_stream_visit(pn_ik_tt *t, pn_ik_state *st, int il, int 
     double t0 = ik_now();
     const char *step = NULL;
 
-    if (c2 >= IK_TT_XV)
+    if (c2 >= IK_TT_AXV)
         return "pool";
     if (L->attn_query) {
         if (t->bridge)
             pn_tt_ikres_defer_next(t->ikr);
-        step = ik_tt_mix(t, blocks, *cur, &t->q_attn[il], swa ? 1u : 3u, NULL, &t->in3s);
+        if (has_msgs && t->actl)
+            step = ik_tt_mix_pool(t, blocks, *cur, &t->q_attn[il], swa ? 1u : 3u, &t->in3s, IK_TT_AXV);
+        else if (t->actl >= 2) /* each role's norm fused into its own one-query mix, into nrm[j] */
+            for (int j = 0; j < (swa ? 1 : 3) && !step; j++)
+                step = ik_tt_mix(t, blocks, *cur, swa ? &t->q_attn[il] : &t->q_attn1[il][j], 1u, &t->g_attn[il][j],
+                                 &t->nrm[j]);
+        else
+            step = ik_tt_mix(t, blocks, *cur, &t->q_attn[il], swa ? 1u : 3u, NULL, &t->in3s);
+        t->nrm_ready = !step && !has_msgs && t->actl >= 2;
         if (!step && t->bridge && pn_tt_ikres_hand_off(t->ikr) != 0)
             step = "mix hand-off";
     } else { /* no depth mix (layer 0): every role's input is cur itself */
@@ -1177,6 +1252,37 @@ int pn_ik_tt_stream(pn_ik_tt *t, int mode) {
     if (t->bridge)
         fprintf(stderr, "inkling2_tt: the bridge (level %d): the attention mix hands off to the visit's first norm%s\n",
                 t->bridge, t->bridge >= 2 ? "; projections -> ikattn_pre -> W_o hand off on the card" : "");
+    t->actl = getenv("PN_IK_TT_ACTL") ? (int)strtol(getenv("PN_IK_TT_ACTL"), NULL, 10) : 0;
+    t->actl_check = getenv("PN_IK_TT_ACTL_CHECK") && strcmp(getenv("PN_IK_TT_ACTL_CHECK"), "0") != 0;
+    if (t->actl < 0 || t->actl > 2 || (t->actl && (!t->ikctl || !t->ikctl_norms || t->bridge))) {
+        fprintf(stderr, "inkling2_tt: PN_IK_TT_ACTL is 1 or 2 and needs PN_IK_TT_CTL with PN_IK_TT_CTL_NORMS=1, no "
+                        "bridge\n");
+        return -1;
+    }
+    for (int il = 0; t->actl && il < hp->n_layer && rc == 0; il++) {
+        const pn_ik_layer *L = &m->layers[il];
+
+        if (!L->attn_query)
+            continue;
+        for (int j = 0; j < 3; j++) {
+            rc |= pn_tt_ikres_gamma(
+                t->ikr, hp->is_swa[il] ? L->attn_norm : j == 0 ? L->q_norm : j == 1 ? L->k_norm : L->v_norm,
+                &t->g_attn[il][j]);
+            if (t->actl >= 2 && !hp->is_swa[il])
+                rc |= pn_tt_ikres_queries(t->ikr, L->attn_query + (size_t)j * (size_t)hp->n_embd, 1u,
+                                          &t->q_attn1[il][j]);
+        }
+    }
+    if (rc != 0) {
+        fprintf(stderr, "inkling2_tt: the attention norms (ikres gammas) did not place\n");
+        return -1;
+    }
+    if (t->actl)
+        fprintf(stderr, "inkling2_tt: the attention side's controllers in ikres armed (PN_IK_TT_ACTL=%d: the q / k / v "
+                        "inputs and messages at %s, their norms from the pieces, gates + attention norm one CTL%s%s)\n",
+                t->actl, t->ikctl == 3 ? "three pieces" : "h + m",
+                t->actl >= 2 ? "; off the loop visits each role's norm in its mix" : "",
+                t->actl_check ? "; every CTL checked against its model" : "");
     pn_tt_device_report_dram(t->device, mode == 2 ? "inkling2 stream on the card armed (mode 2: the MoE's conv there too)"
                                                   : "inkling2 stream on the card armed (mode 1)");
     return 0;
@@ -1702,6 +1808,10 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
         fprintf(stderr, "inkling2_tt: projections on the card: %llu visits %.4f s/token, %llu FFN controllers %.4f "
                         "s/token\n", (unsigned long long)t->proj_calls, t->proj_s / tokens,
                 (unsigned long long)t->ffn_calls, t->ffn_s / tokens);
+    if (t->actl)
+        fprintf(stderr, "inkling2_tt: the attention controllers in ikres: %llu CTLs; check: %llu of %llu outputs equal "
+                        "to the model%s\n", (unsigned long long)t->actl_calls, (unsigned long long)t->actl_equal,
+                (unsigned long long)t->actl_n, t->actl_check ? "" : " (not checked)");
     if (t->attn_calls)
         fprintf(stderr, "inkling2_tt: attention by step, ms/token: projections (+ uploads) %.2f, gate + ikattn_pre %.2f, "
                         "W_o %.2f, W_o row down %.2f\n", 1e3 * t->vis_proj_s / tokens, 1e3 * t->vis_attn_s / tokens,

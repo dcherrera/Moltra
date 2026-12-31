@@ -5,7 +5,8 @@
  * @brief  A loop visit's FFN controller and norm (to the router input) under a card form: where the mix output and
  *         the message enter it (fp32, hi + lo, or bf16), what its two rms norms read, and whether its gates are packed
  *         bf16 between steps as the card's eltwise ops pack them.
- * @status New 2026-12-30 (build 19: the CPU pick of the mix output's format).
+ * @status New 2026-12-30 (build 19: the CPU pick of the mix output's format). Build 20: any controller and the
+ *         norm after it (pn_ik_control_form_at: the attention side's q / k / v roles).
  * @issues None
  * @todo None
  * Form 0 is inkling2_forward.c control() + the FFN norm, op for op: g = [rms(x); rms(msg)], d = Down g,
@@ -37,6 +38,14 @@ float pn_ik_cf_bf16(float v);
 
 /** v's value at a piece format: PN_IK_CF_X_BF16 / _X_HL bits of `fmt` (bits 0-1), else v. */
 float pn_ik_cf_piece(float v, unsigned fmt);
+
+/**
+ * Loop controller c of layer L and the norm after it (gamma, eps) under `form` (PN_IK_CF_*): out [E]. x, msg [E];
+ * R the gate rank. c 0-2 with an attention norm: the q / k / v roles' inputs (build 20); 3 with the FFN norm: the
+ * router's.
+ */
+void pn_ik_control_form_at(const pn_ik_layer *L, int c, const float *gamma, int E, int R, float eps, const float *x,
+                           const float *msg, unsigned form, pn_ik_cf_mv_fn mv, void *mv_user, float *out);
 
 /**
  * The FFN controller (controller 3) of layer L and the FFN norm under `form` (PN_IK_CF_*): out [E] is the router's

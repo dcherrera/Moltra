@@ -22,6 +22,7 @@
 #include "inkling2_sumorder.h"
 #include "inkling2_attnprobe.h"
 #include "inkling2_ctlform.h"
+#include "inkling2_ctlattn.h"
 #include "../core/pn_fbits.h"
 #include "tt/tests/ft_tt_ikres_model.h"
 #include "../oracle/inkling2_mix_model.h"
@@ -396,6 +397,8 @@ static int g_sh_c3s = -1;                /* the three-piece card attention's (ki
 static float *g_sh_x;                    /* [NV][E] each variant's router input */
 static float *g_sh_m;                    /* [NV][E] a mix variant's mix output (+ norm), before a loop controller */
 static int g_sh_mixonly;                 /* PN_IK_SHADOW_MIXONLY */
+static float *g_sh_in;                   /* [3][E] the visit's attention-mix outputs before the controllers (kind 8) */
+static float *g_sh_hkv;                  /* [2][conv - 1][KD] the k / v conv histories before the visit's conv */
 
 void pn_ik_set_shadow(FILE *f) {
     const char *env = getenv("PN_IK_SHADOW_MIXONLY");
@@ -406,15 +409,19 @@ void pn_ik_set_shadow(FILE *f) {
     g_sh_mixonly = env && strcmp(env, "0") != 0;
 }
 
-/* Mix-only: every attention variant but ref64 and base, and the card-attention mixes, are not run (ids -1). */
+/* Mix-only: every attention variant but ref64 and base (and the kind-8 controller forms), and the card-attention mixes,
+ * are not run (ids -1). */
 static int shadow_skip(int vi) {
     const int kind = pn_ik_probe_variants[vi].kind;
 
-    return g_sh_mixonly && vi > 0 && kind != 3 && kind != 4 && kind != 7;
+    return g_sh_mixonly && vi > 0 && kind != 3 && kind != 4 && kind != 7 && kind != 8;
 }
 
-static void shadow_attn(const pn_ik_model *m, const pn_ik_layer *L, int il, const pn_ik_slot *sl, int pos,
-                        const float *q, const float *r, const float *sink, const float *gate, const float *base) {
+static void shadow_mv(void *user, const pn_qweight *w, const float *x, float *y);
+
+static void shadow_attn(const pn_ik_model *m, const pn_ik_layer *L, int il, const pn_ik_slot *sl, int pos, float tau,
+                        const float *msgs, const float *q, const float *r, const float *sink, const float *gate,
+                        const float *base) {
     const pn_ik_hparams *hp = &m->hp;
     const int E = hp->n_embd, hd = hp->head_dim, KD = hd * hp->n_head_kv, group = hp->n_head / hp->n_head_kv;
     const int QD = hd * hp->n_head, n = pos + 1, H = hp->n_head, past = hp->conv - 1;
@@ -435,6 +442,17 @@ static void shadow_attn(const pn_ik_model *m, const pn_ik_layer *L, int il, cons
         double es = 0.0, ew = 0.0, eo = 0.0, no = 0.0;
         long ns = 0;
 
+        if (V->kind == 8 && !shadow_skip(vi)) { /* the attention side recomputed under a controller form */
+            const pn_ik_ca_visit vt = {{g_sh_in, g_sh_in + E, g_sh_in + 2 * E}, msgs, q, r, sink, gate, g_sh_hkv,
+                                       g_sh_hkv + (size_t)(past > 0 ? past : 0) * (size_t)KD, sl->ha, sl->k, sl->v, il,
+                                       pos, tau};
+            int diff[3];
+
+            pn_ik_ctl_attn(m, &vt, V->flags, shadow_mv, (void *)m, g_sh_a + (size_t)vi * (size_t)E, diff);
+            for (int j = 0; j < 3; j++) /* counts: exact */
+                g_sh_err[vi][j] = (float)diff[j];
+            continue;
+        }
         if (V->kind >= 4 || shadow_skip(vi)) { /* a mix variant: its attention is ref64's or fixcard's (shadow_route) */
             g_sh_err[vi][0] = g_sh_err[vi][1] = g_sh_err[vi][2] = pn_f32_nan();
             continue;
@@ -659,6 +677,12 @@ static void attn_inputs(const pn_ik_model *m, const pn_ik_layer *L, int il, cons
     const int E = m->hp.n_embd, swa = m->hp.is_swa[il];
     float *mixed = zalloc((size_t)(3 * E));
     attn_mix(m, L, il, cur, blocks, in);
+    if (g_shadow) { /* the shadow's kind-8 forms start from the mix outputs */
+        if (!g_sh_in)
+            g_sh_in = zalloc((size_t)(3 * E));
+        for (int j = 0; j < 3; j++)
+            memcpy(g_sh_in + (size_t)j * (size_t)E, in[j], (size_t)E * sizeof(float));
+    }
     if (msgs)
         for (int j = 0; j < 3; j++) {
             control(m, L, j, in[j], msgs + j * E, mixed);
@@ -726,6 +750,14 @@ static void attention(const pn_ik_model *m, const pn_ik_state *s, const pn_ik_la
     }
     prof_leave();
     prof_enter(P_KV_OPS);
+    if (g_shadow && hp->conv > 1) { /* the k / v conv histories before this position's (the kind-8 forms) */
+        const size_t hn = (size_t)(hp->conv - 1) * (size_t)KD;
+
+        if (!g_sh_hkv)
+            g_sh_hkv = zalloc(2 * hn);
+        memcpy(g_sh_hkv, sl->hk, hn * sizeof(float));
+        memcpy(g_sh_hkv + hn, sl->hv, hn * sizeof(float));
+    }
     pn_ik_conv(kp, L->k_conv, sl->hk, hp->conv, KD, tk, hp->n_head_kv, k);
     pn_ik_conv(vp, L->v_conv, sl->hv, hp->conv, KD, tv, hp->n_head_kv, v);
     for (int h = 0; h < hp->n_head; h++) {
@@ -775,7 +807,7 @@ static void attention(const pn_ik_model *m, const pn_ik_state *s, const pn_ik_la
     prof_enter(P_GATE_O);
     mv(m, &L->wgate, in[0], gate);
     if (g_shadow)
-        shadow_attn(m, L, il, sl, pos, q, r, sink, gate, o);
+        shadow_attn(m, L, il, sl, pos, tau, msgs, q, r, sink, gate, o);
     if (m->attn_bf16 & PN_IK_ATTN_BF16_GATE)
         for (int i = 0; i < QD; i++)
             o[i] = bf16f(bf16f(sigmoidf(gate[i])) * o[i]);
@@ -1066,6 +1098,8 @@ static void shadow_route(const pn_ik_model *m, const pn_ik_layer *L, int il, int
         const pn_ik_probe_variant *V = &pn_ik_probe_variants[vi];
         const pn_ik_model *mm = V->kind == 2 ? &plain : m;
         const int src = V->kind == 4 || V->kind == 7 ? 0 : V->kind == 5 ? g_sh_fixcard : V->kind == 6 ? g_sh_c3s : vi;
+        /* kind 8: its own attention, then mixc32's FFN mix and the FFN controller at form 0 */
+        const unsigned mf = V->kind == 8 ? PN_IK_MIX_CARD | PN_IK_MIX_X(15) : V->flags;
         const float *av = g_sh_a + (size_t)src * (size_t)E;
         const float *rows[MAX_BLOCKS + 1];
 
@@ -1084,16 +1118,16 @@ static void shadow_route(const pn_ik_model *m, const pn_ik_layer *L, int il, int
             continue;
         }
         if (V->kind >= 4) {
-            shadow_mix(rows, blocks->n + 1, L->ffn_query, E, V->flags, msgs ? NULL : L->ffn_norm, m->hp.eps, x);
-            if (V->flags & PN_IK_MIX_BF16)
+            shadow_mix(rows, blocks->n + 1, L->ffn_query, E, mf, msgs ? NULL : L->ffn_norm, m->hp.eps, x);
+            if (mf & PN_IK_MIX_BF16)
                 bf16_all(x, E);
             memcpy(g_sh_m + (size_t)vi * (size_t)E, x, (size_t)E * sizeof(float));
         } else {
             pn_ik_mix((const float *const *)blocks->v, blocks->n, a2, L->ffn_query, 1, E, x);
         }
-        if (msgs && (V->flags & PN_IK_MIX_CTL)) { /* the controller + norm under a card form (build 19) */
+        if (msgs && (mf & PN_IK_MIX_CTL)) { /* the controller + norm under a card form (build 19) */
             pn_ik_control_form(L, E, m->hp.gate_rank, m->hp.eps, x, msgs + 3 * E,
-                               (V->flags >> PN_IK_MIX_CF_SHIFT) & PN_IK_CF_ALL, shadow_mv, (void *)mm, y);
+                               (mf >> PN_IK_MIX_CF_SHIFT) & PN_IK_CF_ALL, shadow_mv, (void *)mm, y);
             memcpy(x, y, (size_t)E * sizeof(float));
         } else {
             if (msgs) {

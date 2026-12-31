@@ -12,8 +12,9 @@
  * weight L1, the attention output's and the attention contribution's relative errors, the key RMS (vs
  * ref64). Then the ensemble's spread (ord0-ord8), where the card model leaves it step by step, each point's
  * share of the card's flips, and flips by layer and by position. With --replay records, the card replays (kind 7):
- * each one's agreement with its CPU model on the shadow's own states. A variant not run (ids -1: a mix-only shadow,
- * or kind 7 without --replay) is left out of every count and reads "not run".
+ * each one's agreement with its CPU model on the shadow's own states. Build 19 / 20: the FFN controller's and the
+ * attention side's q / k / v controllers' card forms (kinds 4 and 8), flips vs mixc32. A variant not run (ids -1:
+ * a mix-only shadow, or kind 7 without --replay) is left out of every count and reads "not run".
  * Exit 0 when the replay check holds, 1 when it does not, 2 on bad input.
  */
 #include <math.h>
@@ -448,6 +449,47 @@ int main(int argc, char **argv) {
                g_n - flips_vs(self, c32, k), g_n, flips_vs(self, c32, k) ? "FAIL" : "ok", g_n - flips_vs(xb, c32b, k),
                flips_vs(xb, c32b, k) ? "FAIL" : "ok", off, off ? "FAIL" : "ok");
         bad += flips_vs(self, c32, k) + flips_vs(xb, c32b, k) + off;
+    }
+
+    /* build 20: the attention side's q / k / v inputs under a card form (kind 8), mixc32's FFN after them */
+    if (ran(vindex("aself"))) {
+        static const char *const af[] = {"aself", "acard", "acard-q", "acard-k", "acard-v", "axb",
+                                         "amsg",  "af3",   "agate",   "ax2",     "ah2"};
+        static const char *const off0[] = {"amsg", "af3", "agate"};
+        const int c32 = vindex("mixc32"), self = vindex("aself"), card = vindex("acard"), xb = vindex("axb");
+        int nloop = 0, moved = 0, off = 0;
+
+        for (int i = 0; i < g_n; i++) {
+            const record *R = &g_rec[i];
+
+            nloop += R->loop;
+            moved += R->rec[self][2] != 0.0f || R->rec[self][3] != 0.0f || R->rec[self][4] != 0.0f;
+            if (R->loop)
+                continue;
+            off += !same_set(R->ids[card], R->ids[xb], k) ||
+                   memcmp(&R->rec[card][2], &R->rec[xb][2], 4 * sizeof(float));
+            for (int j = 0; j < 3; j++)
+                off += !same_set(R->ids[vindex(off0[j])], R->ids[self], k) ||
+                       memcmp(&R->rec[vindex(off0[j])][2], &R->rec[self][2], 4 * sizeof(float));
+        }
+        printf("\nthe attention side's controllers (q / k / v inputs under a card form, the fp64 attention, "
+               "mixc32's FFN; %d loop visits of %d records): flips vs mixc32 on loop / other visits, vs ref64, "
+               "router-input err vs ref64 p90, elements a record unequal to the trajectory's (mean: q role, k, v)\n",
+               nloop, g_n);
+        for (int i = 0; i < (int)(sizeof af / sizeof af[0]); i++) {
+            const int v = vindex(af[i]);
+            double mn;
+            const double eq = mean_rec(v, 2, &mn), ek = mean_rec(v, 3, &mn), ev = mean_rec(v, 4, &mn);
+
+            printf("  %-8s vs mixc32 loop %5d other %5d  vs ref64 %5d  err p90 %9.3g  moved %8.1f %7.1f %7.1f\n", af[i],
+                   flips_vs_loop(v, c32, k, 1), flips_vs_loop(v, c32, k, 0), flips(v, k, -1, 0, MAX_POS, 0),
+                   quant(v, 3, 0.9), eq, ek, ev);
+        }
+        printf("  self-checks: aself == mixc32 on %d of %d records (%s); aself recomputes the trajectory (%d records "
+               "differ: %s); off the loop visits acard == axb and amsg / af3 / agate == aself (%d differ: %s)\n",
+               g_n - flips_vs(self, c32, k), g_n, flips_vs(self, c32, k) ? "FAIL" : "ok", moved, moved ? "FAIL" : "ok",
+               off, off ? "FAIL" : "ok");
+        bad += flips_vs(self, c32, k) + moved + off;
     }
 
     printf("\nflips by stored layer (records, ensemble max, nodense, card, fix):\n");
