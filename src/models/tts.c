@@ -20,6 +20,11 @@
 #include "../audio/audio_post.h"
 #include "../text/sentences.h"
 #include "../text/text_norm.h"
+#include "tts_turns.h"
+
+#ifndef TTS_SESSIONS_RED
+#define TTS_SESSIONS_RED 0   /* red mutation for tests/test_tts_sessions.c: 1 = every request shares one session */
+#endif
 
 uint64_t pn_tts_chunk_seed(uint64_t seed, int k)
 {
@@ -329,15 +334,40 @@ static int join_chunk(pn_pcm_buf *all, const float *pcm, size_t n, int rate, int
     return 0;
 }
 
-int pn_tts_drive(const pn_tts_backend *b, const char *text, const pn_tts_opts *o_in, pn_tts_chunk_fn on_chunk,
+#if TTS_SESSIONS_RED == 1
+static void *g_red_session;   /* red: the first request's state, shared by every request after it */
+#endif
+
+/* The state one request runs on: its own session (*sess set, freed by the caller), else the model's. */
+static int drive_self(const pn_tts_backend *b, void **self, void **sess, char *err, size_t cap)
+{
+    *sess = NULL;
+    *self = b->self;
+    if (!b->session_new)
+        return 0;
+#if TTS_SESSIONS_RED == 1
+    if (!g_red_session)
+        g_red_session = b->session_new(b->self, err, cap);
+    *self = g_red_session;
+    return *self ? 0 : -1;
+#else
+    *sess = b->session_new(b->self, err, cap);
+    *self = *sess;
+    return *sess ? 0 : -1;
+#endif
+}
+
+int pn_tts_drive(const pn_tts_backend *b_in, const char *text, const pn_tts_opts *o_in, pn_tts_chunk_fn on_chunk,
                  void *user, pn_tts_result *out, char *err, size_t cap)
 {
     pn_tts_opts o = o_in ? *o_in : (pn_tts_opts){ 0 };
     pn_tts_chunk *c = NULL;
     pn_pcm_buf all = { .channels = 1 };
-    double t0 = now_s(), t1;
+    pn_tts_backend bs = *b_in, *b = &bs;
+    double t0 = now_s(), t1, first_out = 0, due;
     size_t tail = 0;
     int n, stopped = 0, rc = 0;
+    void *sess;
 
     memset(out, 0, sizeof(*out));
     out->rate = b->rate;
@@ -345,24 +375,37 @@ int pn_tts_drive(const pn_tts_backend *b, const char *text, const pn_tts_opts *o
         o.speed = 1.0f;
     if (o.seed == 0)
         o.seed = (uint64_t)time(NULL) ^ ((uint64_t)(uintptr_t)&o << 16);
-    if (b->begin && b->begin(b->self, &o, err, cap) != 0)
-        return -1;
-    if ((n = pn_tts_plan(b, text, &o, &c, &out->oov_words, err, cap)) < 0)
-        return -1;
+    if (b->turns)
+        pn_tts_turns_enter(b->turns);
+    if (drive_self(b_in, &bs.self, &sess, err, cap) != 0) {
+        rc = -1;
+        goto done;
+    }
+    if ((b->begin && b->begin(b->self, &o, err, cap) != 0) ||
+        (n = pn_tts_plan(b, text, &o, &c, &out->oov_words, err, cap)) < 0) {
+        rc = -1;
+        goto done;
+    }
     t1 = now_s();
     out->text_s = t1 - t0;
+    due = pn_tts_turns_now() + PN_TTS_FIRST_AUDIO_S;
     for (int k = 0; k < n && !stopped; k++) {
         pn_tts_progress pr = { k, n, "synth" };
         float *pcm = NULL;
         size_t np = 0;
-        double ts = now_s();
 
-        if (b->synth(b->self, c[k].phonemes, c[k].style_n, &o, pn_tts_chunk_seed(o.seed, k), &pcm, &np, err,
-                     cap) != 0) {
+        if (b->turns)
+            pn_tts_turns_take(b->turns, due);
+        double ts = now_s();
+        int src = b->synth(b->self, c[k].phonemes, c[k].style_n, &o, pn_tts_chunk_seed(o.seed, k), &pcm, &np, err,
+                           cap);
+        double tj = now_s();
+        if (b->turns)
+            pn_tts_turns_give(b->turns);
+        if (src != 0) {
             rc = -1;
             break;
         }
-        double tj = now_s();
         out->synth_s += tj - ts;
         rc = join_chunk(&all, pcm, np, b->rate, c[k].pause_ms, &tail, &pr, on_chunk, user, &stopped);
         if (getenv("PN_TTS_PROFILE") && atoi(getenv("PN_TTS_PROFILE")) > 0)
@@ -375,8 +418,17 @@ int pn_tts_drive(const pn_tts_backend *b, const char *text, const pn_tts_opts *o
             snprintf(err, cap, "out of memory");
             break;
         }
+        /* the next chunk is due when the listener runs out of the audio handed out so far */
+        if (k == 0)
+            first_out = pn_tts_turns_now();
+        due = first_out + (double)all.frames / b->rate;
     }
     pn_tts_chunks_free(c, n);
+done:
+    if (sess && b_in->session_free)
+        b_in->session_free(sess);
+    if (b->turns)
+        pn_tts_turns_leave(b->turns);
     if (rc != 0) {
         pn_pcm_free(&all);
         return -1;
@@ -386,4 +438,3 @@ int pn_tts_drive(const pn_tts_backend *b, const char *text, const pn_tts_opts *o
     out->audio_s = (double)all.frames / b->rate;
     return stopped ? 1 : 0;
 }
-

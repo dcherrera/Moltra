@@ -301,3 +301,5 @@ tests/test_qwen3_asr_ingot
 tests/kokoro_text_ids
 tests/test_vocoder_ops_cuda
 tests/kokoro_cuda_check
+tests/kokoro_sessions_check
+tests/speech_sessions_bench

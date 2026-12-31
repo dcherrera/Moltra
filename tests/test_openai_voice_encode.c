@@ -101,9 +101,9 @@ static int fake_encode(pn_model *m, const pn_speech_voice_req *req, pn_bytes *vo
 }
 
 static const pn_speech_backend k_fake = { fake_is_speech, fake_clones, fake_voices, fake_synthesize, fake_free,
-                                          fake_encode };
+                                          fake_encode, NULL };
 static const pn_speech_backend k_no_encode = { fake_is_speech, fake_clones, fake_voices, fake_synthesize,
-                                               fake_free, NULL };
+                                               fake_free, NULL, NULL };
 
 /* ---- request plumbing ---- */
 
@@ -189,7 +189,7 @@ static buf encode(pn_model *m, pthread_mutex_t *lock, const buf *body, const cha
     socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
     g_finish = NULL;
     if (oai_voice_encode_parse(sv[1], &req, &vreq, &f) == 0) {
-        oai_speech_target t = { "m", m, lock };
+        oai_speech_target t = { "m", m, lock, 1 };
         g_finish = oai_voice_encode_answer(sv[1], &t, &vreq);
         oai_voice_fields_free(&f);
     }

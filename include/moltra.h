@@ -582,7 +582,9 @@ typedef struct {
  * Narrate text with a loaded speech model: 0; 1 if on_chunk stopped it (out holds the audio so
  * far); -1 with the reason in err (also for a model that is not a speech model). on_chunk may be
  * NULL; o may be NULL (defaults). Free out with pn_tts_result_free.
- * Thread-safe: one request per model at a time. Reentrant: no. Signal-safe: no
+ * Thread-safe: a Kokoro model runs up to its session cap of requests at once (the serve sets it from the
+ * model's max sessions; default 1) and queues the rest; any other speech model one request at a time (the
+ * caller serialises). Reentrant: no. Signal-safe: no
  */
 int pn_tts_synthesize(pn_model *m, const char *text, const pn_tts_opts *o, pn_tts_chunk_fn on_chunk, void *user,
                       pn_tts_result *out, char *err, size_t err_cap);

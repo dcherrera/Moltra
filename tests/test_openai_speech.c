@@ -12,12 +12,13 @@
  *   E. clean errors: unknown voice (no synthesis), voice file on a preset-voice model, a model
  *      that does not speak, no backend, a failure before the first chunk (plain 500) and after it
  *      (event: error, no done), bad fields, an empty registry (503);
- *   F. one request at a time per model: the backend runs under the model's lock;
+ *   F. one request at a time per model: the backend runs under the model's lock; a model that runs
+ *      sessions (more than one at once) runs without it, and with the entry at 1 session under it again;
  *   G. the client leaving stops the work at the next chunk (plain and sse);
  *   H. the capability probe and the voices body;
  *   I. 1,000 requests: peak RSS flat.
  * Red proof (by hand): drop the hs_client_alive check in on_chunk and G fails; skip
- * check_voice and E's unknown voice fails; drop the pthread_mutex_lock and F fails.
+ * check_voice and E's unknown voice fails; drop the pthread_mutex_lock and F fails; always take the lock and F's sessions case fails.
  */
 #include <pthread.h>
 #include <signal.h>
@@ -93,8 +94,11 @@ static int fake_synthesize(pn_model *m, const char *text, const pn_tts_opts *o, 
     snprintf(g_seen_voice, sizeof(g_seen_voice), "%s", o->voice ? o->voice : "");
     snprintf(g_seen_lang, sizeof(g_seen_lang), "%s", o->lang ? o->lang : "");
     g_calls++;
-    if (g_expect_locked)
+    if (g_expect_locked) {
         g_lock_was_held = pthread_mutex_trylock(g_expect_locked) != 0;
+        if (!g_lock_was_held)
+            pthread_mutex_unlock(g_expect_locked);   /* it was free: give back what the probe took */
+    }
     memset(out, 0, sizeof(*out));
     out->rate = FAKE_RATE;
     out->pcm = calloc((size_t)FAKE_CHUNKS * FAKE_CHUNK_FRAMES, sizeof(float));
@@ -128,7 +132,18 @@ static void fake_free(pn_tts_result *r)
 }
 
 static const pn_speech_backend k_fake = { fake_is_speech, fake_clones, fake_voices, fake_synthesize, fake_free,
-                                          NULL };
+                                          NULL, NULL };
+
+/* A model that runs up to 4 requests at once (Kokoro's turns): the cap it is asked for, at most 4. */
+static int g_sessions_asked;
+static int fake_sessions(pn_model *m, int want)
+{
+    (void)m;
+    g_sessions_asked = want;
+    return want < 4 ? want : 4;
+}
+static const pn_speech_backend k_fake_sessions = { fake_is_speech, fake_clones, fake_voices, fake_synthesize,
+                                                   fake_free, NULL, fake_sessions };
 
 /* ---- request plumbing ---- */
 
@@ -150,6 +165,7 @@ static reply drain(int fd)
 typedef struct {
     pn_model       *model;
     pthread_mutex_t lock;
+    int             sessions;
 } fake_target;
 
 static const char *g_finish;
@@ -172,7 +188,7 @@ static reply speak(fake_target *t, const char *body, int close_at)
     g_close_fd = close_at ? sv[0] : -1;
     g_finish = NULL;
     if (pn_sp_request_parse(body, &sreq, &why) == 0) {
-        oai_speech_target target = { "m", t->model, &t->lock };
+        oai_speech_target target = { "m", t->model, &t->lock, t->sessions };
         g_finish = oai_speech_answer(sv[1], &target, &sreq, &g_sum);
         pn_sp_request_free(&sreq);
     } else {
@@ -371,7 +387,7 @@ static void test_errors(fake_target *t)
     CHECK(g_calls == 0, "E: no synthesis for an unknown voice");
     expect_refused(t, "{\"input\":\"x\",\"voice_data\":\"AAEC\"}", "HTTP/1.1 400", "preset voices only",
                    "E: voice file on a preset-voice model -> 400");
-    fake_target clone = { k_clone, PTHREAD_MUTEX_INITIALIZER }, chat = { k_chat, PTHREAD_MUTEX_INITIALIZER };
+    fake_target clone = { k_clone, PTHREAD_MUTEX_INITIALIZER, 0 }, chat = { k_chat, PTHREAD_MUTEX_INITIALIZER, 0 };
     reply r = speak(&clone, "{\"input\":\"x\",\"voice_data\":\"AAEC\"}", 0);
     CHECK(strstr(r.data, "HTTP/1.1 200") && g_seen.voice_len == 3, "E: a cloning model takes the voice file");
     free(r.data);
@@ -454,6 +470,21 @@ static void test_serialized(fake_target *t)
     free(speak(t, "{\"input\":\"x\"}", 0).data);
     g_expect_locked = NULL;
     CHECK(g_lock_was_held, "F: the backend ran under the model's lock");
+
+    oai_speech_set_backend(&k_fake_sessions);
+    t->sessions = 4;
+    g_expect_locked = &t->lock;
+    g_lock_was_held = 1;
+    free(speak(t, "{\"input\":\"x\"}", 0).data);
+    CHECK(!g_lock_was_held && g_sessions_asked == 4 && g_finish && strcmp(g_finish, "stop") == 0,
+          "F: a model that runs 4 sessions synthesises without the whole-request lock (its cap set to 4)");
+    t->sessions = 1;
+    g_lock_was_held = 0;
+    free(speak(t, "{\"input\":\"x\"}", 0).data);
+    CHECK(g_lock_was_held && g_sessions_asked == 1, "F: the same model with its entry at 1 session runs under the lock");
+    g_expect_locked = NULL;
+    t->sessions = 0;
+    oai_speech_set_backend(&k_fake);
 }
 
 static void test_cancel(fake_target *t)
@@ -518,7 +549,7 @@ static void test_many(fake_target *t)
 
 int main(void)
 {
-    fake_target t = { k_speech, PTHREAD_MUTEX_INITIALIZER };
+    fake_target t = { k_speech, PTHREAD_MUTEX_INITIALIZER, 0 };
 
     printf("test_openai_speech\n");
     signal(SIGPIPE, SIG_IGN);   /* a write to a client that left fails instead of killing us */

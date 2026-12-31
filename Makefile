@@ -532,7 +532,7 @@ TEXT_SRC = src/text/text_num.c src/text/text_norm.c src/text/text_norm_words.c s
 G2P_SRC = src/text/g2p_en.c src/text/g2p_lex.c src/text/g2p_fallback.c src/text/g2p_nrl.c \
 	src/text/g2p_nrl_rules.c
 TTS_SRC = $(AUDIO_SRC) $(TEXT_SRC) src/models/vocoder_ops_cpu.c src/models/vocoder_ops_cpu_dsp.c src/models/vocoder_ops_cpu_seq.c \
-	src/models/tts.c
+	src/models/tts.c src/models/tts_turns.c
 KOKORO_SRC = src/models/kokoro_load.c src/models/kokoro_blocks.c src/models/kokoro_text.c \
 	src/models/kokoro_decoder.c src/models/tts_kokoro.c src/models/tts_open.c \
 	src/models/speak_command.c src/models/tts_model.c src/models/tts_qwen3tts.c
@@ -3566,7 +3566,7 @@ tools/gen_bpe_unicode_classes: tools/gen_bpe_unicode_classes.c
 TTS_CORE_TESTS = tests/test_audio_fft tests/test_audio_stft tests/test_audio_mel \
 	tests/test_audio_log_mel \
 	tests/test_audio_encode tests/test_audio_mp3 tests/test_audio_post tests/test_text_norm \
-	tests/test_text_sentences tests/test_vocoder_ops tests/test_tts_driver
+	tests/test_text_sentences tests/test_vocoder_ops tests/test_tts_driver tests/test_tts_sessions
 $(TTS_CORE_TESTS): tests/%: tests/%.c $(TTS_SRC) $(TTS_HDR)
 	$(CC) $(CFLAGS) -o $@ $< $(TTS_SRC) -lm $(LDFLAGS_BLAS)
 
@@ -3820,6 +3820,15 @@ tests/qwen3tts_cuda_check: tests/qwen3tts_cuda_check.c $(PN_OBJ) $(Q3T_RED_SRC) 
 	$(CC) $(CFLAGS) -o $@ tests/qwen3tts_cuda_check.c $(filter-out $(call lib_obj,$(Q3T_RED_SRC)),$(PN_OBJ)) \
 		$(Q3T_RED_SRC) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Kokoro: N requests at once on one model, each byte-identical to alone, + memory (CPU or --die D; needs the model).
+tests/kokoro_sessions_check: tests/kokoro_sessions_check.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/kokoro_sessions_check.c $(PN_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# N listeners at once against a speech serve (plain sockets, no engine code).
+tests/speech_sessions_bench: tests/speech_sessions_bench.c
+	$(CC) $(CFLAGS) -o $@ tests/speech_sessions_bench.c
 
 # Kokoro on one die vs the CPU oracle (by hand or as a job: needs the model and a die).
 tests/kokoro_cuda_check: tests/kokoro_cuda_check.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
