@@ -16,7 +16,8 @@
  *   vae_encode?h=&w= body: planar RGB, 3 * h * w floats reply: the latent, latent_ch * h/8 * w/8 floats
  *   decode?lh=&lw=   body: the latent                   reply: planar RGB, 3 * 8lh * 8lw floats
  * Errors are 400 (a body of the wrong size, no stage model loaded) or 500, json like every route. The routes are
- * not in the gateway allow-list.
+ * not in the gateway allow-list. A reply that stays silent PN_ZIMAGE_STAGE_TIMEOUT_MS (default 600000: the die's
+ * first encode takes ~180 s) fails the call, so a lost reply fails the image instead of hanging it.
  */
 #ifndef PN_SERVE_ZIMAGE_STAGE_H
 #define PN_SERVE_ZIMAGE_STAGE_H

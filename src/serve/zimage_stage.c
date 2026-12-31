@@ -21,6 +21,7 @@
 
 #define ZS_SIDE_MAX 2048
 #define ZS_CONNECT_MS 2000
+#define ZS_IO_MS 600000   /* a reply silent this long is lost (the die's first encode is ~180 s) */
 
 static const char *const k_paths[] = { "/internal/zimage/encode", "/internal/zimage/vae_encode",
                                        "/internal/zimage/decode" };
@@ -161,8 +162,10 @@ static int post(const char *endpoint, const char *path, const void *body, size_t
 {
     int status = 0;
     *out = (zs_buf){ 0 };
-    hc_result r = hc_post_stream(endpoint, path, body, n, "Content-Type: application/octet-stream\r\n", ZS_CONNECT_MS,
-                                 sink, out, &status);
+    const char *e = getenv("PN_ZIMAGE_STAGE_TIMEOUT_MS");
+    const int io_ms = e && atoi(e) > 0 ? atoi(e) : ZS_IO_MS;
+    hc_result r = hc_post_stream_timed(endpoint, path, body, n, "Content-Type: application/octet-stream\r\n",
+                                       ZS_CONNECT_MS, io_ms, sink, out, &status);
     if (r == HC_OK && status == 200 && !out->oom)
         return 0;
     fprintf(stderr, "zimage stage: %s%s: %s\n", endpoint, path,
