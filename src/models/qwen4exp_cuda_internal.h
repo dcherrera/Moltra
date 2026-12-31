@@ -30,6 +30,7 @@ extern "C" {
 #define PN_Q4C_MAX_RANK   6    /* tensor-parallel ranks of a stage */
 #define PN_Q4C_MAX_TOPK   32
 #define PN_Q4C_N_XCHG     4    /* exchange sites per layer: E1 core, E2 out, E3 hid, E4 down */
+#define PN_Q4C_HC_SLOT    PN_Q4C_N_XCHG   /* the pair-split mixers' slot, after the exchange sites */
 #define PN_Q4C_VROWS      16   /* rows of one verify pass (all its sequences) */
 #define PN_Q4C_VSEQ_ROWS  4    /* rows of one sequence in a verify: the seed + 3 drafts */
 #define PN_Q4C_MTP_QUEUE  8    /* MTP rows that ride the next draft's first pass */
@@ -415,6 +416,13 @@ int pn_q4c_embed(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *ctx, fc_buffer *embd, 
  * X[1 - cur] (the caller makes it current). inject_out NULL for the head mixer. */
 int pn_q4c_mix(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, const pn_q4c_hc *w, int cur,
                fc_buffer *inject_prev, fc_buffer *inject_out, int n);
+/** One HC mixer on every rank of stage s (w[p]: rank p's copy of the mixer). inj_prev / inj_out
+ * index each die's sc.inject (-1: none), as pn_q4c_mix's inject_prev / inject_out. A board's
+ * rank pair splits U by m's columns, each die pulling the other's half in the same launch
+ * (fc_hc_mix_pair_ctx, slot PN_Q4C_HC_SLOT): same bits. Only for n <= 4 lanes-layout rows with
+ * the peer link, megakernels off and PN_QWEN4_HC_PAIR not 0; else pn_q4c_mix on every rank. */
+int pn_q4c_mix_ranks(struct pn_qwen4exp_cuda *g, int s, const pn_q4c_hc *const *w, int cur,
+                     int inj_prev, int inj_out, int n);
 
 /** Row runs of a tensor: a rank's rows, concatenated in run order. */
 #define PN_Q4C_MAX_RUNS 512   /* one per expert at most */

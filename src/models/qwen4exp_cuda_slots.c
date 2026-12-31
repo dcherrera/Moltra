@@ -341,10 +341,13 @@ static int slots_check(const pn_q4c *g, const int *seqs, const uint32_t *tokens,
  * the lm_head is on the engram dies: slots_side_logits). */
 int pn_q4c_slots_head(pn_q4c *g, int cur, int n, int want_logits) {
     const int last = g->n_stage - 1;
+    const pn_q4c_hc *w[PN_Q4C_MAX_RANK];
+    for (int p = 0; p < g->n_rank; p++)
+        w[p] = &g->head[p];
+    if (pn_q4c_mix_ranks(g, last, w, cur, 1, -1, n) != 0)
+        return -1;
     for (int p = 0; p < g->n_rank; p++) {
         pn_q4c_die *dv = &g->die[last][p];
-        if (pn_q4c_mix(g, dv, &g->head[p], cur, dv->sc.inject[1], NULL, n) != 0)
-            return -1;
         if (want_logits && !g->side &&
             pn_q4c_matvec_n(dv->ctx, &g->lm_head[p], dv->sc.m, dv->slot_logits, n) != 0)
             return -1;

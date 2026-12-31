@@ -636,4 +636,41 @@ int pn_q4c_mix(pn_q4c *g, pn_q4c_die *dv, const pn_q4c_hc *w, int cur, fc_buffer
     return fc_hc_mix_ctx(dv->ctx, &dims, &w->w, &io, n);
 }
 
+/* PN_QWEN4_HC_PAIR=0: every rank runs the whole mixer (the A/B arm). */
+static int hc_pair_env(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PN_QWEN4_HC_PAIR");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+int pn_q4c_mix_ranks(pn_q4c *g, int s, const pn_q4c_hc *const *w, int cur, int inj_prev, int inj_out,
+                     int n) {
+    const pn_qwen4exp_hparams *hp = &g->m->hp;
+    const fc_hc_dims dims = { hp->n_embd, hp->hc_count, hp->hc_low_rank, hp->rms_eps };
+    int pair = hc_pair_env() && g->n_rank == 2 && g->peer[s] && !pn_q4c_mk_on(g);
+    for (int p = 0; pair && p < 2; p++)
+        pair = fc_hc_pair_ok_ctx(g->die[s][p].ctx, &dims, &w[p]->w, n);
+    for (int p = 0; p < g->n_rank; p++) {
+        pn_q4c_die *dv = &g->die[s][p];
+        pn_q4c_scratch *sc = &dv->sc;
+        fc_buffer *ip = inj_prev < 0 ? NULL : sc->inject[inj_prev];
+        fc_buffer *io_out = inj_out < 0 ? NULL : sc->inject[inj_out];
+        if (!pair) {
+            if (pn_q4c_mix(g, dv, w[p], cur, ip, io_out, n) != 0)
+                return -1;
+            continue;
+        }
+        const fc_hc_io io = { sc->X[cur], ip ? sc->y : NULL, ip, ip ? sc->X[1 - cur] : NULL, sc->m, io_out,
+                              sc->xn, sc->lo };
+        pn_q4c_scratch *o = &g->die[s][1 - p].sc;
+        if (fc_hc_mix_pair_ctx(dv->ctx, &dims, &w[p]->w, &io, n, p, o->m, sc->sync, o->sync,
+                               PN_Q4C_HC_SLOT) != 0)
+            return -1;
+    }
+    return 0;
+}
+
 #endif /* USE_CUDA */

@@ -901,12 +901,11 @@ static void runs_of(const pn_q4c *g, const int *share, const int *first, int uni
 /* The pieces of a layer (pn_q4c_gr_piece: a decode graph may cover them). Each runs on every
  * rank of stage a->s. */
 static int pc_hc_attn(pn_q4c *g, const pn_q4c_piece_arg *a) {
-    for (int p = 0; p < g->n_rank; p++) {
-        pn_q4c_scratch *sc = &g->die[a->s][p].sc;
-        if (pn_q4c_mix(g, &g->die[a->s][p], &g->layers[p][a->il].hc_attn, a->cur,
-                       a->pending ? sc->inject[1] : NULL, sc->inject[0], a->n) != 0)
-            return -1;
-    }
+    const pn_q4c_hc *w[PN_Q4C_MAX_RANK];
+    for (int p = 0; p < g->n_rank; p++)
+        w[p] = &g->layers[p][a->il].hc_attn;
+    if (pn_q4c_mix_ranks(g, a->s, w, a->cur, a->pending ? 1 : -1, 0, a->n) != 0)
+        return -1;
     pn_q4c_slog_lap(g, PN_Q4L_HC);
     return 0;
 }
@@ -967,12 +966,11 @@ static int pc_attn_out(pn_q4c *g, const pn_q4c_piece_arg *a) {
 }
 
 static int pc_hc_ffn(pn_q4c *g, const pn_q4c_piece_arg *a) {
-    for (int p = 0; p < g->n_rank; p++) {
-        pn_q4c_scratch *sc = &g->die[a->s][p].sc;
-        if (pn_q4c_mix(g, &g->die[a->s][p], &g->layers[p][a->il].hc_ffn, a->cur, sc->inject[0],
-                       sc->inject[1], a->n) != 0)
-            return -1;
-    }
+    const pn_q4c_hc *w[PN_Q4C_MAX_RANK];
+    for (int p = 0; p < g->n_rank; p++)
+        w[p] = &g->layers[p][a->il].hc_ffn;
+    if (pn_q4c_mix_ranks(g, a->s, w, a->cur, 0, 1, a->n) != 0)
+        return -1;
     pn_q4c_slog_lap(g, PN_Q4L_HC);
     return 0;
 }
@@ -1272,10 +1270,13 @@ static int pass(pn_q4c *g, const uint32_t *tokens, int n, float *logits, float *
     if (pn_q4c_trunk(g, tokens, n, pos, &cur, 1) != 0)
         goto fail;
     pn_q4c_slog_gpu(g, last, 1);
+    const pn_q4c_hc *hw[PN_Q4C_MAX_RANK];
+    for (int p = 0; p < g->n_rank; p++)
+        hw[p] = &g->head[p];
+    if (pn_q4c_mix_ranks(g, last, hw, cur, 1, -1, n) != 0)
+        goto fail;
     for (int p = 0; p < g->n_rank; p++) {
         pn_q4c_die *dv = &g->die[last][p];
-        if (pn_q4c_mix(g, dv, &g->head[p], cur, dv->sc.inject[1], NULL, n) != 0)
-            goto fail;
         if (!logits || g->side)
             continue;
         fc_buffer *m_last = n == 1 ? dv->sc.m
