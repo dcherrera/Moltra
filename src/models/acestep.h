@@ -61,6 +61,9 @@ typedef struct {
     /* the 5 Hz LM (a lazy view) moved onto it with its head, two KV sets resident (the CFG rows): 0 or -1 */
     int (*lm_attach)(pn_model *lm);
     int vae_chunk;           /* the VAE tile in latent frames when the request gives none (0: PN_ACE_VAE_CHUNK) */
+    /* free what the accelerator's tables keep for reuse, after the diffusion and after the decode (the next part
+     * runs on another table); NULL: nothing */
+    void (*trim)(void);
     /* the accelerator's memory after a stage (`stage` names it), on stderr; NULL: nothing */
     void (*note)(const char *stage);
     /* the accelerator's last error into err (1), or 0 when there is none; NULL: none */

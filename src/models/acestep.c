@@ -183,12 +183,14 @@ int pn_acestep_latents(pn_acestep *a, const pn_acestep_req *r, float *x0, pn_dif
     o.switch_step = sw ? (int)((float)o.steps * r->strength) : 0;
     if (be_note(a, "DiT buffers", pn_ace_dit_run_init(&a->dit, T, &run)) == 0) {
         rc = pn_ace_sample_switch(&a->dit, &dc, sw ? &dc2 : NULL, &run, ctx, &o, x0, on_step, user, dump, duser);
-        be_note(a, "diffusion", rc != PN_DIFF_OK && rc != PN_DIFF_CANCELLED);
         pn_ace_dit_run_free(&a->dit, &run);
     }
     pn_ace_dit_cond_free(&a->dit, &dc);
     if (sw)
         pn_ace_dit_cond_free(&a->dit, &dc2);
+    if (a->be.trim)   /* the DiT's kept buffers: the room the VAE needs */
+        a->be.trim();
+    be_note(a, "diffusion", rc != PN_DIFF_OK && rc != PN_DIFF_CANCELLED);
     if (rc == PN_DIFF_OK && r->mode == PN_ACE_REPAINT)  /* the source outside the region, as the reference does */
         pn_ace_latent_splice(x0, r->src, r->n_src, T, L, r->region0, r->region1);
 out:

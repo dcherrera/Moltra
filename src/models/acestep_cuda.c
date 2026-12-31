@@ -79,6 +79,13 @@ static void note(const char *stage)
             stage, free_b >> 20, total >> 20, d >> 20, dpk >> 20, v >> 20, vpk >> 20);
 }
 
+/* Both tables' kept buffers freed: the DiT's before the VAE runs, the VAE's before the next song's DiT. */
+static void trim(void)
+{
+    pn_dit_cuda_trim();
+    pn_voc_cuda_trim();
+}
+
 /* The DiT table's error first (it fails first in a song), then the VAE's. */
 static int take_error(char *err, size_t cap)
 {
@@ -98,6 +105,7 @@ int pn_ace_backend_cuda(int die, pn_ace_backend *be, char *err, size_t cap)
     be->te_attach = te_attach;
     be->lm_attach = lm_attach;
     be->vae_chunk = ACE_DIE_VAE_CHUNK;
+    be->trim = trim;
     be->note = note;
     be->take_error = take_error;
     return 0;

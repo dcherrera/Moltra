@@ -61,6 +61,8 @@ int pn_acestep_decode(pn_acestep *a, const float *x0, int T, int chunk, int over
     const int rc = pn_ace_vae_decode_tiled(&a->vae, x0, T, chunk > 0 ? chunk : dflt,
                                            overlap > 0 ? overlap : PN_ACE_VAE_OVERLAP, audio, cancel, user);
     char e[256];
+    if (a->be.trim)
+        a->be.trim();
     if (a->be.note)
         a->be.note("VAE decode");
     if (rc == -1 && a->be.take_error && a->be.take_error(e, sizeof(e)))

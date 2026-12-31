@@ -34,6 +34,7 @@ int pn_voc_cuda_device(void) { return -1; }
 unsigned long long pn_voc_cuda_launches(void) { return 0; }
 size_t pn_voc_cuda_bytes(size_t *peak) { if (peak) *peak = 0; return 0; }
 void pn_voc_cuda_sync(void) {}
+void pn_voc_cuda_trim(void) {}
 
 #else
 
@@ -196,6 +197,14 @@ static size_t vc_class(size_t bytes)
     return (bytes + step - 1) / step * step;
 }
 
+static void vc_cache_free(void)
+{
+    for (size_t i = 0; i < vc_g.n_cache; i++)
+        fc_buffer_free(vc_g.cache[i].buf);
+    vc_g.n_cache = 0;
+    vc_g.cache_bytes = 0;
+}
+
 /* A device buffer of class cls: from the cache, else a new one (the cache freed and retried when
  * the die is full). */
 static fc_buffer *vc_get(size_t cls)
@@ -209,10 +218,7 @@ static fc_buffer *vc_get(size_t cls)
         }
     fc_buffer *b = fc_buffer_alloc_ctx(vc_g.fc, cls);
     if (!b && vc_g.n_cache) {
-        for (size_t i = 0; i < vc_g.n_cache; i++)
-            fc_buffer_free(vc_g.cache[i].buf);
-        vc_g.n_cache = 0;
-        vc_g.cache_bytes = 0;
+        vc_cache_free();
         b = fc_buffer_alloc_ctx(vc_g.fc, cls);
     }
     return b;
@@ -704,6 +710,14 @@ void pn_voc_cuda_sync(void)
 {
     if (vc_g.fc)
         fc_sync_ctx(vc_g.fc);
+}
+
+void pn_voc_cuda_trim(void)
+{
+    if (!vc_g.fc)
+        return;
+    fc_sync_ctx(vc_g.fc);
+    vc_cache_free();
 }
 
 #endif /* USE_CUDA */

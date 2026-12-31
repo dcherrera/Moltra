@@ -40,6 +40,7 @@ void pn_dit_cuda_mem(size_t *free_bytes, size_t *total_bytes) {
 }
 void pn_dit_cuda_sync(void) {}
 void pn_dit_cuda_keep_bf16(int on) { (void)on; }
+void pn_dit_cuda_trim(void) {}
 void pn_dit_cuda_decode_stats_get(pn_dit_cuda_decode_stats *out) {
     if (out)
         memset(out, 0, sizeof(*out));
@@ -157,6 +158,15 @@ void pn_dit_cuda_sync(void) {
 }
 
 void pn_dit_cuda_keep_bf16(int on) { dc.keep_bf16 = on != 0; }
+
+static void dc_cache_flush(void);
+
+void pn_dit_cuda_trim(void) {
+    if (!dc.fc)
+        return;
+    fc_sync_ctx(dc.fc);
+    dc_cache_flush();
+}
 
 /* ---- a coded file's tensors decoded on the die while a model loads (one lane) ---- */
 

@@ -51,6 +51,10 @@ void pn_dit_cuda_sync(void);
  *  fc_widen_bf16, else they become F32 as before); 0 (the default): BF16 becomes F32 at upload. */
 void pn_dit_cuda_keep_bf16(int on);
 
+/** Wait for every launch, then free the buffers the table keeps for reuse (up to 1 GiB): the die's room for a
+ *  part on another table, as a song's VAE after its DiT. The deq scratch and the weights stay. */
+void pn_dit_cuda_trim(void);
+
 /** A coded file's decode during the last load the table was attached to (file_attach). */
 typedef struct {
     unsigned long long die_tensors, die_bytes; /* decoded on the die (BF16 plain and Q8_0 entries) */
