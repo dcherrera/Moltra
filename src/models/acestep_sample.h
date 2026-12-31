@@ -29,6 +29,9 @@ typedef struct {
     float shift;     /* turbo: 3 */
     uint64_t seed;
     pn_ace_dcw dcw;  /* the Python original's turbo default; PN_ACE_DCW_OFF is the C reference's default */
+    const float *context_after;  /* cover strength < 1: from step switch_step on, this context (and the caller's
+                                  * second condition); NULL: one context throughout */
+    int switch_step;
 } pn_ace_sample_opts;
 
 /** 8 steps, shift 3, seed 0, DCW double 0.05 / 0.02. */
@@ -47,6 +50,12 @@ typedef int (*pn_ace_velocity_fn)(const float *xin, float t, int step, float *v,
 int pn_ace_sample_loop(int T, int oc, int cc, const float *context, const pn_ace_sample_opts *o,
                        pn_ace_velocity_fn velocity, void *vctx, float *x0, pn_diff_step_fn on_step, void *user,
                        pn_ace_dump_fn dump, void *duser);
+
+/** The loop on the DiT with the cover switch: from o->switch_step on, o->context_after and c_after (when
+ *  o->context_after is set). Same returns as the loop. */
+int pn_ace_sample_switch(const pn_ace_dit *m, const pn_ace_dit_cond *c, const pn_ace_dit_cond *c_after,
+                         pn_ace_dit_run *r, const float *context, const pn_ace_sample_opts *o, float *x0,
+                         pn_diff_step_fn on_step, void *user, pn_ace_dump_fn dump, void *duser);
 
 /** The loop on the DiT (T = r->T); its step-0 stages go to `dump` too. Same returns. */
 int pn_ace_sample(const pn_ace_dit *m, const pn_ace_dit_cond *c, pn_ace_dit_run *r, const float *context,

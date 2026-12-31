@@ -27,6 +27,10 @@ int pn_ace_fsq_decode(int code, float out[PN_ACE_FSQ_DIMS]);
 /** The code whose values are nearest to `v` per dimension (values clamped to [-1, 1]). */
 int pn_ace_fsq_encode(const float v[PN_ACE_FSQ_DIMS]);
 
+/** The tokenizer's quantizer on project_in's raw outputs: per dimension floor((L - 1)(tanh(x) + 1) / 2 + 0.5), clamped
+ *  (the C reference's fsq_encode_index), as a code. */
+int pn_ace_fsq_quantize(const float raw[PN_ACE_FSQ_DIMS]);
+
 /** LM token id -> code, or -1 when the id is not a valid audio code token. */
 int pn_ace_code_of_token(int token_id);
 

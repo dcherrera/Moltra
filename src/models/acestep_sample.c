@@ -46,8 +46,9 @@ int pn_ace_sample_loop(int T, int oc, int cc, const float *context, const pn_ace
     }
     for (int i = 0; rc == PN_DIFF_OK && i < s.n; i++) {
         const float t = s.sigma[i];
+        const float *ctx = o->context_after && i >= o->switch_step ? o->context_after : context;
         for (int f = 0; f < T; f++) {  /* per frame: the context, then x_t */
-            memcpy(xin + (size_t)f * w, context + (size_t)f * cc, sizeof(float) * cc);
+            memcpy(xin + (size_t)f * w, ctx + (size_t)f * cc, sizeof(float) * cc);
             memcpy(xin + (size_t)f * w + cc, x + (size_t)f * oc, sizeof(float) * oc);
         }
         if (velocity(xin, t, i, v, vctx) != 0) {
@@ -88,7 +89,8 @@ int pn_ace_sample_loop(int T, int oc, int cc, const float *context, const pn_ace
 
 typedef struct {
     const pn_ace_dit *m;
-    const pn_ace_dit_cond *c;
+    const pn_ace_dit_cond *c, *c_after;  /* c_after: from switch_step on (NULL: c throughout) */
+    int switch_step;
     pn_ace_dit_run *r;
     pn_ace_dump_fn dump;
     void *duser;
@@ -97,14 +99,24 @@ typedef struct {
 static int dit_velocity(const float *xin, float t, int step, float *v, void *ctx)
 {
     const dit_ctx *d = ctx;
-    return pn_ace_dit_forward(d->m, d->c, d->r, xin, t, v, step == 0 ? d->dump : NULL, d->duser);
+    const pn_ace_dit_cond *c = d->c_after && step >= d->switch_step ? d->c_after : d->c;
+    return pn_ace_dit_forward(d->m, c, d->r, xin, t, v, step == 0 ? d->dump : NULL, d->duser);
+}
+
+int pn_ace_sample_switch(const pn_ace_dit *m, const pn_ace_dit_cond *c, const pn_ace_dit_cond *c_after,
+                         pn_ace_dit_run *r, const float *context, const pn_ace_sample_opts *o, float *x0,
+                         pn_diff_step_fn on_step, void *user, pn_ace_dump_fn dump, void *duser)
+{
+    dit_ctx d = { m, c, o->context_after ? c_after : NULL, o->switch_step, r, dump, duser };
+    return pn_ace_sample_loop(r->T, m->out_ch, m->in_ch - m->out_ch, context, o, dit_velocity, &d, x0, on_step, user,
+                              dump, duser);
 }
 
 int pn_ace_sample(const pn_ace_dit *m, const pn_ace_dit_cond *c, pn_ace_dit_run *r, const float *context,
                   const pn_ace_sample_opts *o, float *x0, pn_diff_step_fn on_step, void *user, pn_ace_dump_fn dump,
                   void *duser)
 {
-    dit_ctx d = { m, c, r, dump, duser };
-    return pn_ace_sample_loop(r->T, m->out_ch, m->in_ch - m->out_ch, context, o, dit_velocity, &d, x0, on_step, user,
-                              dump, duser);
+    pn_ace_sample_opts one = *o;
+    one.context_after = NULL;
+    return pn_ace_sample_switch(m, c, NULL, r, context, &one, x0, on_step, user, dump, duser);
 }
