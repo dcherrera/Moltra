@@ -306,8 +306,24 @@ int pn_tt_moe_down_rows(pn_tt_device *device, const pn_tt_moe_stack *down,
 /** The rows-mode scale buffer (resident_matmul_moe_protocol.h layout). */
 const pn_tt_activation *pn_tt_moe_scale_buffer(const pn_tt_device *device);
 
-/** Wait for every issued expert descriptor. @return 0, or -1 (the token is failed). */
+/** Wait for every issued expert descriptor (and settle a bridged scale). @return 0, or -1 (the
+ *  token is failed). */
 int pn_tt_moe_await(pn_tt_device *device);
+
+/**
+ * THE MoE BRIDGE, between an unawaited gate/up phase and the scale multiply (`function`,
+ * `tile_count` tiles) the caller issues next: that eltwise descriptor waits on the card for
+ * member 0 (whose PULL covers every member), it is deferred, and every member's next down
+ * descriptor waits on the card for it. pn_tt_moe_await() after down then proves and settles
+ * all of it: one host wait a visit in place of three. Same bytes at the same addresses.
+ * @return 0 (gated), 1 (not bridgeable now: the phase carried no pull, the multiply splits
+ *         over several members, or the eltwise residency is about to idle-retire; the caller
+ *         awaits gate/up first, as without the bridge), or -1
+ */
+int pn_tt_moe_bridge_scale(pn_tt_device *device, uint32_t tile_count, uint32_t function);
+
+/** Visits bridged, and refused (the 1 above), so far. */
+void pn_tt_moe_bridge_counts(const pn_tt_device *device, uint64_t *bridged, uint64_t *unbridged);
 
 /**
  * Read the routing slot back (gates and diagnostics only; the forward never does).

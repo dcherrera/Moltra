@@ -253,6 +253,12 @@ uint32_t pn_tt_eltwise_group_members(const pn_tt_device *device);
 uint32_t pn_tt_eltwise_group_members_for(const pn_tt_device *device, uint32_t tile_count,
                                          uint32_t function);
 
+/** The members pn_tt_eltwise_group_submit() runs a `tile_count`-tile `function` descriptor
+ *  on: members_for, then 1 for a width the set does not divide or a function the split does
+ *  not pay for. 1 = member 0 alone (one producer to gate on). */
+uint32_t pn_tt_eltwise_group_members_used(const pn_tt_device *device, uint32_t tile_count,
+                                          uint32_t function);
+
 /** Member `member`'s slice of a `tile_count`-tile descriptor run over `members` — the block
  *  split when `members` is the full wide set, the equal split otherwise. The replica map
  *  keys each member's mirrors from this, so the writer and the map cannot disagree. */
