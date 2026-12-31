@@ -132,6 +132,7 @@ struct pn_tt_moe {
     bool red_idx_shift;
     bool red_stride_off;
     bool red_pull_skip;   /**< RED moe_pull_skip: member 0 posts without pulling */
+    bool red_done_stale;  /**< RED moe_done_stale: each member boots with a done word already ahead */
     bool red_list_shift;  /**< RED moe_list_shift: every rows-mode list entry + 1 */
     bool red_down_offset; /**< RED moe_down_offset: the NVFP4 down reads the expert's w13 */
     bool red_mx_stride_off; /**< RED moe_mx_stride_off: the MXFP8 stride two tiles long */
@@ -844,6 +845,24 @@ static int moe_clear_mailbox(pn_tt_device *device, const pn_tt_residency *r)
                                      sizeof(zeros)) == FT_TT_OK ? 0 : -1;
 }
 
+/**
+ * Zero the done-sequence word (control word 56, byte 0xE0) before the residency boots. The
+ * queue's init does not clear it, and the pull's sequence restarts at 1 every arm, so a value the
+ * last process left (its final sequence, 6,144 after a 64-token Inkling run) satisfies member 0's
+ * first pull at once: member 0 posts while the last-issued members still run, and their output is
+ * read stale (measured 2026-12-31, the pull probe: m47 completed 0 of 1 at seq 1, done word 6144).
+ * The matmul group zeroes the same word at its arm (pn_tt_matmul_group.c). One word: the reduce
+ * compute keeps a clock in 57-59 on its cores (pn_tt_group_pull.c). RED `moe_done_stale` writes a
+ * value 2^28 ahead instead.
+ */
+static int moe_clear_done_word(pn_tt_device *device, const struct pn_tt_moe *moe, const pn_tt_residency *r)
+{
+    const uint32_t word = moe->red_done_stale ? moe->sequence + 0x10000000u : 0u;
+
+    return device->runtime.noc.write(device->runtime.noc.user, r->core_x, r->core_y, FT_TT_OP_QUEUE_BASE + 0xE0u,
+                                     &word, sizeof(word)) == FT_TT_OK ? 0 : -1;
+}
+
 /** Tile rows CB_IN0 holds two chunks of: the batched prefill's group height when it is on
  *  (`PN_TT_MOE_PREFILL`, `PN_TT_MOE_PREFILL_BANDS`, read the same way the model reads them),
  *  else one (decode alone). */
@@ -883,7 +902,7 @@ static int moe_arm_member(pn_tt_device *device, struct pn_tt_moe *moe, uint32_t 
                                    moe->shape.mx_stride != 0u, &scratch)
              : moe_place_cbs(r, PN_TT_MOE_DEPTH, PN_TT_MOE_BFP8_TILE, PN_TT_MOE_BF16_TILE,
                              FT_TT_MOE_SCRATCH_BYTES, moe_in0_rows(), &scratch)) != 0 ||
-        moe_clear_mailbox(device, r) != 0) {
+        moe_clear_mailbox(device, r) != 0 || moe_clear_done_word(device, moe, r) != 0) {
         pn_tt_residency_release(r);
         return -1;
     }
@@ -975,6 +994,7 @@ static void moe_read_reds(struct pn_tt_moe *moe)
     moe->red_idx_shift = pn_tt_red("moe_idx_shift");
     moe->red_stride_off = pn_tt_red("moe_stride_off");
     moe->red_pull_skip = pn_tt_red("moe_pull_skip");
+    moe->red_done_stale = pn_tt_red("moe_done_stale");
     moe->red_list_shift = pn_tt_red("moe_list_shift");
     moe->red_down_offset = pn_tt_red("moe_down_offset");
     moe->red_mx_stride_off = pn_tt_red("moe_mx_stride_off");
