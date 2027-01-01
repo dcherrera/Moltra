@@ -69,9 +69,11 @@ int pn_asr_prime(pn_model *model, pn_state *state, const float *pcm16k, size_t n
 
 /**
  * The live stream's segments (qwen3_asr_stream.c): the least seconds a segment runs before a pause may end it,
- * from PN_ASR_SEGMENTS (0 = off: every pass re-reads all the audio), else the default. Thread-safe: yes.
+ * from PN_ASR_SEGMENTS (0 = off: every pass re-reads all the audio); unset: the default where `model`'s KV lives on
+ * a die (its states' host rings are lazy pages), else 0 (a second state would hold a whole eager ring).
+ * Thread-safe: yes.
  */
-double pn_asr_segment_min_s(void);
+double pn_asr_segment_min_s(const pn_model *model);
 
 /** A dictation's segments (tests and the trace): how many ended, the live one's first sample (at the stream's rate,
  * from its dictation start), the whole encoder windows primed, and the rows the last decode on the whole audio's
