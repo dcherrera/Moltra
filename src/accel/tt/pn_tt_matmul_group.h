@@ -412,6 +412,13 @@ typedef struct pn_tt_matmul_group {
     bool chain_last_pulled;
     uint32_t chain_pull_members;
     uint32_t chain_pull_target;
+    /** Members 0 .. chain_touched - 1 have a descriptor in this chain: the pull proves the chain only when
+     *  chain_pull_members reaches it (a narrow split, PN_TT_GROUP_NARROW_SPLIT, can end a chain short). */
+    uint32_t chain_touched;
+    /** PN_TT_GROUP_NARROW_SPLIT: a weight narrower than the group is sharded over its Nt members, one column each,
+     *  instead of staying whole on member 0 (read once, at the first placement). */
+    int narrow_split;
+    bool gate_used; /**< a narrow projection wrote the pending gate (gate_set kept for the wide one after it) */
     uint64_t pulled_flushes;
     /** L2 (pn_tt_matmul_pull.h): `PN_TT_MATMUL_PULL_DEFER` holds member 0's descriptor until
      *  the next projection of its chain (published with no pull) or the flush (published with

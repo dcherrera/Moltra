@@ -1144,6 +1144,7 @@ int pn_tt_matmul_group_configure(pn_tt_device *device)
     int listed;
 
     memset(group, 0, sizeof(*group));
+    group->narrow_split = -1;
     group->class_clock = -1;
     group->member_count = pn_tt_env_u32(PN_TT_MATMUL_CORES_ENV, PN_TT_MATMUL_CORES_DEFAULT);
     device->poll_backoff_us = pn_tt_env_u32(PN_TT_POLL_BACKOFF_ENV, 0u);
@@ -1836,6 +1837,7 @@ int pn_tt_matmul_group_arm(pn_tt_device *device, uint32_t weight_tile_bytes, uin
 
     group->sequence = 0u;
     group->chained = 0u;
+    group->chain_touched = 0u;
     memset(group->pending, 0, sizeof(group->pending));
     /* The sequences restart at 0: a pull target from the previous residency is unreachable.
      * RED `grid_chain_stale` keeps it (and skips the grid path's chain begin) — the pre-fix
@@ -2146,6 +2148,13 @@ int pn_tt_matmul_group_place_weight_columns(pn_tt_device *device,
     ft_tt_buffer buffer[PN_TT_MATMUL_MAX_CORES];
     uint32_t members = group->member_count;
     uint64_t column_bytes = (uint64_t)weight->tile_rows * weight->tile_bytes;
+
+    /* NARROW SPLIT: a weight narrower than the group over its Nt members, one column each; member 0 no longer
+     * carries every narrow weight whole on top of its share of the wide ones. Same bytes, same order a column. */
+    if (group->narrow_split < 0)
+        group->narrow_split = pn_tt_env_u32("PN_TT_GROUP_NARROW_SPLIT", 0u) != 0u;
+    if (group->narrow_split && weight->tile_cols >= 2u && weight->tile_cols < members)
+        members = weight->tile_cols;
     uint32_t columns[PN_TT_MATMUL_MAX_CORES];
     uint32_t first[PN_TT_MATMUL_MAX_CORES];
     uint64_t panel_bytes[PN_TT_MATMUL_MAX_CORES];
@@ -3066,6 +3075,7 @@ static void pn_tt_group_chain_begin(pn_tt_matmul_group *group, double now, bool 
         return;
     group->chain_pull_members = 0u;
     group->chain_last_pulled = false;
+    group->chain_touched = 0u;
     group->chain_started = now;
     group->chain_bytes_from = group->a_read_bytes + group->b_read_bytes;
     group->chain_projections = 0u;
@@ -3143,7 +3153,8 @@ const ft_tt_queue *pn_tt_group_chain_proof(const pn_tt_device *device)
     const pn_tt_matmul_group *group = device ? &device->group : NULL;
 
     if (!group || group->chained == 0u || group->grid_running || !group->pull_table_ok ||
-        !group->chain_last_pulled || !group->pending[0] || group->m0_held || !group->member[0].queue)
+        !group->chain_last_pulled || !group->pending[0] || group->m0_held || !group->member[0].queue ||
+        group->chain_pull_members < group->chain_touched)
         return NULL;
     return group->member[0].queue;
 }
@@ -3353,7 +3364,14 @@ static int pn_tt_group_issue(pn_tt_device *device, const pn_tt_weight *weight,
                                     group->swiglu_up->shard_bank[member], false);
     }
 
-    group->gate_set = false;
+    /* A narrow projection gated only its own members: the gate stays for the next projection until one spans the
+     * group (a member gated twice waits on a producer already done); the flush drops a gate one has used. */
+    if (group->gate_set && members < group->member_count)
+        group->gate_used = true;
+    else
+        group->gate_set = group->gate_used = false;
+    if (members > group->chain_touched)
+        group->chain_touched = members;
     group->chain_issue_end = pn_tt_now_seconds();
     group->issue_seconds += group->chain_issue_end - issued_from;
     group->projections++;
@@ -3390,7 +3408,8 @@ int pn_tt_matmul_group_flush(pn_tt_device *device)
         return rc;
     waiting_from = pn_tt_now_seconds();
 
-    if (group->pull_table_ok && group->chain_last_pulled && group->pending[0]) {
+    if (group->pull_table_ok && group->chain_last_pulled && group->pending[0] &&
+        group->chain_pull_members >= group->chain_touched) {
         /* M2: member 0 posted only after every member reached its sequence, and every
          * member runs its descriptors in order, so member 0's count covers the chain. */
         group->wait_pairs++;
@@ -3468,6 +3487,8 @@ int pn_tt_matmul_group_flush(pn_tt_device *device)
         }
     }
     group->chained = 0u;
+    if (group->gate_used)
+        group->gate_set = group->gate_used = false;
     if (rc == FT_TT_OK)
         pn_tt_group_mark_alive(group, mark, false);
     memset(group->pending, 0, sizeof(group->pending));

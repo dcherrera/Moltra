@@ -625,7 +625,13 @@ static const char *ik_tt_project(pn_ik_tt *t, int il, const float *in3, const fl
         if (!step && pn_tt_rms_norm(t->device, &t->n_attn[il][swa ? 0 : j], src, &t->nrm[j]) != 0)
             step = "attention norm";
     }
-    for (int w = 0; w < 7 && !step; w++) {
+    /* PN_TT_GROUP_NARROW_SPLIT: rel, sink and the taps before q, k, v, so the chain ends on a projection over the
+     * whole group, whose pull covers the narrow ones */
+    static const int order[2][7] = {{0, 1, 2, 3, 4, 5, 6}, {3, 4, 5, 6, 0, 1, 2}};
+    const int narrow = getenv("PN_TT_GROUP_NARROW_SPLIT") && strcmp(getenv("PN_TT_GROUP_NARROW_SPLIT"), "0") != 0;
+
+    for (int o = 0; o < 7 && !step; o++) {
+        const int w = order[narrow][o];
         const pn_tt_activation *in = &t->nrm[roles == 1 ? 0 : input_of[w]];
 
         if (t->w_proj[il][w].tile_cols && pn_tt_matvec_enqueue(t->device, &t->w_proj[il][w], in, &dst[w]) != 0)
