@@ -23,6 +23,7 @@
 #include "../accel/tt/pn_tt_device.h"
 #include "../accel/tt/pn_tt_ikattn.h"
 #include "../accel/tt/pn_tt_ikres.h"
+#include "../accel/tt/pn_tt_issue_census.h"
 #include "../accel/tt/pn_tt_late_mirrors.h"
 #include "../accel/tt/pn_tt_moe.h"
 #include "../accel/tt/pn_tt_replica_map.h"
@@ -155,6 +156,9 @@ struct pn_ik_tt {
     int tbridge;
     int moe_handed;               /* this visit's down is the post-MLP conv's gate */
     uint64_t tb_handed, tb_awaited; /* downs proven by the conv / awaited (no proof) */
+    /* PN_TT_ISSUE_CENSUS=1: the host's transport time booked per stream step (the visit's three sub-steps as
+     * IK_IC_PROJ..IK_IC_WO), beside the step's wall. */
+    int icensus;
 };
 
 /* pn_ik_tt_report's stream families (ms a token). */
@@ -163,6 +167,9 @@ enum { IK_ST_EMBED, IK_ST_MSG, IK_ST_AMIX, IK_ST_VISIT, IK_ST_CONVA, IK_ST_FMIX,
 static const char *const ik_st_name[IK_ST_N] = {"embed up", "message mix", "attention mix", "visit (proj + attn + W_o)",
                                                 "post-attention conv", "FFN mix (+ norm)", "FFN controller",
                                                 "MoE", "post-MLP conv (+ add)", "head mix + norm"};
+
+/* The issue census's visit sub-steps, after the stream families. */
+enum { IK_IC_PROJ = IK_ST_N, IK_IC_ATTN, IK_IC_WO, IK_IC_N };
 
 static double ik_now(void) {
     struct timespec ts;
@@ -673,6 +680,12 @@ static int ik_tt_ffn(void *user, int il, const float *x, const float *msg) {
  * W_o's row comes back. */
 /* The visit's attention side on the card up to W_o's row in wo_out (ik_tt_project's in3 / msgs / has_msgs). NULL, or
  * the failed step. */
+/* PN_TT_ISSUE_CENSUS: the transport accesses since the last fold are step k's. */
+static void ik_ic_fold(pn_ik_tt *t, int k) {
+    if (t->icensus > 0)
+        pn_tt_issue_census_fold((unsigned)k);
+}
+
 static const char *ik_tt_visit_card(pn_ik_tt *t, const void *seq, int il, int slot, int pos, const float *in3,
                                     const float *msgs, int has_msgs, float tau) {
     double t0 = ik_now(), t1;
@@ -695,6 +708,7 @@ static const char *ik_tt_visit_card(pn_ik_tt *t, const void *seq, int il, int sl
             return step;
         t1 = ik_now();
         t->vis_proj_s += t1 - t0;
+        ik_ic_fold(t, IK_IC_PROJ);
         /* the chain's proof: member 0's count, when its last descriptor carries the M2 pull; else flush as before */
         if ((proof = pn_tt_group_chain_proof(t->device)) != NULL) {
             if (pn_tt_ikattn_run_pre_gated(t->attn, (uint32_t)slot, (uint32_t)il, (uint32_t)pos, &t->raw,
@@ -703,6 +717,7 @@ static const char *ik_tt_visit_card(pn_ik_tt *t, const void *seq, int il, int sl
                 return "attention";
             t0 = ik_now();
             t->vis_attn_s += t0 - t1;
+            ik_ic_fold(t, IK_IC_ATTN);
             /* W_o's members wait on the card for ikattn's join; W_o's await then proves ikattn */
             if (pn_tt_group_gate_next(t->device, pn_tt_ikattn_proof(t->attn)) != 0 ||
                 pn_tt_matvec_resident(t->device, &t->w_o[il], &t->att_out, &t->wo_out) != 0) {
@@ -712,6 +727,7 @@ static const char *ik_tt_visit_card(pn_ik_tt *t, const void *seq, int il, int sl
             if (pn_tt_ikattn_settle(t->attn, 1) != 0)
                 return "attention";
             t->vis_wo_s += ik_now() - t0;
+            ik_ic_fold(t, IK_IC_WO);
             return NULL;
         }
         if (pn_tt_matvec_flush(t->device) != 0)
@@ -722,15 +738,18 @@ static const char *ik_tt_visit_card(pn_ik_tt *t, const void *seq, int il, int sl
             return "attention";
         t1 = ik_now();
         t->vis_attn_s += t1 - t0;
+        ik_ic_fold(t, IK_IC_ATTN);
         if (pn_tt_matvec_resident(t->device, &t->w_o[il], &t->att_out, &t->wo_out) != 0)
             return "output projection";
         t->vis_wo_s += ik_now() - t1;
+        ik_ic_fold(t, IK_IC_WO);
         return NULL;
     }
     if ((step = ik_tt_project(t, il, in3, msgs, has_msgs, t->raw_view)) != NULL)
         return step;
     t1 = ik_now();
     t->vis_proj_s += t1 - t0;
+    ik_ic_fold(t, IK_IC_PROJ);
     if (t->gate_fuse && pn_tt_matvec_resident(t->device, &t->w_gate[il], &t->nrm[0], &t->gate) != 0)
         return "gate";
     if (pn_tt_ikattn_run_pre(t->attn, (uint32_t)slot, (uint32_t)il, (uint32_t)pos, &t->raw, &t->raw_layout,
@@ -742,9 +761,11 @@ static const char *ik_tt_visit_card(pn_ik_tt *t, const void *seq, int il, int sl
         return "sigmoid gate";
     t0 = ik_now();
     t->vis_attn_s += t0 - t1;
+    ik_ic_fold(t, IK_IC_ATTN);
     if (pn_tt_matvec_resident(t->device, &t->w_o[il], t->gate_fuse ? &t->att_out : &t->gated, &t->wo_out) != 0)
         return "output projection";
     t->vis_wo_s += ik_now() - t0;
+    ik_ic_fold(t, IK_IC_WO);
     return NULL;
 }
 
@@ -923,6 +944,7 @@ static void ik_tt_census(pn_ik_tt *t, int k) {
 
 static void ik_st_add(pn_ik_tt *t, int k, double t0) {
     t->st_s[k] += ik_now() - t0;
+    ik_ic_fold(t, k);
     if (t->census)
         ik_tt_census(t, k);
 }
@@ -1093,6 +1115,10 @@ static int ik_tt_token(void *user, pn_ik_state_t *st, const float *x, float tau,
         memset(t->ring_a, 0, sizeof(t->ring_a));
         memset(t->ring_f, 0, sizeof(t->ring_f));
         t->stream_seq = st;
+    }
+    if (t->icensus == 0 && pn_tt_issue_census_enabled()) { /* every role is armed by the first token */
+        t->icensus = pn_tt_issue_census_arm(t->device) == 0 ? 1 : -1;
+        fprintf(stderr, "inkling2_tt: issue census %s\n", t->icensus > 0 ? "armed" : "did not arm");
     }
     cur = next++;
     if (pn_tt_ikres_put(t->ikr, cur, x) != 0)
@@ -1970,6 +1996,24 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
                 fprintf(stderr, "\n");
             }
         }
+    }
+    if (t->icensus > 0) {
+        const char *names[IK_IC_N];
+        double wall[IK_IC_N];
+
+        for (int k = 0; k < IK_ST_N; k++) {
+            names[k] = ik_st_name[k];
+            wall[k] = t->st_s[k];
+        }
+        names[IK_ST_VISIT] = "visit (rest)";
+        wall[IK_ST_VISIT] -= t->vis_proj_s + t->vis_attn_s + t->vis_wo_s;
+        names[IK_IC_PROJ] = "visit: projections";
+        wall[IK_IC_PROJ] = t->vis_proj_s;
+        names[IK_IC_ATTN] = "visit: gate + ikattn_pre";
+        wall[IK_IC_ATTN] = t->vis_attn_s;
+        names[IK_IC_WO] = "visit: W_o";
+        wall[IK_IC_WO] = t->vis_wo_s;
+        pn_tt_issue_census_report("inkling2_tt: issue ", names, IK_IC_N, wall, tokens);
     }
     pn_tt_ikattn_report(t->attn, tokens);
     pn_tt_moe_report(t->device, tokens);
