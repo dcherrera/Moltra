@@ -364,8 +364,8 @@ int main(void)
     GPU = be.dit;
     VC = pn_voc_ops_cpu();
     VG = be.vae;
-    if (!be.te_attach || be.vae_chunk != 512) {
-        printf("FAIL: the die backend has no text-encoder attach or a VAE tile other than 512\n");
+    if (!be.te_attach || be.vae_chunk != 256) {
+        printf("FAIL: the die backend has no text-encoder attach or a VAE tile other than 256\n");
         return 1;
     }
     RUN_TEST(gemm_bf16_kept);

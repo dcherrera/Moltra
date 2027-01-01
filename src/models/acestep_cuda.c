@@ -8,7 +8,7 @@
  *         BF16 view uploaded layer by layer, every row out of the on-die prefill), the 5 Hz LM there too (BF16 as
  *         stored, its tied head on the die: full logits back per token; its matvecs warp-per-row, decode splits of
  *         16 keys; both CFG rows' KV resident, dropped after the plan), the Oobleck VAE on the CUDA vocoder table in
- *         512-frame tiles (PN_ACE_VAE_CHUNK=<frames>: another tile, for a measurement).
+ *         256-frame tiles (PN_ACE_VAE_CHUNK=<frames>: another tile, for a measurement).
  *
  * @status None
  * @issues None
@@ -46,7 +46,9 @@ int pn_ace_backend_cuda(int die, pn_ace_backend *be, char *err, size_t cap)
 #include "llama_cuda_internal.h"
 #include "vocoder_ops_cuda.h"
 
-#define ACE_DIE_VAE_CHUNK 512  /* latent frames per VAE tile on a die: 1.4 GB scratch, 0.64x a 256 tile's time */
+/* latent frames per VAE tile on a die: 1.6 GB with its ops' scratch; 384 and 512 do not fit the 2.1 GB a song leaves
+ * (the LM, the DiT and the text encoder resident) */
+#define ACE_DIE_VAE_CHUNK 256
 #define ACE_LM_KV_SETS 2       /* the LM's two CFG rows keep their KV on the die: no hand-back per code */
 #define ACE_LM_KPS 16          /* keys per decode split: a plan of a few hundred keys over many blocks, not 4 */
 
