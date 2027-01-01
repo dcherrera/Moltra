@@ -125,7 +125,7 @@ static int ikattn_arm_member(pn_tt_ikattn *a, uint32_t g) {
         pn_tt_residency_release(m);
         return -1;
     }
-    if (a->pre) { /* the PRE split's two sync words zero before the boot: L1 outlives a process (protocol §4b) */
+    if (a->pre) { /* ikattn_pre's two sync words zero before the boot: L1 outlives a process (foundry ft_tt_op_ikattn.h) */
         const uint32_t zero[2] = {0u, 0u}, sync = ft_tt_op_ikattn_pre_sync_address(placed);
 
         if (!sync || a->device->runtime.noc.write(a->device->runtime.noc.user, m->core_x, m->core_y, sync, zero,
