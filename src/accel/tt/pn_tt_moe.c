@@ -322,6 +322,138 @@ static int moe_write_bulk(pn_tt_device *device, uint32_t bank, uint64_t address,
     return 0;
 }
 
+uint32_t pn_tt_moe_expert_banks_selected(void)
+{
+    const uint32_t parts = pn_tt_env_u32("PN_TT_MOE_EXPERT_BANKS", 0u);
+
+    return parts >= 2u && parts <= PN_TT_MOE_STACK_PARTS_MAX ? parts : 0u;
+}
+
+uint32_t pn_tt_moe_stack_locate(const pn_tt_moe_stack *stack, uint32_t column, uint32_t tile,
+                                uint16_t *x, uint16_t *y, uint32_t *address)
+{
+    const uint32_t column_bytes = stack->tile_rows * tile;
+
+    if (stack->parts == 0u || stack->part_cols == 0u) {
+        *x = stack->x;
+        *y = stack->y;
+        *address = stack->address + column * column_bytes;
+        return UINT32_MAX;
+    }
+    const uint32_t k = column / stack->part_cols;
+    const pn_tt_moe_stack_part *part = &stack->part[k < stack->parts ? k : stack->parts - 1u];
+
+    *x = part->x;
+    *y = part->y;
+    *address = part->address + (column - k * stack->part_cols) * column_bytes;
+    return (k + 1u) * stack->part_cols - column;
+}
+
+/** `parts` distinct banks, most free first, each with `bytes` free; false if fewer have room. */
+static bool moe_pick_banks(const pn_tt_device *device, uint32_t parts, uint64_t bytes, uint32_t *banks)
+{
+    bool taken[FT_TT_MAX_DRAM_BANKS] = { false };
+
+    for (uint32_t k = 0; k < parts; k++) {
+        uint32_t best = device->dram_bank_count;
+        size_t best_free = 0u;
+
+        for (uint32_t b = 0; b < device->dram_bank_count && b < FT_TT_MAX_DRAM_BANKS; b++) {
+            const size_t free_bytes = ft_tt_allocator_free_bytes(&device->allocator,
+                                                                 FT_TT_MEM_SPACE_DRAM, b);
+
+            if (!taken[b] && free_bytes >= bytes && free_bytes > best_free) {
+                best = b;
+                best_free = free_bytes;
+            }
+        }
+        if (best >= device->dram_bank_count)
+            return false;
+        taken[best] = true;
+        banks[k] = best;
+    }
+    return true;
+}
+
+/**
+ * The combined stack split over `parts` banks (PN_TT_MOE_EXPERT_BANKS): part k holds, for every
+ * expert, gate pairs k*P..k*P+P-1, their up columns, then down columns k*D..k*D+D-1, one expert
+ * `stride / parts` bytes on. One write an expert a part, assembled on the host.
+ */
+static int moe_place_split(pn_tt_device *device, const unsigned char *gate_up_tiles,
+                           const unsigned char *down_tiles, uint32_t experts, uint32_t gate_up_kt,
+                           uint32_t gate_up_nt, uint32_t down_kt, uint32_t down_nt, uint32_t tile,
+                           uint32_t parts, const char *what, pn_tt_moe_stack *gate_up, pn_tt_moe_stack *down)
+{
+    const uint32_t pairs = gate_up_nt / 2u, pp = pairs / parts, dc = down_nt / parts;
+    const uint64_t gate_bytes = (uint64_t)pp * gate_up_kt * tile, down_bytes = (uint64_t)dc * down_kt * tile;
+    const uint64_t w13 = (uint64_t)gate_up_kt * gate_up_nt * tile, w2 = (uint64_t)down_kt * down_nt * tile;
+    const uint64_t sub = 2u * gate_bytes + down_bytes;
+    const bool red_swap = pn_tt_red("moe_split_swap");
+    uint32_t banks[PN_TT_MOE_STACK_PARTS_MAX];
+    unsigned char *staged;
+
+    if ((gate_up_nt & 1u) != 0u || pairs % parts != 0u || down_nt % parts != 0u || (sub & 63u) != 0u ||
+        sub * parts != w13 + w2) {
+        fprintf(stderr, "pn_tt: %s cannot split over %u banks (%u pairs, %u down columns)\n", what, parts, pairs,
+                down_nt);
+        return -1;
+    }
+    if (!moe_pick_banks(device, parts, sub * experts, banks)) {
+        fprintf(stderr, "pn_tt: fewer than %u DRAM banks hold %.1f MiB for %s\n", parts,
+                (double)(sub * experts) / (1024.0 * 1024.0), what);
+        return -1;
+    }
+    staged = malloc((size_t)sub);
+    if (!staged)
+        return -1;
+    memset(gate_up, 0, sizeof(*gate_up));
+    for (uint32_t k = 0; k < parts; k++) {
+        ft_tt_buffer buffer;
+
+        if (ft_tt_buffer_alloc(&device->allocator, FT_TT_MEM_SPACE_DRAM, banks[k], (size_t)(sub * experts),
+                               &buffer) != FT_TT_OK) {
+            fprintf(stderr, "pn_tt: DRAM bank %u refused %s's part %u\n", banks[k], what, k);
+            free(staged);
+            return -1;
+        }
+        gate_up->part[k].bank = buffer.logical_bank;
+        gate_up->part[k].address = (uint32_t)buffer.address;
+        gate_up->part[k].x = (uint16_t)device->dram[buffer.logical_bank].x;
+        gate_up->part[k].y = (uint16_t)device->dram[buffer.logical_bank].y;
+        for (uint32_t e = 0; e < experts; e++) {
+            const unsigned char *g = gate_up_tiles + e * w13;
+            /* RED moe_split_swap: the part's gate and up columns trade places (every value moves). */
+            const uint64_t at_gate = red_swap ? gate_bytes : 0u;
+
+            memcpy(staged + at_gate, g + (uint64_t)k * gate_bytes, (size_t)gate_bytes);
+            memcpy(staged + (gate_bytes - at_gate), g + (uint64_t)(pairs + k * pp) * gate_up_kt * tile,
+                   (size_t)gate_bytes);
+            memcpy(staged + 2u * gate_bytes, down_tiles + e * w2 + (uint64_t)k * down_bytes, (size_t)down_bytes);
+            if (moe_write_bulk(device, gate_up->part[k].bank, (uint64_t)gate_up->part[k].address + e * sub, staged,
+                               sub) != 0) {
+                fprintf(stderr, "pn_tt: upload failed for %s, part %u, expert %u\n", what, k, e);
+                free(staged);
+                return -1;
+            }
+        }
+    }
+    free(staged);
+    gate_up->bank = gate_up->part[0].bank;
+    gate_up->address = gate_up->part[0].address;
+    gate_up->x = gate_up->part[0].x;
+    gate_up->y = gate_up->part[0].y;
+    gate_up->stride = (uint32_t)sub;
+    gate_up->parts = parts;
+    gate_up->part_cols = pp;
+    *down = *gate_up;
+    down->part_cols = dc;
+    for (uint32_t k = 0; k < parts; k++)
+        down->part[k].address = gate_up->part[k].address + (uint32_t)(2u * gate_bytes);
+    down->address = down->part[0].address;
+    return 0;
+}
+
 /** The combined w13 + w2 placer of both decoded formats: `tile` bytes a weight tile in DRAM. */
 static int moe_place_combined(pn_tt_device *device, const unsigned char *gate_up_tiles,
                               const unsigned char *down_tiles, uint32_t experts, uint32_t gate_up_kt,
@@ -335,9 +467,28 @@ static int moe_place_combined(pn_tt_device *device, const unsigned char *gate_up
     const double started = pn_tt_now_seconds();
     uint32_t bank = 0u, address = 0u;
 
+    const uint32_t parts = pn_tt_moe_expert_banks_selected();
+
     if (!device || !gate_up_tiles || !down_tiles || !gate_up || !down || experts <= 1u ||
         w13 == 0u || w2 == 0u || stride * experts > 0xFFFFFFFFu)
         return -1;
+    if (parts) {
+        if (moe_place_split(device, gate_up_tiles, down_tiles, experts, gate_up_kt, gate_up_nt, down_kt, down_nt,
+                            tile, parts, what, gate_up, down) != 0)
+            return -1;
+        gate_up->tile_rows = gate_up_kt;
+        gate_up->tile_cols = gate_up_nt;
+        gate_up->experts = experts;
+        gate_up->format = format == PN_TT_MOE_FORMAT_MXFP8 ? format : 0u;
+        down->tile_rows = down_kt;
+        down->tile_cols = down_nt;
+        down->experts = experts;
+        down->format = gate_up->format;
+        device->resident_bytes += stride * experts;
+        device->bytes_written += stride * experts;
+        device->moe_fold_seconds += pn_tt_now_seconds() - started;
+        return 0;
+    }
     if ((stride & 63u) != 0u || moe_alloc(device, stride * experts, what, &bank, &address) != 0)
         return -1;
     for (uint32_t e = 0; e < experts; e++)
@@ -1477,7 +1628,8 @@ int pn_tt_moe_gate_up_act(pn_tt_device *device, const pn_tt_moe_stack *gate_up,
     pairs = moe->shape.expert_tiles;
     cells = moe->shape.k * pairs;
     kt = gate_up->tile_rows;
-    up_offset = pairs * kt * tile;
+    /* A split stack's up columns follow its part's gate columns (moe_place_split). */
+    up_offset = (gate_up->parts ? gate_up->part_cols : pairs) * kt * tile;
     if (gate_up->tile_cols != 2u * pairs || kt != normed->tile_count || stride == 0u ||
         gate_up->stride != stride || act_out->tile_count < cells) {
         fprintf(stderr, "pn_tt: %s gate/up refused: %u x %u stack (stride %u, block %u), A %u tiles, "
@@ -1497,17 +1649,21 @@ int pn_tt_moe_gate_up_act(pn_tt_device *device, const pn_tt_moe_stack *gate_up,
         while (cell < end) {
             const uint32_t rank = cell / pairs;
             const uint32_t column = cell % pairs;
-            const uint32_t run = (end - cell) < (pairs - column) ? (end - cell) : (pairs - column);
+            uint16_t bx, by;
+            uint32_t b;
+            const uint32_t in_part = pn_tt_moe_stack_locate(gate_up, column, tile, &bx, &by, &b);
+            uint32_t run = (end - cell) < (pairs - column) ? (end - cell) : (pairs - column);
             uint32_t *w;
 
+            if (run > in_part)
+                run = in_part; /* a split stack: one descriptor a part */
             if (count[m] + 1u > PN_TT_MOE_PHASE_MAX) {
                 fprintf(stderr, "pn_tt: NVFP4 gate/up: member %u needs more than %u descriptors\n", m,
                         PN_TT_MOE_PHASE_MAX);
                 return -1;
             }
             w = words[m][count[m]++];
-            moe_words(w, depth, kt, 2u * run, ax, ay, a, gate_up->x, gate_up->y,
-                      gate_up->address + column * kt * tile,
+            moe_words(w, depth, kt, 2u * run, ax, ay, a, bx, by, b,
                       (uint16_t)device->dram[act_out->bank].x,
                       (uint16_t)device->dram[act_out->bank].y,
                       act_out->address + (rank * pairs + column) * PN_TT_MOE_BF16_TILE,
@@ -1543,7 +1699,9 @@ int pn_tt_moe_down(pn_tt_device *device, const pn_tt_moe_stack *down,
 {
     struct pn_tt_moe *moe = device ? device->moe : NULL;
     const double started = pn_tt_now_seconds();
-    uint32_t words[PN_TT_MOE_MAX_MEMBERS][1][FT_TT_QUEUE_PARAM_WORDS];
+    /* Two descriptors a member at most: a split stack's member range crosses one part boundary
+     * at most (columns a member <= columns a part). */
+    uint32_t words[PN_TT_MOE_MAX_MEMBERS][2][FT_TT_QUEUE_PARAM_WORDS];
     uint32_t count[PN_TT_MOE_MAX_MEMBERS];
     uint32_t columns, m, sequence;
 
@@ -1560,28 +1718,39 @@ int pn_tt_moe_down(pn_tt_device *device, const pn_tt_moe_stack *down,
         return -1;
     /* RED moe_down_offset: the down descriptors start at the expert's w13 tiles (the combined
      * stack's other half) instead of its w2 tiles. */
-    const uint32_t base = down->address -
-                          (nvfp4 && moe->red_down_offset
-                               ? down->stride - down->tile_rows * down->tile_cols * tile
-                               : 0u);
+    const uint32_t red_back =
+        nvfp4 && moe->red_down_offset
+            ? down->stride - down->tile_rows * (down->parts ? down->part_cols : down->tile_cols) * tile
+            : 0u;
     for (m = 0; m < moe->member_count; m++) {
         const uint32_t first = (uint32_t)((uint64_t)columns * m / moe->member_count);
         const uint32_t end = (uint32_t)((uint64_t)columns * (m + 1u) / moe->member_count);
         uint16_t ax, ay;
         uint32_t a;
 
-        count[m] = end > first ? 1u : 0u;
-        if (!count[m])
+        count[m] = 0u;
+        if (end <= first)
             continue;
         moe_operand(device, scaled, m, &ax, &ay, &a);
         moe_census_issue(moe, 2u, m, scaled, end - first);
-        moe_words(words[m][0], moe->depth, moe->shape.k * down->tile_rows, end - first, ax, ay, a,
-                  down->x, down->y, base + first * down->tile_rows * tile,
-                  (uint16_t)device->dram[out->bank].x, (uint16_t)device->dram[out->bank].y,
-                  out->address + first * PN_TT_MOE_BF16_TILE,
-                  ftmoe_flags(0u) | FT_TT_MOE_FLAG_K_EXPERTS);
-        if (nvfp4)
-            words[m][0][FT_TT_QUEUE_MATMUL_COLUMN_BLOCK] = 1u | (mx ? FT_TT_MXFP8_FLAG : 0u);
+        for (uint32_t column = first; column < end;) {
+            uint16_t bx, by;
+            uint32_t b, run;
+            const uint32_t in_part = pn_tt_moe_stack_locate(down, column, tile, &bx, &by, &b);
+
+            run = end - column < in_part ? end - column : in_part;
+            if (count[m] == 2u) {
+                fprintf(stderr, "pn_tt: MoE down: member %u spans more than two parts\n", m);
+                return -1;
+            }
+            moe_words(words[m][count[m]], moe->depth, moe->shape.k * down->tile_rows, run, ax, ay, a, bx, by,
+                      b - red_back, (uint16_t)device->dram[out->bank].x, (uint16_t)device->dram[out->bank].y,
+                      out->address + column * PN_TT_MOE_BF16_TILE, ftmoe_flags(0u) | FT_TT_MOE_FLAG_K_EXPERTS);
+            if (nvfp4)
+                words[m][count[m]][FT_TT_QUEUE_MATMUL_COLUMN_BLOCK] = 1u | (mx ? FT_TT_MXFP8_FLAG : 0u);
+            count[m]++;
+            column += run;
+        }
     }
     /* The bridge: down waits on eltwise member 0 only if the scale went out as gated (its count
      * covers the split); otherwise the scale is awaited here and down runs ungated. */
