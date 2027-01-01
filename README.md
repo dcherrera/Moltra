@@ -86,6 +86,8 @@ The CUDA backend targets **`sm_37` — Kepler, 2014**. Measured by the author in
   [supported models](docs/reference/supported-models.md)).
 - **Two Tesla K80s:** Qwen3.6-35B-A3B at **Q8_0** decodes at 33.5-38 tok/s for one user
   ([numbers below](#qwen36-35b-a3b-q8_0-on-two-k80s)).
+- **Three Tesla K80s:** Qwen4-35B-A3B at **Q8_0** decodes at 31.2 tok/s for one user and
+  81.9 tok/s across four ([numbers below](#qwen4-35b-a3b-q8_0-on-three-k80s)).
 
 Correctness on that path, stated precisely:
 
@@ -205,6 +207,27 @@ code tasks; tool-call turns, so no MTP). Decode tok/s, median per request, one u
 - **Bench, not real use** (8k context, locked clocks): 1 slot 35.8 → 39.0
   tok/s, 4 slots 66.2 → 78.2 tok/s aggregate, from the exact short logits row, the faster
   top-k and the PCIe staging levers, all on by default (`=0` turns each off).
+
+### Qwen4-35B-A3B Q8_0 on three K80s
+
+Moltra Local profile `k80-three-boards`: Qwen4-35B-A3B at Q8_0 on 6 dies of three Tesla K80
+cards (tensor-parallel pairs: a two-stage trunk plus two engram dies), 131,072 context × 4 slots,
+f16 KV cache, in the same 2-core / 8 GB host.
+
+**Bench, not real use, measured 2026-12-30:** a real `moltra serve` driven by the product's
+streaming client, quiet host, locked clocks, sampling 0.6 / 0.95 / 20, each seat decoding on a
+warm 12k-token session. Decode tok/s, aggregate over the seats:
+
+| seats | decode | before this round of speed work (2026-12-28) |
+|---|---|---|
+| 1 | **31.2** | 28.7 |
+| 2 | **58.8** | 52.4 |
+| 3 | **65.9** | 56.9 |
+| 4 | **81.9** | 69.2 |
+
+- First token on a cold 12k-token prompt: **152 tok/s** prefill (2026-12-28: 146).
+- 1 / 2 / 3 seats decoding while a fourth prefills a new 8k-token prompt: decode 14.8 / 27.8 /
+  32.4 tok/s, prefill 81 / 80 / 77 tok/s.
 
 ## Serving
 
