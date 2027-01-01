@@ -349,8 +349,11 @@ static int gpu_upload(pn_model *model, pn_llama_gpu_format fmt, int rows_only, f
         fprintf(stderr, "llama: on GPU (single die, %d layers, rows only, no head)\n", g->n_layers);
         return 0;
     }
-    if (embd_rows_to_die(model, g))
+    if (embd_rows_to_die(model, g)) {
+#if !(defined(PN_LLAMA_CUDA_RED) && PN_LLAMA_CUDA_RED == 11)   /* red: token_embd's bytes stay */
         pn_gguf_release(qw->gguf, pick_embd, NULL);   /* the die gives the rows: token_embd's bytes go */
+#endif
+    }
     /* Weights are fully device-resident now — drop the host mmap page cache
      * (gated on QWEN35_DROP_WEIGHTS until validated on a K80 host). */
     llama_gpu_drop_weight_pages(model);

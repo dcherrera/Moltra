@@ -18,7 +18,8 @@
  * Red proof (CUDA build flags): -DPN_LLAMA_CUDA_RED=3 keeps the decoder layers decoded (the
  * fault check fails); -DPN_LLAMA_CUDA_RED=4 drops the coded file's pages after the decoder
  * upload, as the plain mmap is dropped (the tower is zeroed: the transcripts differ);
- * PN_LLAMA_EMBD_HOST=1 (run time) keeps the tied model's rows on the host (token_embd stays).
+ * -DPN_LLAMA_CUDA_RED=11 keeps the tied model's token_embd after the die takes its rows (tied fails);
+ * PN_LLAMA_EMBD_HOST=1 (run time) builds the host f32 table, so the untied token_embd goes (untied fails).
  * tests/run_die_tests.sh runs it on one die.
  */
 #include <math.h>
