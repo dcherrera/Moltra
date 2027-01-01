@@ -1,0 +1,94 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file test_tt_inkling_defaults.c
+ * @brief Inkling 2's card defaults (pn_ik_tt_env_defaults, pn_ik_tt_moe_bridge_on), no card:
+ *   - unset: the MoE's completion pull (PN_TT_MOE_PULL=1), the pull on every split
+ *     (PN_TT_GROUP_PULL=2), streaming reads and 84 register windows are set; the bridge arms with
+ *     the card scale;
+ *   - an operator's own value wins (=0 stays 0);
+ *   - PN_IK_TT_MOE_BRIDGE=0, or no card scale: no bridge.
+ * Needs USE_TT=1, NOT a card.
+ */
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef USE_TT
+
+#include "../src/models/inkling2_tt.h"
+
+static int g_checks, g_failures;
+
+static void check(bool ok, const char *what)
+{
+    g_checks++;
+    if (!ok) {
+        g_failures++;
+        printf("FAIL %s\n", what);
+    }
+}
+
+static bool env_is(const char *name, const char *want)
+{
+    const char *v = getenv(name);
+
+    return v && strcmp(v, want) == 0;
+}
+
+static const char *const k_vars[] = { "PN_TT_MOE_PULL", "PN_TT_GROUP_PULL", "FT_TT_STREAM_READS",
+                                      "FT_TT_UDRV_REGISTER_WINDOWS", "PN_IK_TT_MOE_BRIDGE" };
+
+static void clear_vars(void)
+{
+    for (size_t i = 0; i < sizeof(k_vars) / sizeof(k_vars[0]); i++)
+        unsetenv(k_vars[i]);
+}
+
+static void test_unset(void)
+{
+    clear_vars();
+    pn_ik_tt_env_defaults();
+    check(env_is("PN_TT_MOE_PULL", "1"), "unset: the MoE pull on");
+    check(env_is("PN_TT_GROUP_PULL", "2"), "unset: the pull on every split");
+    check(env_is("FT_TT_STREAM_READS", "1"), "unset: streaming reads on");
+    check(env_is("FT_TT_UDRV_REGISTER_WINDOWS", "84"), "unset: 84 register windows");
+    check(pn_ik_tt_moe_bridge_on(1) == 1, "unset: the bridge arms with the card scale");
+    check(pn_ik_tt_moe_bridge_on(0) == 0, "no card scale: no bridge");
+}
+
+static void test_operator_wins(void)
+{
+    clear_vars();
+    setenv("PN_TT_MOE_PULL", "0", 1);
+    setenv("PN_TT_GROUP_PULL", "0", 1);
+    setenv("FT_TT_STREAM_READS", "0", 1);
+    setenv("PN_IK_TT_MOE_BRIDGE", "0", 1);
+    pn_ik_tt_env_defaults();
+    check(env_is("PN_TT_MOE_PULL", "0"), "PN_TT_MOE_PULL=0 kept");
+    check(env_is("PN_TT_GROUP_PULL", "0"), "PN_TT_GROUP_PULL=0 kept");
+    check(env_is("FT_TT_STREAM_READS", "0"), "FT_TT_STREAM_READS=0 kept");
+    check(pn_ik_tt_moe_bridge_on(1) == 0, "PN_IK_TT_MOE_BRIDGE=0: no bridge");
+    setenv("PN_IK_TT_MOE_BRIDGE", "1", 1);
+    check(pn_ik_tt_moe_bridge_on(1) == 1, "PN_IK_TT_MOE_BRIDGE=1: the bridge");
+    clear_vars();
+}
+
+int main(void)
+{
+    test_unset();
+    test_operator_wins();
+    printf("test_tt_inkling_defaults: %d checks, %d failed\n", g_checks, g_failures);
+    return g_failures ? 1 : 0;
+}
+
+#else
+
+int main(void)
+{
+    printf("test_tt_inkling_defaults: skipped (USE_TT=0)\n");
+    return 0;
+}
+
+#endif

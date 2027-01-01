@@ -38,6 +38,16 @@ typedef struct pn_ik_tt pn_ik_tt;
  */
 pn_ik_tt *pn_ik_tt_open(pn_ik_model *m, const char *fttw, unsigned flags);
 
+/**
+ * This model's card defaults, each set only where the operator has not: streaming reads, 84 register windows, the
+ * MoE's completion pull (PN_TT_MOE_PULL=1) and the pull on every eltwise / reduce split (PN_TT_GROUP_PULL=2).
+ * pn_ik_tt_open calls it before the card opens. Not thread-safe (setenv).
+ */
+void pn_ik_tt_env_defaults(void);
+
+/** Does the MoE bridge arm (gate/up -> scale -> down on the card)? With the card scale, unless PN_IK_TT_MOE_BRIDGE=0. */
+int pn_ik_tt_moe_bridge_on(int card_scale);
+
 /** Uninstall the backend from its model, retire the block, close the card. NULL is a no-op. */
 void pn_ik_tt_close(pn_ik_tt *t);
 
