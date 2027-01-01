@@ -262,19 +262,25 @@ int pn_q4c_matvec_n(fc_cuda_ctx *ctx, const pn_q4c_weight *w, fc_buffer *x, fc_b
     return -1;
 }
 
-/* PN_Q4_MULTI_RED (test-only red proof, never set in a shipped build): 1 leaves the first part's
- * last row unwritten in the one-launch form (it keeps the previous token's value). */
+/* One launch for 2-4 Q8_0 weights of one x: one token (fc_matvec_q80_multi_ctx), or two token rows
+ * (fc_matvec_q80_multi_nx_ctx: the batched step's 2-row groups at 3-4 seats; PN_QWEN4_MULTI2=0
+ * launches those parts one by one). Each output has its own launch's bits.
+ * PN_Q4_MULTI_RED (test-only red proof, never set in a shipped build): 1 leaves the first part's
+ * last row unwritten in the one-launch form (it keeps the previous token's value); 2 the same in the
+ * 2-row form only. */
 #ifndef PN_Q4_MULTI_RED
 #define PN_Q4_MULTI_RED 0
 #endif
 int pn_q4c_matvec_parts(const pn_q4c *g, fc_cuda_ctx *ctx, int np, const pn_q4c_weight *const *w,
                         fc_buffer *x, fc_buffer *const *out, int n) {
-    static int on = -1;
+    static int on = -1, on2 = -1;
     if (on < 0) {
-        const char *e = getenv("PN_QWEN4_MULTI");
+        const char *e = getenv("PN_QWEN4_MULTI"), *e2 = getenv("PN_QWEN4_MULTI2");
         on = !(e && e[0] == '0');
+        on2 = on && !(e2 && e2[0] == '0');
     }
-    int one = on && n == 1 && np >= 2 && np <= FC_MATVEC_Q80_MULTI && !pn_q4c_mk_on(g);
+    int one = ((on && n == 1) || (on2 && n == 2)) && np >= 2 && np <= FC_MATVEC_Q80_MULTI &&
+              !pn_q4c_mk_on(g);
     for (int i = 0; one && i < np; i++)
         one = w[i]->type == GGUF_QUANT_Q8_0 && w[i]->cols == w[0]->cols;
     if (one) {
@@ -283,10 +289,12 @@ int pn_q4c_matvec_parts(const pn_q4c *g, fc_cuda_ctx *ctx, int np, const pn_q4c_
         for (int i = 0; i < np; i++) {
             wb[i] = w[i]->buf;
             ob[i] = out[i];
-            rows[i] = w[i]->rows - (PN_Q4_MULTI_RED == 1 && i == 0 && w[i]->rows > 1);
+            rows[i] = w[i]->rows - ((PN_Q4_MULTI_RED == 1 || (PN_Q4_MULTI_RED == 2 && n == 2)) && i == 0 &&
+                                    w[i]->rows > 1);
             stride[i] = w[i]->row_stride;
         }
-        if (fc_matvec_q80_multi_ctx(ctx, np, wb, ob, rows, stride, x, w[0]->cols) == 0)
+        if ((n == 1 ? fc_matvec_q80_multi_ctx(ctx, np, wb, ob, rows, stride, x, w[0]->cols)
+                    : fc_matvec_q80_multi_nx_ctx(ctx, np, wb, ob, rows, stride, x, w[0]->cols, n)) == 0)
             return 0;
     }
     for (int i = 0; i < np; i++)

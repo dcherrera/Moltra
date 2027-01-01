@@ -228,12 +228,13 @@ static int gate_reference(run_ctx *r, const int *lens, int n_conv, int ref, uint
 static int gate_batched(run_ctx *r, int n_conv, const uint32_t *gen, const float *want, gate_cmp *cmp) {
     const size_t V = (size_t)r->V;
     float *rows = malloc((size_t)n_conv * V * sizeof(float));
-    int done[MAX_CONV] = { 0 }, left = n_conv * r->n_gen, ok = rows != NULL;
+    int done[MAX_CONV] = { 0 }, widths[MAX_CONV + 1] = { 0 }, left = n_conv * r->n_gen, ok = rows != NULL;
     for (int step = 0; ok && left > 0; step++) {
         int seqs[MAX_CONV], n = 0, width = 2 + step % (n_conv - 1);   /* 2 .. n_conv rows */
         uint32_t tok[MAX_CONV];
         for (int i = 0; i < n_conv && n < width; i++) {
-            const int c = (step + i * 3) % n_conv;   /* a rotating order */
+            const int c = (step + i) % n_conv;   /* a rotating start (a stride sharing a factor with
+                                                 * n_conv repeats one conversation: 3 rows of 3 did) */
             int dup = 0;
             for (int u = 0; u < n; u++)
                 dup |= seqs[u] == c;
@@ -248,6 +249,7 @@ static int gate_batched(run_ctx *r, int n_conv, const uint32_t *gen, const float
                 tok[n++] = gen[c * r->n_gen + done[c]];
             }
         ok = pn_qwen4exp_cuda_step_slots(r->g, seqs, tok, n, rows) == 0;
+        widths[n]++;
         for (int u = 0; ok && u < n; u++) {
             const int c = seqs[u];
             gate_row(&cmp[c], want + ((size_t)c * r->n_gen + done[c]) * V, rows + (size_t)u * V,
@@ -257,6 +259,10 @@ static int gate_batched(run_ctx *r, int n_conv, const uint32_t *gen, const float
         }
     }
     free(rows);
+    printf("GATE_WIDTHS");   /* batched steps by row count: the gate covers the widths it ran */
+    for (int w = 1; w <= n_conv; w++)
+        printf(" %d:%d", w, widths[w]);
+    printf("\n");
     return ok ? 0 : -1;
 }
 
