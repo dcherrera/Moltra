@@ -15,6 +15,7 @@
  */
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "../../include/moltra.h"
 #include "../core/engine.h"
@@ -60,11 +61,30 @@ static int encode_fn(void *arg)
     return pn_asr_encode(e->ops, e->hp, e->w, e->mel, e->n_frames, e->out, e->n_tok);
 }
 
+static _Thread_local double g_enc_dev_s;
+
+static double mono_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
 int pn_asr_encode_dev(const pn_asr_ops *ops, const pn_asr_hparams *hp, const struct pn_asr_encoder_weights *w,
                       const float *mel, int n_frames, float *out, int *n_tok)
 {
     encode_call e = { ops, hp, w, mel, n_frames, out, n_tok };
-    return pn_asr_device_run(encode_fn, &e);
+    double t0 = mono_s();
+    int rc = pn_asr_device_run(encode_fn, &e);
+    g_enc_dev_s += mono_s() - t0;
+    return rc;
+}
+
+double pn_asr_encode_dev_take(void)
+{
+    double s = g_enc_dev_s;
+    g_enc_dev_s = 0;
+    return s;
 }
 
 /* The hook's rows() for one call: the rows as pn_llama_rows_multi reads them. */

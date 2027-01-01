@@ -594,11 +594,13 @@ static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr
     double t0 = now_s();
     g_drafted = 0;
     g_greedy = -1;
+    pn_asr_encode_dev_take();
     if (!raw.raw || features(a, x, m, cache, &emb, &own, &n_audio, &stable) != 0 ||
         model->config.n_embd != hp->out_dim)
         goto out;
     dump_stage("enc_out.f32", emb, (size_t)n_audio * (size_t)hp->out_dim);
     out->encode_s = now_s() - t0;
+    double enc_dev_s = pn_asr_encode_dev_take();
     if (build_prompt(model, hp, n_audio, opts, &t, &audio_at) != 0)
         goto out;
     int head_n = t.n;   /* the prompt before the prefix */
@@ -631,10 +633,10 @@ static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr
     g_drafted = drafted;
     if (getenv("PN_ASR_TRACE"))   /* where a pass's time goes (live passes and the finish alike) */
         pn_logf("qwen3-asr pass: audio %.2f s, %d audio rows (%d kept), prompt %d rows, prefill %d rows %.0f ms, "
-                "encode %.0f ms, prefix %d of %d greedy, %d tokens (%d of %d drafted, %d more passes) %.0f ms "
+                "encode %.0f ms (encoder %.0f), prefix %d of %d greedy, %d tokens (%d of %d drafted, %d more passes) %.0f ms "
                 "(%.1f ms/token)\n",
                 (double)m / hp->sample_rate, n_audio, stable, t.n, t.n - keep, 1e3 * out->prefill_s,
-                1e3 * out->encode_s, agreed, n_check, out->n_tokens, drafted, nd, g_vpasses,
+                1e3 * out->encode_s, 1e3 * enc_dev_s, agreed, n_check, out->n_tokens, drafted, nd, g_vpasses,
                 1e3 * out->decode_s, out->n_tokens > 0 ? 1e3 * out->decode_s / out->n_tokens : 0.0);
 #ifdef USE_CUDA
     if (getenv("PN_ASR_TRACE") && model->forward == pn_llama_forward_cuda) {   /* the sessions' KV on the die */

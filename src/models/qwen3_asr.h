@@ -176,6 +176,8 @@ int pn_asr_device_run(int (*fn)(void *), void *arg);
 /** pn_asr_encode through this thread's device hook (the mel and the rest of the host work stay on the thread). */
 int pn_asr_encode_dev(const pn_asr_ops *ops, const pn_asr_hparams *hp, const struct pn_asr_encoder_weights *w,
                       const float *mel, int n_frames, float *out, int *n_tok);
+/** Seconds this thread spent in pn_asr_encode_dev (waits included) since the last call (the trace). */
+double pn_asr_encode_dev_take(void);
 
 /**
  * The CPU decoder on a loaded dense Qwen3 / Llama model and a state of it (both stay the caller's and must outlive
