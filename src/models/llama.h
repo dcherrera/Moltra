@@ -268,6 +268,10 @@ int pn_llama_hidden_rows_cuda(pn_model *model, const uint32_t *tokens, int n_tok
  */
 int pn_llama_prefill_argmax_cuda(pn_model *model, const uint32_t *tokens, const float *const *embd_rows,
                                  int n_tokens, int from, pn_state *state, int *argmax);
+/* pn_llama_prefill_argmax_until on the die. */
+int pn_llama_prefill_argmax_until_cuda(pn_model *model, const uint32_t *tokens, const float *const *embd_rows,
+                                       int n_tokens, int from, const int *expect, int n_expect, pn_state *state,
+                                       int *argmax);
 #endif /* USE_CUDA */
 
 /**
@@ -510,6 +514,14 @@ int pn_llama_verify(pn_model *model, const uint32_t *tokens,
 int pn_llama_prefill_argmax(pn_model *model, const uint32_t *tokens, const float *const *embd_rows, int n_tokens,
                             int from, pn_state *state, int *argmax);
 
+/* pn_llama_prefill_argmax where only the leading run of argmax[0, n_expect) equal to expect[] is wanted: the CUDA
+ * dense forward stops computing those rows' head at the first that differs (the ones after it in [0, n_expect) may
+ * be -1); every argmax from n_expect on, and every one up to and including the first difference, is
+ * pn_llama_prefill_argmax's. expect NULL or n_expect 0: pn_llama_prefill_argmax. */
+int pn_llama_prefill_argmax_until(pn_model *model, const uint32_t *tokens, const float *const *embd_rows,
+                                  int n_tokens, int from, const int *expect, int n_expect, pn_state *state,
+                                  int *argmax);
+
 /* One sequence's part of pn_llama_rows_multi. */
 #define PN_LLAMA_MULTI_MAX 16
 typedef struct pn_llama_seq {
@@ -520,6 +532,8 @@ typedef struct pn_llama_seq {
     int from;                        /* >= 0: pn_llama_prefill_argmax's rows from `from` into argmax; -1: as
                                       * pn_llama_prefill (n == 1: one decode step), the last row's logits */
     int *argmax;
+    const int *expect;               /* with from >= 0: as pn_llama_prefill_argmax_until (NULL: every row) */
+    int n_expect;
     float *logits;                   /* n_vocab floats, when from < 0 */
     int rc;                          /* out: 0, or -1 */
 } pn_llama_seq;

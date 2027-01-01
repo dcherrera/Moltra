@@ -2505,7 +2505,8 @@ int pn_llama_rows_multi(pn_model *model, pn_llama_seq *seqs, int n) {
     for (int i = 0; i < n; i++) {
         pn_llama_seq *q = &seqs[i];
         if (q->from >= 0) {
-            q->rc = pn_llama_prefill_argmax(model, q->tokens, q->embd_rows, q->n, q->from, q->state, q->argmax);
+            q->rc = pn_llama_prefill_argmax_until(model, q->tokens, q->embd_rows, q->n, q->from, q->expect,
+                                                  q->n_expect, q->state, q->argmax);
         } else {
             tm_tensor *t = q->n == 1 && !(q->embd_rows && q->embd_rows[0])
                                ? model->forward(model, q->tokens[0], q->state)
@@ -2518,6 +2519,22 @@ int pn_llama_rows_multi(pn_model *model, pn_llama_seq *seqs, int n) {
         all |= q->rc;
     }
     return all ? -1 : 0;
+}
+
+/* pn_llama_prefill_argmax with the expected leading tokens (see header contract): only the die stops early. */
+int pn_llama_prefill_argmax_until(pn_model *model, const uint32_t *tokens, const float *const *embd_rows,
+                                  int n_tokens, int from, const int *expect, int n_expect, pn_state *state,
+                                  int *argmax) {
+#ifdef USE_CUDA
+    if (model && model->forward == pn_llama_forward_cuda && expect && n_expect > 0 && state && tokens && argmax &&
+        n_tokens > 0 && from >= 0 && from < n_tokens)
+        return pn_llama_prefill_argmax_until_cuda(model, tokens, embd_rows, n_tokens, from, expect, n_expect, state,
+                                                  argmax);
+#else
+    (void)expect;
+    (void)n_expect;
+#endif
+    return pn_llama_prefill_argmax(model, tokens, embd_rows, n_tokens, from, state, argmax);
 }
 
 /* Greedy rows (see header contract): the GPU forwards' own pass, else the CPU verify pass in blocks with pos

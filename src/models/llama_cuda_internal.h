@@ -182,6 +182,8 @@ void llama_cuda_stage_rows(pn_model *model, pn_llama_gpu *g, const uint32_t *tok
 /* Rows rows[0, n) of batch.normed through the LM head: am[k] gets row k's argmax, or lg[k] (when set) its logits
  * (row-invariant mode: the argmax rows by the row-invariant GEMM). 0, or -1. */
 int  llama_cuda_head_rows(pn_llama_gpu *g, const int *rows, int n, int **am, float **lg);
+int  llama_cuda_head_rows_until(pn_llama_gpu *g, const int *rows, int n, int **am, float **lg, const int *seq,
+                                const int *idx, const int *const *expect, const int *n_expect, int *missed);
 /* Layers a stacked call holds KV pointers for (llama_cuda_multi.c). */
 #define LLAMA_CUDA_MULTI_LAYERS 64
 
