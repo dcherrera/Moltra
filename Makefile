@@ -414,6 +414,7 @@ PN_SRC = \
 	src/accel/tt/pn_tt_precondition_verify.c \
 	src/accel/tt/pn_tt_precondition_dump.c \
 	src/accel/tt/pn_tt_host_gap.c \
+	src/accel/tt/pn_tt_issue_census.c \
 	src/accel/tt/pn_tt_idle_window.c \
 	src/accel/tt/pn_tt_timeline.c \
 	src/accel/tt/pn_tt_timeline_join.c \
@@ -1164,6 +1165,7 @@ TESTS_NOT_IN_SUITE = \
 	test_tt_group_pull \
 	test_tt_ikattn_split \
 	test_tt_inkling_defaults \
+	test_tt_issue_census \
 	test_tt_inkling_moe \
 	test_tt_kv_append_split \
 	test_tt_kv_rotate \
@@ -1756,6 +1758,11 @@ tests/test_tt_ikattn_split: tests/test_tt_ikattn_split.c $(PN_OBJ) $(FOUNDRY_OBJ
 # override. Needs USE_TT=1, not a card.
 tests/test_tt_inkling_defaults: tests/test_tt_inkling_defaults.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_tt_inkling_defaults.c $(PN_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The issue census (PN_TT_ISSUE_CENSUS) over fake accessors. Needs USE_TT=1, not a card.
+tests/test_tt_issue_census: tests/test_tt_issue_census.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_tt_issue_census.c $(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # The qwen35 TT accessors against a NON-qwen35 model: none may read its weights as a
