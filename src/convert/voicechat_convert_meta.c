@@ -109,7 +109,7 @@ static const vcc_hparam hparams[] = {
     {"codec.kernel_size", CODEC "kernel_size", 0, 0},
 };
 
-/* Constants of the reference code at its pin (no config holds them; spec §3b, §3f). */
+/* Constants of the reference code at its pin that no config file holds. */
 static void pinned(ft_gguf_kv_buffer *kv)
 {
     ft_gguf_kv_add_f32(kv, "voicechat.mel.preemph", 0.97f);                /* FilterbankFeatures default */

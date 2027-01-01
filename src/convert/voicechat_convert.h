@@ -6,6 +6,10 @@
  *         its LLM tokenizer folder (Nemotron-Nano-9B-v2: config.json + tokenizer.json) -> one GGUF, arch
  *         `voicechat`, the `ref` artifact.
  *
+ * @status Done.
+ * @issues None
+ * @todo   None
+ *
  * Storage: the Nemotron-H LLM (layers, token embedding, text and function heads) and the FastConformer encoder +
  * projection as BF16 by round-to-nearest-even (torch's cast); the mel front end, RNN-T, TTS, codec, RVQ and voice
  * latents as F32, byte-equal; the I64 buffers as int32 metadata arrays `voicechat.buf.<name>`. No tensor is split,
@@ -15,10 +19,6 @@
  * tts.subword., codec., vc.). Metadata: the hyper-parameters (from both config.json files, plus the reference
  * code's constants that no config holds), the special token ids, three tokenizers (the LLM byte-BPE, the RNN-T
  * SentencePiece model as bytes, the TTS character vocabulary) and the sha256 of every source file. Deterministic.
- *
- * @status Done.
- * @issues None
- * @todo   None
  */
 #ifndef PN_VOICECHAT_CONVERT_H
 #define PN_VOICECHAT_CONVERT_H
