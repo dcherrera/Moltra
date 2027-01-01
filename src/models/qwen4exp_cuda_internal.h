@@ -60,6 +60,8 @@ typedef struct {
     int exp_type, gate_up_stride, down_stride;
     pn_q4c_weight *gate_exp, *up_exp, *down_exp;   /* [n_expert] dense (fallback) */
     uint8_t *keep[3];                       /* probe (PN_QWEN4_WKEEP): gate_all, up_all, down_all read back at upload */
+    fc_buffer *fu_desc;                     /* one token: router, shared gate / up, gate dot */
+    int fu, fu_blocks, fu_shared;           /* fu: 0 not built yet, 1 built, -1 this layer unfused */
 } pn_q4c_moe;
 
 /** A rank's GDN layer weights (its k-heads, v-heads and output rows). */
@@ -188,6 +190,7 @@ typedef struct {
     fc_buffer *hidl_row[PN_Q4C_MAX_TOPK + 1], *hidf_row[PN_Q4C_MAX_TOPK + 1];  /* views */
     fc_buffer *mol_sh, *mof_sh;                       /* views: the shared expert's row */
     fc_buffer *rope_freq, *zero_e;                    /* initialised, not plain scratch */
+    fc_buffer *sgate;                                 /* the shared expert's gate (fused MoE, one float) */
     fc_buffer *ecount, *ereq, *wlist;                 /* Q8_0 expert dedup lists, or NULL */
 } pn_q4c_scratch;
 

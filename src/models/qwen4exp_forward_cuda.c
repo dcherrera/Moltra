@@ -150,6 +150,7 @@ static int scratch_alloc(pn_q4c *g, pn_q4c_die *dv) {
         freq[i] = powf(hp->rope_theta, -2.0f * (float)i / (float)hp->rope_dim);
     s->rope_freq = fc_buffer_from_ptr_ctx(dv->ctx, freq, sizeof(freq));
     s->zero_e = zeros(dv->ctx, e * F);
+    s->sgate = zeros(dv->ctx, 4 * F);
     if (g->dedup_wmax > 0) {   /* expert request lists of a pass (fc_moe_dedup_build) */
         s->ecount = fc_buffer_alloc_ctx(dv->ctx, (size_t)hp->n_expert * sizeof(int32_t));
         s->ereq = fc_buffer_alloc_ctx(dv->ctx, (size_t)hp->n_expert * n * sizeof(int32_t));
@@ -157,7 +158,7 @@ static int scratch_alloc(pn_q4c *g, pn_q4c_die *dv) {
         if (!s->ecount || !s->ereq || !s->wlist)
             return -1;
     }
-    return s->rope_freq && s->zero_e ? scratch_views(g, dv) : -1;
+    return s->rope_freq && s->zero_e && s->sgate ? scratch_views(g, dv) : -1;
 }
 
 static void scratch_free(pn_q4c_scratch *s, int n_rank) {
@@ -183,6 +184,7 @@ static void scratch_free(pn_q4c_scratch *s, int n_rank) {
     fc_buffer_free(s->wlist);
     fc_buffer_free(s->rope_freq);
     fc_buffer_free(s->zero_e);
+    fc_buffer_free(s->sgate);
     memset(s, 0, sizeof(*s));
 }
 

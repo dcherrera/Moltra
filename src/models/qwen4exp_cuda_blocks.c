@@ -358,15 +358,64 @@ static int router_dump_choice(fc_cuda_ctx *c, const pn_q4c_scratch *s, int il, i
     return 0;
 }
 
+/* PN_QWEN4_MOE_FUSE=0: the one-token MoE's router, shared gate / up and the shared expert's
+ * gate as separate launches (the A/B arm). */
+static int moe_fuse_env(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PN_QWEN4_MOE_FUSE");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+/* One token on layer d of this die: the router (F32), the shared gate / up (Q8_0, silu(g) * u
+ * into hidl row k) and the shared expert's gate (sigmoid(gate . m) into s->sgate) in one
+ * fc_fused_multi launch, whose segments keep their stand-alone kernels' bits (foundry
+ * test_fused_gate_add, test_fused_q80). The combine then scales by s->sgate
+ * (fc_fused_gate_add). Built on the layer's first token; 0 = this layer runs unfused. The
+ * router dump (G3 replay) and megakernels keep the unfused path. */
+static int moe_fused(pn_q4c *g, pn_q4c_die *dv, pn_q4c_moe *d, int n) {
+    if (n != 1 || d->fu < 0 || !moe_fuse_env() || pn_q4c_mk_on(g) || !d->grouped ||
+        pn_qwen4exp_router_dump_on())
+        return 0;
+    if (d->fu > 0)
+        return 1;
+    const pn_qwen4exp_hparams *hp = &g->m->hp;
+    pn_q4c_scratch *s = &dv->sc;
+    const pn_q4c_weight *r = &d->router, *gs = &d->gate_shexp, *us = &d->up_shexp;
+    d->fu = -1;
+    if (r->type != GGUF_QUANT_F32 || gs->type != GGUF_QUANT_Q8_0 || us->type != gs->type ||
+        us->rows != gs->rows || us->cols != gs->cols || us->row_stride != gs->row_stride ||
+        gs->rows != g->loc[dv->rank].sff || !fc_fused_gate_add_available_ctx(dv->ctx))
+        return 0;
+    /* The pair's few long blocks first, so they start first and the router's blocks fill
+     * around them (router first leaves them as a tail: no faster than the five launches). */
+    const fc_fused_seg seg[3] = {
+        { .w = gs->buf, .w2 = us->buf, .out = s->hidl_row[hp->n_expert_used], .rows = gs->rows,
+          .cols = gs->cols, .row_stride = gs->row_stride, .kind = 2, .qtype = GGUF_QUANT_Q8_0 },
+        { .w = d->gate_inp_shexp, .out = s->sgate, .rows = 1, .cols = hp->n_embd,
+          .row_stride = hp->n_embd * (int)sizeof(float), .kind = 1, .ep = 1 },
+        { .w = r->buf, .out = s->logits_r, .rows = r->rows, .cols = r->cols,
+          .row_stride = r->row_stride, .kind = 1 },
+    };
+    d->fu_desc = fc_fused_build_ctx(dv->ctx, seg, 3, &d->fu_blocks, &d->fu_shared);
+    d->fu = d->fu_desc ? 1 : -1;
+    return d->fu > 0;
+}
+
 /* Router (whole) and the rank's gate / up rows of the selected experts (hidl rows 0..n*k-1)
  * and of the shared expert (rows n*k ..). */
 int pn_q4c_moe_up(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
-    const pn_q4c_moe *d = &g->layers[p][il].moe;
+    pn_q4c_moe *d = &g->layers[p][il].moe;
     pn_q4c_scratch *s = &dv->sc;
     fc_cuda_ctx *c = dv->ctx;
     const int k = hp->n_expert_used, ffl = g->loc[dv->rank].ff;
-    if (pn_q4c_matvec_n(c, &d->router, s->m, s->logits_r, n) != 0)
+    const int fused = moe_fused(g, dv, d, n);
+    if (fused)
+        fc_fused_multi_ctx(c, d->fu_desc, 3, d->fu_blocks, d->fu_shared, s->m);
+    else if (pn_q4c_matvec_n(c, &d->router, s->m, s->logits_r, n) != 0)
         return -1;
     if (n == 1 && p == 0 && pn_qwen4exp_router_dump_on()) {   /* G3 replay dump: rank 0's routing */
         if (router_dump_choice(c, s, il, g->sq->n, hp->n_expert, k) != 0)
@@ -397,6 +446,8 @@ int pn_q4c_moe_up(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
                                           s->hidl, k, ffl, hp->n_embd, d->gate_up_stride, n) != 0)
             return -1;
     }
+    if (fused)   /* the shared expert's row came out of the fused launch */
+        return 0;
     fc_buffer *sh = n == 1 ? s->hidl_row[k] : at(s->hidl, (size_t)n * k * ffl);
     fc_buffer *sg = s->sh_gate, *su = s->sh_up;
     pn_q4c_mk_group_begin(g, c, 1);   /* the shared expert's gate and up: one input, two outputs */
@@ -454,11 +505,14 @@ int pn_q4c_moe_down(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     return rc;
 }
 
-/* y = routed + sigmoid(gate . m) * shared, on the gathered rows. */
+/* y = routed + sigmoid(gate . m) * shared, on the gathered rows (one token of a fused layer: the
+ * gate is already in s->sgate). */
 int pn_q4c_moe_combine(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     const int e = g->m->hp.n_embd;
     pn_q4c_scratch *s = &dv->sc;
     fc_buffer *gate = g->layers[p][il].moe.gate_inp_shexp;
+    if (n == 1 && moe_fused(g, dv, &g->layers[p][il].moe, n))
+        return fc_fused_gate_add_ctx(dv->ctx, s->mof, s->mof_sh, s->sgate, s->y, e) ? -1 : 0;
     if (n == 1) {
         fc_moe_shexp_dot_gate_ctx(dv->ctx, gate, s->m, s->mof_sh, e);
         fc_add_ctx(dv->ctx, s->mof, s->mof_sh, s->y, e);
