@@ -8,7 +8,8 @@
  * none runs; it runs rounds while threads wait and then ends (a fixed one at most per gang). A member has at most
  * one call posted: it posts, signals the runner and sleeps until the call is done. The runner starts a step when
  * every member has posted or left, or when the posted calls have waited PN_ASR_GANG_WAIT_US (default 1 s) with no
- * new one (a bound on a member stuck on the host). Waiting for all is what lets the calls stack: at 3 ms, four
+ * new one (a bound on a member stuck on the host). A round's encoders stack only where the op table is
+ * row-invariant (the CUDA encoder with PN_ASR_CUDA_GEMM=rows; cuBLAS, the default, was as fast in the 4-talker run). Waiting for all is what lets the calls stack: at 3 ms, four
  * talkers' word lag p50 went from 12.8 s to 20.5 s on one die. Encoder calls of one
  * step run stacked too (pn_asr_encode_multi: exact where the op table says so, else one at a time). Which calls share a
  * step never changes a result (each call gets its own bits in any stacked call). PN_ASR_GANG=0: no gangs (every pass takes the model's turn alone); =1: a gang also where
