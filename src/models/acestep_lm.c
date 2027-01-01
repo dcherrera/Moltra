@@ -59,6 +59,16 @@ static void codes_head(pn_ace_lm *lm, int on)
 #endif
 }
 
+/* FNV-1a of ids[n]: a phase's tokens in one word, to tell two runs apart in the log. */
+static uint32_t ids_hash(const int *ids, int n)
+{
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < n; i++)
+        for (int b = 0; b < 4; b++)
+            h = (h ^ (uint32_t)((unsigned)ids[i] >> (8 * b) & 0xffu)) * 16777619u;
+    return h;
+}
+
 static long handbacks(const pn_ace_lm *lm)
 {
     long hb = 0;
@@ -528,6 +538,7 @@ static int plan_cot(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o
         tf += now_s() - f0;
     }
     lm_time("CoT", n_gen, u.st ? 2 : 1, now_s() - t0, tp, tf, handbacks(lm) - hb0);
+    pn_logf("acestep lm: CoT tokens %08x\n", ids_hash(gen, n_gen));
     char *text = detok(lm, gen, n_gen);
     if (text) {
         if (!pn_ace_lm_parse_cot(text, meta, o->use_cot_caption))
@@ -611,6 +622,7 @@ int pn_ace_lm_plan(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o,
         tf += now_s() - f0;
     }
     lm_time("codes", target, use_cfg ? 2 : 1, now_s() - t0, tp, tf, handbacks(lm) - hb0);
+    pn_logf("acestep lm: codes %08x\n", ids_hash(out, target));
     *codes = out;
     *n_codes = target;
     out = NULL;
