@@ -21,7 +21,7 @@
 
 static const char *const k_names[PF_N] = { "stage", "norm", "qkv", "qkrope", "kvapp", "attn", "o", "add",
                                            "gateup", "silu", "down", "head", "enc_stem", "enc_gemm", "enc_attn",
-                                           "enc_other" };
+                                           "enc_other", "step_mv", "step_attn", "step_other", "step_head" };
 static double g_ms[PF_N], g_last;
 static long g_n[PF_N];
 

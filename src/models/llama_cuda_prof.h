@@ -34,6 +34,10 @@ enum {
     PF_ENC_GEMM,  /* encoder: the linear layers */
     PF_ENC_ATTN,  /* encoder: windowed attention */
     PF_ENC_OTHER, /* encoder: LayerNorm, GELU, adds, position table, uploads / downloads */
+    PF_STEP_MV,   /* decode step (profiled runs take it without its graph): the layers' matvecs */
+    PF_STEP_ATTN, /* decode step: q/k norm + RoPE, KV append, flash decode */
+    PF_STEP_OTHER,/* decode step: norms, adds, SwiGLU */
+    PF_STEP_HEAD, /* decode step: the final norm + LM head matvec */
     PF_N
 };
 
