@@ -11,20 +11,28 @@
  *        [--vae <oobleck-vae.gguf> [--wav song.wav]]   (--vae: decode, dump vae_audio; --wav: the post-processed song)
  *        [--force <ref_dir>]   (teacher forcing: the DiT reads the reference's enc_hidden, and each step starts
  *                               from its noise / dit_stepN_xt)
- *        [--die N]   (the DiT side, the text encoder (BF16 as stored) and the VAE on CUDA die N)
+ *        [--die N]   (the DiT side, the text encoder (BF16 as stored) and the VAE on CUDA die N; the decode's wall
+ *                     time printed, and with PN_VOC_CUDA_PROFILE=1 the VAE's time per op)
  *
  * @status Done.
  * @issues None
  * @todo   None
  */
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
+#define _DEFAULT_SOURCE
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #include "../src/audio/audio_encode.h"
 #include "../src/models/acestep.h"
+#include "../src/models/vocoder_ops_cuda.h"
 #include "../src/serve/json_reader.h"
 
 static const char *out_dir, *force_dir;
@@ -137,7 +145,14 @@ static int song(pn_acestep *a, const float *x0, int T, const char *wav)
     const int ch = a->vae.audio_ch;
     float *audio = malloc(sizeof(float) * n * (size_t)ch), *pcm = wav ? malloc(sizeof(float) * n * (size_t)ch) : NULL;
     pn_bytes b = { 0 };
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     int rc = !audio || (wav && !pcm) || pn_acestep_decode(a, x0, T, 0, 0, audio, NULL, NULL, write_stage, NULL) != 0;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    printf("acestep_stage_run: VAE decode of %d frames in %.2f s\n", T,
+           (double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec));
+    if (getenv("PN_VOC_CUDA_PROFILE"))
+        pn_voc_cuda_profile_report(stdout);
     if (!rc && wav) {
         const double g = pn_acestep_post(audio, ch, n, pcm);
         FILE *f = pn_audio_encode(pcm, n, ch, PN_ACE_SAMPLE_RATE, PN_AUDIO_WAV, NULL, &b) == 0 ? fopen(wav, "wb") : NULL;
