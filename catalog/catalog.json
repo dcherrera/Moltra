@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "version": 17,
-  "published": "2026-12-31",
+  "version": 18,
+  "published": "2027-01-01",
   "models": [
     {
       "id": "qwen3.6-35b-a3b-q3km",
@@ -1159,7 +1159,7 @@
             "kv_type": "fp32",
             "ctx_min": 2048,
             "ctx_max": 4096,
-            "sessions_max": 2,
+            "sessions_max": 4,
             "mem": {
               "fixed": 5036310528,
               "ctx_per_token": 0,
