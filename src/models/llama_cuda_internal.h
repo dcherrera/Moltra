@@ -129,6 +129,8 @@ typedef struct {
     /* head rows (pn_llama_cuda_head_rows): the head's matvec and the logits over rows [head_row0, +head_n) */
     int head_row0, head_n;      /* head_n 0: every row */
     llama_gpu_weight head_sub;  /* those rows of output (bytes: an offset view of output.bytes) */
+    struct llama_gpu_pair *pair;   /* two-row decode scratch (llama_cuda_pair.c), made on first use */
+    long pair_steps;            /* two-row steps taken (pn_llama_forward_cuda_pair) */
 } pn_llama_gpu;
 
 /* The head the step runs: those rows of the tied head, or all of it. */
@@ -167,6 +169,14 @@ int  llama_cuda_kv_sets(pn_llama_gpu *g, int n);
 int  llama_cuda_kv_drop(pn_llama_gpu *g);
 /* Every decode graph freed, the active one's and each parked set's (the next step captures again). */
 void llama_cuda_graphs_drop(pn_llama_gpu *g);
+/* The attention scale of a decode step. */
+float llama_cuda_decode_scale(const pn_llama_gpu *g);
+/* The parked set holding kv's rows, or NULL. */
+llama_gpu_kvset *llama_cuda_parked_of(pn_llama_gpu *g, const pn_llama_kv_cache *kv);
+
+/* llama_cuda_pair.c */
+typedef struct llama_gpu_pair llama_gpu_pair;
+void llama_cuda_pair_free(pn_llama_gpu *g);
 /* One decode step on the die (embedding already in d_hidden, pos in d_pos): every layer,
  * the final norm and the LM head into d_logits. Async; no host sync inside. */
 void llama_cuda_decode_step(pn_model *model, pn_llama_gpu *g);
@@ -178,6 +188,8 @@ void llama_cuda_batch_free(llama_gpu_batch *b);
 
 /* llama_forward_cuda.c */
 tm_tensor *llama_cuda_logits_out(pn_llama_gpu *g);
+/* Token's embedding row on the host (valid until the next call). */
+const float *llama_cuda_embd_of(pn_model *model, pn_llama_gpu *g, uint32_t token);
 /* state->hidden_out (when set) <- the final-normed row; after llama_cuda_logits_out. */
 void llama_cuda_hidden_out(pn_llama_gpu *g, const pn_state *state);
 

@@ -163,6 +163,11 @@ static const float *embd_of(const pn_llama_qweights *qw, pn_llama_gpu *g, uint32
     return g->h_embd;
 }
 
+const float *llama_cuda_embd_of(pn_model *model, pn_llama_gpu *g, uint32_t token)
+{
+    return embd_of((const pn_llama_qweights *)model->weights, g, token);
+}
+
 /* A coded GGUF (.ingot) uploads layer by layer: decode a layer's tensors, upload them,
  * give the decoded bytes back, so the host holds one layer. A plain GGUF: no-ops. */
 static bool pick_layer(const char *name, void *ctx)

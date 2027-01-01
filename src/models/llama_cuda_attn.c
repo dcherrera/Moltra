@@ -115,6 +115,7 @@ static void parked_free(pn_llama_gpu *g, int hand_back);
 
 void llama_cuda_on_die_free(pn_llama_gpu *g)
 {
+    llama_cuda_pair_free(g);
     parked_free(g, 1);   /* every parked sequence back to its host ring, as the active one */
     free_kv_buffers(g);
     for (int i = 0; g->layers && i < g->n_layers; i++) {
@@ -496,6 +497,16 @@ int llama_cuda_kv_drop(pn_llama_gpu *g)
     }
     g->graph_kv_cap = 0;
     return n > 1 ? llama_cuda_kv_sets(g, n) : 0;
+}
+
+float llama_cuda_decode_scale(const pn_llama_gpu *g) { return LLAMA_CUDA_DECODE_SCALE(g->head_dim); }
+
+llama_gpu_kvset *llama_cuda_parked_of(pn_llama_gpu *g, const pn_llama_kv_cache *kv)
+{
+    for (int i = 0; kv && i + 1 < g->kv_sets; i++)
+        if (g->parked[i].kv == kv)
+            return &g->parked[i];
+    return NULL;
 }
 
 void llama_cuda_graphs_drop(pn_llama_gpu *g)

@@ -408,6 +408,22 @@ static void row_close(row_t *r)
 
 static int row_feed(pn_ace_lm *lm, row_t *r, const int *ids, int n) { return feed(lm, r->st, ids, n, r->h, r->full); }
 
+/* tok into both CFG rows: on an accelerator one step for both (each weight read once), else each alone. 0 or -1. */
+static int pair_feed(pn_ace_lm *lm, row_t *c, row_t *u, int tok, int alone)
+{
+#ifdef USE_CUDA
+    const uint32_t t[2] = { (uint32_t)tok, (uint32_t)tok };
+    pn_state *st[2] = { c->st, u->st };
+    const int n = lm->codes_head ? PN_ACE_LM_CODES_ALLOWED : lm->vocab;
+    if (!alone && lm->on_die && c->st->pos + 1 <= lm->max_seq && u->st->pos + 1 <= lm->max_seq &&
+        pn_llama_forward_cuda_pair(lm->model, t, st, c->full, u->full, n) == 0)
+        return 0;
+#else
+    (void)alone;
+#endif
+    return row_feed(lm, c, &tok, 1) != 0 || row_feed(lm, u, &tok, 1) != 0 ? -1 : 0;
+}
+
 static void row_head(const pn_ace_lm *lm, row_t *r, const int *rows, int n_rows)
 {
     head_rows(lm, r->h, r->full, rows, n_rows, r->lg);
@@ -588,7 +604,7 @@ int pn_ace_lm_plan(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o,
         out[i] = k > 0 ? k - 1 : 0;
         const int tok = PN_ACE_TOK_CODE0 + out[i];
         const double f0 = now_s();
-        if (i + 1 < target && (row_feed(lm, &c, &tok, 1) != 0 || (use_cfg && row_feed(lm, &u, &tok, 1) != 0)))
+        if (i + 1 < target && (use_cfg ? pair_feed(lm, &c, &u, tok, o->no_pair) : row_feed(lm, &c, &tok, 1)) != 0)
             goto out;
         tf += now_s() - f0;
     }

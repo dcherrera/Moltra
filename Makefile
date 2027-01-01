@@ -439,6 +439,7 @@ PN_SRC = \
 	src/models/llama_cuda_weights.c \
 	src/models/llama_cuda_attn.c \
 	src/models/llama_cuda_prefill.c \
+	src/models/llama_cuda_pair.c \
 	src/models/llama_forward_tt.c \
 	src/models/pixtral_vision.c \
 	src/models/phi3.c \

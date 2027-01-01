@@ -40,6 +40,7 @@ typedef struct {
     int use_cot_caption;    /* 1: the CoT's caption replaces the request's (the reference's default) */
     int use_fsm;            /* 1: the plan phase under the CoT state machine */
     int full_head;          /* on an accelerator, 1: the codes phase reads the full head (tests) */
+    int no_pair;            /* on an accelerator, 1: each CFG row stepped alone, not both at once (tests) */
 } pn_ace_lm_opts;
 
 /** Defaults: temperature 0.85, top-p 0.9, top-k off, CFG 2.0, seed 0, CoT caption on, state machine on. */

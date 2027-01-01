@@ -9,10 +9,11 @@
  *         state machine fills the missing fields with values from their sets and keeps the given ones. On a CUDA
  *         build, the LM on die 0: a zero-on-demand host KV ring, only the arena admitted, logits as the CPU's; a CFG
  *         plan keeps both rows' KV on the die (no hand-back); the matvecs warp-per-row, the head too, its embedding
- *         rows still read from the die; the codes phase's codes-only head gives the full head's codes. Red proofs:
- *         ACE_RED=2 (the attach keeps the eager ring), ACE_RED=3 (the KV sets asked for before the CUDA forward:
- *         ignored), ACE_RED=4 (the head block-per-row) and LC_RED=12 (the codes-only head one row late) fail the die
- *         part.
+ *         rows still read from the die; the codes phase's codes-only head gives the full head's codes, and its
+ *         two-row CFG step each row's codes alone. Red proofs: ACE_RED=2 (the attach keeps the eager ring), ACE_RED=3
+ *         (the KV sets asked for before the CUDA forward: ignored), ACE_RED=4 (the head block-per-row), LC_RED=12 (the
+ *         codes-only head one row late) and LC_RED=13 (the two-row step ropes row 1 at row 0's position) fail the
+ *         die part.
  *
  * @status Done.
  * @issues None
@@ -214,11 +215,13 @@ static void test_die_lm(pn_gguf_file *f, pn_ace_lm_meta *m)
     for (int v = 0; v < TINY_VOCAB; v++)
         e = fmax(e, fabs(x[v] - y[v])), mag = fmax(mag, fabs(x[v]));
     CHECK(e <= 1e-3 * fmax(1.0, mag), "die vs CPU logits: %.3g (magnitude %.3g)", e, mag);
-    /* The codes phase with CFG: both rows stay on the die (no hand-back), one decode graph each. */
+    /* The codes phase with CFG: both rows stay on the die (no hand-back), at most one decode graph each, every
+     * code after the first a two-row step. */
     pn_ace_lm_opts o;
     pn_ace_lm_defaults(&o);
     o.seed = 11;
     const unsigned caps0 = g->graph_track.lifetime_captures;
+    const long pairs0 = g->pair_steps;
     long hb0 = 0, hb1 = 0;
     int *codes = NULL, nc = 0;
     pn_llama_cuda_kv_stats(d.model, NULL, &hb0, NULL);
@@ -227,6 +230,7 @@ static void test_die_lm(pn_gguf_file *f, pn_ace_lm_meta *m)
     const unsigned caps = g->graph_track.lifetime_captures - caps0;
     CHECK(hb1 == hb0, "the CFG rows handed their KV back %ld times", hb1 - hb0);
     CHECK(caps <= 2, "%u decode graphs captured for two rows", caps);
+    CHECK(g->pair_steps - pairs0 == nc - 1, "two-row steps: %ld (want %d)", g->pair_steps - pairs0, nc - 1);
     /* The codes phase reads only the codes' rows of the head: the same codes as the full head's. */
     int *full = NULL, nf = 0;
     o.full_head = 1;
@@ -236,9 +240,19 @@ static void test_die_lm(pn_gguf_file *f, pn_ace_lm_meta *m)
         same = full[i] == codes[i];
     CHECK(same, "the codes-only head gave other codes than the full head");
     CHECK(!d.codes_head, "the head stayed on the codes' rows after the plan");
+    /* Both CFG rows in one step: the same codes as each row stepped alone. */
+    int *alone = NULL, na = 0;
+    o.full_head = 0;
+    o.no_pair = 1;
+    CHECK(pn_ace_lm_plan(&d, m, &o, &alone, &na, NULL, NULL) == 0 && na == nc, "one-row codes: %d", na);
+    int pair_same = alone && codes && na == nc;
+    for (int i = 0; pair_same && i < nc; i++)
+        pair_same = alone[i] == codes[i];
+    CHECK(pair_same, "the two-row step gave other codes than each row stepped alone");
     printf("test_acestep_lm: die LM: lazy ring, %zu bytes admitted, logits vs CPU max diff %.3g; CFG codes: %ld "
-           "hand-backs, %u graphs, codes-only head %s\n", (size_t)pn_session_host_bytes(cfg), e, hb1 - hb0, caps,
-           same ? "as the full head" : "DIFFERS");
+           "hand-backs, %u graphs, codes-only head %s, two-row step %s\n", (size_t)pn_session_host_bytes(cfg), e,
+           hb1 - hb0, caps, same ? "as the full head" : "DIFFERS", pair_same ? "as one row at a time" : "DIFFERS");
+    free(alone);
     free(full);
     free(codes);
     free(x), free(y), free(ids);
