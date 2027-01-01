@@ -221,6 +221,10 @@ int pn_llama_cuda_kv_drop(pn_model *model);
  * (n floats, row row0 first), for a caller that reads no other row. Drops the decode graphs. 0, or -1. */
 int pn_llama_cuda_head_rows(pn_model *model, int row0, int n);
 
+/* Keys per decode split (a multiple of 16; the default 128): a smaller one splits a short context over more blocks
+ * (the cap of splits stays). Drops the decode graphs. 0, or -1 (attention not on the die). */
+int pn_llama_cuda_decode_kps(pn_model *model, int kps);
+
 /* One decode step for two sequences at once (tokens[r] at states[r]->pos), each row's logits (n floats: the head's
  * rows, pn_llama_cuda_head_rows) into out0 / out1, bit for bit a one-row step's; each weight read once. Needs
  * attention on the die and pn_llama_kv_sets >= 2; states without embd_override or hidden_out. 0, or -1 with

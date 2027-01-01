@@ -399,6 +399,18 @@ int pn_llama_cuda_kv_sets(pn_model *model, int n)
     return g->on_die ? llama_cuda_kv_sets(g, n) : 0;   /* the host arm reads each state's ring */
 }
 
+int pn_llama_cuda_decode_kps(pn_model *model, int kps)
+{
+    pn_llama_gpu *g = model ? (pn_llama_gpu *)model->gpu : NULL;
+    if (!g || !g->on_die || kps < 16 || kps % 16)
+        return -1;
+    if (g->kps != kps) {
+        g->kps = kps;
+        llama_cuda_graphs_drop(g);   /* their launches carry the old plan */
+    }
+    return 0;
+}
+
 int pn_llama_cuda_head_rows(pn_model *model, int row0, int n)
 {
     pn_llama_gpu *g = model ? (pn_llama_gpu *)model->gpu : NULL;

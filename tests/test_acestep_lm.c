@@ -13,7 +13,7 @@
  *         two-row CFG step each row's codes alone. Red proofs: ACE_RED=2 (the attach keeps the eager ring), ACE_RED=3
  *         (the KV sets asked for before the CUDA forward: ignored), ACE_RED=4 (the head block-per-row), LC_RED=12 (the
  *         codes-only head one row late) and LC_RED=13 (the two-row step ropes row 1 at row 0's position) fail the
- *         die part.
+ *         die part; so does the green build run with PN_ACE_LM_KPS=128 (the decode splits of 16 keys not set).
  *
  * @status Done.
  * @issues None
@@ -207,6 +207,7 @@ static void test_die_lm(pn_gguf_file *f, pn_ace_lm_meta *m)
         CHECK(g->layers[0].wq.warp_rows && g->output.warp_rows && qw->embd_row_ctx == g,
               "warp-per-row: layers %d, head %d, embedding rows from the die %d", g->layers[0].wq.warp_rows,
               g->output.warp_rows, qw->embd_row_ctx == g);
+    CHECK(g->kps == 16, "the LM's decode splits hold %d keys, not 16", g->kps);
     int *ids = NULL, n = 0;
     pn_ace_lm_prompt(LM.tok, m, PN_ACE_LM_CODES, &ids, &n);
     float *x = malloc(sizeof(float) * TINY_VOCAB), *y = malloc(sizeof(float) * TINY_VOCAB);

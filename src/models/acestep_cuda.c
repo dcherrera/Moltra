@@ -6,9 +6,9 @@
  *         detokenizer on the CUDA DiT table with their BF16 weights kept as stored (each GEMM widens one into the
  *         table's scratch: exact, half the memory of F32), the text encoder's layers on the same context (a lazy
  *         BF16 view uploaded layer by layer, every row out of the on-die prefill), the 5 Hz LM there too (BF16 as
- *         stored, its tied head on the die: full logits back per token; its layers on warp-per-row matvecs; both CFG
- *         rows' KV resident, dropped after the plan), the Oobleck VAE on the CUDA vocoder table in 512-frame tiles
- *         (PN_ACE_VAE_CHUNK=<frames>: another tile, for a measurement).
+ *         stored, its tied head on the die: full logits back per token; its matvecs warp-per-row, decode splits of
+ *         16 keys; both CFG rows' KV resident, dropped after the plan), the Oobleck VAE on the CUDA vocoder table in
+ *         512-frame tiles (PN_ACE_VAE_CHUNK=<frames>: another tile, for a measurement).
  *
  * @status None
  * @issues None
@@ -42,6 +42,7 @@ int pn_ace_backend_cuda(int die, pn_ace_backend *be, char *err, size_t cap)
 
 #define ACE_DIE_VAE_CHUNK 512  /* latent frames per VAE tile on a die: 1.4 GB scratch, 0.64x a 256 tile's time */
 #define ACE_LM_KV_SETS 2       /* the LM's two CFG rows keep their KV on the die: no hand-back per code */
+#define ACE_LM_KPS 16          /* keys per decode split: a plan of a few hundred keys over many blocks, not 4 */
 
 /* The encoder's layers (BF16 as the view holds them, vectors F32) onto the DiT table's context; no head. */
 static int te_attach(pn_model *te)
@@ -95,6 +96,9 @@ static int lm_attach(pn_model *lm)
 #else
     lm->forward = pn_llama_forward_cuda;   /* first: pn_llama_kv_sets acts only on the CUDA forward */
     if (pn_llama_kv_sets(lm, ACE_LM_KV_SETS) != 0)
+        return -1;
+    const char *kps = getenv("PN_ACE_LM_KPS");   /* a measurement arm: another split */
+    if (pn_llama_cuda_decode_kps(lm, kps && atoi(kps) > 0 ? atoi(kps) : ACE_LM_KPS) != 0)
         return -1;
 #endif
 #if !defined(PN_ACE_CUDA_RED) || PN_ACE_CUDA_RED != 2   /* red 2: the eager ring stays */
