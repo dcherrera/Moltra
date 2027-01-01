@@ -10,6 +10,7 @@
  */
 #include "acestep_song.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -110,6 +111,18 @@ static int relay_step(int done, int total, void *u)
 {
     relay_t *r = u;
     return r->fn ? r->fn(r->stage, done, total, r->user) : 0;
+}
+
+/* A dump hook that logs each stage's FNV-1a hash (PN_ACE_STAGE_HASH=1): two runs' first different stage. */
+static void hash_dump(const char *name, const float *data, int rows, int cols, void *user)
+{
+    (void)user;
+    const unsigned char *p = (const unsigned char *)data;
+    const size_t n = sizeof(float) * (size_t)rows * (size_t)cols;
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++)
+        h = (h ^ p[i]) * 16777619u;
+    pn_logf("acestep: stage %s %d x %d hash %08x\n", name, rows, cols, h);
 }
 
 /* Tiles the VAE runs for T frames (its overlap-discard rule). */
@@ -216,6 +229,8 @@ int pn_acestep_song_make(pn_acestep_model *m, const pn_acestep_song_req *r, pn_a
     else if (!plan && out->plan.duration_s <= 0)
         out->plan.duration_s = PN_ACE_DEFAULT_DURATION;
     relay_t rl = { progress, user, "plan", 0, (int)(out->plan.duration_s * PN_ACE_LM_CODES_PER_SECOND) };
+    const char *sh = getenv("PN_ACE_STAGE_HASH");
+    pn_ace_dump_fn dump = sh && sh[0] == '1' ? hash_dump : NULL;
     int rc = 0;
     if (given) {
         if (!(out->codes = malloc(sizeof(int) * (size_t)r->n_codes))) {
@@ -257,12 +272,12 @@ int pn_acestep_song_make(pn_acestep_model *m, const pn_acestep_song_req *r, pn_a
         rc = -2;
     if (!rc) {
         rl.stage = "diffuse";
-        const int d = pn_acestep_latents(&m->core, &q, x0, relay_step, &rl, NULL, NULL);
+        const int d = pn_acestep_latents(&m->core, &q, x0, relay_step, &rl, dump, NULL);
         rc = d == PN_DIFF_OK ? 0 : d == PN_DIFF_CANCELLED ? -2 : -1;
     }
     if (!rc) {
         rl.stage = "decode", rl.done = 0, rl.total = n_tiles(T, chunk, ov);
-        rc = pn_acestep_decode(&m->core, x0, T, chunk, ov, audio, relay_count, &rl, NULL, NULL);
+        rc = pn_acestep_decode(&m->core, x0, T, chunk, ov, audio, relay_count, &rl, dump, NULL);
     }
     if (!rc && r->mode == PN_ACE_REPAINT)  /* the source's own samples outside the region (the VAE is lossy) */
         pn_ace_wave_splice(audio, ch, frames, s.pad, s.n_pad, (size_t)s.t0 * m->core.vae.hop,
