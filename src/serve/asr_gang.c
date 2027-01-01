@@ -7,8 +7,9 @@
  * One mutex per gang guards its counts and the posted calls. The runner is a thread started when someone waits and
  * none runs; it runs rounds while threads wait and then ends (a fixed one at most per gang). A member has at most
  * one call posted: it posts, signals the runner and sleeps until the call is done. The runner starts a step when
- * every member has posted or left, or when the posted calls have waited PN_ASR_GANG_WAIT_US (3 ms) with no new one:
- * a member busy on the host (the mel, tokens, the parse) does not hold the others' calls back. Encoder calls of one
+ * every member has posted or left, or when the posted calls have waited PN_ASR_GANG_WAIT_US (default 1 s) with no
+ * new one (a bound on a member stuck on the host). Waiting for all is what lets the calls stack: at 3 ms, four
+ * talkers' word lag p50 went from 12.8 s to 20.5 s on one die. Encoder calls of one
  * step run stacked too (pn_asr_encode_multi: exact where the op table says so, else one at a time). Which calls share a
  * step never changes a result (each call gets its own bits in any stacked call). PN_ASR_GANG=0: no gangs (every pass takes the model's turn alone); =1: a gang also where
  * the model cannot stack (its calls run one at a time on the runner: tests).
@@ -51,7 +52,7 @@ struct asr_gang {
     pn_asr_device_hook hook;
     unsigned long rounds;
     int most;
-    long wait_us;             /* how long posted calls wait for busy members (PN_ASR_GANG_WAIT_US, default 3000) */
+    long wait_us;             /* how long posted calls wait for busy members (PN_ASR_GANG_WAIT_US, default 1 s) */
 };
 
 static asr_gang g_gangs[GANG_MAX];
@@ -255,7 +256,7 @@ asr_gang *asr_gang_for(pn_model *model, pthread_mutex_t *lock, asr_gang_lock_fn 
         g->rounds = 0;
         g->most = 0;
         const char *w = getenv("PN_ASR_GANG_WAIT_US");
-        g->wait_us = w && atol(w) >= 0 ? atol(w) : 3000;
+        g->wait_us = w && atol(w) >= 0 ? atol(w) : 1000000;
         g->wait_us = g->wait_us < 1000000 ? g->wait_us : 1000000;
     }
     pthread_mutex_unlock(&g_table);
