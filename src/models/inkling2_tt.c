@@ -1673,9 +1673,10 @@ void pn_ik_tt_env_defaults(void) {
     setenv("FT_TT_UDRV_REGISTER_WINDOWS", "84", 0);
     setenv("PN_TT_MOE_PULL", "1", 0);
     setenv("PN_TT_GROUP_PULL", "2", 0);
-    /* Each layer's experts over 6 DRAM banks (pn_tt_moe_place_split): a visit's weight reads stop queueing on
-     * one bank; bit-exact, 4.91 -> 5.30 tok/s (measured 2027-01-01). */
-    setenv("PN_TT_MOE_EXPERT_BANKS", "6", 0);
+    /* Each layer's experts over 3 DRAM banks (pn_tt_moe_place_split): a visit's weight reads stop queueing on one bank
+     * (6 banks: 4.91 -> 5.30 tok/s, measured 2027-01-01); at 72 members 3 parts of 12 pairs keep every member's 4-pair
+     * run in one part (one descriptor, not two): bit-exact, 6.06 -> 6.13 tok/s (measured 2027-01-01). */
+    setenv("PN_TT_MOE_EXPERT_BANKS", "3", 0);
     /* Each KV group's 3 Q heads over 3 ikattn members (pn_tt_ikattn), on one TLB window a core (foundry
      * FT_TT_UDRV_ONE_BANK: the 16 more members do not fit the two-bank window budget): bit-exact, 5.29 -> 5.67 tok/s
      * (measured 2027-01-01). */

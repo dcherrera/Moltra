@@ -4,8 +4,8 @@
  * @file test_tt_inkling_defaults.c
  * @brief Inkling 2's card defaults (pn_ik_tt_env_defaults, pn_ik_tt_moe_bridge_on), no card:
  *   - unset: the MoE's completion pull (PN_TT_MOE_PULL=1), the pull on every split
- *     (PN_TT_GROUP_PULL=2), streaming reads, 84 register windows and the experts over 6 DRAM banks
- *     (PN_TT_MOE_EXPERT_BANKS=6), the attention over 24 members (PN_IK_TT_ATTN_SPLIT=3), one TLB window a
+ *     (PN_TT_GROUP_PULL=2), streaming reads, 84 register windows and the experts over 3 DRAM banks
+ *     (PN_TT_MOE_EXPERT_BANKS=3), the attention over 24 members (PN_IK_TT_ATTN_SPLIT=3), one TLB window a
  *     core (FT_TT_UDRV_ONE_BANK=1), the experts' row-0 A reads (PN_TT_MOE_A_ROW0=1) and 72 expert members
  *     (PN_TT_MOE_CORE_LIST, 72 distinct cores clear of ikattn's) are set; the bridge arms with
  *     the card scale;
@@ -77,7 +77,7 @@ static void test_unset(void)
     check(env_is("PN_TT_GROUP_PULL", "2"), "unset: the pull on every split");
     check(env_is("FT_TT_STREAM_READS", "1"), "unset: streaming reads on");
     check(env_is("FT_TT_UDRV_REGISTER_WINDOWS", "84"), "unset: 84 register windows");
-    check(env_is("PN_TT_MOE_EXPERT_BANKS", "6"), "unset: the experts over 6 banks");
+    check(env_is("PN_TT_MOE_EXPERT_BANKS", "3"), "unset: the experts over 3 banks");
     check(env_is("PN_IK_TT_ATTN_SPLIT", "3"), "unset: the attention over 3 members a group");
     check(env_is("FT_TT_UDRV_ONE_BANK", "1"), "unset: one TLB window a core");
     check(env_is("PN_TT_MOE_A_ROW0", "1"), "unset: the experts read A's row 0 only");
