@@ -149,6 +149,12 @@ struct pn_ik_tt {
      * ikattn's member 0 (its join); W_o's own await proves the chain. */
     int bridge;
     int proj_defer; /* ik_tt_project leaves the projections chained (unflushed) */
+    /* PN_IK_TT_TOKEN_BRIDGE=1: the MoE's down is not awaited; the post-MLP conv waits for it on the card (MoE member 0,
+     * whose PULL covers every member) and its own await proves it. Never two ikres descriptors in flight (pn_tt_ikres.h):
+     * the conv is awaited as before. */
+    int tbridge;
+    int moe_handed;               /* this visit's down is the post-MLP conv's gate */
+    uint64_t tb_handed, tb_awaited; /* downs proven by the conv / awaited (no proof) */
 };
 
 /* pn_ik_tt_report's stream families (ms a token). */
@@ -236,6 +242,14 @@ static const char *ik_tt_mirror_check(pn_ik_tt *t, const pn_tt_activation *a) {
     t->mirror_checked++;
     t->mirror_bad += equal == 0;
     return NULL;
+}
+
+/* The token bridge: the next ikres descriptor (the post-MLP conv) gated on the MoE's down proof. 0 handed, -1 not (await
+ * as before). */
+static int ik_tt_hand_off_down(pn_ik_tt *t) {
+    const pn_tt_residency *proof = pn_tt_moe_down_proof(t->device);
+
+    return proof ? pn_tt_ikres_gate_next(t->ikr, proof) : -1;
 }
 
 static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int *sel) {
@@ -330,7 +344,9 @@ down:
         (step = "down", pn_tt_moe_down(t->device, &t->down[il], &t->scaled, &t->out)) != 0)
         goto fail;
 down_await:
-    if ((step = "down await", pn_tt_moe_await(t->device)) != 0)
+    if (t->tbridge >= 1 && t->keep_out && ik_tt_hand_off_down(t) == 0)
+        t->moe_handed = 1; /* the post-MLP conv waits on the card; its completion settles the MoE */
+    else if ((step = "down await", pn_tt_moe_await(t->device)) != 0)
         goto fail;
     t3 = ik_now();
     if ((step = "download out", t->keep_out ? 0 : pn_tt_activation_download(t->device, &t->out, y, (uint32_t)E)) != 0)
@@ -1016,8 +1032,14 @@ static const char *ik_tt_stream_visit(pn_ik_tt *t, pn_ik_state *st, int il, int 
     ik_st_add(t, IK_ST_FCTL, t0);
     t0 = ik_now();
     t->keep_out = t->stream == 2;
-    if (ik_tt_moe(t, il, slot, NULL, t->host_e, sel) != 0)
+    if (ik_tt_moe(t, il, slot, NULL, t->host_e, sel) != 0) {
+        if (t->moe_handed) { /* handed, then a later step failed: nothing is proven */
+            t->moe_handed = 0;
+            (void)pn_tt_ikres_gate_done(t->ikr, 0);
+            (void)pn_tt_moe_settle_proven(t->device, false);
+        }
         return "MoE";
+    }
     t->keep_out = 0;
     for (int k = 0; k < hp->n_expert_used; k++)
         ids[k] = (float)sel[k];
@@ -1026,7 +1048,17 @@ static const char *ik_tt_stream_visit(pn_ik_tt *t, pn_ik_state *st, int il, int 
     t0 = ik_now();
     if (t->stream == 2) {
         ik_tt_ring(&t->ring_f[slot], order);
-        if (pn_tt_ikres_conv(t->ikr, a, c2, 1, &t->out, &t->taps_f[il], &t->hist_f[slot], order) != 0)
+        const int rc = pn_tt_ikres_conv(t->ikr, a, c2, 1, &t->out, &t->taps_f[il], &t->hist_f[slot], order);
+
+        if (t->moe_handed) { /* the conv waited for down on the card: its completion proves it, else await it */
+            const int proven = pn_tt_ikres_gate_done(t->ikr, rc == 0);
+
+            t->moe_handed = 0;
+            *(proven ? &t->tb_handed : &t->tb_awaited) += 1u;
+            if (pn_tt_moe_settle_proven(t->device, proven) != 0)
+                return "MoE";
+        }
+        if (rc != 0)
             return "post-MLP conv";
     } else { /* the MoE's output came down: the host's conv, its sum added on the card */
         float *yc = t->host_e + E;
@@ -1288,6 +1320,10 @@ int pn_ik_tt_stream(pn_ik_tt *t, int mode) {
     if (t->bridge)
         fprintf(stderr, "inkling2_tt: the bridge (level %d): the attention mix hands off to the visit's first norm%s\n",
                 t->bridge, t->bridge >= 2 ? "; projections -> ikattn_pre -> W_o hand off on the card" : "");
+    t->tbridge = getenv("PN_IK_TT_TOKEN_BRIDGE") ? (int)strtol(getenv("PN_IK_TT_TOKEN_BRIDGE"), NULL, 10) : 0;
+    if (t->tbridge)
+        fprintf(stderr, "inkling2_tt: the token bridge (level %d): the MoE's down handed to the post-MLP conv on the card\n",
+                t->tbridge);
     t->actl = getenv("PN_IK_TT_ACTL") ? (int)strtol(getenv("PN_IK_TT_ACTL"), NULL, 10) : 0;
     t->actl_check = getenv("PN_IK_TT_ACTL_CHECK") && strcmp(getenv("PN_IK_TT_ACTL_CHECK"), "0") != 0;
     if (t->actl < 0 || t->actl > 2 || (t->actl && (!t->ikctl || !t->ikctl_norms || t->bridge))) {
@@ -1893,6 +1929,9 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
         if (t->bridge)
             fprintf(stderr, "inkling2_tt: the bridge: %llu mix hand-offs proven on the card\n",
                     (unsigned long long)pn_tt_ikres_hand_offs(t->ikr));
+        if (t->tbridge)
+            fprintf(stderr, "inkling2_tt: the token bridge: %llu downs proven by the post-MLP conv, %llu awaited\n",
+                    (unsigned long long)t->tb_handed, (unsigned long long)t->tb_awaited);
         for (int k = 0; k < IK_ST_N; k++)
             fprintf(stderr, "inkling2_tt:   %-28s %8.2f ms/token\n", ik_st_name[k], 1e3 * t->st_s[k] / tokens);
         fprintf(stderr, "inkling2_tt:   visit by step: projections %.2f, gate + ikattn_pre %.2f, W_o %.2f\n",

@@ -2150,6 +2150,40 @@ int pn_tt_moe_await(pn_tt_device *device)
     return rc;
 }
 
+const pn_tt_residency *pn_tt_moe_down_proof(const pn_tt_device *device)
+{
+    const struct pn_tt_moe *moe = device ? device->moe : NULL;
+
+    if (!moe || !moe->phase_pulled || moe->phase_kind != 2u || moe->member_issued[0] == 0u || moe->census ||
+        moe->probe_us || moe->pull_verify || moe->pull_delay_us)
+        return NULL;
+    return &moe->member[0];
+}
+
+int pn_tt_moe_settle_proven(pn_tt_device *device, bool proven)
+{
+    struct pn_tt_moe *moe = device ? device->moe : NULL;
+
+    if (!moe)
+        return -1;
+    if (!proven || !moe->phase_pulled)
+        return pn_tt_moe_await(device);
+    /* member 0's PULL covered every member, and the consumer's gated descriptor completed after it */
+    for (uint32_t m = 0; m < moe->member_count; m++) {
+        if (moe->member_issued[m] != 0u)
+            pn_tt_residency_mark_settled(&moe->member[m]);
+        moe->member_issued[m] = 0u;
+    }
+    moe->phase_pulled = false;
+    moe->awaits++;
+    if (moe->down_gate) {
+        moe->down_gate = NULL;
+        if (pn_tt_eltwise_group_settle(device) != 0)
+            return -1;
+    }
+    return 0;
+}
+
 int pn_tt_moe_bridge_scale(pn_tt_device *device, uint32_t tile_count, uint32_t function)
 {
     struct pn_tt_moe *moe = device ? device->moe : NULL;
