@@ -45,6 +45,7 @@
 #include "../formats/gguf_ingot.h"
 #include "../formats/gguf_layer_bytes.h"
 #include "../models/llama.h"
+#include "../models/qwen3_asr_pass.h"
 #include "../models/qwen4exp.h"
 #include "../models/qwen4exp_serve.h"
 #include "batch_sched.h"
@@ -278,15 +279,23 @@ static int asr_pool_new(pn_model *model, pn_state *state, int max_sessions, pn_s
     *pool = NULL;
     *n = 0;
     int want = mr_asr_pool_size(max_sessions);
-    if (want < 2 || !g_transcriber_fn || !g_transcriber_fn(model))
+    if (!g_transcriber_fn || !g_transcriber_fn(model))
         return 0;
+    /* A stream in segments decodes on a second state of its own (qwen3_asr_stream.c): its KV stays on the die too. */
+    int sets = pn_asr_segment_min_s() > 0 ? 2 * want : want;
+    sets = sets < 16 ? sets : 16;
+    if (want < 2) {
+        if (sets > 1)
+            (void)pn_llama_kv_sets(model, sets);   /* the one session's second state; without it, a hand-back */
+        return 0;
+    }
     pn_state **p = calloc((size_t)want, sizeof(*p));
     int ok = p != NULL;
     if (ok)
         p[0] = state;
     for (int i = 1; ok && i < want; i++)
         ok = (p[i] = pn_state_new(model)) != NULL;
-    if (ok && pn_llama_kv_sets(model, want) != 0)
+    if (ok && pn_llama_kv_sets(model, sets) != 0)
         ok = 0;
     if (!ok) {
         asr_pool_free(p, want);
