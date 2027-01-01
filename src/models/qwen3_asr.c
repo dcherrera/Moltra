@@ -516,10 +516,36 @@ static char *join_prefix(const char *prefix, const char *gen)
     return s;
 }
 
+typedef struct {
+    const pn_qwen3_asr_model *a;
+    const float *x;
+    size_t m;
+    pn_asr_cache *cache;
+    const float **emb;
+    float **own;
+    int *n_audio, *stable;
+} features_call;
+
+static int features_direct(const pn_qwen3_asr_model *a, const float *x, size_t m, pn_asr_cache *cache,
+                           const float **emb, float **own, int *n_audio, int *stable);
+
+static int features_fn(void *arg)
+{
+    features_call *f = arg;
+    return features_direct(f->a, f->x, f->m, f->cache, f->emb, f->own, f->n_audio, f->stable);
+}
+
 /* The encoder rows of x[0, m): *emb (n_audio rows; *own when the caller frees it, else the cache's), *stable the
- * leading rows the cache kept. 0, or -1. */
+ * leading rows the cache kept; through the thread's device hook when it has one. 0, or -1. */
 static int features(const pn_qwen3_asr_model *a, const float *x, size_t m, pn_asr_cache *cache, const float **emb,
                     float **own, int *n_audio, int *stable)
+{
+    features_call f = { a, x, m, cache, emb, own, n_audio, stable };
+    return pn_asr_device_run(features_fn, &f);
+}
+
+static int features_direct(const pn_qwen3_asr_model *a, const float *x, size_t m, pn_asr_cache *cache,
+                           const float **emb, float **own, int *n_audio, int *stable)
 {
     const pn_asr_hparams *hp = &a->hp;
     const pn_asr_ops *ops = a->ops ? a->ops : pn_asr_ops_host();
@@ -562,6 +588,22 @@ static int keep_ids(const uint32_t *prefix, int n_prefix, const uint32_t *gen, i
     g_n_ids = need;
     return 0;
 }
+
+#ifdef USE_CUDA
+typedef struct {
+    pn_model *model;
+    int *resident;
+    long *handbacks;
+    uint64_t *bytes;
+} kv_stats_call;
+
+static int kv_stats_fn(void *arg)
+{
+    kv_stats_call *k = arg;
+    pn_llama_cuda_kv_stats(k->model, k->resident, k->handbacks, k->bytes);
+    return 0;
+}
+#endif
 
 static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr_model *a, const float *x, size_t m,
                             const pn_asr_opts *opts, const char *prefix, pn_asr_cache *cache, const int *draft,
@@ -625,7 +667,8 @@ static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr
         int resident = 0;
         long handbacks = 0;
         uint64_t kv_bytes = 0;
-        pn_llama_cuda_kv_stats(model, &resident, &handbacks, &kv_bytes);
+        kv_stats_call k = { model, &resident, &handbacks, &kv_bytes };
+        pn_asr_device_run(kv_stats_fn, &k);
         pn_logf("qwen3-asr die kv: %d resident, %.1f MB, %ld hand-backs\n", resident, (double)kv_bytes / 1e6,
                 handbacks);
     }

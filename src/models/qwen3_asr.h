@@ -153,6 +153,26 @@ typedef struct pn_asr_decoder {
 
 struct pn_model;
 struct pn_state;
+struct pn_llama_seq;
+
+/**
+ * A thread's device hook (pn_asr_set_device_hook): while one is set, the ASR core on that thread hands its
+ * decoder's prefill, step and verify to rows() (a pn_llama_seq each, pn_llama_rows_multi's contract) and runs its
+ * other device work (the encoder, a state reset) through exclusive(fn, arg), which returns fn(arg). A caller that
+ * stacks several threads' passes (the serve's pass rounds) runs their rows in one forward. NULL: direct calls.
+ */
+typedef struct pn_asr_device_hook {
+    void *ctx;
+    int (*rows)(void *ctx, struct pn_llama_seq *seq);
+    int (*exclusive)(void *ctx, int (*fn)(void *), void *arg);
+} pn_asr_device_hook;
+
+/** This thread's hook (NULL clears it). The hook must outlive its use. */
+void pn_asr_set_device_hook(const pn_asr_device_hook *h);
+/** This thread's hook, or NULL. */
+const pn_asr_device_hook *pn_asr_device_hook_get(void);
+/** fn(arg) through this thread's hook, or directly without one. */
+int pn_asr_device_run(int (*fn)(void *), void *arg);
 
 /**
  * The CPU decoder on a loaded dense Qwen3 / Llama model and a state of it (both stay the caller's and must outlive

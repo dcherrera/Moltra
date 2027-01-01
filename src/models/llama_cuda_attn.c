@@ -125,6 +125,7 @@ void llama_cuda_on_die_free(pn_llama_gpu *g)
         fc_graph_free(g->graph);
     g->graph = NULL;
     fc_buffer_free(g->d_pos);
+    fc_buffer_free(g->d_pos_multi);
     fc_buffer_free(g->m_scr);
     fc_buffer_free(g->l_scr);
     fc_buffer_free(g->acc_scr);
@@ -509,6 +510,31 @@ int llama_cuda_kv_bind(pn_model *model, pn_llama_gpu *g, pn_state *state, int ne
         return -1;   /* positions the device never saw: the caller hands back to the host */
     g->kv_valid = pos;
     return kv_ensure_cap(g, need);
+}
+
+void llama_cuda_kv_mark_valid(pn_llama_gpu *g, pn_llama_kv_cache *kv, int valid)
+{
+    if (g->kv_bound == kv) {
+        g->kv_valid = valid;
+        return;
+    }
+    for (int i = 0; i + 1 < g->kv_sets; i++)
+        if (g->parked[i].kv == kv)
+            g->parked[i].valid = valid;
+}
+
+int llama_cuda_multi_pos(pn_llama_gpu *g, int n)
+{
+    if (n > PN_LLAMA_MULTI_MAX)
+        return -1;
+    if (!g->d_pos_multi)
+        g->d_pos_multi = fc_buffer_alloc_ctx(g->ctx, PN_LLAMA_MULTI_MAX * sizeof(int32_t));
+    return g->d_pos_multi ? 0 : -1;
+}
+
+float llama_cuda_decode_scale(int head_dim)
+{
+    return LLAMA_CUDA_DECODE_SCALE(head_dim);
 }
 
 void pn_llama_cuda_kv_stats(const pn_model *model, int *resident, long *handbacks, uint64_t *bytes)

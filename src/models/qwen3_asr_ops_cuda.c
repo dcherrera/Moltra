@@ -69,9 +69,18 @@ typedef struct {
     int n_vecs;
     int own_fc;                                  /* fc is this table's own context */
     int sgemm;                                   /* f32 weights, cuBLAS (default); 0: PN_ASR_CUDA_GEMM=nx */
+    int rows_gemm;                               /* PN_ASR_CUDA_GEMM=rows: the f32 GEMMs row-invariant (fc_gemm_nt) */
 } asr_cuda;
 
 static fc_buffer *B(const pn_asr_buf *b) { return (fc_buffer *)b->p; }
+
+/* C[M][N] = A[M][K] . W[N][K]^T, f32: fc_gemm_nt (PN_ASR_CUDA_GEMM=rows, the shape it takes) or cuBLAS. */
+static int gemm_f32(asr_cuda *c, fc_buffer *A, fc_buffer *W, fc_buffer *C, int M, int N, int K)
+{
+    if (c->rows_gemm && fc_gemm_nt_ctx(c->fc, A, W, C, M, N, K, K * (int)sizeof(float), 0) == 0)
+        return 0;
+    return fc_sgemm_nt_ctx(c->fc, A, W, C, M, N, K);
+}
 
 /* ---- buffers ---- */
 
@@ -234,7 +243,7 @@ static int cu_gemm_bias(void *ctx, pn_asr_buf *y, const pn_asr_buf *x, const pn_
         return -1;
     const asr_dev_weight *d = w->dev;
     if (c->sgemm && d->gguf_type == GGUF_QUANT_F32) {
-        if (fc_sgemm_nt_ctx(c->fc, B(x), d->buf, B(y), rows, w->rows, w->cols) != 0)
+        if (gemm_f32(c, B(x), d->buf, B(y), rows, w->rows, w->cols) != 0)
             return -1;
     } else if (matvec_rows(c, B(y), B(x), w, rows) != 0) {
         return -1;
@@ -302,7 +311,7 @@ static int stem_conv(asr_cuda *c, fc_buffer *in, fc_buffer *out, const fc_im2col
     int pos = s->B * ho * wo, k = s->C * 9;
     if (scratch(c, &c->col, &c->col_n, (size_t)pos * k) != 0 ||
         fc_im2col_3x3s2_ctx(c->fc, in, c->col, s) != 0 ||
-        fc_sgemm_nt_ctx(c->fc, c->col, wf, out, pos, c_out, k) != 0)
+        gemm_f32(c, c->col, wf, out, pos, c_out, k) != 0)
         return -1;
     return fc_bias_gelu_erf_nx_ctx(c->fc, out, B(bias), pos, c_out, 1);
 }
@@ -347,7 +356,7 @@ static int cu_stem(void *ctx, pn_asr_buf *y, const pn_asr_buf *mel,
         stem_conv(c, c->sb, c->sa, &s3, wf[2], &w->conv_b[2], ch) != 0)
         return -1;
     /* conv_out: [n * 13][h3 * ch] x permuted W^T, no bias */
-    return fc_sgemm_nt_ctx(c->fc, c->sa, wf[3], B(y), n * w3, w->conv_out.rows, h3 * ch);
+    return gemm_f32(c, c->sa, wf[3], B(y), n * w3, w->conv_out.rows, h3 * ch);
 }
 
 /* ---- attention, position embedding ---- */
@@ -448,6 +457,7 @@ static pn_asr_ops *ops_new(fc_cuda_ctx *fc, int own_fc, char *err, size_t err_ca
     c->own_fc = own_fc;
     const char *gemm = getenv("PN_ASR_CUDA_GEMM");
     c->sgemm = !(gemm && strcmp(gemm, "nx") == 0);   /* G1c: SGEMM keeps token parity and is faster */
+    c->rows_gemm = gemm && strcmp(gemm, "rows") == 0 && fc_gemm_rows_available_ctx(fc);
     pn_asr_ops o = { "cuda", c, cu_alloc, cu_release, cu_upload, cu_download, cu_upload_weight,
                      cu_gemm_bias, cu_layer_norm_bias, cu_gelu_erf, cu_add, cu_stem,
                      cu_attn_window_bidir, cu_sinusoid_pe_add };
