@@ -510,6 +510,32 @@ int pn_llama_verify(pn_model *model, const uint32_t *tokens,
 int pn_llama_prefill_argmax(pn_model *model, const uint32_t *tokens, const float *const *embd_rows, int n_tokens,
                             int from, pn_state *state, int *argmax);
 
+/* One sequence's part of pn_llama_rows_multi. */
+#define PN_LLAMA_MULTI_MAX 16
+typedef struct pn_llama_seq {
+    pn_state *state;
+    const uint32_t *tokens;          /* n rows at state->pos (row i = embd_rows[i] when that is non-NULL) */
+    const float *const *embd_rows;
+    int n;
+    int from;                        /* >= 0: pn_llama_prefill_argmax's rows from `from` into argmax; -1: as
+                                      * pn_llama_prefill (n == 1: one decode step), the last row's logits */
+    int *argmax;
+    float *logits;                   /* n_vocab floats, when from < 0 */
+    int rc;                          /* out: 0, or -1 */
+} pn_llama_seq;
+
+/* Several sequences' calls at once: each seqs[i] as its own pn_llama_prefill / pn_llama_prefill_argmax, with the
+ * same bits and the same state->pos after it. On the die (the CUDA dense forward, row-invariant prefill, a KV set
+ * each) the rows run stacked in one forward and the one-row steps in one batched step; elsewhere, one at a time.
+ * Returns 0 when every seqs[i].rc is 0. At most PN_LLAMA_MULTI_MAX, no state twice. */
+int pn_llama_rows_multi(pn_model *model, pn_llama_seq *seqs, int n);
+/* 1 when pn_llama_rows_multi stacks this model's sequences (on the die, row-invariant prefill), else 0. */
+int pn_llama_rows_multi_ready(const pn_model *model);
+#ifdef USE_CUDA
+int pn_llama_rows_multi_cuda(pn_model *model, pn_llama_seq *seqs, int n);
+int pn_llama_rows_multi_ready_cuda(const pn_model *model);
+#endif
+
 /* ============================================================
  * Weight loading
  * ============================================================ */

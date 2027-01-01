@@ -517,7 +517,7 @@ static char *join_prefix(const char *prefix, const char *gen)
 }
 
 /* The encoder rows of x[0, m): *emb (n_audio rows; *own when the caller frees it, else the cache's), *stable the
- * leading rows the cache kept. 0, or -1. */
+ * leading rows the cache kept. The mel runs on the calling thread, the encoder through its device hook. 0, or -1. */
 static int features(const pn_qwen3_asr_model *a, const float *x, size_t m, pn_asr_cache *cache, const float **emb,
                     float **own, int *n_audio, int *stable)
 {
@@ -531,7 +531,7 @@ static int features(const pn_qwen3_asr_model *a, const float *x, size_t m, pn_as
     float *mel = malloc((size_t)hp->n_mels * (size_t)frames * sizeof(float));
     float *e = malloc((size_t)chunks * PN_ASR_CHUNK_TOKENS * (size_t)hp->out_dim * sizeof(float));
     int rc = mel && e && pn_log_mel(x, m, hp->sample_rate, hp->n_fft, hp->hop, hp->n_mels, mel) == 0 &&
-                     pn_asr_encode(ops, hp, &a->enc, mel, frames, e, n_audio) == 0
+                     pn_asr_encode_dev(ops, hp, &a->enc, mel, frames, e, n_audio) == 0
                  ? 0 : -1;
     if (rc == 0)
         dump_stage("mel.f32", mel, (size_t)hp->n_mels * (size_t)frames);
@@ -563,6 +563,22 @@ static int keep_ids(const uint32_t *prefix, int n_prefix, const uint32_t *gen, i
     return 0;
 }
 
+#ifdef USE_CUDA
+typedef struct {
+    pn_model *model;
+    int *resident;
+    long *handbacks;
+    uint64_t *bytes;
+} kv_stats_call;
+
+static int kv_stats_fn(void *arg)
+{
+    kv_stats_call *k = arg;
+    pn_llama_cuda_kv_stats(k->model, k->resident, k->handbacks, k->bytes);
+    return 0;
+}
+#endif
+
 static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr_model *a, const float *x, size_t m,
                             const pn_asr_opts *opts, const char *prefix, pn_asr_cache *cache, const int *draft,
                             int nd, int check, pn_asr_delta_fn on_delta, void *user, pn_asr_result *out, char **raw_out)
@@ -578,11 +594,13 @@ static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr
     double t0 = now_s();
     g_drafted = 0;
     g_greedy = -1;
+    pn_asr_encode_dev_take();
     if (!raw.raw || features(a, x, m, cache, &emb, &own, &n_audio, &stable) != 0 ||
         model->config.n_embd != hp->out_dim)
         goto out;
     dump_stage("enc_out.f32", emb, (size_t)n_audio * (size_t)hp->out_dim);
     out->encode_s = now_s() - t0;
+    double enc_dev_s = pn_asr_encode_dev_take();
     if (build_prompt(model, hp, n_audio, opts, &t, &audio_at) != 0)
         goto out;
     int head_n = t.n;   /* the prompt before the prefix */
@@ -615,17 +633,18 @@ static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr
     g_drafted = drafted;
     if (getenv("PN_ASR_TRACE"))   /* where a pass's time goes (live passes and the finish alike) */
         pn_logf("qwen3-asr pass: audio %.2f s, %d audio rows (%d kept), prompt %d rows, prefill %d rows %.0f ms, "
-                "encode %.0f ms, prefix %d of %d greedy, %d tokens (%d of %d drafted, %d more passes) %.0f ms "
+                "encode %.0f ms (encoder %.0f), prefix %d of %d greedy, %d tokens (%d of %d drafted, %d more passes) %.0f ms "
                 "(%.1f ms/token)\n",
                 (double)m / hp->sample_rate, n_audio, stable, t.n, t.n - keep, 1e3 * out->prefill_s,
-                1e3 * out->encode_s, agreed, n_check, out->n_tokens, drafted, nd, g_vpasses,
+                1e3 * out->encode_s, 1e3 * enc_dev_s, agreed, n_check, out->n_tokens, drafted, nd, g_vpasses,
                 1e3 * out->decode_s, out->n_tokens > 0 ? 1e3 * out->decode_s / out->n_tokens : 0.0);
 #ifdef USE_CUDA
     if (getenv("PN_ASR_TRACE") && model->forward == pn_llama_forward_cuda) {   /* the sessions' KV on the die */
         int resident = 0;
         long handbacks = 0;
         uint64_t kv_bytes = 0;
-        pn_llama_cuda_kv_stats(model, &resident, &handbacks, &kv_bytes);
+        kv_stats_call k = { model, &resident, &handbacks, &kv_bytes };
+        pn_asr_device_run(kv_stats_fn, &k);
         pn_logf("qwen3-asr die kv: %d resident, %.1f MB, %ld hand-backs\n", resident, (double)kv_bytes / 1e6,
                 handbacks);
     }

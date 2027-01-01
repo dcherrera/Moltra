@@ -2485,6 +2485,41 @@ int pn_llama_verify(pn_model *model, const uint32_t *tokens,
                                    NULL, out_logits, NULL, /*commit_pos=*/0, 0, NULL);
 }
 
+int pn_llama_rows_multi_ready(const pn_model *model) {
+#ifdef USE_CUDA
+    return model && model->forward == pn_llama_forward_cuda && pn_llama_rows_multi_ready_cuda(model);
+#else
+    (void)model;
+    return 0;
+#endif
+}
+
+/* pn_llama_rows_multi (see header contract): stacked on the die, else one call each. */
+int pn_llama_rows_multi(pn_model *model, pn_llama_seq *seqs, int n) {
+    if (!model || !seqs || n <= 0 || n > PN_LLAMA_MULTI_MAX) return -1;
+#ifdef USE_CUDA
+    if (model->forward == pn_llama_forward_cuda && n > 1)
+        return pn_llama_rows_multi_cuda(model, seqs, n);
+#endif
+    int all = 0;
+    for (int i = 0; i < n; i++) {
+        pn_llama_seq *q = &seqs[i];
+        if (q->from >= 0) {
+            q->rc = pn_llama_prefill_argmax(model, q->tokens, q->embd_rows, q->n, q->from, q->state, q->argmax);
+        } else {
+            tm_tensor *t = q->n == 1 && !(q->embd_rows && q->embd_rows[0])
+                               ? model->forward(model, q->tokens[0], q->state)
+                               : pn_llama_prefill(model, q->tokens, q->embd_rows, q->n, q->state);
+            q->rc = t && t->shape[0] == model->config.n_vocab ? 0 : -1;
+            if (q->rc == 0 && q->logits)
+                memcpy(q->logits, t->data, (size_t)model->config.n_vocab * sizeof(float));
+            if (t) tm_free(t);
+        }
+        all |= q->rc;
+    }
+    return all ? -1 : 0;
+}
+
 /* Greedy rows (see header contract): the GPU forwards' own pass, else the CPU verify pass in blocks with pos
  * committed per block. */
 int pn_llama_prefill_argmax(pn_model *model, const uint32_t *tokens, const float *const *embd_rows, int n_tokens,

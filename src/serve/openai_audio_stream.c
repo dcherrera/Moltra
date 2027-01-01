@@ -21,7 +21,9 @@
  * Several live sessions on one model (the target's pool, mr_asr_pool_size): each session takes a pool state no other
  * session holds (a dropped one whose decode still runs keeps its own), so each one's live cache and KV stay its own.
  * Their passes take turns in arrival order (turn_lock: a FIFO ticket per model lock, then the lock), so a session
- * whose decode loop relocks right away queues behind the one that waits. Without a pool, one live session borrows the
+ * whose decode loop relocks right away queues behind the one that waits. Where the model stacks several sequences
+ * in one forward (on the die), the passes waiting at once run as one round instead (asr_gang.h): each session's
+ * pass on its own thread, their decoder rows in one stacked call, each result the one it gets alone. Without a pool, one live session borrows the
  * entry's state (429 for a second).
  */
 #include "openai_audio_stream.h"
@@ -35,6 +37,8 @@
 #include <sys/socket.h>
 #include <time.h>
 
+#include "asr_backend.h"
+#include "asr_gang.h"
 #include "json_reader.h"
 #include "json_writer.h"
 #include "request_id.h"
@@ -73,20 +77,20 @@ typedef struct {
 static pass_turn g_turns[PN_AUDIO_MAX_SESSIONS];
 static pthread_cond_t g_turn = PTHREAD_COND_INITIALIZER;
 
-/* Wait for this request's turn on t's model, then take its lock. */
-static void turn_lock(const oai_audio_target *t)
+/* Wait for this request's turn on the model behind lock, then take it. */
+static void turn_lock_on(pthread_mutex_t *lock)
 {
     pthread_mutex_lock(&g_lock);
     pass_turn *q = NULL, *idle = NULL;
     for (int i = 0; i < PN_AUDIO_MAX_SESSIONS && !q; i++) {
-        if (g_turns[i].lock == t->lock)
+        if (g_turns[i].lock == lock)
             q = &g_turns[i];
         else if (!idle && g_turns[i].next == g_turns[i].serving)
             idle = &g_turns[i];   /* nobody holds or waits for a ticket on it */
     }
     if (!q && idle) {
         q = idle;
-        q->lock = t->lock;
+        q->lock = lock;
     }
 #if defined(PN_AUDIO_STREAM_RED) && PN_AUDIO_STREAM_RED == 2   /* red: no turns, the plain model lock */
     q = NULL;
@@ -97,20 +101,47 @@ static void turn_lock(const oai_audio_target *t)
             pthread_cond_wait(&g_turn, &g_lock);
     }
     pthread_mutex_unlock(&g_lock);
-    pthread_mutex_lock(t->lock);
+    pthread_mutex_lock(lock);
 }
 
-static void turn_unlock(const oai_audio_target *t)
+static void turn_unlock_on(pthread_mutex_t *lock)
 {
-    pthread_mutex_unlock(t->lock);
+    pthread_mutex_unlock(lock);
     pthread_mutex_lock(&g_lock);
     for (int i = 0; i < PN_AUDIO_MAX_SESSIONS; i++)
-        if (g_turns[i].lock == t->lock && g_turns[i].serving != g_turns[i].next) {
+        if (g_turns[i].lock == lock && g_turns[i].serving != g_turns[i].next) {
             g_turns[i].serving++;
             break;
         }
     pthread_cond_broadcast(&g_turn);
     pthread_mutex_unlock(&g_lock);
+}
+
+/* A stream call's hold on t's model: a pass round of the model's gang when its passes stack (several sessions, on
+ * the die: asr_gang.h), else the model's turn. */
+static asr_gang *gang_of(const oai_audio_target *t)
+{
+    return t->pool && t->n_pool > 1 && oai_audio_backend() == pn_asr_audio_backend()   /* the engine's own streams */
+               ? asr_gang_for(t->model, t->lock, turn_lock_on, turn_unlock_on)
+               : NULL;
+}
+
+static void turn_lock(const oai_audio_target *t)
+{
+    asr_gang *g = gang_of(t);
+    if (g)
+        asr_gang_enter(g);
+    else
+        turn_lock_on(t->lock);
+}
+
+static void turn_unlock(const oai_audio_target *t)
+{
+    asr_gang *g = gang_of(t);
+    if (g)
+        asr_gang_leave(g);
+    else
+        turn_unlock_on(t->lock);
 }
 
 static double now_s(void)

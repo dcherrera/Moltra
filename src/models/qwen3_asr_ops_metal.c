@@ -411,7 +411,7 @@ pn_asr_ops *pn_asr_ops_metal_new(const void *map, size_t map_size, char *err, si
     c->map = map;
     c->map_size = map_size;
     *o = (pn_asr_ops){ "metal", c, mt_alloc, mt_release, mt_upload, mt_download, mt_upload_weight, mt_gemm_bias,
-                       mt_layer_norm_bias, mt_gelu_erf, mt_add, mt_stem, mt_attn_window_bidir, mt_sinusoid_pe_add };
+                       mt_layer_norm_bias, mt_gelu_erf, mt_add, mt_stem, mt_attn_window_bidir, mt_sinusoid_pe_add, 0 };
     return o;
 }
 
