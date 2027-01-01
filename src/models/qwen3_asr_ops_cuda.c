@@ -41,6 +41,7 @@
 #include "../formats/gguf_ingot.h"
 #include "llama.h"
 #include "qwen3_asr_load.h"
+#include "llama_cuda_prof.h"
 
 #define ASR_STEM_CONVS 3
 #define ASR_WEIGHTS_MAX 512
@@ -101,7 +102,7 @@ static void cu_release(void *ctx, pn_asr_buf *b)
     b->n = 0;
 }
 
-static int cu_upload(void *ctx, pn_asr_buf *dst, const float *src, size_t n)
+static int cu_upload_op(void *ctx, pn_asr_buf *dst, const float *src, size_t n)
 {
     (void)ctx;
     if (!dst->p || n > dst->n)
@@ -110,7 +111,7 @@ static int cu_upload(void *ctx, pn_asr_buf *dst, const float *src, size_t n)
     return 0;
 }
 
-static int cu_download(void *ctx, float *dst, const pn_asr_buf *src, size_t n)
+static int cu_download_op(void *ctx, float *dst, const pn_asr_buf *src, size_t n)
 {
     (void)ctx;
     if (!src->p || n > src->n)
@@ -235,7 +236,7 @@ static int matvec_rows(asr_cuda *c, fc_buffer *y, fc_buffer *x, const pn_asr_wei
     }
 }
 
-static int cu_gemm_bias(void *ctx, pn_asr_buf *y, const pn_asr_buf *x, const pn_asr_weight *w,
+static int cu_gemm_bias_op(void *ctx, pn_asr_buf *y, const pn_asr_buf *x, const pn_asr_weight *w,
                         const pn_asr_buf *b, int rows)
 {
     asr_cuda *c = ctx;
@@ -254,20 +255,20 @@ static int cu_gemm_bias(void *ctx, pn_asr_buf *y, const pn_asr_buf *x, const pn_
 
 /* ---- elementwise, norm ---- */
 
-static int cu_layer_norm_bias(void *ctx, pn_asr_buf *y, const pn_asr_buf *x, const pn_asr_buf *g,
+static int cu_layer_norm_bias_op(void *ctx, pn_asr_buf *y, const pn_asr_buf *x, const pn_asr_buf *g,
                               const pn_asr_buf *b, int rows, int d, float eps)
 {
     asr_cuda *c = ctx;
     return fc_layer_norm_bias_nx_ctx(c->fc, B(x), B(g), B(b), B(y), d, rows, eps);
 }
 
-static int cu_gelu_erf(void *ctx, pn_asr_buf *x, size_t n)
+static int cu_gelu_erf_op(void *ctx, pn_asr_buf *x, size_t n)
 {
     asr_cuda *c = ctx;
     return fc_gelu_erf_ctx(c->fc, B(x), B(x), (int)n);
 }
 
-static int cu_add(void *ctx, pn_asr_buf *y, const pn_asr_buf *a, size_t n)
+static int cu_add_op(void *ctx, pn_asr_buf *y, const pn_asr_buf *a, size_t n)
 {
     asr_cuda *c = ctx;
     fc_add_ctx(c->fc, B(y), B(a), B(y), (int)n);
@@ -332,7 +333,7 @@ static int stem_weights(asr_cuda *c, const struct pn_asr_encoder_weights *w, int
     return wf[0] && wf[1] && wf[2] && wf[3] ? 0 : -1;
 }
 
-static int cu_stem(void *ctx, pn_asr_buf *y, const pn_asr_buf *mel,
+static int cu_stem_op(void *ctx, pn_asr_buf *y, const pn_asr_buf *mel,
                    const struct pn_asr_encoder_weights *w, int n, int n_mels, int chunk_frames)
 {
     asr_cuda *c = ctx;
@@ -362,7 +363,7 @@ static int cu_stem(void *ctx, pn_asr_buf *y, const pn_asr_buf *mel,
 
 /* ---- attention, position embedding ---- */
 
-static int cu_attn_window_bidir(void *ctx, pn_asr_buf *out, const pn_asr_buf *q,
+static int cu_attn_window_bidir_op(void *ctx, pn_asr_buf *out, const pn_asr_buf *q,
                                 const pn_asr_buf *k, const pn_asr_buf *v, int n_tok, int n_head,
                                 int head_dim, const int *win, int n_win)
 {
@@ -424,7 +425,7 @@ static int pe_table(asr_cuda *c, int n_tok, int d, const int *chunk_start, int n
     return c->pe ? 0 : -1;
 }
 
-static int cu_sinusoid_pe_add(void *ctx, pn_asr_buf *x, int n_tok, int d, const int *chunk_start,
+static int cu_sinusoid_pe_add_op(void *ctx, pn_asr_buf *x, int n_tok, int d, const int *chunk_start,
                               int n_chunks)
 {
     asr_cuda *c = ctx;
@@ -435,6 +436,41 @@ static int cu_sinusoid_pe_add(void *ctx, pn_asr_buf *x, int n_tok, int d, const 
         return -1;
     return fc_bias_add_nx_ctx(c->fc, B(x), c->pe, n_tok, d, c->pe_rows);
 }
+
+/* ---- the op profile (llama_cuda_prof.h): each op timed alone, the host between ops left out ---- */
+
+#define PROF_OP(name, cat, params, args)                             \
+    static int name params                                          \
+    {                                                               \
+        asr_cuda *pc = ctx;                                         \
+        pn_cuda_prof_begin(pc->fc);                                 \
+        int rc = name##_op args;                                    \
+        pn_cuda_prof_mark(pc->fc, cat);                             \
+        return rc;                                                  \
+    }
+PROF_OP(cu_upload, PF_ENC_OTHER, (void *ctx, pn_asr_buf *dst, const float *src, size_t n), (ctx, dst, src, n))
+PROF_OP(cu_download, PF_ENC_OTHER, (void *ctx, float *dst, const pn_asr_buf *src, size_t n), (ctx, dst, src, n))
+PROF_OP(cu_gemm_bias, PF_ENC_GEMM,
+        (void *ctx, pn_asr_buf *y, const pn_asr_buf *x, const pn_asr_weight *w, const pn_asr_buf *b, int rows),
+        (ctx, y, x, w, b, rows))
+PROF_OP(cu_layer_norm_bias, PF_ENC_OTHER,
+        (void *ctx, pn_asr_buf *y, const pn_asr_buf *x, const pn_asr_buf *g, const pn_asr_buf *b, int rows, int d,
+         float eps),
+        (ctx, y, x, g, b, rows, d, eps))
+PROF_OP(cu_gelu_erf, PF_ENC_OTHER, (void *ctx, pn_asr_buf *x, size_t n), (ctx, x, n))
+PROF_OP(cu_add, PF_ENC_OTHER, (void *ctx, pn_asr_buf *y, const pn_asr_buf *a, size_t n), (ctx, y, a, n))
+PROF_OP(cu_stem, PF_ENC_STEM,
+        (void *ctx, pn_asr_buf *y, const pn_asr_buf *mel, const struct pn_asr_encoder_weights *w, int n, int n_mels,
+         int chunk_frames),
+        (ctx, y, mel, w, n, n_mels, chunk_frames))
+PROF_OP(cu_attn_window_bidir, PF_ENC_ATTN,
+        (void *ctx, pn_asr_buf *out, const pn_asr_buf *q, const pn_asr_buf *k, const pn_asr_buf *v, int n_tok,
+         int n_head, int head_dim, const int *win, int n_win),
+        (ctx, out, q, k, v, n_tok, n_head, head_dim, win, n_win))
+PROF_OP(cu_sinusoid_pe_add, PF_ENC_OTHER,
+        (void *ctx, pn_asr_buf *x, int n_tok, int d, const int *chunk_start, int n_chunks),
+        (ctx, x, n_tok, d, chunk_start, n_chunks))
+#undef PROF_OP
 
 /* ---- the table ---- */
 
