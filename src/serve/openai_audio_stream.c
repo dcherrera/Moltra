@@ -23,7 +23,9 @@
  * Their passes take turns in arrival order (turn_lock: a FIFO ticket per model lock, then the lock), so a session
  * whose decode loop relocks right away queues behind the one that waits. Where the model stacks several sequences
  * in one forward (on the die), the passes waiting at once run as one round instead (asr_gang.h): each session's
- * pass on its own thread, their decoder rows in one stacked call, each result the one it gets alone. Without a pool, one live session borrows the
+ * pass on its own thread, their decoder rows in one stacked call, each result the one it gets alone. With several
+ * copies of the model (replicas on other dies) an open goes to the copy with the fewest live sessions and every
+ * later request of the session to the copy its stream runs on. Without a pool, one live session borrows the
  * entry's state (429 for a second).
  */
 #include "openai_audio_stream.h"
@@ -749,6 +751,62 @@ void oai_audio_session_request(int client_fd, const oai_audio_target *target, co
     }
 }
 
+/* Live sessions whose stream runs on `model` (g_lock not held). */
+static int live_on(const pn_model *model)
+{
+    int n = 0;
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < PN_AUDIO_MAX_SESSIONS; i++)
+        n += g_sessions[i].id[0] && !g_sessions[i].doomed && g_sessions[i].model == model;
+    pthread_mutex_unlock(&g_lock);
+    return n;
+}
+
+/* The session's model (NULL: no such session). */
+static pn_model *session_model(const char *id)
+{
+    pn_model *m = NULL;
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < PN_AUDIO_MAX_SESSIONS && !m; i++)
+        if (g_sessions[i].id[0] && strcmp(g_sessions[i].id, id) == 0)
+            m = g_sessions[i].model;
+    pthread_mutex_unlock(&g_lock);
+    return m;
+}
+
+/* Several copies of the routed model (replicas on other dies): a session's requests go to the copy its stream runs
+ * on, an open to the copy with the fewest live sessions (ties to the first loaded). `entry` is held; the one returned
+ * is held instead. */
+static mr_entry *pick_replica(mr_registry *reg, mr_entry *entry, const char *id)
+{
+    mr_entry *all[MR_MAX_MODELS];
+#if defined(PN_AUDIO_STREAM_RED) && PN_AUDIO_STREAM_RED == 3   /* red: every request to the routed (first) copy */
+    int n = 0, best = -1, fewest = 0;
+#else
+    int n = mr_acquire_replicas(reg, entry->name, all, MR_MAX_MODELS), best = -1, fewest = 0;
+#endif
+    pn_model *want = id[0] ? session_model(id) : NULL;
+    for (int i = 0; i < n; i++) {
+        int live = want ? 0 : live_on(all[i]->model);
+        if (want ? all[i]->model == want : best < 0 || live < fewest) {
+            best = i;
+            fewest = live;
+            if (want)
+                break;
+        }
+    }
+    if (best < 0) {   /* one copy, or the session's is gone: the routed one */
+        for (int i = 0; i < n; i++)
+            mr_release(reg, all[i]);
+        return entry;
+    }
+    for (int i = 0; i < n; i++)
+        if (i != best)
+            mr_release(reg, all[i]);
+    mr_release(reg, entry);
+    return all[best];
+}
+
 void oai_handle_transcription_sessions(int client_fd, mr_registry *reg, const hs_request *req)
 {
     char id[SID_MAX], action[16], name[128] = "";
@@ -770,6 +828,7 @@ void oai_handle_transcription_sessions(int client_fd, mr_registry *reg, const hs
     mr_entry *entry = oai_audio_route(client_fd, reg, name);
     if (!entry)
         return;
+    entry = pick_replica(reg, entry, id);
     oai_audio_target target = { entry->name, entry->model, entry->state, &entry->gen_lock, entry->asr_states,
                                 entry->n_asr_states };
     oai_audio_session_request(client_fd, &target, req);
