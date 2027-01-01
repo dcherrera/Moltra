@@ -35,7 +35,7 @@
 #include <string.h>
 
 #define MULTI_MAX PN_LLAMA_MULTI_MAX
-#define MULTI_HEAD_ROWS 32     /* rows a head launch */
+#define MULTI_HEAD_ROWS 64     /* rows a head launch: one whole GEMM row tile */
 
 typedef struct {
     fc_buffer *k[LLAMA_CUDA_MULTI_LAYERS], *v[LLAMA_CUDA_MULTI_LAYERS];
@@ -182,8 +182,16 @@ static int rows_multi(pn_model *model, pn_llama_gpu *g, pn_llama_seq *s, int n)
     int *hr = malloc((size_t)chunk * sizeof(int));
     int **am = malloc((size_t)chunk * sizeof(int *));
     float **lg = malloc((size_t)chunk * sizeof(float *));
+    int *hs = malloc((size_t)chunk * sizeof(int)), *hi = malloc((size_t)chunk * sizeof(int));
+    int missed[PN_LLAMA_MULTI_MAX] = { 0 }, n_expect[PN_LLAMA_MULTI_MAX];
+    const int *expect[PN_LLAMA_MULTI_MAX];
     segment sg[MULTI_MAX + 1];
-    if (!kv || !hr || !am || !lg || llama_cuda_batch_reserve(g, chunk) != 0 || bind_all(model, g, s, n, kv) != 0)
+    for (int i = 0; i < n; i++) {   /* a verify's expected leading tokens: its head stops at the first miss */
+        expect[i] = s[i].from >= 0 ? s[i].expect : NULL;
+        n_expect[i] = expect[i] ? s[i].n_expect : 0;
+    }
+    if (!kv || !hr || !am || !lg || !hs || !hi || llama_cuda_batch_reserve(g, chunk) != 0 ||
+        bind_all(model, g, s, n, kv) != 0)
         goto out;
     int si = 0, sj = 0;   /* the next row to stage: sequence si, its row sj */
     for (int r0 = 0; r0 < total; r0 += chunk) {
@@ -212,13 +220,15 @@ static int rows_multi(pn_model *model, pn_llama_gpu *g, pn_llama_seq *s, int n)
                 if (q->from >= 0 ? j >= q->from : j == q->n - 1) {
                     hr[nh] = sg[k].c0 + (j - sg[k].j0);
                     am[nh] = q->from >= 0 ? &q->argmax[j - q->from] : NULL;
+                    hs[nh] = sg[k].seq;
+                    hi[nh] = q->from >= 0 ? j - q->from : -1;
                     lg[nh++] = q->from >= 0 ? NULL : q->logits;
                 }
         }
         if (nh > 0) {
             fc_rms_norm_nx_ctx(g->ctx, g->batch.x, g->output_norm, g->batch.normed, g->n_embd,
                                model->config.rms_norm_eps, c);
-            if (head_rows(model, g, hr, nh, am, lg) != 0)
+            if (llama_cuda_head_rows_until(g, hr, nh, am, lg, hs, hi, expect, n_expect, missed) != 0)
                 goto out;
         }
         for (int k = 0; k < ns; k++)
@@ -235,6 +245,8 @@ out:
     free(hr);
     free(am);
     free(lg);
+    free(hs);
+    free(hi);
     return rc;
 }
 
@@ -333,7 +345,8 @@ out:
 static void one(pn_model *model, pn_llama_seq *s)
 {
     if (s->from >= 0) {
-        s->rc = pn_llama_prefill_argmax(model, s->tokens, s->embd_rows, s->n, s->from, s->state, s->argmax);
+        s->rc = pn_llama_prefill_argmax_until(model, s->tokens, s->embd_rows, s->n, s->from, s->expect, s->n_expect,
+                                              s->state, s->argmax);
         return;
     }
     tm_tensor *t = pn_llama_prefill(model, s->tokens, s->embd_rows, s->n, s->state);

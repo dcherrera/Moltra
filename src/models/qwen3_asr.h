@@ -149,9 +149,11 @@ typedef struct pn_asr_decoder {
     /* Append one token; its logits out and, when hidden_out is not NULL, its final-normed hidden state. */
     int (*step)(void *ctx, uint32_t token, float *logits, float *hidden_out);
     /* Append n rows (as prefill: embd and use_embd may be NULL) in one batched pass; argmax[i - from] = the greedy
-     * token after row i for i in [from, n). 0, or -1 (NULL or -1: none; the caller rewinds state->pos and steps). */
+     * token after row i for i in [from, n). With expect (n_expect of them; NULL: none) only the leading run of
+     * argmax[0, n_expect) equal to expect is wanted: after the first that differs, the rest of [0, n_expect) may be
+     * -1 (pn_llama_prefill_argmax_until). 0, or -1 (NULL or -1: none; the caller rewinds state->pos and steps). */
     int (*verify)(void *ctx, const uint32_t *tokens, const float *embd, const unsigned char *use_embd, int n,
-                  int from, int *argmax);
+                  int from, const int *expect, int n_expect, int *argmax);
 } pn_asr_decoder;
 
 struct pn_model;

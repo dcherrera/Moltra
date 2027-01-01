@@ -78,11 +78,11 @@ double pn_asr_encode_dev_take(void)
 }
 
 /* The hook's rows() for one call: the rows as pn_llama_rows_multi reads them. */
-static int hook_rows(pn_state *st, const uint32_t *tokens, const float *const *rows, int n, int from, int *argmax,
-                     float *logits)
+static int hook_rows(pn_state *st, const uint32_t *tokens, const float *const *rows, int n, int from,
+                     const int *expect, int n_expect, int *argmax, float *logits)
 {
     pn_llama_seq q = { .state = st, .tokens = tokens, .embd_rows = rows, .n = n, .from = from, .argmax = argmax,
-                       .logits = logits, .rc = -1 };
+                       .expect = expect, .n_expect = n_expect, .logits = logits, .rc = -1 };
     int rc = g_hook->rows(g_hook->ctx, &q);
     return rc == 0 && q.rc == 0 ? 0 : -1;
 }
@@ -140,7 +140,7 @@ static int dec_prefill(void *ctx, const uint32_t *tokens, const float *embd, con
         for (int i = 0, k = 0; rows && embd && use_embd && i < n; i++)
             rows[i] = use_embd[i] ? embd + (size_t)k++ * (size_t)d : NULL;
         if (rows)
-            rc = hook_rows(c->st, tokens, rows, n, -1, NULL, logits);
+            rc = hook_rows(c->st, tokens, rows, n, -1, NULL, 0, NULL, logits);
         free(rows);
         if (rc == 0)
             return 0;
@@ -203,7 +203,7 @@ static int step_fn(void *arg)
 static int dec_step(void *ctx, uint32_t token, float *logits, float *hidden_out)
 {
     cpu_dec *c = ctx;
-    if (g_hook && !hidden_out && logits && hook_rows(c->st, &token, NULL, 1, -1, NULL, logits) == 0)
+    if (g_hook && !hidden_out && logits && hook_rows(c->st, &token, NULL, 1, -1, NULL, 0, NULL, logits) == 0)
         return 0;
     if (g_hook) {
         step_call p = { c, token, logits, hidden_out };
@@ -223,7 +223,7 @@ static int step_direct(cpu_dec *c, uint32_t token, float *logits, float *hidden_
 }
 
 static int dec_verify(void *ctx, const uint32_t *tokens, const float *embd, const unsigned char *use_embd, int n,
-                      int from, int *argmax)
+                      int from, const int *expect, int n_expect, int *argmax)
 {
     cpu_dec *c = ctx;
     int d = c->m->config.n_embd, rc = -1;
@@ -233,9 +233,9 @@ static int dec_verify(void *ctx, const uint32_t *tokens, const float *embd, cons
     for (int i = 0, k = 0; embd && use_embd && i < n; i++)
         rows[i] = use_embd[i] ? embd + (size_t)k++ * (size_t)d : NULL;
     if (g_hook)
-        rc = hook_rows(c->st, tokens, rows, n, from, argmax, NULL);
+        rc = hook_rows(c->st, tokens, rows, n, from, expect, n_expect, argmax, NULL);
     else
-        rc = pn_llama_prefill_argmax(c->m, tokens, rows, n, from, c->st, argmax);
+        rc = pn_llama_prefill_argmax_until(c->m, tokens, rows, n, from, expect, n_expect, c->st, argmax);
     free(rows);
     return rc;
 }

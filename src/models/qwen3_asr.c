@@ -347,6 +347,9 @@ static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok
     uint32_t *pv = check || nc > 0 ? malloc((size_t)rows_n * sizeof(uint32_t)) : NULL;
     unsigned char *pu = pv ? calloc((size_t)rows_n, 1) : NULL;
     int *g = pu ? malloc((size_t)(rows_n - from) * sizeof(int)) : NULL;   /* g[i]: the greedy after row from + i */
+    int *ex = check && g ? malloc((size_t)n_prefix * sizeof(int)) : NULL;   /* the prefix: g's expected leading run */
+    for (int i = 0; ex && i < n_prefix; i++)
+        ex[i] = (int)t->v[split + 1 + i];
     int ok = keep > 0 || dec.reset(dec.ctx) == 0;
     const float *emb_k = emb + (size_t)skip_audio * (size_t)dec.d_model;
     if (ok && g) {
@@ -355,7 +358,7 @@ static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok
             pv[t->n - keep + i] = (uint32_t)draft[dp + i];
         memcpy(pu, use + keep, (size_t)(t->n - keep));
         int p0 = st->pos;
-        if (dec.verify(dec.ctx, pv, emb_k, pu, rows_n, from, g) == 0) {
+        if (dec.verify(dec.ctx, pv, emb_k, pu, rows_n, from, ex, ex ? n_prefix : 0, g) == 0) {
             int last = t->n - 1 - keep - from;   /* g[last]: the greedy after the prompt */
             if (check) {
                 int a = 0;
@@ -381,6 +384,7 @@ static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok
     free(use);
     free(pv);
     free(pu);
+    free(ex);
     *prefill_s = now_s() - t0;
     int n = ok ? 0 : -1;
     if (ok)
@@ -416,7 +420,7 @@ static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok
             for (int k = 0; k < b; k++)
                 rows[1 + k] = (uint32_t)draft[j + k];
             g_vpasses++;
-            if (dec.verify(dec.ctx, rows, NULL, NULL, b + 1, 0, am) == 0) {
+            if (dec.verify(dec.ctx, rows, NULL, NULL, b + 1, 0, NULL, 0, am) == 0) {
                 for (; i < b && am[i] == draft[j + i] && !is_stop(hp, (uint32_t)am[i]); i++) {
                     if ((stop = emit(m, raw, fn, user, am[i]) != 0))
                         break;
