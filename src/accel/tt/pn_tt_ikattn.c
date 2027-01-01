@@ -125,6 +125,16 @@ static int ikattn_arm_member(pn_tt_ikattn *a, uint32_t g) {
         pn_tt_residency_release(m);
         return -1;
     }
+    if (a->pre) { /* ikattn_pre's two sync words zero before the boot: L1 outlives a process (foundry ft_tt_op_ikattn.h) */
+        const uint32_t zero[2] = {0u, 0u}, sync = ft_tt_op_ikattn_pre_sync_address(placed);
+
+        if (!sync || a->device->runtime.noc.write(a->device->runtime.noc.user, m->core_x, m->core_y, sync, zero,
+                                                  sizeof(zero)) != FT_TT_OK) {
+            fprintf(stderr, "pn_tt: ikattn_pre's sync words on core %u could not be cleared\n", a->core[g]);
+            pn_tt_residency_release(m);
+            return -1;
+        }
+    }
     return pn_tt_start_family(m) ? 0 : -1;
 }
 
