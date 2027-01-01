@@ -516,36 +516,10 @@ static char *join_prefix(const char *prefix, const char *gen)
     return s;
 }
 
-typedef struct {
-    const pn_qwen3_asr_model *a;
-    const float *x;
-    size_t m;
-    pn_asr_cache *cache;
-    const float **emb;
-    float **own;
-    int *n_audio, *stable;
-} features_call;
-
-static int features_direct(const pn_qwen3_asr_model *a, const float *x, size_t m, pn_asr_cache *cache,
-                           const float **emb, float **own, int *n_audio, int *stable);
-
-static int features_fn(void *arg)
-{
-    features_call *f = arg;
-    return features_direct(f->a, f->x, f->m, f->cache, f->emb, f->own, f->n_audio, f->stable);
-}
-
 /* The encoder rows of x[0, m): *emb (n_audio rows; *own when the caller frees it, else the cache's), *stable the
- * leading rows the cache kept; through the thread's device hook when it has one. 0, or -1. */
+ * leading rows the cache kept. The mel runs on the calling thread, the encoder through its device hook. 0, or -1. */
 static int features(const pn_qwen3_asr_model *a, const float *x, size_t m, pn_asr_cache *cache, const float **emb,
                     float **own, int *n_audio, int *stable)
-{
-    features_call f = { a, x, m, cache, emb, own, n_audio, stable };
-    return pn_asr_device_run(features_fn, &f);
-}
-
-static int features_direct(const pn_qwen3_asr_model *a, const float *x, size_t m, pn_asr_cache *cache,
-                           const float **emb, float **own, int *n_audio, int *stable)
 {
     const pn_asr_hparams *hp = &a->hp;
     const pn_asr_ops *ops = a->ops ? a->ops : pn_asr_ops_host();
@@ -557,7 +531,7 @@ static int features_direct(const pn_qwen3_asr_model *a, const float *x, size_t m
     float *mel = malloc((size_t)hp->n_mels * (size_t)frames * sizeof(float));
     float *e = malloc((size_t)chunks * PN_ASR_CHUNK_TOKENS * (size_t)hp->out_dim * sizeof(float));
     int rc = mel && e && pn_log_mel(x, m, hp->sample_rate, hp->n_fft, hp->hop, hp->n_mels, mel) == 0 &&
-                     pn_asr_encode(ops, hp, &a->enc, mel, frames, e, n_audio) == 0
+                     pn_asr_encode_dev(ops, hp, &a->enc, mel, frames, e, n_audio) == 0
                  ? 0 : -1;
     if (rc == 0)
         dump_stage("mel.f32", mel, (size_t)hp->n_mels * (size_t)frames);

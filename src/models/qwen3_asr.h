@@ -173,6 +173,9 @@ void pn_asr_set_device_hook(const pn_asr_device_hook *h);
 const pn_asr_device_hook *pn_asr_device_hook_get(void);
 /** fn(arg) through this thread's hook, or directly without one. */
 int pn_asr_device_run(int (*fn)(void *), void *arg);
+/** pn_asr_encode through this thread's device hook (the mel and the rest of the host work stay on the thread). */
+int pn_asr_encode_dev(const pn_asr_ops *ops, const pn_asr_hparams *hp, const struct pn_asr_encoder_weights *w,
+                      const float *mel, int n_frames, float *out, int *n_tok);
 
 /**
  * The CPU decoder on a loaded dense Qwen3 / Llama model and a state of it (both stay the caller's and must outlive

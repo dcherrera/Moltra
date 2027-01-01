@@ -44,6 +44,29 @@ int pn_asr_device_run(int (*fn)(void *), void *arg)
     return g_hook ? g_hook->exclusive(g_hook->ctx, fn, arg) : fn(arg);
 }
 
+typedef struct {
+    const pn_asr_ops *ops;
+    const pn_asr_hparams *hp;
+    const struct pn_asr_encoder_weights *w;
+    const float *mel;
+    int n_frames;
+    float *out;
+    int *n_tok;
+} encode_call;
+
+static int encode_fn(void *arg)
+{
+    encode_call *e = arg;
+    return pn_asr_encode(e->ops, e->hp, e->w, e->mel, e->n_frames, e->out, e->n_tok);
+}
+
+int pn_asr_encode_dev(const pn_asr_ops *ops, const pn_asr_hparams *hp, const struct pn_asr_encoder_weights *w,
+                      const float *mel, int n_frames, float *out, int *n_tok)
+{
+    encode_call e = { ops, hp, w, mel, n_frames, out, n_tok };
+    return pn_asr_device_run(encode_fn, &e);
+}
+
 /* The hook's rows() for one call: the rows as pn_llama_rows_multi reads them. */
 static int hook_rows(pn_state *st, const uint32_t *tokens, const float *const *rows, int n, int from, int *argmax,
                      float *logits)
