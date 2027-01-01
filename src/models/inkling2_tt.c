@@ -1658,6 +1658,12 @@ static int ik_tt_place_layer(pn_ik_tt *t, int il, int *format) {
                : pn_tt_moe_place_nvfp4_experts(t->device, gate_up, down, &t->gate_up[il], &t->down[il]);
 }
 
+/* Inkling's 72 expert members (pn_ik_tt_env_defaults) */
+#define IK_TT_MOE_CORES_DEFAULT                                                                                  \
+    "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,"      \
+    "38,39,40,41,42,43,44,45,46,47,64,65,66,67,68,69,70,76,77,78,79,80,81,113,114,115,116,117,118,119,136,137,"     \
+    "138,139"
+
 void pn_ik_tt_env_defaults(void) {
     /* Transport, measured bit-exact and fastest: streaming card reads, 84 register windows (the MoE + dense members'
      * working set). The MoE's completion pull (each member's done word zeroed at arm) and the pull on every eltwise /
@@ -1675,6 +1681,14 @@ void pn_ik_tt_env_defaults(void) {
      * (measured 2027-01-01). */
     setenv("PN_IK_TT_ATTN_SPLIT", "3", 0);
     setenv("FT_TT_UDRV_ONE_BANK", "1", 0);
+    /* The experts read each A tile's row 0 only (foundry FT_TT_MOE_A_ROW0): 64 B a tile on every column pass instead
+     * of 2 KB; bit-exact (measured 2027-01-01). */
+    setenv("PN_TT_MOE_A_ROW0", "1", 0);
+    /* 72 expert members: every member 4 gate/up pairs of the 288 and 1 down column of the 72, so a visit's busiest
+     * member does 864 weight tiles, not 1,440 (48 members). The cores are clear of every other role's (the eltwise
+     * split's 48, 49, 112; ikattn 50-57 and 120-135; ikres 63; dense 96-111) and need one TLB window a core;
+     * bit-exact, +7.4% (measured 2027-01-01). PN_TT_MOE_CORE_LIST set by the operator wins. */
+    setenv("PN_TT_MOE_CORE_LIST", IK_TT_MOE_CORES_DEFAULT, 0);
 }
 
 int pn_ik_tt_moe_bridge_on(int card_scale) {
