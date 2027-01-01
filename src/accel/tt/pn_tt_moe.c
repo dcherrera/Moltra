@@ -136,6 +136,8 @@ struct pn_tt_moe {
     bool red_list_shift;  /**< RED moe_list_shift: every rows-mode list entry + 1 */
     bool red_down_offset; /**< RED moe_down_offset: the NVFP4 down reads the expert's w13 */
     bool red_mx_stride_off; /**< RED moe_mx_stride_off: the MXFP8 stride two tiles long */
+    uint32_t a_row0;        /**< PN_TT_MOE_A_ROW0: the NVFP4 / MXFP8 readers read A's row 0 only (kMatmulRow0), and
+                             *   RED moe_a_row0_face1 (bit 11): its face-1 half never lands */
     pn_tt_moe_param_cache *cache[PN_TT_MOE_MAX_MEMBERS]; /**< NULL = PN_TT_MOE_PARAM_CACHE=0 */
     bool pull;            /**< the pull table is armed on member 0 */
     bool phase_pulled;    /**< this phase's member 0 carries the PULL: await it alone */
@@ -1171,8 +1173,11 @@ static void moe_read_reds(struct pn_tt_moe *moe)
     moe->red_list_shift = pn_tt_red("moe_list_shift");
     moe->red_down_offset = pn_tt_red("moe_down_offset");
     moe->red_mx_stride_off = pn_tt_red("moe_mx_stride_off");
+    moe->a_row0 = pn_tt_env_u32("PN_TT_MOE_A_ROW0", 0u) != 0u ? FT_TT_MOE_A_ROW0 : 0u;
+    if (moe->a_row0 && pn_tt_red("moe_a_row0_face1"))
+        moe->a_row0 |= FT_TT_MOE_A_ROW0_RED;
     if (moe->red_bits || moe->red_idx_shift || moe->red_stride_off || moe->red_pull_skip ||
-        moe->red_list_shift || moe->red_down_offset || moe->red_mx_stride_off ||
+        moe->red_list_shift || moe->red_down_offset || moe->red_mx_stride_off || (moe->a_row0 & FT_TT_MOE_A_ROW0_RED) ||
         pn_tt_red("bfp6_expand_bit") || pn_tt_red("nvfp4_lut_bit"))
         fprintf(stderr, "pn_tt: MoE RED ARM armed — this run's tokens are WRONG on purpose\n");
 }
@@ -1675,7 +1680,7 @@ int pn_tt_moe_gate_up_act(pn_tt_device *device, const pn_tt_moe_stack *gate_up,
                       (uint16_t)device->dram[act_out->bank].x,
                       (uint16_t)device->dram[act_out->bank].y,
                       act_out->address + (rank * pairs + column) * PN_TT_MOE_BF16_TILE,
-                      ftmoe_flags(rank));
+                      ftmoe_flags(rank) | moe->a_row0);
             /* Column blocks of two (one pair a pass), the epilogue on. */
             w[FT_TT_QUEUE_MATMUL_COLUMN_BLOCK] = 2u | FT_TT_NVFP4_SWIGLU | (mx ? FT_TT_MXFP8_FLAG : 0u);
             cell += run;
@@ -1753,7 +1758,8 @@ int pn_tt_moe_down(pn_tt_device *device, const pn_tt_moe_stack *down,
             }
             moe_words(words[m][count[m]], moe->depth, moe->shape.k * down->tile_rows, run, ax, ay, a, bx, by,
                       b - red_back, (uint16_t)device->dram[out->bank].x, (uint16_t)device->dram[out->bank].y,
-                      out->address + column * PN_TT_MOE_BF16_TILE, ftmoe_flags(0u) | FT_TT_MOE_FLAG_K_EXPERTS);
+                      out->address + column * PN_TT_MOE_BF16_TILE,
+                      ftmoe_flags(0u) | FT_TT_MOE_FLAG_K_EXPERTS | (nvfp4 ? moe->a_row0 : 0u));
             if (nvfp4)
                 words[m][count[m]][FT_TT_QUEUE_MATMUL_COLUMN_BLOCK] = 1u | (mx ? FT_TT_MXFP8_FLAG : 0u);
             count[m]++;
