@@ -461,7 +461,7 @@ static pn_asr_ops *ops_new(fc_cuda_ctx *fc, int own_fc, char *err, size_t err_ca
     c->rows_gemm = !(gemm && (strcmp(gemm, "nx") == 0 || strcmp(gemm, "sgemm") == 0)) && fc_gemm_rows_available_ctx(fc);
     pn_asr_ops o = { "cuda", c, cu_alloc, cu_release, cu_upload, cu_download, cu_upload_weight,
                      cu_gemm_bias, cu_layer_norm_bias, cu_gelu_erf, cu_add, cu_stem,
-                     cu_attn_window_bidir, cu_sinusoid_pe_add };
+                     cu_attn_window_bidir, cu_sinusoid_pe_add, 0 };
     o.rows_invariant = c->rows_gemm;   /* fc_gemm_nt, per-row norms and bias, per-window attention */
     c->ops = o;
     return &c->ops;
