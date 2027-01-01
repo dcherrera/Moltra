@@ -37,6 +37,7 @@
 #include <sys/socket.h>
 #include <time.h>
 
+#include "asr_backend.h"
 #include "asr_gang.h"
 #include "json_reader.h"
 #include "json_writer.h"
@@ -120,7 +121,9 @@ static void turn_unlock_on(pthread_mutex_t *lock)
  * the die: asr_gang.h), else the model's turn. */
 static asr_gang *gang_of(const oai_audio_target *t)
 {
-    return t->pool && t->n_pool > 1 ? asr_gang_for(t->model, t->lock, turn_lock_on, turn_unlock_on) : NULL;
+    return t->pool && t->n_pool > 1 && oai_audio_backend() == pn_asr_audio_backend()   /* the engine's own streams */
+               ? asr_gang_for(t->model, t->lock, turn_lock_on, turn_unlock_on)
+               : NULL;
 }
 
 static void turn_lock(const oai_audio_target *t)
