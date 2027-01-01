@@ -352,6 +352,35 @@ static void consider(sub_choice *best, const sub_choice *cand)
         *best = *cand;
 }
 
+static int flac_exhaustive;   /* pn_flac_set_search */
+
+void pn_flac_set_search(int exhaustive) { flac_exhaustive = exhaustive != 0; }
+
+/* A residual's Rice bits estimated in one pass (one parameter from its mean): enough to rank predictors. */
+static uint64_t rice_estimate(const int32_t *res, size_t n)
+{
+    uint64_t sum = 0;
+    int k = 0;
+    for (size_t i = 0; i < n; i++)
+        sum += zigzag(res[i]);
+    while (k < 30 && ((uint64_t)n << (k + 1)) < sum)
+        k++;
+#if defined(PN_FLAC_RED) && PN_FLAC_RED == 2   /* red: every predictor looks free */
+    return 0;
+#endif
+    return (uint64_t)n * (uint64_t)(k + 1) + (sum >> k) + 10;   /* + the method, order and parameter fields */
+}
+
+/* A candidate's residual bits: every partition order exactly (the exhaustive search), else the estimate (the
+ * exact plan is made for the winner only). */
+static uint64_t residual_bits(const int32_t *res, size_t n, int order, rice_plan *plan)
+{
+    if (!flac_exhaustive)
+        return rice_estimate(res, n - (size_t)order);
+    rice_choose(res, n, order, plan);
+    return plan->bits;
+}
+
 static void choose_subframe(const int32_t *x, size_t n, int bits, int32_t *res, sub_choice *best)
 {
     double r[FLAC_MAX_LPC + 1], coeffs[FLAC_MAX_LPC][FLAC_MAX_LPC];
@@ -369,14 +398,14 @@ static void choose_subframe(const int32_t *x, size_t n, int bits, int32_t *res, 
         best->bits = (uint64_t)bits;
         return;
     }
+    const sub_choice verbatim = *best;
     for (int order = 0; order <= FLAC_MAX_FIXED && (size_t)order < n; order++) {
         memset(&cand, 0, sizeof(cand));
         if (fixed_residual(x, n, order, res) != 0)
             continue;
         cand.kind = SUB_FIXED;
         cand.order = order;
-        rice_choose(res, n, order, &cand.rice);
-        cand.bits = (uint64_t)order * (uint64_t)bits + cand.rice.bits;
+        cand.bits = (uint64_t)order * (uint64_t)bits + residual_bits(res, n, order, &cand.rice);
         consider(best, &cand);
     }
     max_lpc = n > FLAC_MAX_LPC ? FLAC_MAX_LPC : (int)n - 1;
@@ -390,10 +419,22 @@ static void choose_subframe(const int32_t *x, size_t n, int bits, int32_t *res, 
         if (lpc_quantize(coeffs[order - 1], order, precision, cand.qlp, &cand.shift) != 0 ||
             lpc_residual(x, n, cand.qlp, order, cand.shift, res) != 0)
             continue;
-        rice_choose(res, n, order, &cand.rice);
-        cand.bits = (uint64_t)order * (uint64_t)(bits + precision) + 9 + cand.rice.bits;
+        cand.bits = (uint64_t)order * (uint64_t)(bits + precision) + 9 + residual_bits(res, n, order, &cand.rice);
         consider(best, &cand);
     }
+    if (flac_exhaustive || best->kind == SUB_VERBATIM)
+        return;
+    /* the estimate's winner: its residual again and its exact partition plan; verbatim when that is no smaller */
+    if (best->kind == SUB_FIXED)
+        fixed_residual(x, n, best->order, res);
+    else
+        lpc_residual(x, n, best->qlp, best->order, best->shift, res);
+    rice_choose(res, n, best->order, &best->rice);
+    const uint64_t head = best->kind == SUB_FIXED ? (uint64_t)best->order * (uint64_t)bits
+                                                  : (uint64_t)best->order * (uint64_t)(bits + precision) + 9;
+    best->bits = head + best->rice.bits;
+    if (best->bits >= verbatim.bits)
+        *best = verbatim;
 }
 
 static void write_subframe(bitw *w, const int32_t *x, size_t n, int bits, const sub_choice *c,

@@ -5,7 +5,8 @@
  * @brief  WAV / raw PCM / FLAC out: format names, header fields, sample-exact read-back by our
  *         own readers (FLAC via the independent test decoder: CRCs and STREAMINFO MD5), streaming
  *         equals whole-buffer, mono/stereo at 24/44.1/48 kHz; a stereo FLAC on two threads writes the bytes one
- *         thread does (red: FLAC_RED=1, the thread searches the first channel); `flac -t` when installed.
+ *         thread does (red: FLAC_RED=1, the thread searches the first channel); the ranked predictor search within 2 %
+ *         of the exhaustive one's bytes (red: FLAC_RED=2, the estimate 0); `flac -t` when installed.
  *
  * Files for the external check go to build/tests-out/ (run from the repo root).
  *
@@ -18,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #include "audio_check.h"
 #include "audio_flac_read.h"
@@ -213,6 +215,38 @@ static void check_flac_threads(void)
     free(x);
 }
 
+/* The ranked search against the exhaustive one: within 2 % of its bytes on a tonal and a noisy stereo signal, both
+ * lossless (the reader checks every sample of the ranked one in check_flac). */
+static void check_flac_search(void)
+{
+    const size_t frames = 96000;
+    for (int kind = 0; kind < 2; kind++) {
+        float *x = make_signal(frames, 2, 48000, 11 + (uint64_t)kind);
+        uint64_t seed = 5;
+        for (size_t i = 0; x && kind == 1 && i < frames * 2; i++)
+            x[i] = 0.3f * x[i] + 0.2f * check_rand_f(&seed);
+        pn_audio_enc_opts opts = { .bits = 16 };
+        pn_bytes fast = { 0 }, full = { 0 };
+        const clock_t c0 = clock();
+        CHECK(x && pn_audio_encode(x, frames, 2, 48000, PN_AUDIO_FLAC, &opts, &fast) == 0, "flac ranked search");
+        const clock_t c1 = clock();
+        pn_flac_set_search(1);
+        CHECK(x && pn_audio_encode(x, frames, 2, 48000, PN_AUDIO_FLAC, &opts, &full) == 0, "flac exhaustive search");
+        const clock_t c2 = clock();
+        pn_flac_set_search(0);
+        const char *what = kind ? "noisy" : "tonal";
+        CHECK(full.len > 0 && fast.len <= full.len + full.len / 50,
+              "%s: the ranked search wrote %zu bytes, the exhaustive %zu", what, fast.len, full.len);
+        const double ms_fast = 1e3 * (double)(c1 - c0) / CLOCKS_PER_SEC, ms_full = 1e3 * (double)(c2 - c1) / CLOCKS_PER_SEC;
+        printf("test_audio_encode: %s stereo, ranked search %zu bytes in %.0f ms, exhaustive %zu in %.0f ms (%+.2f %%)\n",
+               what, fast.len, ms_fast, full.len, ms_full,
+               full.len ? 100.0 * ((double)fast.len - (double)full.len) / (double)full.len : 0.0);
+        pn_bytes_free(&fast);
+        pn_bytes_free(&full);
+        free(x);
+    }
+}
+
 int main(void)
 {
     pn_audio_enc_opts bad = { .bits = 12 };
@@ -239,5 +273,6 @@ int main(void)
     check_stream_equals_whole(PN_AUDIO_WAV, 1, 24000, 16);
     check_stream_equals_whole(PN_AUDIO_FLAC, 2, 48000, 16);
     check_flac_threads();
+    check_flac_search();
     return check_report("test_audio_encode");
 }

@@ -67,6 +67,9 @@ int pn_audio_encode(const float *pcm, size_t frames, int channels, int rate, pn_
 
 /** FLAC: a stereo frame searches its two channels on two threads (the default, n 2) or one (n 1; the same bytes). */
 void pn_flac_set_threads(int n);
+/** FLAC: 1 scores every predictor exactly at every partition order (the reference, slower); 0 (the default)
+ *  ranks them by a one-pass estimate and plans the winner exactly. Lossless either way. */
+void pn_flac_set_search(int exhaustive);
 
 typedef struct pn_audio_encoder pn_audio_encoder;
 
