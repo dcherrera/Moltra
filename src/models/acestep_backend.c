@@ -9,13 +9,20 @@
  * @issues None
  * @todo   None
  */
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
+#define _DEFAULT_SOURCE
+#endif
 #include "acestep_backend.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "../audio/audio_encode.h"
+#include "../core/pn_log.h"
 #include "../serve/music_request.h"
 #include "acestep_engine.h"
 
@@ -66,7 +73,13 @@ static int encode(const pn_music_gen_result *r, int format, unsigned char **byte
     }
     const pn_audio_enc_opts eo = { 16, f == PN_AUDIO_MP3 ? 320 : 0 };
     pn_bytes b = { 0 };
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     const int rc = pn_audio_encode(r->pcm, r->n_frames, r->channels, r->rate, f, &eo, &b);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    const double took = (double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec);
+    pn_logf("acestep: %s of %.1f s of audio in %.2f s (%zu bytes)\n", pn_audio_fmt_name(f),
+            (double)r->n_frames / (r->rate > 0 ? r->rate : 1), took, b.len);
     if (rc != 0) {
         pn_bytes_free(&b);
         snprintf(err, err_cap, "%s", pn_audio_strerror(rc));
