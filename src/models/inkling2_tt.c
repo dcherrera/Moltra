@@ -583,7 +583,12 @@ static const char *ik_tt_project(pn_ik_tt *t, int il, const float *in3, const fl
         if (!step && pn_tt_rms_norm(t->device, &t->n_attn[il][swa ? 0 : j], src, &t->nrm[j]) != 0)
             step = "attention norm";
     }
-    for (int w = 0; w < 7 && !step; w++) {
+    /* rel, sink and the taps before q, k, v: the chain then ends on a projection over the whole group, whose pull
+     * covers the narrow ones (PN_TT_GROUP_NARROW_SPLIT) */
+    static const int order[7] = {3, 4, 5, 6, 0, 1, 2};
+
+    for (int o = 0; o < 7 && !step; o++) {
+        const int w = order[o];
         const pn_tt_activation *in = &t->nrm[roles == 1 ? 0 : input_of[w]];
 
         if (t->w_proj[il][w].tile_cols && pn_tt_matvec_enqueue(t->device, &t->w_proj[il][w], in, &dst[w]) != 0)
@@ -1689,6 +1694,9 @@ void pn_ik_tt_env_defaults(void) {
      * split's 48, 49, 112; ikattn 50-57 and 120-135; ikres 63; dense 96-111) and need one TLB window a core;
      * bit-exact, +7.4% (measured 2027-01-01). PN_TT_MOE_CORE_LIST set by the operator wins. */
     setenv("PN_TT_MOE_CORE_LIST", IK_TT_MOE_CORES_DEFAULT, 0);
+    /* The dense weights narrower than the group (attn_rel 12 columns) over their columns' members, not whole on
+     * member 0 (pn_tt_matmul_group). */
+    setenv("PN_TT_GROUP_NARROW_SPLIT", "1", 0);
 }
 
 int pn_ik_tt_moe_bridge_on(int card_scale) {
