@@ -776,6 +776,56 @@ int pn_asr_finish(pn_model *model, pn_state *state, const float *pcm, size_t n, 
     return transcribe_all(model, state, pcm, n, sample_rate, opts, NULL, NULL, cache, draft, nd, out);
 }
 
+int pn_asr_prime(pn_model *model, pn_state *state, const float *pcm16k, size_t n, const pn_asr_opts *opts,
+                 pn_asr_cache *cache, int windows)
+{
+    const pn_qwen3_asr_model *a = model ? model->asr : NULL;
+    if (!a || !state || !pcm16k || !cache || windows < 1)
+        return -1;
+    const pn_asr_hparams *hp = &a->hp;
+    int per = PN_ASR_CHUNK_TOKENS * (hp->window_frames / hp->chunk_frames), rows = windows * per;
+    const float *emb = NULL;
+    float *own = NULL, *logits = NULL;
+    int n_audio = 0, stable = 0, audio_at = 0, rc = -1;
+    tok_list t = { 0 };
+    pn_asr_decoder dec = { 0 };
+    if (features(a, pcm16k, n, cache, &emb, &own, &n_audio, &stable) != 0 || n_audio < rows ||
+        build_prompt(model, hp, rows, opts, &t, &audio_at) != 0)
+        goto out;
+    int end = audio_at + rows, keep = pn_asr_cache_keep(cache, state, t.v, audio_at, stable);
+    keep = keep < end ? keep : end;
+    state->asr_tag = 0;   /* tagged again once the rows are in */
+    if (keep == end) {
+        state->pos = end;
+    } else {
+        unsigned char *use = calloc((size_t)end, 1);
+        logits = malloc((size_t)model->config.n_vocab * sizeof(float));
+        if (!use || !logits || pn_asr_decoder_cpu(&dec, model, state) != 0) {
+            free(use);
+            goto out;
+        }
+        memset(use + audio_at, 1, (size_t)rows);
+        int skip = keep > audio_at ? keep - audio_at : 0;
+        if (keep > 0)
+            state->pos = keep;
+        int ok = (keep > 0 || dec.reset(dec.ctx) == 0) &&
+                 dec.prefill(dec.ctx, t.v + keep, emb + (size_t)skip * (size_t)dec.d_model, use + keep, end - keep,
+                             logits, NULL) == 0;
+        free(use);
+        pn_asr_decoder_close(&dec);
+        if (!ok)
+            goto out;
+    }
+    if (getenv("PN_ASR_TRACE"))
+        pn_logf("qwen3-asr prime: %d windows, %d rows kept, %d prefilled\n", windows, keep, end - keep);
+    rc = pn_asr_cache_decoded(cache, state, t.v, audio_at, rows);
+out:
+    free(logits);
+    free(own);
+    free(t.v);
+    return rc;
+}
+
 int pn_asr_last_verify_passes(void)
 {
     return g_vpasses;
