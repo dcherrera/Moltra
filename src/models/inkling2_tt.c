@@ -43,8 +43,8 @@ typedef struct {
 
 /* The census's roles (PN_IK_TT_CENSUS), each up to ik_cen_cap cores. */
 enum { IK_CEN_IKRES, IK_CEN_IKATTN, IK_CEN_DENSE, IK_CEN_REDUCE, IK_CEN_ELTWISE, IK_CEN_ROUTER, IK_CEN_MOE, IK_CEN_ROLES };
-#define IK_CEN_CORES (1 + 16 + 64 + 8 + 16 + 1 + 96)
-static const uint32_t ik_cen_cap[IK_CEN_ROLES] = {1u, 16u, 64u, 8u, 16u, 1u, 96u};
+#define IK_CEN_CORES (1 + 32 + 64 + 8 + 16 + 1 + 96)
+static const uint32_t ik_cen_cap[IK_CEN_ROLES] = {1u, 32u, 64u, 8u, 16u, 1u, 96u};
 static const char *const ik_cen_name[IK_CEN_ROLES] = {"ikres", "ikattn", "dense", "reduce", "eltw", "router", "moe"};
 
 struct pn_ik_tt {
@@ -1670,6 +1670,11 @@ void pn_ik_tt_env_defaults(void) {
     /* Each layer's experts over 6 DRAM banks (pn_tt_moe_place_split): a visit's weight reads stop queueing on
      * one bank; bit-exact, 4.91 -> 5.30 tok/s (measured 2027-01-01). */
     setenv("PN_TT_MOE_EXPERT_BANKS", "6", 0);
+    /* Each KV group's 3 Q heads over 3 ikattn members (pn_tt_ikattn), on one TLB window a core (foundry
+     * FT_TT_UDRV_ONE_BANK: the 16 more members do not fit the two-bank window budget): bit-exact, 5.29 -> 5.67 tok/s
+     * (measured 2027-01-01). */
+    setenv("PN_IK_TT_ATTN_SPLIT", "3", 0);
+    setenv("FT_TT_UDRV_ONE_BANK", "1", 0);
 }
 
 int pn_ik_tt_moe_bridge_on(int card_scale) {
