@@ -73,6 +73,7 @@
 #include <stdint.h>
 
 #include "pn_tt_device.h"
+#include "pn_tt_residency.h"
 
 /** Most expert residencies one block may arm. */
 #define PN_TT_MOE_MAX_MEMBERS 96u
@@ -309,6 +310,22 @@ const pn_tt_activation *pn_tt_moe_scale_buffer(const pn_tt_device *device);
 /** Wait for every issued expert descriptor (and settle a bridged scale). @return 0, or -1 (the
  *  token is failed). */
 int pn_tt_moe_await(pn_tt_device *device);
+
+/**
+ * THE TOKEN BRIDGE's MoE end: the residency whose completion proves the down phase just issued
+ * (member 0, when the phase carries the PULL), for a consumer to wait on ON THE CARD in place of
+ * pn_tt_moe_await(). NULL when it cannot prove it (no pull, nothing issued, or a diagnostic that
+ * reads at the await is on: the census, the pull probe / verify / delay): await as before.
+ */
+const pn_tt_residency *pn_tt_moe_down_proof(const pn_tt_device *device);
+
+/**
+ * After the consumer gated on pn_tt_moe_down_proof(): `proven` (its gated descriptor completed)
+ * settles the phase without a wait, as the pulled await does (every member's count covered, the
+ * bridged scale settled); otherwise it awaits it (pn_tt_moe_await), so a failure surfaces.
+ * @return 0, or -1 (the token is failed)
+ */
+int pn_tt_moe_settle_proven(pn_tt_device *device, bool proven);
 
 /**
  * THE MoE BRIDGE, between an unawaited gate/up phase and the scale multiply (`function`,

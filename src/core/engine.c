@@ -1753,7 +1753,9 @@ static pn_model *pn_load_on_unfitted(const char *path, const pn_load_opts *opts,
             return NULL;
         }
         /* Attention on the die: the device holds the KV, the host ring is only a hand-back target. */
+#if !(defined(PN_LLAMA_CUDA_RED) && PN_LLAMA_CUDA_RED == 10)   /* red: the host ring stays eager */
         model->config.host_kv_lazy = pn_llama_cuda_attention_on_die(model);
+#endif
         if (model->config.host_kv_lazy)
             pn_logf("engine: qwen3asr: host KV ring zero-on-demand (attention on the die)\n");
 #endif

@@ -1138,9 +1138,12 @@ TESTS_NOT_IN_SUITE = \
 	test_qwen4exp_forward_cuda_wide \
 	test_qwen4exp_hc_cuda \
 	test_qwen4exp_mtp_cuda \
+	test_qwen4exp_mtp_cuda_wide \
 	test_qwen4exp_ple_cuda \
 	test_qwen4exp_prefill_cuda \
+	test_qwen4exp_prefill_cuda_wide \
 	test_qwen4exp_slots_cuda \
+	test_qwen4exp_slots_cuda_wide \
 	test_sampler_parity \
 	test_sampler_row_hint \
 	test_serve_sched_prefix_cache \
@@ -1160,6 +1163,7 @@ TESTS_NOT_IN_SUITE = \
 	test_tt_family_guard \
 	test_tt_gdn_verify_slots \
 	test_tt_group_pull \
+	test_tt_inkling_defaults \
 	test_tt_inkling_moe \
 	test_tt_kv_append_split \
 	test_tt_kv_rotate \
@@ -1734,6 +1738,12 @@ tests/test_tt_bridge_gate: tests/test_tt_bridge_gate.c $(PN_OBJ) $(FOUNDRY_OBJ) 
 # of a pulled eltwise split gated, nothing gated otherwise. Needs USE_TT=1, not a card.
 tests/test_tt_eltwise_join: tests/test_tt_eltwise_join.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_tt_eltwise_join.c $(PN_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Inkling 2's card defaults (the MoE pull, the pull on every split, the MoE bridge) and the operator's
+# override. Needs USE_TT=1, not a card.
+tests/test_tt_inkling_defaults: tests/test_tt_inkling_defaults.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_tt_inkling_defaults.c $(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # The qwen35 TT accessors against a NON-qwen35 model: none may read its weights as a
@@ -2475,11 +2485,21 @@ tests/test_qwen4exp_slots_cuda: tests/test_qwen4exp_slots_cuda.c $(QWEN4EXP_TINY
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_slots_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# The same on the wide tiny model (six GDN k-heads), with 1 stage x 6 ranks when QWEN4EXP_G3_DEVICES lists six dies.
+tests/test_qwen4exp_slots_cuda_wide: tests/test_qwen4exp_slots_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -DQWEN4EXP_TINY_WIDE -o $@ tests/test_qwen4exp_slots_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # Qwen4 MTP speculative decoding on the K80 forward (tiny model): verify rows = steps bit for bit,
 # the state digest after every commit = the steps', MTP drafts vs the CPU block, greedy decode by
 # draft + verify = plain greedy. Red: tests/host/qwen4exp_mtp_cuda_red.sh.
 tests/test_qwen4exp_mtp_cuda: tests/test_qwen4exp_mtp_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_mtp_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The same on the wide tiny model (six GDN k-heads), with 1 stage x 6 ranks when QWEN4EXP_G3_DEVICES lists six dies.
+tests/test_qwen4exp_mtp_cuda_wide: tests/test_qwen4exp_mtp_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -DQWEN4EXP_TINY_WIDE -o $@ tests/test_qwen4exp_mtp_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Qwen4 MTP on the K80, real model: greedy decode by draft + verify vs plain (LOSSLESS), accepted
@@ -2490,6 +2510,11 @@ tests/qwen4exp_mtp_k80: tests/qwen4exp_mtp_k80.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_
 
 tests/qwen4exp_mtp_headcheck: tests/qwen4exp_mtp_headcheck.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_mtp_headcheck.c $(PN_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# K80 die memory retention (ECC off): patterns left wait_s seconds, flipped bytes listed. A bank job.
+tests/k80_die_retention: tests/k80_die_retention.c $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/k80_die_retention.c $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Qwen4 batched decode on the K80, real model: each slot's ids vs that conversation alone, and
@@ -2503,6 +2528,11 @@ tests/qwen4exp_slots_k80: tests/qwen4exp_slots_k80.c $(PN_OBJ) $(FOUNDRY_OBJ) $(
 # tests/host/qwen4exp_prefill_cuda_red.sh.
 tests/test_qwen4exp_prefill_cuda: tests/test_qwen4exp_prefill_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_prefill_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The same on the wide tiny model (six GDN k-heads), with 1 stage x 6 ranks when QWEN4EXP_G3_DEVICES lists six dies.
+tests/test_qwen4exp_prefill_cuda_wide: tests/test_qwen4exp_prefill_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -DQWEN4EXP_TINY_WIDE -o $@ tests/test_qwen4exp_prefill_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Qwen4 prefill on the real model, six K80 dies: prefill tok/s at 8k / 32k / 128k and the ids
