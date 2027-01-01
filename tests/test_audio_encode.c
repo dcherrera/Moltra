@@ -237,9 +237,10 @@ static void check_flac_search(void)
         const char *what = kind ? "noisy" : "tonal";
         CHECK(full.len > 0 && fast.len <= full.len + full.len / 50,
               "%s: the ranked search wrote %zu bytes, the exhaustive %zu", what, fast.len, full.len);
-        const double ms_fast = 1e3 * (double)(c1 - c0) / CLOCKS_PER_SEC, ms_full = 1e3 * (double)(c2 - c1) / CLOCKS_PER_SEC;
-        printf("test_audio_encode: %s stereo, ranked search %zu bytes in %.0f ms, exhaustive %zu in %.0f ms (%+.2f %%)\n",
-               what, fast.len, ms_fast, full.len, ms_full,
+        const double ms_fast = 1e3 * (double)(c1 - c0) / CLOCKS_PER_SEC;
+        const double ms_full = 1e3 * (double)(c2 - c1) / CLOCKS_PER_SEC;
+        printf("test_audio_encode: %s stereo, ranked search %zu bytes in %.0f ms, exhaustive %zu in %.0f ms "
+               "(%+.2f %%)\n", what, fast.len, ms_fast, full.len, ms_full,
                full.len ? 100.0 * ((double)fast.len - (double)full.len) / (double)full.len : 0.0);
         pn_bytes_free(&fast);
         pn_bytes_free(&full);
