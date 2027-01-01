@@ -6,8 +6,8 @@
  *         detokenizer on the CUDA DiT table with their BF16 weights kept as stored (each GEMM widens one into the
  *         table's scratch: exact, half the memory of F32), the text encoder's layers on the same context (a lazy
  *         BF16 view uploaded layer by layer, every row out of the on-die prefill), the 5 Hz LM there too (BF16 as
- *         stored, its tied head on the die: full logits back per token; both CFG rows' KV resident, dropped after
- *         the plan), the Oobleck VAE on the CUDA vocoder table in 256-frame tiles.
+ *         stored, its tied head on the die: full logits back per token; its layers on warp-per-row matvecs; both CFG
+ *         rows' KV resident, dropped after the plan), the Oobleck VAE on the CUDA vocoder table in 256-frame tiles.
  *
  * @status None
  * @issues None
@@ -29,11 +29,14 @@ int pn_ace_backend_cuda(int die, pn_ace_backend *be, char *err, size_t cap)
 
 #else
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "../diffusion/pn_dit_ops_cuda.h"
 #include "../diffusion/pn_dit_ops_cuda_internal.h"
+#include "cuda/fc_cuda_rows.h"
 #include "llama.h"
+#include "llama_cuda_internal.h"
 #include "vocoder_ops_cuda.h"
 
 #define ACE_DIE_VAE_CHUNK 256  /* latent frames per VAE tile on a die (spec 8b: three 0.38 GB buffers) */
@@ -52,6 +55,24 @@ static int te_attach(pn_model *te)
     fprintf(stderr, "acestep: text encoder on the die: %.0f MiB, %.0f of %.0f MiB free\n",
             (double)(free0 - free1) / 1048576.0, (double)free1 / 1048576.0, (double)total / 1048576.0);
     return 0;
+}
+
+/* The LM layers' dense weights onto the warp-per-row matvecs (fc_cuda_rows.h: 2-3x on these Qwen3 1.7B shapes in the
+ * TTS talker); the tied head stays block-per-row (the embedding rows are read from it). Before the first decode, so
+ * each set's captured graph has them. PN_ACE_LM_NO_ROWS=1 keeps the old kernel. 1 when they opted in. */
+static int lm_rows(pn_model *lm)
+{
+    pn_llama_gpu *g = lm->gpu;
+    const char *off = getenv("PN_ACE_LM_NO_ROWS");
+    if ((off && off[0] == '1') || !fc_matvec_rows_available_ctx(g->ctx))
+        return 0;
+    for (int i = 0; i < g->n_layers; i++) {
+        llama_gpu_layer *d = &g->layers[i];
+        llama_gpu_weight *w[] = { &d->wq, &d->wk, &d->wv, &d->wo, &d->w_gate, &d->w_up, &d->w_down };
+        for (size_t j = 0; j < sizeof(w) / sizeof(w[0]); j++)
+            w[j]->warp_rows = 1;
+    }
+    return 1;
 }
 
 /* The LM (BF16 as the lazy view holds it, its head included) onto the same context. */
@@ -75,9 +96,11 @@ static int lm_attach(pn_model *lm)
 #if !defined(PN_ACE_CUDA_RED) || PN_ACE_CUDA_RED != 2   /* red 2: the eager ring stays */
     lm->config.host_kv_lazy = 1;   /* the KV lives on the die: each row's host ring is zero-on-demand, not charged */
 #endif
+    const int rows = lm_rows(lm);
     pn_dit_cuda_mem(&free1, &total);
-    fprintf(stderr, "acestep: LM on the die: %.0f MiB, %.0f of %.0f MiB free\n", (double)(free0 - free1) / 1048576.0,
-            (double)free1 / 1048576.0, (double)total / 1048576.0);
+    fprintf(stderr, "acestep: LM on the die: %.0f MiB, %.0f of %.0f MiB free; layer matvecs %s\n",
+            (double)(free0 - free1) / 1048576.0, (double)free1 / 1048576.0, (double)total / 1048576.0,
+            rows ? "warp-per-row" : "block-per-row");
     return 0;
 }
 
