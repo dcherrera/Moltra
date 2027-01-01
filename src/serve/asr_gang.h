@@ -4,6 +4,9 @@
  * @file   asr_gang.h
  * @brief  Pass rounds: several live sessions' passes on one model run at once, their decoder rows stacked into one
  *         forward (pn_llama_rows_multi), each session's result the one it gets alone.
+ * @status complete
+ * @issues None
+ * @todo   None
  *
  * A thread that would take the model's turn for a pass enters the model's gang instead: it waits for the next
  * round, then runs its pass on its own thread while the round's other members run theirs. Every device call of a
@@ -11,10 +14,6 @@
  * waiting or has left, then runs the waiting decoder rows in one stacked call and the other device work one call at
  * a time, and wakes them. The runner holds the model's turn for the whole round (the caller's lock callbacks), so
  * nothing else runs on the model meanwhile; a thread that comes during a round waits for the next one.
- *
- * @status complete
- * @issues None
- * @todo   None
  */
 #ifndef PN_ASR_GANG_H
 #define PN_ASR_GANG_H
