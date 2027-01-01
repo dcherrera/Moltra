@@ -11,7 +11,8 @@
  *
  * Rows (a sequence with n > 1 rows, or a verify): the stacked rows run every layer at once in chunks: RMSNorm,
  * the q/k/v, o and FFN GEMMs (fc_gemm_nt) and q/k norms over all rows; RoPE, KV append and the query-tiled
- * attention (fc_attn_prefill_qt) per sequence segment on that sequence's own KV set. Every one of those kernels
+ * attention (fc_attn_prefill_qt; fc_attn_flash_prefill at a head size it does not take) per sequence segment on
+ * that sequence's own KV set. Every one of those kernels
  * gives a row the bits it gets in any other launch (fc_cuda_gemm.h), and the single-sequence prefill runs the same
  * kernels (llama_cuda_prefill.c, row-invariant mode), so the stacked result is each sequence's own, bit for bit.
  * The head: final-normed rows through the batched matvec (each row the one-row matvec's bits).
@@ -125,6 +126,9 @@ static int rows_layer(pn_model *model, pn_llama_gpu *g, int layer, int c, const 
             fc_attn_kv_append_ctx(ctx, vk, vv, q->k[layer], q->v[layer], g->n_kv_head, g->head_dim, q->cap, pos, n);
             rc = fc_attn_prefill_qt_ctx(ctx, vq, q->k[layer], q->v[layer], va, g->n_head, g->n_kv_head, g->head_dim,
                                         q->cap, pos, n, scale);
+            if (rc != 0)   /* a shape it does not take: the one-row-a-block kernel (also a row's own bits) */
+                rc = fc_attn_flash_prefill_ctx(ctx, vq, q->k[layer], q->v[layer], va, g->n_head, g->n_kv_head,
+                                               g->head_dim, q->cap, pos, n, 0, 0, scale);
         }
         fc_buffer_free_view(vq);
         fc_buffer_free_view(vk);
@@ -152,10 +156,10 @@ static int rows_layer(pn_model *model, pn_llama_gpu *g, int layer, int c, const 
     return 0;
 }
 
-/* Every projection takes the row-invariant GEMM (F32 / BF16 stored, gemm_rows loaded, head_dim 128). */
+/* Every projection takes the row-invariant GEMM (F32 / BF16 stored, gemm_rows loaded). */
 static int rows_ok(const pn_llama_gpu *g)
 {
-    if (!fc_gemm_rows_available_ctx(g->ctx) || g->head_dim != 128 || !llama_gpu_weight_has_nx(&g->output))
+    if (!fc_gemm_rows_available_ctx(g->ctx) || !llama_gpu_weight_has_nx(&g->output))
         return 0;
     for (int i = 0; i < g->n_layers; i++) {
         const llama_gpu_layer *d = &g->layers[i];
