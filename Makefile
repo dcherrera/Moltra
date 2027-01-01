@@ -2789,6 +2789,11 @@ tests/test_openai_audio: tests/test_openai_audio.c $(PN_OBJ) $(SERVE_OBJ) $(FOUN
 	$(CC) $(CFLAGS) -o $@ tests/test_openai_audio.c $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# Live sessions across two copies of a speech model: opens spread, requests follow the session's copy (tiny, CPU).
+tests/test_asr_replica_route: tests/test_asr_replica_route.c $(QWEN3_ASR_TINY_SRC) $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_asr_replica_route.c $(QWEN3_ASR_TINY_SRC) $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # /v1/audio/transcriptions/sessions through the real handler with a fake stream backend (no model).
 tests/test_openai_audio_stream: tests/test_openai_audio_stream.c $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_openai_audio_stream.c $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) \
