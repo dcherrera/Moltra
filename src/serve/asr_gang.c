@@ -7,8 +7,9 @@
  * One mutex per gang guards its counts and the posted calls. The runner is a thread started when someone waits and
  * none runs; it runs rounds while threads wait and then ends (a fixed one at most per gang). A member has at most
  * one call posted: it posts, signals the runner and sleeps until the call is done. The runner starts a step when
- * every member has posted or left, so a member's host work between its calls (tokens, the draft, the parse) runs
- * alongside the others'. PN_ASR_GANG=0: no gangs (every pass takes the model's turn alone); =1: a gang also where
+ * every member has posted or left, or when the posted calls have waited PN_ASR_GANG_WAIT_US (3 ms) with no new one:
+ * a member busy on the host (the mel, tokens, the parse) does not hold the others' calls back. Which calls share a
+ * step never changes a result (each call gets its own bits in any stacked call). PN_ASR_GANG=0: no gangs (every pass takes the model's turn alone); =1: a gang also where
  * the model cannot stack (its calls run one at a time on the runner: tests).
  *
  * @status complete
@@ -20,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "../models/llama.h"
 #include "../models/qwen3_asr.h"
@@ -47,6 +49,7 @@ struct asr_gang {
     pn_asr_device_hook hook;
     unsigned long rounds;
     int most;
+    long wait_us;             /* how long posted calls wait for busy members (PN_ASR_GANG_WAIT_US, default 3000) */
 };
 
 static asr_gang g_gangs[GANG_MAX];
@@ -102,6 +105,29 @@ static void run_calls(asr_gang *g, gang_call **calls, int n)
     g->most = k > g->most ? k : g->most;
 }
 
+/* Until every member has a call posted, or calls have waited GANG_WAIT_US with no new one (the rest are busy on
+ * the host: the posted ones run without them), or nobody is left (g->mu held). */
+static void wait_step(asr_gang *g)
+{
+    int seen = -1;
+    while (g->members > 0 && g->n_posted < g->members) {
+        if (g->n_posted == 0 || g->n_posted != seen) {
+            seen = g->n_posted;
+            if (seen == 0) {
+                pthread_cond_wait(&g->cv_post, &g->mu);
+                continue;
+            }
+        }
+        struct timespec at;
+        clock_gettime(CLOCK_REALTIME, &at);
+        at.tv_nsec += g->wait_us * 1000L;
+        at.tv_sec += at.tv_nsec / 1000000000L;
+        at.tv_nsec %= 1000000000L;
+        if (pthread_cond_timedwait(&g->cv_post, &g->mu, &at) != 0 && g->n_posted == seen)
+            return;   /* timed out with no new call */
+    }
+}
+
 static void *runner(void *arg)
 {
     asr_gang *g = arg;
@@ -117,9 +143,10 @@ static void *runner(void *arg)
         g->rounds++;
         pthread_cond_broadcast(&g->cv_wait);
         while (g->members > 0) {
-            while (g->n_posted < g->members)
-                pthread_cond_wait(&g->cv_post, &g->mu);
+            wait_step(g);
             int n = g->n_posted;
+            if (n == 0)
+                continue;
             gang_call *calls[PN_LLAMA_MULTI_MAX];
             memcpy(calls, g->posted, (size_t)n * sizeof(*calls));
             g->n_posted = 0;
@@ -175,6 +202,9 @@ asr_gang *asr_gang_for(pn_model *model, pthread_mutex_t *lock, asr_gang_lock_fn 
         g->hook = (pn_asr_device_hook){ g, hook_rows, hook_exclusive };
         g->rounds = 0;
         g->most = 0;
+        const char *w = getenv("PN_ASR_GANG_WAIT_US");
+        g->wait_us = w && atol(w) >= 0 ? atol(w) : 3000;
+        g->wait_us = g->wait_us < 1000000 ? g->wait_us : 1000000;
     }
     pthread_mutex_unlock(&g_table);
     return g;
