@@ -264,6 +264,7 @@ struct pn_qwen4exp_cuda {
     int topk;                               /* > 0: logits rows read back as their topk largest */
     int *tk_idx;                            /* [parts][rows][topk] each lm_head part's pairs */
     float *tk_val;
+    uint32_t *tk_ids;                       /* [rows][topk] the ids row t was written at, ascending */
     int tk_n, tk_slots;                     /* the last top-k read: its rows, from slot_logits */
     int tk_seq[PN_Q4C_MAX_SEQ];             /* its row t's sequence (dense refills) */
     struct pn_q4c_steplog *slog;            /* PN_QWEN4_STEP_LEDGER, or NULL */

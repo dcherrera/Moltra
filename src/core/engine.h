@@ -451,6 +451,11 @@ void pn_sampler_thread_release(void);
  *
  * Thread-safe: per thread    Reentrant: no */
 void pn_sampler_row_hint(const tm_tensor *t);
+/* The same hint for a plain row (the Qwen4 K80 top-k rows): `ids` = the `n` ascending ids of
+ * every entry of `row` that is not -INFINITY, valid until the draw. No-op for n outside 1..256.
+ *
+ * Thread-safe: per thread    Reentrant: no */
+void pn_sampler_row_hint_ids(const float *row, const uint32_t *ids, int n);
 /* How many survivor scans a hint replaced (the gate asserts it advances). */
 unsigned long pn_sampler_row_hint_uses(void);
 

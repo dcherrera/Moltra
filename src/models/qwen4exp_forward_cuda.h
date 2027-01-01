@@ -336,6 +336,18 @@ int pn_qwen4exp_cuda_set_topk(pn_qwen4exp_cuda *g, int k);
  */
 int pn_qwen4exp_cuda_dense_row(pn_qwen4exp_cuda *g, int seq, float *out);
 
+/**
+ * The ids of the entries the last call that returned top-k rows wrote in sequence seq's row
+ * (every other entry -INFINITY), ascending: the sampler's survivor hint (pn_sampler_row_hint_ids)
+ * for that row, valid until the next step, prefill or pipelined call.
+ *
+ * @param ids  out: the list
+ * @return     its length (the top-k), or -1 (seq had no top-k row in that call)
+ *
+ * Thread-safe: no. Reentrant: no. Signal-safe: no
+ */
+int pn_qwen4exp_cuda_row_ids(const pn_qwen4exp_cuda *g, int seq, const uint32_t **ids);
+
 /** 1 while a pipelined group is in flight (pn_qwen4exp_cuda_step_pipe), else 0. */
 int pn_qwen4exp_cuda_pipe_busy(const pn_qwen4exp_cuda *g);
 
