@@ -27,14 +27,14 @@
  * The reference feeds streaming audio as given, so the re-decodes do not normalise. A dictation's re-decodes share a
  * cache (qwen3_asr_cache.h): each recomputes only the mel frames, encoder windows and decoder rows the new audio
  * changes, with the same result.
- * Segments (PN_ASR_SEGMENTS: the least seconds of a segment, default SEG_MIN_S; 0 = off): a dictation's passes
- * stop re-reading everything once there is a pause. When the last pass ended on SEG_PAUSE_S of quiet, or a pause
- * lies in the new audio (then this pass ends SEG_PAUSE_S into it), the live segment's text is final; the next
- * segment starts in that pause and its passes read only its own audio, on a second state and cache, with the
- * prefix rule counted from its first chunk. The transcript is the ended segments' texts joined (a space between
- * ASCII words), then the live one's. The finish does not change: the first state and cache hold the whole audio's
- * prompt rows, filled one closed encoder window at a time (pn_asr_prime), and the exact finish decodes all the
- * audio from them with the segments' raw texts joined as its draft.
+ * Segments (PN_ASR_SEGMENTS: the least seconds of a segment; 0 = off; unset: SEG_MIN_S where the KV lives on a die,
+ * else off): a dictation's passes stop re-reading everything once there is a pause. When the last pass ended on
+ * SEG_PAUSE_S of quiet, or a pause lies in the new audio (then this pass ends SEG_PAUSE_S into it), the live
+ * segment's text is final; the next segment starts in that pause and its passes read only its own audio, on a
+ * second state and cache, with the prefix rule counted from its first chunk. The transcript is the ended segments'
+ * texts joined (a space between ASCII words), then the live one's. The finish does not change: the first state
+ * and cache hold the whole audio's prompt rows, filled one closed encoder window at a time (pn_asr_prime), and the
+ * exact finish decodes all the audio from them with the segments' raw texts joined as its draft.
  * Wake: every interval_s of new audio one re-decode of the last window_s seconds from its last pause (WAKE_PAUSE_S of
  * quiet, the 100 ms measure the split uses; or the session's start, where listening began), no prefix; older audio is
  * dropped. A window with no such start (speech runs across its start: its first word is a fragment) or no sound after
@@ -259,11 +259,11 @@ static int finish_mode(void)
     return how && strcmp(how, "offline") == 0 ? FINISH_OFFLINE : FINISH_EXACT;
 }
 
-double pn_asr_segment_min_s(void)
+double pn_asr_segment_min_s(const pn_model *model)
 {
     const char *v = getenv("PN_ASR_SEGMENTS");
-    if (!v || !v[0])
-        return SEG_MIN_S;
+    if (!v || !v[0])   /* default: on where the KV lives on a die (a second state's host ring is lazy pages) */
+        return model && model->config.host_kv_lazy ? SEG_MIN_S : 0;
     double s = atof(v);
     return s > 0 ? s : 0;
 }
@@ -480,7 +480,7 @@ pn_asr_stream *pn_asr_stream_open(pn_model *model, pn_state *state, int sample_r
     s->max_keep = (size_t)(pass * sample_rate);
     s->text = strdup("");
     s->seg_text = strdup("");
-    s->seg_min_s = pn_asr_segment_min_s();   /* dictation passes only (a wake pass reads its window) */
+    s->seg_min_s = pn_asr_segment_min_s(model);   /* dictation passes only (a wake pass reads its window) */
     s->cache = pn_asr_cache_new();
     s->rs = pn_resampler_new(sample_rate, ASR_RATE);
     if (!s->text || !s->seg_text || !s->cache || !s->rs) {

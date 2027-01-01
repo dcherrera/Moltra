@@ -282,7 +282,7 @@ static int asr_pool_new(pn_model *model, pn_state *state, int max_sessions, pn_s
     if (!g_transcriber_fn || !g_transcriber_fn(model))
         return 0;
     /* A stream in segments decodes on a second state of its own (qwen3_asr_stream.c): its KV stays on the die too. */
-    int sets = pn_asr_segment_min_s() > 0 ? 2 * want : want;
+    int sets = pn_asr_segment_min_s(model) > 0 ? 2 * want : want;
     sets = sets < 16 ? sets : 16;
     if (want < 2) {
         if (sets > 1)
