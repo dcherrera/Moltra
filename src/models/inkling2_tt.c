@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include "../accel/tt/pn_tt_device.h"
+#include "../accel/tt/pn_tt_dispatch.h"
 #include "../accel/tt/pn_tt_ikattn.h"
 #include "../accel/tt/pn_tt_ikres.h"
 #include "../accel/tt/pn_tt_issue_census.h"
@@ -159,6 +160,10 @@ struct pn_ik_tt {
     /* PN_TT_ISSUE_CENSUS=1: the host's transport time booked per stream step (the visit's three sub-steps as
      * IK_IC_PROJ..IK_IC_WO), beside the step's wall. */
     int icensus;
+    /* PN_IK_TT_REPLAY=1: each token (the stream's visits through the head's top-N) goes through the on-card dispatch
+     * recorder (pn_tt_dispatch.h): PN_TT_DISPATCH_SHADOW / _DRY / the live puller replay (PN_TT_DISPATCH, default 1). */
+    int replay_on;
+    uint64_t forwards;
 };
 
 /* pn_ik_tt_report's stream families (ms a token). */
@@ -441,6 +446,8 @@ static int ik_tt_head(void *user, const float *x, int n, int *ids, float *vals) 
         return -1;
     }
     t->head_in_ready = 0;
+    if (t->replay_on)
+        pn_tt_dispatch_token_end(t->device, t->forwards);
     for (uint32_t i = 0; i < got && kept < n; i++)
         if (idx[i] < (uint32_t)t->m->hp.vocab) {
             ids[kept] = (int)idx[i];
@@ -1115,11 +1122,15 @@ static int ik_tt_token(void *user, pn_ik_state_t *st, const float *x, float tau,
         memset(t->ring_a, 0, sizeof(t->ring_a));
         memset(t->ring_f, 0, sizeof(t->ring_f));
         t->stream_seq = st;
+        if (t->replay_on)
+            pn_tt_dispatch_sequence_reset();
     }
     if (t->icensus == 0 && pn_tt_issue_census_enabled()) { /* every role is armed by the first token */
         t->icensus = pn_tt_issue_census_arm(t->device) == 0 ? 1 : -1;
         fprintf(stderr, "inkling2_tt: issue census %s\n", t->icensus > 0 ? "armed" : "did not arm");
     }
+    if (t->replay_on)
+        pn_tt_dispatch_token_begin(t->device, ++t->forwards);
     cur = next++;
     if (pn_tt_ikres_put(t->ikr, cur, x) != 0)
         return -1;
@@ -1339,6 +1350,7 @@ int pn_ik_tt_stream(pn_ik_tt *t, int mode) {
     t->m->token_fn = ik_tt_token;
     t->m->token_user = t;
     ik_tt_prefetch_embed(t->m);
+    t->replay_on = getenv("PN_IK_TT_REPLAY") && strcmp(getenv("PN_IK_TT_REPLAY"), "0") != 0;
     t->census = getenv("PN_IK_TT_CENSUS") && strcmp(getenv("PN_IK_TT_CENSUS"), "0") != 0;
     if (t->census)
         ik_tt_census(t, -1);
@@ -2016,6 +2028,8 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
         wall[IK_IC_WO] = t->vis_wo_s;
         pn_tt_issue_census_report("inkling2_tt: issue ", names, IK_IC_N, wall, tokens);
     }
+    if (t->replay_on)
+        pn_tt_dispatch_report();
     pn_tt_ikattn_report(t->attn, tokens);
     pn_tt_moe_report(t->device, tokens);
 }
