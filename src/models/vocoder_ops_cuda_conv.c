@@ -2,15 +2,17 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file   vocoder_ops_cuda_conv.c
- * @brief  The CUDA vocoder table's GEMM convolutions: conv1d as transpose -> im2col -> cuBLAS ->
- *         bias -> transpose, conv_transpose1d as transpose -> cuBLAS -> col2im (+ bias) ->
- *         transpose (vocoder_ops_cuda.h). groups 1 only; the direct kernels cover the rest.
+ * @brief  The CUDA vocoder table's GEMM convolutions: conv1d as im2col of the channel-first x -> cuBLAS straight
+ *         into the channel-first y -> bias (where the PTX has fc_im2col_1d_cf; else, or PN_VOC_CUDA_CONV_ROWS=1,
+ *         transpose -> im2col -> cuBLAS -> bias -> transpose: the same bits), conv_transpose1d as transpose ->
+ *         cuBLAS -> col2im (+ bias) -> transpose (vocoder_ops_cuda.h). groups 1 only; the direct kernels cover the
+ *         rest.
  * @status complete
  * @issues None
  * @todo   None
  *
- * Tensors are channel-first [B][C][T]; Foundry's 1-D im2col / col2im and cuBLAS work on
- * time-major rows, hence the transposes (cheap next to the GEMM). cuBLAS's reduction order
+ * Tensors are channel-first [B][C][T]; Foundry's row im2col / col2im and cuBLAS work on time-major rows, hence
+ * the transposes on the conv_transpose path and the old conv path. cuBLAS's reduction order
  * is its own, so these paths are not bit-exact with the direct kernels (error bounded like any
  * f32 GEMM; the CPU parity test bounds it). im2col runs in row chunks of at most
  * VC_COL_FLOATS floats.
@@ -53,6 +55,55 @@ static int from_rows(fc_buffer *yt, fc_buffer *y, size_t off, int C, int T)
     return rc;
 }
 
+/* Channel-first: im2col straight from x [C][T] (fc_im2col_1d_cf) and the GEMM straight into y [Cout][T] (ldc T), the
+ * bias a per-channel add after: no transposes and no copy of x or y in scratch, the same bits as the time-major path
+ * (Foundry's test_dit_audio). */
+static int conv1d_gemm_cf(const fc_voc_conv1d_shape *s, fc_buffer *x, fc_buffer *w, fc_buffer *bias, fc_buffer *y,
+                          int chunk)
+{
+    const size_t ck = (size_t)s->Cin * s->K;
+    fc_buffer *col = vc_tmp((size_t)chunk * ck);
+    int rc = col ? 0 : -1;
+    fc_conv1d_shape is = { s->T_in, s->Cin, s->K, s->stride, s->pad_left, s->dilation, s->T_in };
+    for (int b = 0; rc == 0 && b < s->B; b++) {
+        fc_buffer *xb = fc_buffer_offset_view(x, (size_t)b * s->Cin * s->T_in * sizeof(float));
+        rc = xb ? 0 : -1;
+        for (int t0 = 0; rc == 0 && t0 < s->T_out; t0 += chunk) {
+            int n = s->T_out - t0 < chunk ? s->T_out - t0 : chunk;
+            fc_buffer *yv = fc_buffer_offset_view(y, ((size_t)b * s->Cout * s->T_out + (size_t)t0) * sizeof(float));
+            rc = fc_im2col_1d_cf_ctx(vc_g.fc, xb, col, &is, t0, n);
+            vc_rc(rc, "conv gemm: im2col");
+            if (rc == 0 && yv) {
+#if VC_RED == 9
+                rc = fc_sgemm_nn_ctx(vc_g.fc, w, (int)ck, col, n, yv, n, s->Cout, n, (int)ck);   /* red: ldc n */
+#else
+                rc = fc_sgemm_nn_ctx(vc_g.fc, w, (int)ck, col, n, yv, s->T_out, s->Cout, n, (int)ck);
+#endif
+                vc_rc(rc, "conv gemm: cuBLAS");
+            }
+            rc = yv ? rc : -1;
+            vc_put(yv);
+        }
+        vc_put(xb);
+        if (rc == 0 && bias) {
+            fc_buffer *yb = fc_buffer_offset_view(y, (size_t)b * s->Cout * s->T_out * sizeof(float));
+            rc = yb ? fc_voc_channel_affine_ctx(vc_g.fc, yb, yb, NULL, bias, 1, s->Cout, s->T_out) : -1;
+            vc_rc(rc, "conv gemm: bias");
+            vc_put(yb);
+        }
+    }
+    vc_tmp_put(col, (size_t)chunk * ck);
+    return rc;
+}
+
+/* PN_VOC_CUDA_CONV_ROWS=1: the time-major path even where the channel-first one runs (a measurement arm; the tests
+ * compare the two). Read every call. */
+static int rows_forced(void)
+{
+    const char *e = getenv("PN_VOC_CUDA_CONV_ROWS");
+    return e && e[0] == '1';
+}
+
 int vc_conv1d_gemm(const fc_voc_conv1d_shape *s, fc_buffer *x, fc_buffer *w, fc_buffer *bias,
                    fc_buffer *y)
 {
@@ -62,6 +113,8 @@ int vc_conv1d_gemm(const fc_voc_conv1d_shape *s, fc_buffer *x, fc_buffer *w, fc_
         chunk = s->T_out;
     if (chunk < 1)
         return 1;
+    if (fc_im2col_1d_cf_available_ctx(vc_g.fc) && ck <= 65535 && !rows_forced())
+        return conv1d_gemm_cf(s, x, w, bias, y, chunk);
     fc_buffer *xt = vc_tmp((size_t)s->T_in * s->Cin), *col = vc_tmp((size_t)chunk * ck);
     fc_buffer *yt = vc_tmp((size_t)s->T_out * s->Cout);
     int rc = xt && col && yt ? 0 : -1;

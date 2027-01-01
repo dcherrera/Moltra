@@ -9,12 +9,13 @@
  *         and GEMM; norms, attention, cuBLAS linear,
  *         STFT), 1e-4 for the harmonic source (phase in float vs double). Also: alloc is
  *         zeroed, views (ptr + n) address the same allocation, an op the die lacks sets the
- *         error, and the error clears once taken.
+ *         error, and the error clears once taken; the channel-first GEMM conv equal to the time-major one bit for bit.
  *
  *         Red proof: build vocoder_ops_cuda*.c with -DVC_RED=1 (LSTM reverse flag dropped),
  *         2 (concat order swapped), 3 (STFT magnitude and phase swapped), 4 (a reused buffer not
  *         zeroed), 5 (the GEMM conv's im2col padding one off), 6 (gather ignores accumulate), 7 (the
- *         attention bias dropped) or 8 (the GEMM conv_transpose one row short on a causal trim);
+ *         attention bias dropped), 8 (the GEMM conv_transpose one row short on a causal trim) or 9 (the
+ *         channel-first GEMM conv's output stride its chunk, not T);
  *         each must fail. Codec shapes: rms_norm, rope_neox, causal-window and cross attention, the
  *         RVQ gather sum, channel_affine, SiLU / clamp, causal conv_transpose1d.
  *
@@ -180,10 +181,50 @@ static void check_conv_mode(const char *mode)
     }
 }
 
+/* The GEMM conv channel-first (im2col from x itself, the GEMM straight into y) against the time-major one
+ * (PN_VOC_CUDA_CONV_ROWS=1: transposes around the row im2col), at the Oobleck VAE's shapes and a strided one: the
+ * same bits. */
+static void check_conv_cf(void)
+{
+    setenv("PN_VOC_CUDA_CONV", "gemm", 1);
+    struct { int cin, cout, t, k, s, d, pad; } cs[] = {
+        { 64, 2048, 384, 7, 1, 1, 3 },      /* the VAE's conv1 */
+        { 512, 512, 3000, 7, 1, 9, 27 },    /* a residual conv, dilation 9 */
+        { 128, 128, 20000, 7, 1, 3, 9 },    /* the last block's, dilation 3, two im2col chunks */
+        { 256, 256, 8000, 1, 1, 1, 0 },     /* a residual 1x1 */
+        { 22, 256, 1200, 12, 6, 1, 3 },     /* stride 6 */
+    };
+    for (size_t i = 0; i < sizeof(cs) / sizeof(cs[0]); i++) {
+        pn_voc_conv1d p = { 1, cs[i].cin, cs[i].t, cs[i].cout, cs[i].k, cs[i].s, cs[i].d, 1, cs[i].pad, 0 };
+        p.t_out = (cs[i].t + 2 * cs[i].pad - cs[i].d * (cs[i].k - 1) - 1) / cs[i].s + 1;
+        const size_t n = (size_t)cs[i].cout * p.t_out;
+        pair x = mk((size_t)cs[i].cin * cs[i].t, 111 + i, 1.0f, 0.0f);
+        pair w = mk((size_t)cs[i].cout * cs[i].cin * cs[i].k, 121 + i, 0.05f, 0.0f);
+        pair b = mk((size_t)cs[i].cout, 131 + i, 0.1f, 0.0f), yr = zeros(n), yc = zeros(n);
+        setenv("PN_VOC_CUDA_CONV_ROWS", "1", 1);
+        G->conv1d(&p, &x.g, &w.g, &b.g, &yr.g);
+        unsetenv("PN_VOC_CUDA_CONV_ROWS");
+        G->conv1d(&p, &x.g, &w.g, &b.g, &yc.g);
+        no_error("conv1d channel-first");
+        float *a = malloc(sizeof(float) * n), *c = malloc(sizeof(float) * n);
+        G->download(a, &yr.g, n);
+        G->download(c, &yc.g, n);
+        size_t bad = 0;
+        for (size_t j = 0; j < n; j++)
+            bad += memcmp(&a[j], &c[j], sizeof(float)) != 0;
+        CHECK(bad == 0, "conv1d %d -> %d k%d s%d d%d: channel-first differs from time-major in %zu of %zu", cs[i].cin,
+              cs[i].cout, cs[i].k, cs[i].s, cs[i].d, bad, n);
+        free(a);
+        free(c);
+        drop(&x); drop(&w); drop(&b); drop(&yr); drop(&yc);
+    }
+}
+
 static void check_conv(void)
 {
     check_conv_mode("direct");
     check_conv_mode("gemm");
+    check_conv_cf();
     unsetenv("PN_VOC_CUDA_CONV");
 }
 
