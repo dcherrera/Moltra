@@ -13,7 +13,8 @@
  *
  * Red proofs: CUDA -DPN_LLAMA_CUDA_RED=12 (a stacked call attends every segment on the first sequence's KV) and
  * =13 (every stacked step at the first sequence's position) fail it; -DPN_ASR_GANG_RED=1 (a step runs only its
- * first call and marks the rest done) fails it on every build.
+ * first call and marks the rest done) fails it on every build; =2 (stacked encoders all on the first clip's mel)
+ * fails it where encoders stack (the die).
  * Threads: three dictation threads (fixed) plus the gang's one runner; no child processes.
  */
 #include <math.h>
@@ -194,7 +195,8 @@ int main(void)
         unsigned long rounds = 0;
         int most = 0;
         asr_gang_stats(g, &rounds, &most);
-        printf("  %lu rounds, the largest stacked call %d sequences\n", rounds, most);
+        printf("  %lu rounds, the largest stacked call %d sequences, encoders %s\n", rounds, most,
+               stacks ? "stacked where their calls meet" : "one at a time");
         for (int i = 0; i < N_DICT; i++) {
             int eq = started[i] && !ganged[i].err && same(&ganged[i].out, &alone[i].out);
             printf("  %c in rounds: %d live texts, finish \"%.40s\"%s\n", 'A' + i, ganged[i].out.n,

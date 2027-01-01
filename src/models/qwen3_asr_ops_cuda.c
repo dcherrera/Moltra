@@ -69,12 +69,13 @@ typedef struct {
     int n_vecs;
     int own_fc;                                  /* fc is this table's own context */
     int sgemm;                                   /* f32 weights, cuBLAS (default); 0: PN_ASR_CUDA_GEMM=nx */
-    int rows_gemm;                               /* PN_ASR_CUDA_GEMM=rows: the f32 GEMMs row-invariant (fc_gemm_nt) */
+    int rows_gemm;                               /* the f32 GEMMs row-invariant (fc_gemm_nt; default where loaded,
+                                                  * PN_ASR_CUDA_GEMM=sgemm: cuBLAS) */
 } asr_cuda;
 
 static fc_buffer *B(const pn_asr_buf *b) { return (fc_buffer *)b->p; }
 
-/* C[M][N] = A[M][K] . W[N][K]^T, f32: fc_gemm_nt (PN_ASR_CUDA_GEMM=rows, the shape it takes) or cuBLAS. */
+/* C[M][N] = A[M][K] . W[N][K]^T, f32: fc_gemm_nt (rows_gemm, a shape it takes) or cuBLAS. */
 static int gemm_f32(asr_cuda *c, fc_buffer *A, fc_buffer *W, fc_buffer *C, int M, int N, int K)
 {
     if (c->rows_gemm && fc_gemm_nt_ctx(c->fc, A, W, C, M, N, K, K * (int)sizeof(float), 0) == 0)
@@ -457,10 +458,11 @@ static pn_asr_ops *ops_new(fc_cuda_ctx *fc, int own_fc, char *err, size_t err_ca
     c->own_fc = own_fc;
     const char *gemm = getenv("PN_ASR_CUDA_GEMM");
     c->sgemm = !(gemm && strcmp(gemm, "nx") == 0);   /* G1c: SGEMM keeps token parity and is faster */
-    c->rows_gemm = gemm && strcmp(gemm, "rows") == 0 && fc_gemm_rows_available_ctx(fc);
+    c->rows_gemm = !(gemm && (strcmp(gemm, "nx") == 0 || strcmp(gemm, "sgemm") == 0)) && fc_gemm_rows_available_ctx(fc);
     pn_asr_ops o = { "cuda", c, cu_alloc, cu_release, cu_upload, cu_download, cu_upload_weight,
                      cu_gemm_bias, cu_layer_norm_bias, cu_gelu_erf, cu_add, cu_stem,
                      cu_attn_window_bidir, cu_sinusoid_pe_add };
+    o.rows_invariant = c->rows_gemm;   /* fc_gemm_nt, per-row norms and bias, per-window attention */
     c->ops = o;
     return &c->ops;
 }

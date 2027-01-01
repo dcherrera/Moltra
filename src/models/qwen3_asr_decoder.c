@@ -45,19 +45,9 @@ int pn_asr_device_run(int (*fn)(void *), void *arg)
     return g_hook ? g_hook->exclusive(g_hook->ctx, fn, arg) : fn(arg);
 }
 
-typedef struct {
-    const pn_asr_ops *ops;
-    const pn_asr_hparams *hp;
-    const struct pn_asr_encoder_weights *w;
-    const float *mel;
-    int n_frames;
-    float *out;
-    int *n_tok;
-} encode_call;
-
 static int encode_fn(void *arg)
 {
-    encode_call *e = arg;
+    pn_asr_encode_call *e = arg;
     return pn_asr_encode(e->ops, e->hp, e->w, e->mel, e->n_frames, e->out, e->n_tok);
 }
 
@@ -73,9 +63,9 @@ static double mono_s(void)
 int pn_asr_encode_dev(const pn_asr_ops *ops, const pn_asr_hparams *hp, const struct pn_asr_encoder_weights *w,
                       const float *mel, int n_frames, float *out, int *n_tok)
 {
-    encode_call e = { ops, hp, w, mel, n_frames, out, n_tok };
+    pn_asr_encode_call e = { ops, hp, w, mel, n_frames, out, n_tok };
     double t0 = mono_s();
-    int rc = pn_asr_device_run(encode_fn, &e);
+    int rc = g_hook && g_hook->encode ? g_hook->encode(g_hook->ctx, &e) : pn_asr_device_run(encode_fn, &e);
     g_enc_dev_s += mono_s() - t0;
     return rc;
 }

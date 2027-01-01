@@ -8,7 +8,8 @@
  * none runs; it runs rounds while threads wait and then ends (a fixed one at most per gang). A member has at most
  * one call posted: it posts, signals the runner and sleeps until the call is done. The runner starts a step when
  * every member has posted or left, or when the posted calls have waited PN_ASR_GANG_WAIT_US (3 ms) with no new one:
- * a member busy on the host (the mel, tokens, the parse) does not hold the others' calls back. Which calls share a
+ * a member busy on the host (the mel, tokens, the parse) does not hold the others' calls back. Encoder calls of one
+ * step run stacked too (pn_asr_encode_multi: exact where the op table says so, else one at a time). Which calls share a
  * step never changes a result (each call gets its own bits in any stacked call). PN_ASR_GANG=0: no gangs (every pass takes the model's turn alone); =1: a gang also where
  * the model cannot stack (its calls run one at a time on the runner: tests).
  *
@@ -28,13 +29,14 @@
 
 #define GANG_MAX 16   /* models with a gang at once */
 
-enum { CALL_ROWS, CALL_EXCLUSIVE };
+enum { CALL_ROWS, CALL_EXCLUSIVE, CALL_ENCODE };
 
 typedef struct gang_call {
     int kind, done, rc;
     pn_llama_seq *seq;        /* CALL_ROWS */
     int (*fn)(void *);        /* CALL_EXCLUSIVE */
     void *arg;
+    pn_asr_encode_call *enc;  /* CALL_ENCODE */
 } gang_call;
 
 struct asr_gang {
@@ -68,22 +70,59 @@ static int post(asr_gang *g, gang_call *c)
 
 static int hook_rows(void *ctx, pn_llama_seq *seq)
 {
-    gang_call c = { CALL_ROWS, 0, -1, seq, NULL, NULL };
+    gang_call c = { CALL_ROWS, 0, -1, seq, NULL, NULL, NULL };
     return post(ctx, &c);
 }
 
 static int hook_exclusive(void *ctx, int (*fn)(void *), void *arg)
 {
-    gang_call c = { CALL_EXCLUSIVE, 0, -1, NULL, fn, arg };
+    gang_call c = { CALL_EXCLUSIVE, 0, -1, NULL, fn, arg, NULL };
     return post(ctx, &c);
+}
+
+static int hook_encode(void *ctx, pn_asr_encode_call *e)
+{
+    gang_call c = { CALL_ENCODE, 0, -1, NULL, NULL, NULL, e };
+    return post(ctx, &c);
+}
+
+/* The step's encoder calls: on one op table and weights, stacked (pn_asr_encode_multi); else one at a time. */
+static void run_encodes(gang_call **e, int n)
+{
+    const float *mel[PN_LLAMA_MULTI_MAX];
+    int frames[PN_LLAMA_MULTI_MAX], tok[PN_LLAMA_MULTI_MAX], same = 1;
+    float *out[PN_LLAMA_MULTI_MAX];
+    for (int i = 0; i < n; i++) {
+        const pn_asr_encode_call *c = e[i]->enc;
+        same &= c->ops == e[0]->enc->ops && c->w == e[0]->enc->w && c->hp == e[0]->enc->hp;
+#if defined(PN_ASR_GANG_RED) && PN_ASR_GANG_RED == 2   /* red: every stacked clip encodes the first one's mel */
+        mel[i] = e[0]->enc->mel;
+        frames[i] = e[0]->enc->n_frames;
+#else
+        mel[i] = c->mel;
+        frames[i] = c->n_frames;
+#endif
+        out[i] = c->out;
+    }
+    const pn_asr_encode_call *c0 = e[0]->enc;
+    int rc = same && n > 1 ? pn_asr_encode_multi(c0->ops, c0->hp, c0->w, mel, frames, n, out, tok) : -1;
+    for (int i = 0; i < n; i++) {
+        const pn_asr_encode_call *c = e[i]->enc;
+        if (same && n > 1) {
+            *c->n_tok = tok[i];
+            e[i]->rc = rc;
+        } else {
+            e[i]->rc = pn_asr_encode(c->ops, c->hp, c->w, c->mel, c->n_frames, c->out, c->n_tok);
+        }
+    }
 }
 
 /* One step of a round: the posted calls, rows stacked, the rest one at a time (g->mu not held). */
 static void run_calls(asr_gang *g, gang_call **calls, int n)
 {
     pn_llama_seq seqs[PN_LLAMA_MULTI_MAX];
-    gang_call *rows[PN_LLAMA_MULTI_MAX];
-    int k = 0;
+    gang_call *rows[PN_LLAMA_MULTI_MAX], *enc[PN_LLAMA_MULTI_MAX];
+    int k = 0, ne = 0;
 #if defined(PN_ASR_GANG_RED) && PN_ASR_GANG_RED == 1   /* red: only the first call runs, the rest marked done */
     n = n > 1 ? 1 : n;
 #endif
@@ -92,9 +131,15 @@ static void run_calls(asr_gang *g, gang_call **calls, int n)
             calls[i]->rc = calls[i]->fn(calls[i]->arg);
             continue;
         }
+        if (calls[i]->kind == CALL_ENCODE) {
+            enc[ne++] = calls[i];
+            continue;
+        }
         rows[k] = calls[i];
         seqs[k++] = *calls[i]->seq;
     }
+    if (ne > 0)
+        run_encodes(enc, ne);
     if (k == 0)
         return;
     pn_llama_rows_multi(g->model, seqs, k);
@@ -199,7 +244,7 @@ asr_gang *asr_gang_for(pn_model *model, pthread_mutex_t *lock, asr_gang_lock_fn 
         g->model = model;
         g->take = take;
         g->give = give;
-        g->hook = (pn_asr_device_hook){ g, hook_rows, hook_exclusive };
+        g->hook = (pn_asr_device_hook){ g, hook_rows, hook_exclusive, hook_encode };
         g->rounds = 0;
         g->most = 0;
         const char *w = getenv("PN_ASR_GANG_WAIT_US");
