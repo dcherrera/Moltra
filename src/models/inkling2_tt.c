@@ -43,8 +43,8 @@ typedef struct {
 
 /* The census's roles (PN_IK_TT_CENSUS), each up to ik_cen_cap cores. */
 enum { IK_CEN_IKRES, IK_CEN_IKATTN, IK_CEN_DENSE, IK_CEN_REDUCE, IK_CEN_ELTWISE, IK_CEN_ROUTER, IK_CEN_MOE, IK_CEN_ROLES };
-#define IK_CEN_CORES (1 + 16 + 64 + 8 + 16 + 1 + 96)
-static const uint32_t ik_cen_cap[IK_CEN_ROLES] = {1u, 16u, 64u, 8u, 16u, 1u, 96u};
+#define IK_CEN_CORES (1 + 32 + 64 + 8 + 16 + 1 + 96)
+static const uint32_t ik_cen_cap[IK_CEN_ROLES] = {1u, 32u, 64u, 8u, 16u, 1u, 96u};
 static const char *const ik_cen_name[IK_CEN_ROLES] = {"ikres", "ikattn", "dense", "reduce", "eltw", "router", "moe"};
 
 struct pn_ik_tt {
@@ -1658,6 +1658,12 @@ static int ik_tt_place_layer(pn_ik_tt *t, int il, int *format) {
                : pn_tt_moe_place_nvfp4_experts(t->device, gate_up, down, &t->gate_up[il], &t->down[il]);
 }
 
+/* Inkling's 72 expert members (pn_ik_tt_env_defaults) */
+#define IK_TT_MOE_CORES_DEFAULT                                                                                  \
+    "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,"      \
+    "38,39,40,41,42,43,44,45,46,47,64,65,66,67,68,69,70,76,77,78,79,80,81,113,114,115,116,117,118,119,136,137,"     \
+    "138,139"
+
 void pn_ik_tt_env_defaults(void) {
     /* Transport, measured bit-exact and fastest: streaming card reads, 84 register windows (the MoE + dense members'
      * working set). The MoE's completion pull (each member's done word zeroed at arm) and the pull on every eltwise /
@@ -1667,9 +1673,23 @@ void pn_ik_tt_env_defaults(void) {
     setenv("FT_TT_UDRV_REGISTER_WINDOWS", "84", 0);
     setenv("PN_TT_MOE_PULL", "1", 0);
     setenv("PN_TT_GROUP_PULL", "2", 0);
-    /* Each layer's experts over 6 DRAM banks (pn_tt_moe_place_split): a visit's weight reads stop queueing on
-     * one bank; bit-exact, 4.91 -> 5.30 tok/s (measured 2027-01-01). */
-    setenv("PN_TT_MOE_EXPERT_BANKS", "6", 0);
+    /* Each layer's experts over 3 DRAM banks (pn_tt_moe_place_split): a visit's weight reads stop queueing on one bank
+     * (6 banks: 4.91 -> 5.30 tok/s, measured 2027-01-01); at 72 members 3 parts of 12 pairs keep every member's 4-pair
+     * run in one part (one descriptor, not two): bit-exact, 6.06 -> 6.13 tok/s (measured 2027-01-01). */
+    setenv("PN_TT_MOE_EXPERT_BANKS", "3", 0);
+    /* Each KV group's 3 Q heads over 3 ikattn members (pn_tt_ikattn), on one TLB window a core (foundry
+     * FT_TT_UDRV_ONE_BANK: the 16 more members do not fit the two-bank window budget): bit-exact, 5.29 -> 5.67 tok/s
+     * (measured 2027-01-01). */
+    setenv("PN_IK_TT_ATTN_SPLIT", "3", 0);
+    setenv("FT_TT_UDRV_ONE_BANK", "1", 0);
+    /* The experts read each A tile's row 0 only (foundry FT_TT_MOE_A_ROW0): 64 B a tile on every column pass instead
+     * of 2 KB; bit-exact (measured 2027-01-01). */
+    setenv("PN_TT_MOE_A_ROW0", "1", 0);
+    /* 72 expert members: every member 4 gate/up pairs of the 288 and 1 down column of the 72, so a visit's busiest
+     * member does 864 weight tiles, not 1,440 (48 members). The cores are clear of every other role's (the eltwise
+     * split's 48, 49, 112; ikattn 50-57 and 120-135; ikres 63; dense 96-111) and need one TLB window a core;
+     * bit-exact, +7.4% (measured 2027-01-01). PN_TT_MOE_CORE_LIST set by the operator wins. */
+    setenv("PN_TT_MOE_CORE_LIST", IK_TT_MOE_CORES_DEFAULT, 0);
 }
 
 int pn_ik_tt_moe_bridge_on(int card_scale) {

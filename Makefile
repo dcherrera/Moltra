@@ -1162,6 +1162,7 @@ TESTS_NOT_IN_SUITE = \
 	test_tt_family_guard \
 	test_tt_gdn_verify_slots \
 	test_tt_group_pull \
+	test_tt_ikattn_split \
 	test_tt_inkling_defaults \
 	test_tt_inkling_moe \
 	test_tt_kv_append_split \
@@ -1744,6 +1745,11 @@ tests/test_tt_eltwise_join: tests/test_tt_eltwise_join.c $(PN_OBJ) $(FOUNDRY_OBJ
 # host device. Needs USE_TT=1, not a card.
 tests/test_tt_moe_split: tests/test_tt_moe_split.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_tt_moe_split.c $(PN_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Inkling 2's split attention member plan (PN_IK_TT_ATTN_SPLIT). Needs USE_TT=1, not a card.
+tests/test_tt_ikattn_split: tests/test_tt_ikattn_split.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_tt_ikattn_split.c $(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Inkling 2's card defaults (the MoE pull, the pull on every split, the MoE bridge) and the operator's
@@ -3351,6 +3357,11 @@ QWEN3ASR_CONVERT_SRC = $(wildcard src/convert/qwen3asr_*.c) src/convert/hf_bpe_t
 	$(HOST_ADMIT_SRC) src/serve/json_reader.c src/serve/json_writer.c \
 	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
 ACESTEP_CONVERT_SRC = $(wildcard src/convert/acestep_convert*.c)
+# NemotronLabs VoiceChat HF checkpoint -> the `ref` GGUF (moltra-convert voicechat; src/convert/voicechat_convert*.c)
+VOICECHAT_CONVERT_SRC = $(wildcard src/convert/voicechat_convert*.c) src/formats/gguf_stream_write.c \
+	src/formats/gguf_kv_write.c src/formats/gguf.c src/formats/gguf_dequant.c src/core/pn_log.c $(TILED_SRC) \
+	$(HOST_ADMIT_SRC) src/serve/json_reader.c src/serve/json_writer.c \
+	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
 # Qwen3-TTS HF -> GGUF converter (src/convert/qwen3tts_*.c): reuses the ASR converter's name map, sha256 and BPE writer.
 QWEN3TTS_CONVERT_SRC = $(wildcard src/convert/qwen3tts_*.c) $(QWEN3ASR_CONVERT_SRC)
 # Z-Image HF checkpoint -> BF16 GGUF (moltra-convert z-image)
@@ -3359,7 +3370,7 @@ ZIMAGE_CONVERT_SRC = $(wildcard src/convert/zimage_convert*.c) src/formats/gguf_
 	$(TILED_SRC) $(HOST_ADMIT_SRC) src/serve/json_reader.c src/serve/json_writer.c \
 	$(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
 CONVERT_CLI_SRC = $(sort $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c $(TTS_CONVERT_SRC) $(QWEN3ASR_CONVERT_SRC) $(wildcard src/convert/qwen3tts_*.c) \
-	$(RIFE_CONVERT_OWN) $(ACESTEP_CONVERT_SRC) \
+	$(RIFE_CONVERT_OWN) $(ACESTEP_CONVERT_SRC) $(wildcard src/convert/voicechat_convert*.c) \
 	$(ZIMAGE_CONVERT_SRC))
 moltra-convert: cli/convert.c $(CONVERT_CLI_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cli/convert.c $(CONVERT_CLI_SRC) -lm
@@ -3377,6 +3388,11 @@ tests/test_qwen3_asr_parse: tests/test_qwen3_asr_parse.c src/models/qwen3_asr_pa
 # The Qwen3-TTS converter on a tiny synthetic checkpoint the test writes under build/
 tests/test_qwen3tts_convert: tests/test_qwen3tts_convert.c $(QWEN3TTS_CONVERT_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3tts_convert.c $(QWEN3TTS_CONVERT_SRC) -lm
+
+# The VoiceChat converter on a synthetic 2-layer checkpoint the test writes under build/
+# (red proof: tests/voicechat_convert_mutants.sh)
+tests/test_voicechat_convert: tests/test_voicechat_convert.c tests/voicechat_convert_fixture.inc $(VOICECHAT_CONVERT_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_voicechat_convert.c $(VOICECHAT_CONVERT_SRC) -lm
 
 # The Qwen3-ASR converter on a tiny synthetic checkpoint the test writes under build/
 tests/test_qwen3asr_convert: tests/test_qwen3asr_convert.c $(QWEN3ASR_CONVERT_SRC) $(ALL_HDR)
