@@ -64,45 +64,70 @@ static double time_matvec(pn_llama_gpu *g, const llama_gpu_weight *w, fc_buffer 
     return 1e3 * (now_s() - t0) / reps;
 }
 
-/* Two states stepped together (pn_llama_forward_cuda_pair) against two more with the same prompts stepped one at a
- * time: their logits bit for bit each step, else the first step and row that differ and by how much. 0 when all
+/* The two prompts as the codes phase has them: a long conditional one and a short unconditional one. */
+static pn_state *prompted(pn_model *m, int row)
+{
+    const int len = row ? 40 : 320;
+    uint32_t p[320];
+    for (int i = 0; i < len; i++)
+        p[i] = row ? 20000u + 7u * (uint32_t)i : 1000u + (uint32_t)(i * 13 % 5000);
+    pn_state *st = pn_state_new(m);
+    tm_tensor *t = st ? pn_llama_prefill(m, p, NULL, len, st) : NULL;
+    if (!t && st) {
+        pn_state_free(st);
+        return NULL;
+    }
+    tm_free(t);
+    return st;
+}
+
+/* Two states stepped together (pn_llama_forward_cuda_pair), their logits kept; then two more with the same prompts
+ * and tokens stepped one at a time, as the codes phase does them (two KV sets; PAIR_CODES=1: the codes-only head and
+ * one code token for both rows): bit for bit each step, else the first step and row that differ. 0 when all
  * matched. */
 static int pair_check(pn_model *m, int steps)
 {
     pn_llama_gpu *g = m->gpu;
-    const int n = g->output.rows;
-    if (pn_llama_kv_sets(m, 4) != 0)
+    const char *codes = getenv("PAIR_CODES");
+    const int use_codes = codes && codes[0] == '1';
+    if (use_codes && pn_llama_cuda_head_rows(m, 151669, 64000) != 0)
         return 1;
-    pn_state *st[4];
-    uint32_t p[2][48];
-    for (int i = 0; i < 48; i++)
-        p[0][i] = 1000u + (uint32_t)i, p[1][i] = 20000u + 7u * (uint32_t)i;
-    for (int r = 0; r < 4; r++) {
-        st[r] = pn_state_new(m);
-        tm_tensor *t = st[r] ? pn_llama_prefill(m, p[r & 1], NULL, (r & 1) ? 40 : 48, st[r]) : NULL;
-        if (!t)
-            return 1;
-        tm_free(t);
-    }
-    float *a[2] = { malloc(sizeof(float) * (size_t)n), malloc(sizeof(float) * (size_t)n) };
-    int same = 0, first = -1, first_row = -1;
-    double worst = 0;
-    for (int s = 0; s < steps && a[0] && a[1]; s++) {
-        const uint32_t tok[2] = { 5000u + (uint32_t)s, 9000u + 3u * (uint32_t)s };
-        pn_state *pair[2] = { st[0], st[1] };
-        if (pn_llama_forward_cuda_pair(m, tok, pair, a[0], a[1], n) != 0) {
+    const int n = use_codes ? 64000 : g->output.rows;
+    const size_t row = (size_t)n;
+    float *rec = malloc(sizeof(float) * row * 2 * (size_t)steps);
+    if (!rec || pn_llama_kv_sets(m, 2) != 0)
+        return 1;
+    uint32_t tok[2];
+    pn_state *a[2] = { prompted(m, 0), prompted(m, 1) };
+    if (!a[0] || !a[1])
+        return 1;
+    for (int s = 0; s < steps; s++) {
+        tok[0] = use_codes ? 151669u + (uint32_t)(s * 977 % 64000) : 5000u + (uint32_t)s;
+        tok[1] = use_codes ? tok[0] : 9000u + 3u * (uint32_t)s;
+        if (pn_llama_forward_cuda_pair(m, tok, a, rec + (size_t)s * 2 * row, rec + ((size_t)s * 2 + 1) * row, n) != 0) {
             printf("acestep_lm_bench: pair step %d refused\n", s);
             return 1;
         }
+    }
+    pn_state_free(a[0]);
+    pn_state_free(a[1]);
+    pn_state *b[2] = { prompted(m, 0), prompted(m, 1) };
+    if (!b[0] || !b[1])
+        return 1;
+    int same = 0, first = -1, first_row = -1;
+    double worst = 0;
+    for (int s = 0; s < steps; s++) {
+        tok[0] = use_codes ? 151669u + (uint32_t)(s * 977 % 64000) : 5000u + (uint32_t)s;
+        tok[1] = use_codes ? tok[0] : 9000u + 3u * (uint32_t)s;
         int ok = 1;
         for (int r = 0; r < 2; r++) {
-            tm_tensor *t = m->forward(m, tok[r], st[2 + r]);
-            if (!t)
+            tm_tensor *t = m->forward(m, tok[r], b[r]);
+            if (!t || t->shape[0] != n)
                 return 1;
-            const float *b = (const float *)t->data;
+            const float *want = rec + ((size_t)s * 2 + (size_t)r) * row, *got = (const float *)t->data;
             for (int v = 0; v < n; v++)
-                if (a[r][v] != b[v]) {
-                    const double d = fabs((double)a[r][v] - (double)b[v]);
+                if (want[v] != got[v]) {
+                    const double d = fabs((double)want[v] - (double)got[v]);
                     worst = d > worst ? d : worst;
                     if (ok && first < 0)
                         first = s, first_row = r;
@@ -112,14 +137,16 @@ static int pair_check(pn_model *m, int steps)
         }
         same += ok;
     }
-    printf("acestep_lm_bench: pair vs one row: %d of %d steps bit for bit", same, steps);
+    long hb = 0;
+    pn_llama_cuda_kv_stats(m, NULL, &hb, NULL);
+    printf("acestep_lm_bench: pair vs one row (%s head, two KV sets): %d of %d steps bit for bit", use_codes ? "codes"
+           : "full", same, steps);
     if (first >= 0)
         printf("; first difference at step %d (row %d), worst |d| %.3g", first, first_row, worst);
-    printf(" (pair steps %ld)\n", g->pair_steps);
-    free(a[0]);
-    free(a[1]);
-    for (int r = 0; r < 4; r++)
-        pn_state_free(st[r]);
+    printf(" (pair steps %ld, KV hand-backs %ld)\n", g->pair_steps, hb);
+    pn_state_free(b[0]);
+    pn_state_free(b[1]);
+    free(rec);
     return first >= 0;
 }
 
