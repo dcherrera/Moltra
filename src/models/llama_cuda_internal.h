@@ -163,6 +163,18 @@ void llama_cuda_decode_step_graph(pn_model *model, pn_llama_gpu *g, int pos);
 
 /* llama_cuda_prefill.c (pn_llama_prefill_cuda is declared in llama.h) */
 void llama_cuda_batch_free(llama_gpu_batch *b);
+/* Prefill scratch (and h_rows) for `rows` rows. 0, or -1. */
+int  llama_cuda_batch_reserve(pn_llama_gpu *g, int rows);
+/* The row-invariant prefill is on (gemm_rows loaded, PN_LLAMA_CUDA_PREFILL_ROWS not 0). */
+int  llama_cuda_rows_mode(const pn_llama_gpu *g);
+/* Rows per prefill chunk (PN_LLAMA_CUDA_PREFILL_CHUNK, default 256). */
+int  llama_cuda_prefill_chunk(void);
+/* Prompt rows [i0, i0 + n) (token embeddings, or the override rows) into host h_rows from row `at`. */
+void llama_cuda_stage_rows(pn_model *model, pn_llama_gpu *g, const uint32_t *tokens, const float *const *embd_rows,
+                           int i0, int n, int at);
+/* Rows rows[0, n) of batch.normed through the LM head: am[k] gets row k's argmax, or lg[k] (when set) its logits
+ * (row-invariant mode: the argmax rows by the row-invariant GEMM). 0, or -1. */
+int  llama_cuda_head_rows(pn_llama_gpu *g, const int *rows, int n, int **am, float **lg);
 
 /* llama_forward_cuda.c */
 tm_tensor *llama_cuda_logits_out(pn_llama_gpu *g);
