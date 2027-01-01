@@ -72,44 +72,15 @@ static int bind_all(pn_model *model, pn_llama_gpu *g, pn_llama_seq *s, int n, se
     return g->kv_handbacks == hb ? 0 : -1;
 }
 
-/* n rows' final norm + head from b->x rows rows[] (chunk indices): each row's argmax into am[k], or its logits
- * into lg[k] (n_vocab floats) when lg[k]. 0, or -1. */
+/* Rows rows[0, n) of the normed chunk through the head (llama_cuda_head_rows), any number of rows. 0, or -1. */
 static int head_rows(pn_model *model, pn_llama_gpu *g, const int *rows, int n, int **am, float **lg)
 {
-    llama_gpu_batch *b = &g->batch;
-    size_t row = (size_t)g->n_embd * sizeof(float), vrow = (size_t)g->n_vocab * sizeof(float);
-    if (!b->head_x || !b->head_y || !b->h_head) {
-        fc_buffer_free(b->head_x);
-        fc_buffer_free(b->head_y);
-        free(b->h_head);
-        b->head_x = fc_buffer_alloc_ctx(g->ctx, MULTI_HEAD_ROWS * row);
-        b->head_y = fc_buffer_alloc_ctx(g->ctx, MULTI_HEAD_ROWS * vrow);
-        b->h_head = malloc(MULTI_HEAD_ROWS * vrow);
-        if (!b->head_x || !b->head_y || !b->h_head)
-            return -1;
-    }
+    (void)model;
     for (int r0 = 0; r0 < n; r0 += MULTI_HEAD_ROWS) {
         int k = n - r0 < MULTI_HEAD_ROWS ? n - r0 : MULTI_HEAD_ROWS;
-        for (int r = 0; r < k; r++)
-            fc_buffer_copy_d2d_ctx(g->ctx, b->head_x, (size_t)r * row, b->normed, (size_t)rows[r0 + r] * row, row);
-        if (llama_gpu_matvec_nx(g->ctx, &g->output, b->head_x, b->head_y, k) != 0)
+        if (llama_cuda_head_rows(g, rows + r0, k, am + r0, lg + r0) != 0)
             return -1;
-        fc_sync_ctx(g->ctx);
-        fc_buffer_to_cpu_n(b->head_y, b->h_head, (size_t)k * vrow);
-        for (int r = 0; r < k; r++) {
-            const float *v = b->h_head + (size_t)r * (size_t)g->n_vocab;
-            if (lg[r0 + r]) {
-                memcpy(lg[r0 + r], v, vrow);
-                continue;
-            }
-            int best = 0;
-            for (int i = 1; i < g->n_vocab; i++)
-                if (v[i] > v[best])
-                    best = i;
-            *am[r0 + r] = best;
-        }
     }
-    (void)model;
     return 0;
 }
 

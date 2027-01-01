@@ -329,37 +329,98 @@ int pn_llama_hidden_rows_cuda(pn_model *model, const uint32_t *tokens, int n_tok
 
 #define HEAD_ROWS 32   /* rows per LM-head batch in pn_llama_prefill_argmax_cuda */
 
-/* b->normed's n final-normed rows from row lo through the head, HEAD_ROWS at a time (the batched matvec: each row
- * is the step's matvec, bit for bit): each row's first largest logit, the one argmax over the row picks. 0, or -1. */
-static int head_argmax(pn_llama_gpu *g, int lo, int n, int *argmax)
+/* The head scratch: HEAD_ROWS normed rows, their logits on the die and on the host. 0, or -1. */
+static int head_scratch(pn_llama_gpu *g)
 {
     llama_gpu_batch *b = &g->batch;
     size_t row = (size_t)g->n_embd * sizeof(float), vrow = (size_t)g->n_vocab * sizeof(float);
-    if (!b->head_x || !b->head_y || !b->h_head) {
-        fc_buffer_free(b->head_x);
-        fc_buffer_free(b->head_y);
-        free(b->h_head);
-        b->head_x = fc_buffer_alloc_ctx(g->ctx, HEAD_ROWS * row);
-        b->head_y = fc_buffer_alloc_ctx(g->ctx, HEAD_ROWS * vrow);
-        b->h_head = malloc(HEAD_ROWS * vrow);
-        if (!b->head_x || !b->head_y || !b->h_head)
-            return -1;
+    if (b->head_x && b->head_y && b->h_head)
+        return 0;
+    fc_buffer_free(b->head_x);
+    fc_buffer_free(b->head_y);
+    free(b->h_head);
+    b->head_x = fc_buffer_alloc_ctx(g->ctx, HEAD_ROWS * row);
+    b->head_y = fc_buffer_alloc_ctx(g->ctx, HEAD_ROWS * vrow);
+    b->h_head = malloc(HEAD_ROWS * vrow);
+    return b->head_x && b->head_y && b->h_head ? 0 : -1;
+}
+
+/* The first largest logit of a host row (the one argmax over the row picks). */
+static int host_argmax(const float *v, int n)
+{
+    int best = 0;
+    for (int i = 1; i < n; i++)
+        if (v[i] > v[best])
+            best = i;
+    return best;
+}
+
+/* Rows rows[0, n) of b->normed (final-normed) through the head, HEAD_ROWS at a time: am[k] (when set) gets row k's
+ * first largest logit, lg[k] (when set) its logits. Logits rows take the batched matvec (each row the one-row
+ * matvec's bits); in row-invariant mode the argmax rows take the row-invariant GEMM and the device top-1 (the host
+ * argmax's pick; a row holding a NaN is scanned on the host as before), else the batched matvec and the host.
+ * 0, or -1. */
+int llama_cuda_head_rows(pn_llama_gpu *g, const int *rows, int n, int **am, float **lg)
+{
+    llama_gpu_batch *b = &g->batch;
+    size_t row = (size_t)g->n_embd * sizeof(float), vrow = (size_t)g->n_vocab * sizeof(float);
+    if (head_scratch(g) != 0)
+        return -1;
+    int rows_mode = llama_cuda_rows_mode(g) && (g->output.type == GGUF_QUANT_BF16 || g->output.type == GGUF_QUANT_F32);
+    for (int pass = 0; pass < 2; pass++) {   /* the logits rows, then the argmax rows */
+        int sel[HEAD_ROWS], k = 0;
+        for (int r = 0; r <= n; r++) {
+            int want = r < n && (pass == 0 ? lg[r] != NULL : lg[r] == NULL);
+            if (want) {
+                fc_buffer_copy_d2d_ctx(g->ctx, b->head_x, (size_t)k * row, b->normed, (size_t)rows[r] * row, row);
+                sel[k++] = r;
+            }
+            if (k == 0 || (k < HEAD_ROWS && r < n))
+                continue;
+            int idx[HEAD_ROWS], nan[HEAD_ROWS];
+            float val[HEAD_ROWS];
+            int dev = pass == 1 && rows_mode &&
+                      fc_gemm_nt_ctx(g->ctx, b->head_x, g->output.bytes, b->head_y, k, g->output.rows, g->output.cols,
+                                     g->output.row_stride, g->output.type == GGUF_QUANT_BF16) == 0;
+            if (!dev && llama_gpu_matvec_nx(g->ctx, &g->output, b->head_x, b->head_y, k) != 0)
+                return -1;
+            int top = dev && fc_topk_logits_slots_nan_ctx(g->ctx, b->head_y, k, g->n_vocab, 1, idx, val, nan) == 0;
+            if (!top) {
+                fc_sync_ctx(g->ctx);
+                fc_buffer_to_cpu_n(b->head_y, b->h_head, (size_t)k * vrow);
+            }
+            for (int j = 0; j < k; j++) {
+                const float *v = b->h_head + (size_t)j * (size_t)g->n_vocab;
+                if (pass == 0) {
+                    memcpy(lg[sel[j]], v, vrow);
+                } else if (top && nan[j] == 0) {
+                    *am[sel[j]] = idx[j];
+                } else {
+                    if (top)   /* a NaN (or unknown): the host scan of that row */
+                        fc_buffer_to_cpu_at(b->head_y, b->h_head + (size_t)j * (size_t)g->n_vocab, (size_t)j * vrow,
+                                            vrow);
+                    *am[sel[j]] = host_argmax(v, g->n_vocab);
+                }
+            }
+            k = 0;
+        }
     }
+    return 0;
+}
+
+/* b->normed's n final-normed rows from row lo through the head: each row's argmax (llama_cuda_head_rows). */
+static int head_argmax(pn_llama_gpu *g, int lo, int n, int *argmax)
+{
+    int rows[HEAD_ROWS], *am[HEAD_ROWS];
+    float *lg[HEAD_ROWS] = { 0 };
     for (int r0 = 0; r0 < n; r0 += HEAD_ROWS) {
         int k = n - r0 < HEAD_ROWS ? n - r0 : HEAD_ROWS;
-        fc_buffer_copy_d2d_ctx(g->ctx, b->head_x, 0, b->normed, (size_t)(lo + r0) * row, (size_t)k * row);
-        if (llama_gpu_matvec_nx(g->ctx, &g->output, b->head_x, b->head_y, k) != 0)
-            return -1;
-        fc_sync_ctx(g->ctx);
-        fc_buffer_to_cpu_n(b->head_y, b->h_head, (size_t)k * vrow);
         for (int r = 0; r < k; r++) {
-            const float *v = b->h_head + (size_t)r * (size_t)g->n_vocab;
-            int best = 0;
-            for (int i = 1; i < g->n_vocab; i++)
-                if (v[i] > v[best])
-                    best = i;
-            argmax[r0 + r] = best;
+            rows[r] = lo + r0 + r;
+            am[r] = &argmax[r0 + r];
         }
+        if (llama_cuda_head_rows(g, rows, k, am, lg) != 0)
+            return -1;
     }
     return 0;
 }

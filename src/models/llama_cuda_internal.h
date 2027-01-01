@@ -179,6 +179,9 @@ int  llama_cuda_prefill_chunk(void);
 /* Prompt rows [i0, i0 + n) (token embeddings, or the override rows) into host h_rows from row `at`. */
 void llama_cuda_stage_rows(pn_model *model, pn_llama_gpu *g, const uint32_t *tokens, const float *const *embd_rows,
                            int i0, int n, int at);
+/* Rows rows[0, n) of batch.normed through the LM head: am[k] gets row k's argmax, or lg[k] (when set) its logits
+ * (row-invariant mode: the argmax rows by the row-invariant GEMM). 0, or -1. */
+int  llama_cuda_head_rows(pn_llama_gpu *g, const int *rows, int n, int **am, float **lg);
 /* Layers a stacked call holds KV pointers for (llama_cuda_multi.c). */
 #define LLAMA_CUDA_MULTI_LAYERS 64
 

@@ -17,7 +17,8 @@
  *       dictations at once); the rows are the same shape, in list order. --gang N: the clips N at a time, each on
  *       its own state and thread, every stream call in a pass round of one gang (the serve's path, asr_gang.h): their
  *       decoder rows run stacked on a die; the rows in list order, then the rounds and the largest stacked call.
- * Not in the suite (a real model; ONE die or the CPU).
+ * PN_BENCH_PROFILE=1 (a CUDA build): the profiler runs from after the load to the end (for nvprof
+ * --profile-from-start off). Not in the suite (a real model; ONE die or the CPU).
  *
  * @status Done.
  * @issues None
@@ -32,6 +33,9 @@
 #include "../src/core/engine.h"
 #include "../src/models/llama.h"
 #include "../src/serve/asr_gang.h"
+#ifdef USE_CUDA
+#include "cuda/fc_cuda.h"
+#endif
 
 #include <pthread.h>
 
@@ -220,6 +224,11 @@ int main(int argc, char **argv)
         fprintf(stderr, "asr_stream_bench: %s\n", !m ? err : !st ? "no state" : "cannot read the list");
         return 1;
     }
+    const char *prof = getenv("PN_BENCH_PROFILE");
+#ifdef USE_CUDA
+    if (prof && prof[0] == '1')
+        fc_cuda_profiler(1);
+#endif
     pn_asr_stream_opts so = { PN_ASR_STREAM_DICTATE, interval, 0 };
     size_t piece = (size_t)(piece_s * 16000), all_n = 0, all_cap = 0;
     float *all = NULL;
@@ -358,6 +367,11 @@ int main(int argc, char **argv)
     if (fj)
         fclose(fj);
     printf("clips %d, the finish text equals the live text in %d\n", clips, same);
+#ifdef USE_CUDA
+    if (prof && prof[0] == '1')
+        fc_cuda_profiler(0);
+#endif
+    (void)prof;
     if (clips_only) {
         free(all);
         pn_state_free(st);
