@@ -43,8 +43,8 @@ typedef struct {
 
 /* The census's roles (PN_IK_TT_CENSUS), each up to ik_cen_cap cores. */
 enum { IK_CEN_IKRES, IK_CEN_IKATTN, IK_CEN_DENSE, IK_CEN_REDUCE, IK_CEN_ELTWISE, IK_CEN_ROUTER, IK_CEN_MOE, IK_CEN_ROLES };
-#define IK_CEN_CORES (1 + 16 + 64 + 8 + 16 + 1 + 96)
-static const uint32_t ik_cen_cap[IK_CEN_ROLES] = {1u, 16u, 64u, 8u, 16u, 1u, 96u};
+#define IK_CEN_CORES (1 + 32 + 64 + 8 + 16 + 1 + 96)
+static const uint32_t ik_cen_cap[IK_CEN_ROLES] = {1u, 32u, 64u, 8u, 16u, 1u, 96u};
 static const char *const ik_cen_name[IK_CEN_ROLES] = {"ikres", "ikattn", "dense", "reduce", "eltw", "router", "moe"};
 
 struct pn_ik_tt {

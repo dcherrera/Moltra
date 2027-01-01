@@ -1162,6 +1162,7 @@ TESTS_NOT_IN_SUITE = \
 	test_tt_family_guard \
 	test_tt_gdn_verify_slots \
 	test_tt_group_pull \
+	test_tt_ikattn_split \
 	test_tt_inkling_defaults \
 	test_tt_inkling_moe \
 	test_tt_kv_append_split \
@@ -1744,6 +1745,11 @@ tests/test_tt_eltwise_join: tests/test_tt_eltwise_join.c $(PN_OBJ) $(FOUNDRY_OBJ
 # host device. Needs USE_TT=1, not a card.
 tests/test_tt_moe_split: tests/test_tt_moe_split.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_tt_moe_split.c $(PN_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Inkling 2's split attention member plan (PN_IK_TT_ATTN_SPLIT). Needs USE_TT=1, not a card.
+tests/test_tt_ikattn_split: tests/test_tt_ikattn_split.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_tt_ikattn_split.c $(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Inkling 2's card defaults (the MoE pull, the pull on every split, the MoE bridge) and the operator's
