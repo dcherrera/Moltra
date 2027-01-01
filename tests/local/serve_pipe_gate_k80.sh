@@ -5,7 +5,8 @@
 # @file serve_pipe_gate_k80.sh
 # @brief The serve gate for Qwen4's pipelined decode (batch_sched.c driver_pipe_locked): a real
 #        `pantheon serve` of a split Qwen4 GGUF on six dies, driven by Argus bench_stream at
-#        temperature 0, once per arm (ARMS, default "off on": PN_QWEN4_SERVE_PIPE=0 / 1). Phases:
+#        temperature 0, once per arm (ARMS, default "off on": PN_QWEN4_SERVE_PIPE=0 / 1; "hint0": the pipe on
+#        and PN_QWEN4_ROW_HINT=0, the sampler scanning every row). Phases:
 #          solo    seats s1..s4 each alone, a cold ~1.7k-token prompt, 128 tokens;
 #          k=4,3,2 those seats together again on the same prompts (each turn rewinds to its prompt);
 #          beside  s1, s2 decoding while s3 prefills a new ~6k-token prompt (liveness: that prefill
@@ -43,9 +44,10 @@ note() { echo "$*" | tee -a "$out/gate.txt"; }
 
 run_arm() {  # run_arm <arm>: one serve, every phase; hashes into $out/<arm>/hashes.txt
     local arm=$1 d="$out/$1" pipe
-    case $arm in off) pipe=0 ;; on) pipe=1 ;; *) note "unknown arm $arm"; return 1 ;; esac
+    local hint=1
+    case $arm in off) pipe=0 ;; on) pipe=1 ;; hint0) pipe=1; hint=0 ;; *) note "unknown arm $arm"; return 1 ;; esac
     rm -rf "$d" && mkdir -p "$d"
-    env PN_QWEN4_SERVE_PIPE=$pipe PN_SERVE_TOKEN_HASH=1 QWEN35_BS_STATS=1 setsid ./pantheon serve \
+    env PN_QWEN4_SERVE_PIPE=$pipe PN_QWEN4_ROW_HINT=$hint PN_SERVE_TOKEN_HASH=1 QWEN35_BS_STATS=1 setsid ./pantheon serve \
         --model "$model" --name q4 --dies "$dies" --ctx-cap "$CTX" --kv-type "$KV" --max-sessions 4 \
         --reasoning-budget 0 --host 127.0.0.1 --port "$PORT" > "$d/serve.log" 2>&1 < /dev/null &
     local pid=$!
@@ -101,15 +103,21 @@ run_arm() {  # run_arm <arm>: one serve, every phase; hashes into $out/<arm>/has
     kill -TERM "$pid" 2>/dev/null
     for _ in $(seq 1 60); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
     kill -KILL "$pid" 2>/dev/null
-    local calls done_calls errs
+    local calls done_calls errs hints
     calls=$(grep -c '^\[bs\] pipe start=' "$d/serve.log")
     done_calls=$(grep -Ec '^\[bs\] pipe start=[0-9]+ done=[1-9]' "$d/serve.log")
     errs=$(grep -Ec 'pipelined decode failed|pipelined decode returned|refused: a pipelined group|decode_slots failed' "$d/serve.log")
+    hints=$(grep -c '^qwen4exp: sampler survivor hints on' "$d/serve.log")
     note "$arm: $(wc -l < "$d/hashes.txt") hashes, pipe calls $calls (finishing rows $done_calls), errors $errs, beside decoders alive at the prefill's end $alive/2, prefill $(grep -o 'TTFT=[0-9.]*s' "$d/bp_s3.out")"
     [ "$errs" = 0 ] || { note "$arm: FAIL pipelined / step errors in serve.log"; return 1; }
     [ "$alive" = 2 ] || { note "$arm: FAIL the beside prefill did not get the turn while seats decoded"; return 1; }
     grep -q 'FINISH=' "$d/bp_s3.out" || { note "$arm: FAIL the beside prefill did not finish"; return 1; }
-    if [ "$arm" = on ]; then
+    if [ "$hint" = 1 ]; then
+        [ "$hints" -gt 0 ] || { note "$arm: FAIL no draw took the sampler survivor hint"; return 1; }
+    else
+        [ "$hints" = 0 ] || { note "$arm: FAIL survivor hints with PN_QWEN4_ROW_HINT=0"; return 1; }
+    fi
+    if [ "$pipe" = 1 ]; then
         [ "$done_calls" -gt 0 ] || { note "$arm: FAIL no pipelined call finished a row"; return 1; }
     else
         [ "$calls" = 0 ] || { note "$arm: FAIL pipelined calls with the pipe off"; return 1; }

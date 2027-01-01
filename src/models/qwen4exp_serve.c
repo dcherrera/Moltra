@@ -60,6 +60,10 @@ struct pn_qwen4exp_engine {
     float *pipe_rows;              /* [PN_QWEN4EXP_MAX_SEQ][n_vocab]: a pipelined call's finished
                                     * rows in their order (made at the first call) */
     int topk;                      /* > 0: K80 rows are top-k rows (pn_qwen4exp_dense_row refills) */
+    bool hint_fresh[PN_QWEN4EXP_MAX_SEQ];   /* row i as a decode deposited it: its top-k ids hint the one
+                                            * draw after (pn_qwen4exp_arm_sampler) */
+    float *step_rows;              /* [PN_QWEN4EXP_MAX_SEQ][n_vocab]: a batched step's rows (made at the
+                                    * first of 2+ rows) */
     float *spec_rows;              /* [VERIFY_SEQ_ROWS][n_vocab]: a verify's rows (made at the first) */
 };
 
@@ -319,6 +323,7 @@ void pn_qwen4exp_engine_close(pn_qwen4exp_engine *e) {
         pn_gguf_close(e->gguf);
     free(e->logits);
     free(e->pipe_rows);
+    free(e->step_rows);
     free(e->spec_rows);
     free(e);
 }
@@ -479,6 +484,7 @@ void pn_qwen4exp_state_reset(pn_state *state) {
 /* One token of sequence i on whichever forward the engine runs, logits into its row. 0 or -1. */
 static int engine_step(pn_qwen4exp_engine *e, int i, uint32_t token) {
     float *row = e->logits + (size_t)i * (size_t)e->model->hp.n_vocab;
+    e->hint_fresh[i] = false;
 #ifdef USE_CUDA
     if (e->cuda) {
         pn_qwen4exp_cuda_select(e->cuda, i);
@@ -491,6 +497,7 @@ static int engine_step(pn_qwen4exp_engine *e, int i, uint32_t token) {
 /* n tokens of sequence i, the last token's logits into its row. 0 or -1. */
 static int engine_prefill(pn_qwen4exp_engine *e, int i, const uint32_t *tokens, int n) {
     float *row = e->logits + (size_t)i * (size_t)e->model->hp.n_vocab;
+    e->hint_fresh[i] = false;
 #ifdef USE_CUDA
     if (e->cuda) {
         pn_qwen4exp_cuda_select(e->cuda, i);
@@ -563,12 +570,21 @@ tm_tensor *pn_qwen4exp_forward(pn_model *model, uint32_t token, pn_state *state)
 static int engine_step_rows(pn_qwen4exp_engine *e, const int *seqs, const uint32_t *tokens, int n) {
     const size_t nv = (size_t)e->model->hp.n_vocab;
 #ifdef USE_CUDA
-    if (e->cuda) {
-        float *rows = malloc((size_t)n * nv * sizeof(float));
-        int rc = rows ? pn_qwen4exp_cuda_step_slots(e->cuda, seqs, tokens, n, rows) : -1;
-        for (int u = 0; rc == 0 && u < n; u++)
-            memcpy(e->logits + (size_t)seqs[u] * nv, rows + (size_t)u * nv, nv * sizeof(float));
-        free(rows);
+    if (e->cuda) {   /* one row straight into its sequence's row; 2+ through step_rows */
+        memset(e->hint_fresh, 0, sizeof(e->hint_fresh));
+        if (n == 1) {
+            const int rc = pn_qwen4exp_cuda_step_slots(e->cuda, seqs, tokens, 1, e->logits + (size_t)seqs[0] * nv);
+            e->hint_fresh[seqs[0]] = rc == 0 && e->topk > 0;
+            return rc;
+        }
+        if (!e->step_rows &&
+            !(e->step_rows = malloc((size_t)PN_QWEN4EXP_MAX_SEQ * nv * sizeof(float))))
+            return -1;
+        const int rc = pn_qwen4exp_cuda_step_slots(e->cuda, seqs, tokens, n, e->step_rows);
+        for (int u = 0; rc == 0 && u < n; u++) {
+            memcpy(e->logits + (size_t)seqs[u] * nv, e->step_rows + (size_t)u * nv, nv * sizeof(float));
+            e->hint_fresh[seqs[u]] = e->topk > 0;
+        }
         return rc;
     }
 #endif
@@ -695,6 +711,39 @@ void pn_qwen4exp_mtp_hist_stats(const pn_model *model, long *rows, long *passes,
 #endif
 }
 
+/* The sampler's survivor hint for row (engine.c SURVIVOR HINT): when row is state's sequence's
+ * row exactly as its last decode deposited it (hint_fresh; consumed here, so once), the ids the
+ * K80 wrote in it, ascending, stand in for the draw's two scans of the n_vocab row. Else the
+ * thread's hint is cleared. PN_QWEN4_ROW_HINT=0: never (the scans). */
+static void row_hint(const pn_model *model, pn_state *state, const float *row) {
+    static int env = -1;
+    if (env < 0) {
+        const char *v = getenv("PN_QWEN4_ROW_HINT");
+        env = !(v && strcmp(v, "0") == 0);
+    }
+    pn_sampler_row_hint_ids(NULL, NULL, 0);
+#ifdef USE_CUDA
+    pn_qwen4exp_engine *e = (pn_qwen4exp_engine *)model->weights;
+    const int i = seq_of(e, state);
+    if (!env || i < 0 || !e->cuda || !e->hint_fresh[i] ||
+        row != e->logits + (size_t)i * (size_t)e->model->hp.n_vocab)
+        return;
+    e->hint_fresh[i] = false;
+    const uint32_t *ids = NULL;
+    const int k = pn_qwen4exp_cuda_row_ids(e->cuda, i, &ids);
+    if (k <= 0)
+        return;
+    pn_sampler_row_hint_ids(row, ids, k);
+    static int said;
+    if (!said) {
+        said = 1;
+        fprintf(stderr, "qwen4exp: sampler survivor hints on (%d ids a row)\n", k);
+    }
+#else
+    (void)model, (void)state, (void)row, (void)env;
+#endif
+}
+
 void pn_qwen4exp_arm_sampler(const pn_model *model, pn_state *state, pn_sampling_params *sp,
                              float *row) {
     if (!sp || !pn_qwen4exp_topk_rows(model))
@@ -702,12 +751,14 @@ void pn_qwen4exp_arm_sampler(const pn_model *model, pn_state *state, pn_sampling
     sp->dense_row = NULL;
     sp->dense_ctx = NULL;
     if (sp->logprobs) {
+        pn_sampler_row_hint_ids(NULL, NULL, 0);
         if (pn_qwen4exp_dense_row(state, row, model->config.n_vocab) != 0)
             fprintf(stderr, "qwen4exp: logprobs: the full row could not be read; top-k row used\n");
         return;
     }
     sp->dense_row = pn_qwen4exp_dense_row;
     sp->dense_ctx = state;
+    row_hint(model, state, row);
 }
 
 int pn_qwen4exp_spec_verify(pn_model *model, pn_state *state, const uint32_t *toks, int n,
@@ -788,11 +839,14 @@ int pn_qwen4exp_decode_pipe(pn_model *model, const uint32_t *tokens, pn_state **
         if (!e->pipe_rows &&
             !(e->pipe_rows = malloc((size_t)PN_QWEN4EXP_MAX_SEQ * nv * sizeof(float))))
             return -1;
+        memset(e->hint_fresh, 0, sizeof(e->hint_fresh));
         if (pn_qwen4exp_cuda_step_pipe(e->cuda, seqs, tokens, n, fin, &nf, e->pipe_rows) != 0)
             return -1;
-        for (int k = 0; k < nf; k++)
+        for (int k = 0; k < nf; k++) {
             memcpy(e->logits + (size_t)fin[k] * nv, e->pipe_rows + (size_t)k * nv,
                    nv * sizeof(float));
+            e->hint_fresh[fin[k]] = e->topk > 0;
+        }
     } else
 #endif
     {

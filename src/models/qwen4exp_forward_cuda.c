@@ -794,6 +794,7 @@ void pn_qwen4exp_cuda_free(pn_qwen4exp_cuda *g) {
     free(g->xfer_host);
     free(g->tk_idx);
     free(g->tk_val);
+    free(g->tk_ids);
     free(g->v_h);
     free(g);
 }
@@ -805,15 +806,19 @@ int pn_qwen4exp_cuda_set_topk(pn_qwen4exp_cuda *g, int k) {
     }
     free(g->tk_idx);
     free(g->tk_val);
+    free(g->tk_ids);
     g->tk_idx = NULL;
     g->tk_val = NULL;
+    g->tk_ids = NULL;
+    g->tk_n = 0;
     g->topk = 0;
     if (k == 0)
         return 0;
     const size_t pairs = (size_t)pn_q4c_head_topk_parts(g) * PN_Q4C_MAX_SEQ * (size_t)k;
     g->tk_idx = malloc(pairs * sizeof(int));
     g->tk_val = malloc(pairs * sizeof(float));
-    if (!g->tk_idx || !g->tk_val)
+    g->tk_ids = malloc((size_t)PN_Q4C_MAX_SEQ * (size_t)k * sizeof(uint32_t));
+    if (!g->tk_idx || !g->tk_val || !g->tk_ids)
         return -1;
     g->topk = k;
     return 0;
