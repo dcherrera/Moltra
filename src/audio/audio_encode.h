@@ -65,6 +65,9 @@ void pn_bytes_free(pn_bytes *b);
 int pn_audio_encode(const float *pcm, size_t frames, int channels, int rate, pn_audio_fmt fmt,
                     const pn_audio_enc_opts *opts, pn_bytes *out);
 
+/** FLAC: a stereo frame searches its two channels on two threads (the default, n 2) or one (n 1; the same bytes). */
+void pn_flac_set_threads(int n);
+
 typedef struct pn_audio_encoder pn_audio_encoder;
 
 /** Streaming encoder. err (may be NULL) receives the error code when NULL is returned. */

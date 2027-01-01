@@ -4,7 +4,8 @@
  * @file   test_audio_encode.c
  * @brief  WAV / raw PCM / FLAC out: format names, header fields, sample-exact read-back by our
  *         own readers (FLAC via the independent test decoder: CRCs and STREAMINFO MD5), streaming
- *         equals whole-buffer, mono/stereo at 24/44.1/48 kHz; `flac -t` when installed.
+ *         equals whole-buffer, mono/stereo at 24/44.1/48 kHz; a stereo FLAC on two threads writes the bytes one
+ *         thread does (red: FLAC_RED=1, the thread searches the first channel); `flac -t` when installed.
  *
  * Files for the external check go to build/tests-out/ (run from the repo root).
  *
@@ -194,6 +195,24 @@ static void check_flac(const char *name, int channels, int rate, int bits, size_
     free(x);
 }
 
+/* A stereo FLAC searched on two threads: the same bytes as on one. */
+static void check_flac_threads(void)
+{
+    const size_t frames = 48000;
+    float *x = make_signal(frames, 2, 48000, 7);
+    pn_audio_enc_opts opts = { .bits = 16 };
+    pn_bytes two = { 0 }, one = { 0 };
+    CHECK(x && pn_audio_encode(x, frames, 2, 48000, PN_AUDIO_FLAC, &opts, &two) == 0, "flac on two threads");
+    pn_flac_set_threads(1);
+    CHECK(x && pn_audio_encode(x, frames, 2, 48000, PN_AUDIO_FLAC, &opts, &one) == 0, "flac on one thread");
+    pn_flac_set_threads(2);
+    CHECK(two.len == one.len && memcmp(two.data, one.data, one.len) == 0,
+          "two threads wrote other bytes than one (%zu vs %zu)", two.len, one.len);
+    pn_bytes_free(&two);
+    pn_bytes_free(&one);
+    free(x);
+}
+
 int main(void)
 {
     pn_audio_enc_opts bad = { .bits = 12 };
@@ -219,5 +238,6 @@ int main(void)
     check_flac("tiny", 1, 24000, 16, 3, 0);
     check_stream_equals_whole(PN_AUDIO_WAV, 1, 24000, 16);
     check_stream_equals_whole(PN_AUDIO_FLAC, 2, 48000, 16);
+    check_flac_threads();
     return check_report("test_audio_encode");
 }

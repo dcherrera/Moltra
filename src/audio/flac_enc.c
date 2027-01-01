@@ -15,6 +15,7 @@
 #include "audio_encode.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -486,6 +487,43 @@ static void write_utf8_number(bitw *w, uint32_t v)
         bw_put(w, 0x80 | ((v >> (6 * i)) & 0x3F), 8);
 }
 
+static int flac_threads = 2;   /* pn_flac_set_threads */
+
+void pn_flac_set_threads(int n) { flac_threads = n > 1 ? 2 : 1; }
+
+typedef struct {
+    const int32_t *x;
+    size_t n;
+    int bits;
+    int32_t *res;
+    sub_choice *best;
+} choose_job;
+
+static void *choose_run(void *arg)
+{
+    choose_job *j = arg;
+    choose_subframe(j->x, j->n, j->bits, j->res, j->best);
+    return NULL;
+}
+
+/* Each channel's subframe: a stereo frame searches its second channel on a thread while this one takes the
+ * first (the same choices: each search reads only its own channel). */
+static void choose_all(pn_flac_encoder *f, size_t n, int32_t *res, int32_t *res1, sub_choice *choice)
+{
+    pthread_t t;
+#if defined(PN_FLAC_RED) && PN_FLAC_RED == 1   /* red: the thread searches the first channel */
+    choose_job j = { f->block[0], n, f->bits, res1, &choice[1] };
+#else
+    choose_job j = { f->channels == 2 ? f->block[1] : NULL, n, f->bits, res1, &choice[1] };
+#endif
+    const int two = f->channels == 2 && flac_threads > 1 && res1 && pthread_create(&t, NULL, choose_run, &j) == 0;
+    choose_subframe(f->block[0], n, f->bits, res, &choice[0]);
+    if (two)
+        pthread_join(t, NULL);
+    for (int ch = two ? 2 : 1; ch < f->channels; ch++)
+        choose_subframe(f->block[ch], n, f->bits, res, &choice[ch]);
+}
+
 static int encode_frame(pn_flac_encoder *f, size_t n, pn_bytes *out)
 {
     bitw w = { 0 };
@@ -493,11 +531,14 @@ static int encode_frame(pn_flac_encoder *f, size_t n, pn_bytes *out)
     int bs_code = block_size_code(n, &bs_extra), sr_code = rate_code(f->rate, &rate_extra);
     int size_code = f->bits == 16 ? 4 : 6;
     int32_t *res = malloc(sizeof(int32_t) * (n + 1));
-    sub_choice choice;
+    int32_t *res1 = f->channels == 2 ? malloc(sizeof(int32_t) * (n + 1)) : NULL;   /* the second channel's search */
+    sub_choice choice[2];
     uint16_t crc;
 
-    if (!res)
+    if (!res) {
+        free(res1);
         return PN_AUDIO_ERR_NOMEM;
+    }
     bw_put(&w, 0x3FFE, 14);
     bw_put(&w, 0, 1);
     bw_put(&w, 0, 1);
@@ -513,10 +554,9 @@ static int encode_frame(pn_flac_encoder *f, size_t n, pn_bytes *out)
         bw_put(&w, (uint32_t)(sr_code == 12 ? f->rate / 1000 : sr_code == 14 ? f->rate / 10 : f->rate),
                rate_extra);
     bw_put(&w, crc8(w.data, w.len), 8);
-    for (int ch = 0; ch < f->channels; ch++) {
-        choose_subframe(f->block[ch], n, f->bits, res, &choice);
-        write_subframe(&w, f->block[ch], n, f->bits, &choice, res);
-    }
+    choose_all(f, n, res, res1, choice);
+    for (int ch = 0; ch < f->channels; ch++)
+        write_subframe(&w, f->block[ch], n, f->bits, &choice[ch], res);
     bw_align(&w);
     crc = crc16(w.data, w.len);
     bw_put(&w, crc, 16);
@@ -533,6 +573,7 @@ static int encode_frame(pn_flac_encoder *f, size_t n, pn_bytes *out)
     }
     free(w.data);
     free(res);
+    free(res1);
     return rc;
 }
 
