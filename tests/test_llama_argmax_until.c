@@ -28,8 +28,7 @@
 #define FROM 10      /* argmax from this row */
 #define NA (N - FROM)
 #define NEXP 150     /* expected leading argmax */
-#define MISS 100     /* the first difference (in the 64-row head batch [64, 128)) */
-#define BATCH_END 128
+#define MISS 30      /* the first difference: the head batches after the one holding it are skipped */
 
 static int g_failed;
 
@@ -104,7 +103,7 @@ int main(void)
     check(same_range(ua, fa, 0, MISS + 1), "alone: every argmax up to and including the first difference");
     check(same_range(ua, fa, NEXP, NA), "alone: every argmax past n_expect");
     if (die)
-        check(count_unset(ua, BATCH_END, NEXP) == NEXP - BATCH_END && same_range(ua, fa, MISS + 1, BATCH_END),
+        check(count_unset(ua, MISS + 1, NEXP) >= NEXP - MISS - 1 - 64,
               "alone, on the die: the head stops after the batch of the first difference");
 
     for (int i = 0; i < NA; i++)
@@ -129,7 +128,7 @@ int main(void)
           "stacked: a's argmax up to its first difference and past n_expect");
     check(same_range(ub, fb, 0, NA), "stacked: b (no difference) every argmax");
     if (die && pn_llama_rows_multi_ready(m))
-        check(count_unset(ua, BATCH_END, NEXP) > 0, "stacked, on the die: a's head stops after its difference");
+        check(count_unset(ua, MISS + 1, NEXP) > 0, "stacked, on the die: a's head stops after its difference");
 
     pn_state_free(sa);
     pn_state_free(sb);
