@@ -1675,6 +1675,9 @@ void pn_ik_tt_env_defaults(void) {
      * (measured 2027-01-01). */
     setenv("PN_IK_TT_ATTN_SPLIT", "3", 0);
     setenv("FT_TT_UDRV_ONE_BANK", "1", 0);
+    /* The experts read each A tile's row 0 only (foundry FT_TT_MOE_A_ROW0): 64 B a tile on every column pass instead
+     * of 2 KB; bit-exact (measured 2027-01-01). */
+    setenv("PN_TT_MOE_A_ROW0", "1", 0);
 }
 
 int pn_ik_tt_moe_bridge_on(int card_scale) {
