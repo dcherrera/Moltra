@@ -3783,7 +3783,7 @@ tests/kokoro_text_ids: tests/kokoro_text_ids.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HD
 # (red proofs: tests/host/acestep_lm_fsm_red.sh, tests/host/acestep_lm_red.sh)
 ACESTEP_LM_SRC = src/models/acestep_lm.c src/models/acestep_lm_fsm.c src/models/acestep_lm_prompt.c src/models/acestep_prompt.c
 tests/test_acestep_lm_fsm: tests/test_acestep_lm_fsm.c tests/acestep_lm_tiny.inc $(ACESTEP_LM_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/test_acestep_lm_fsm.c $(PN_SRC) $(FOUNDRY_SRC) \
+	$(CC) $(CFLAGS) $(if $(ACE_LM_RED),-DPN_ACE_LM_RED=$(ACE_LM_RED) src/models/acestep_lm.c) -o $@ tests/test_acestep_lm_fsm.c $(PN_SRC) $(FOUNDRY_SRC) \
 		$(FOUNDRY)/tt/convert/ft_gguf_write.c -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 tests/test_acestep_lm: tests/test_acestep_lm.c tests/acestep_lm_tiny.inc $(ACESTEP_LM_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) $(if $(ACE_RED),-DPN_ACE_CUDA_RED=$(ACE_RED)) -o $@ tests/test_acestep_lm.c $(PN_SRC) $(FOUNDRY_SRC) \

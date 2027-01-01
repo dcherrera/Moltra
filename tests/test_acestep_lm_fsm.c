@@ -6,7 +6,8 @@
  *         the real special ids: a valid CoT walks through with every token allowed and ends in the codes state;
  *         out-of-set values (bpm 999, duration 5, key H) are refused; field names are forced; a forced value is
  *         injected token by token; the caption blocks codes, wraps on an indented line and ends on a field name;
- *         prompt ids byte-exact against strings written here; sampler limits (greedy, top-k 1, nucleus, seeds).
+ *         prompt ids byte-exact against strings written here; sampler limits (greedy, top-k 1, nucleus, seeds);
+ *         the nucleus shortcut draws as a full sort does, bit for bit. Red proof: ACE_LM_RED=1 (tokens past the sorted buckets kept).
  *
  * @status Done.
  * @issues None
@@ -17,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #include "tt/convert/ft_gguf_write.h"
 
@@ -262,6 +264,50 @@ static void test_sampler(void)
     CHECK(same, "same seed, different draws");
 }
 
+/* The nucleus sorts only its top buckets: the same draw and the same weights as sorting every candidate, over flat,
+ * spread, peaked and tied logits at the codes phase's width. */
+static void test_sampler_exact(void)
+{
+    enum { V = 64001 };
+    float *a = malloc(sizeof(float) * V), *b = malloc(sizeof(float) * V);
+    uint64_t seed = 5;
+    int same = 1, weights = 1, trials = 0;
+    double t_new = 0, t_ref = 0;
+    const float tops[] = { 0.1f, 0.5f, 0.9f, 0.95f, 0.999f };
+    for (int kind = 0; kind < 4; kind++)
+        for (int k = 0; k < 5; k++)
+            for (int rep = 0; rep < 6; rep++, trials++) {
+                for (int i = 0; i < V; i++) {
+                    seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+                    const float u = (float)(seed >> 40) / 16777216.0f;
+                    a[i] = kind == 0 ? 0.5f * u                          /* near flat */
+                         : kind == 1 ? 8.0f * u                          /* spread */
+                         : kind == 2 ? (i % 997 == 0 ? 12.0f : 0.0f) + u /* a few peaks */
+                                     : floorf(4.0f * u) * 0.5f;          /* four tied levels */
+                }
+                memcpy(b, a, sizeof(float) * V);
+                pn_ace_rng r, q;
+                pn_ace_rng_seed(&r, seed), pn_ace_rng_seed(&q, seed);
+                clock_t c0 = clock();
+                const int x = pn_ace_lm_sample(a, V, 0.85f, tops[k], 0, &r);
+                clock_t c1 = clock();
+                pn_ace_lm_sample_sort_all(1);
+                const int y = pn_ace_lm_sample(b, V, 0.85f, tops[k], 0, &q);
+                pn_ace_lm_sample_sort_all(0);
+                clock_t c2 = clock();
+                t_new += (double)(c1 - c0) / CLOCKS_PER_SEC;
+                t_ref += (double)(c2 - c1) / CLOCKS_PER_SEC;
+                same &= x == y;
+                weights &= memcmp(a, b, sizeof(float) * V) == 0;
+            }
+    CHECK(same, "the nucleus shortcut drew another token than a full sort");
+    CHECK(weights, "the nucleus shortcut kept other tokens than a full sort");
+    printf("test_acestep_lm_fsm: sampler over %d draws of %d logits: %.2f ms each (full sort %.2f ms)\n", trials, V,
+           1e3 * t_new / trials, 1e3 * t_ref / trials);
+    free(a);
+    free(b);
+}
+
 int main(void)
 {
     const char *dir = "build/test_acestep_lm_fsm";
@@ -283,6 +329,7 @@ int main(void)
     test_prompts();
     test_parse();
     test_sampler();
+    test_sampler_exact();
     ft_free(TOK);
     pn_gguf_close(f);
     if (failures) {

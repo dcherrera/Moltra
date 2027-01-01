@@ -77,6 +77,9 @@ void pn_ace_rng_seed(pn_ace_rng *r, uint64_t seed);
 /** Sample from logits[V] (modified in place): temperature <= 0 is greedy. Returns the index. */
 int pn_ace_lm_sample(float *logits, int V, float temperature, float top_p, int top_k, pn_ace_rng *r);
 
+/** Tests: 1 makes the nucleus sort every candidate (the reference its bucket shortcut must equal), 0 restores it. */
+void pn_ace_lm_sample_sort_all(int on);
+
 /**
  * Plan a song: the plan phase when bpm, duration, key or time signature is missing (fills `meta`, gap fill), then
  * the codes phase into *codes (malloc'd, values 0 .. 63,999), *n_codes = int(duration * 5). `cancel` (may be NULL)
