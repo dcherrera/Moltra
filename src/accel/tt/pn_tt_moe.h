@@ -87,8 +87,22 @@
  *  read by rtriad_nvfp4's MXFP8 mode at `pn_tt_moe_shape.mx_stride`. */
 #define PN_TT_MOE_FORMAT_MXFP8 2u
 
+/** Most DRAM banks one layer's NVFP4 / MXFP8 experts split over (`PN_TT_MOE_EXPERT_BANKS`). */
+#define PN_TT_MOE_STACK_PARTS_MAX 8u
+
+/** One bank's share of a split stack: its column block of every expert. */
+typedef struct pn_tt_moe_stack_part {
+    uint32_t bank;
+    uint32_t address; /**< this stack's first column of the block, expert 0 */
+    uint16_t x, y;
+} pn_tt_moe_stack_part;
+
 /** A routed-expert stack resident whole in one DRAM bank: expert e's N-major K x N panel at
- *  `address + e * stride`. */
+ *  `address + e * stride`. SPLIT (`parts` > 0, NVFP4 / MXFP8 only): column block k of every expert
+ *  (gate/up pairs k*P..k*P+P-1 with their up columns, down columns k*D..k*D+D-1) lives in
+ *  `part[k]`'s bank at `part[k].address + e * stride`, so a visit's weight reads spread over
+ *  `parts` banks instead of one. Same bytes in the same order a column: the readers' address
+ *  rule (base + expert x stride + column x Kt tiles) is unchanged, only the base and the stride. */
 typedef struct pn_tt_moe_stack {
     uint32_t bank;
     uint32_t address;
@@ -96,9 +110,25 @@ typedef struct pn_tt_moe_stack {
     uint32_t tile_rows;  /**< one expert's Kt */
     uint32_t tile_cols;  /**< one expert's Nt */
     uint32_t experts;
-    uint32_t stride;     /**< bytes from one expert to the next */
+    uint32_t stride;     /**< bytes from one expert to the next (one part's share when split) */
     uint32_t format;     /**< PN_TT_MOE_FORMAT_MXFP8 for an MXFP8 stack, else 0 (the block's format) */
+    uint32_t parts;      /**< 0: whole in `bank`; else the column blocks in `part[]` */
+    uint32_t part_cols;  /**< columns a part: gate/up PAIRS, down columns */
+    pn_tt_moe_stack_part part[PN_TT_MOE_STACK_PARTS_MAX];
 } pn_tt_moe_stack;
+
+/**
+ * The B operand of a run of columns starting at `column` (a gate/up PAIR index, or a down column)
+ * and how many columns from it stay in one part: the stack's own bank and `address + column x Kt
+ * tiles` when whole, else the column's part. `tile` is the stack's DRAM tile bytes.
+ * @return the columns left in `column`'s part from it, or UINT32_MAX for a whole stack
+ */
+uint32_t pn_tt_moe_stack_locate(const pn_tt_moe_stack *stack, uint32_t column, uint32_t tile,
+                                uint16_t *x, uint16_t *y, uint32_t *address);
+
+/** `PN_TT_MOE_EXPERT_BANKS`: 0 (default, one bank a layer) or 2..8 parts a layer; a value that does not
+ *  divide both stacks' columns is refused at placement. */
+uint32_t pn_tt_moe_expert_banks_selected(void);
 
 /** The router weight as the card holds it: bf16 tiles of [hidden x (experts + 32)], N-major,
  *  the shared-expert gate vector at column `experts`, zero padding after it. */
