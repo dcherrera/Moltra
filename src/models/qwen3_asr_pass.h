@@ -55,6 +55,34 @@ int pn_asr_finish(pn_model *model, pn_state *state, const float *pcm, size_t n, 
                   const pn_asr_opts *opts, struct pn_asr_cache *cache, const int *draft, int nd,
                   pn_asr_result *out);
 
+/**
+ * Put the prompt rows up to the end of the first `windows` whole encoder windows (800 frames, 104 rows each) of
+ * `n` samples of 16 kHz audio in `state`: what pn_asr_finish with `cache` will keep instead of prefilling them.
+ * The samples must reach past those windows' last frame (n >= windows * 800 * hop + n_fft / 2), and the later
+ * finish must see the same samples there; rows the state already holds for the cache are not prefilled again.
+ * No decode. 0, or -1 with the reason logged.
+ *
+ * Thread-safe: no (one caller per state). Reentrant: no. Signal-safe: no
+ */
+int pn_asr_prime(pn_model *model, pn_state *state, const float *pcm16k, size_t n, const pn_asr_opts *opts,
+                 struct pn_asr_cache *cache, int windows);
+
+/**
+ * The live stream's segments (qwen3_asr_stream.c): the least seconds a segment runs before a pause may end it,
+ * from PN_ASR_SEGMENTS (0 = off: every pass re-reads all the audio), else the default. Thread-safe: yes.
+ */
+double pn_asr_segment_min_s(void);
+
+/** A dictation's segments (tests and the trace): how many ended, the live one's first sample (at the stream's rate,
+ * from its dictation start), the whole encoder windows primed, and the rows the last decode on the whole audio's
+ * state kept (pn_asr_cache_kept). */
+typedef struct {
+    int segs;
+    size_t seg_at;
+    int primed, kept;
+} pn_asr_stream_segs;
+void pn_asr_stream_segs_get(const pn_asr_stream *s, pn_asr_stream_segs *out);
+
 /** Tokens the last pass on this thread took from its draft (0 without one): tests and the trace. */
 int pn_asr_last_drafted(void);
 
