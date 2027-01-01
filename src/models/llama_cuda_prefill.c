@@ -411,17 +411,28 @@ int llama_cuda_head_rows(pn_llama_gpu *g, const int *rows, int n, int **am, floa
 /* Head rows rows[0, n) of b->normed (llama_cuda_head_rows), HEAD_ROWS at a time, with an early stop: row i is of
  * sequence seq[i] (an index into expect / n_expect / missed) at its argmax index idx[i] (-1: a logits row, or no
  * expect). A row with idx < that sequence's n_expect is skipped (*am = -1) once the sequence has missed: an
- * earlier such row's argmax differed from expect[idx]. The rows go in order, so every row up to a sequence's first
- * miss, and every row past its n_expect, gets its argmax. 0, or -1. */
+ * earlier such row's argmax differed from expect[idx]. The rows always wanted go first (with the first expected rows
+ * in the same batch), then the expected rows in order, so every row up to a sequence's first miss, and every row
+ * past its n_expect, gets its argmax. 0, or -1. */
 int llama_cuda_head_rows_until(pn_llama_gpu *g, const int *rows, int n, int **am, float **lg, const int *seq,
                                const int *idx, const int *const *expect, const int *n_expect, int *missed)
 {
     int sel[HEAD_ROWS], *sam[HEAD_ROWS], sseq[HEAD_ROWS], sidx[HEAD_ROWS];
     float *slg[HEAD_ROWS];
-    for (int r = 0; r < n;) {
-        int k = 0;
-        for (; r < n && k < HEAD_ROWS; r++) {
+    int *order = malloc((size_t)(n > 0 ? n : 1) * sizeof(int)), no = 0;
+    if (!order)
+        return -1;
+    for (int pass = 0; pass < 2; pass++)   /* the rows always wanted first, then the expected ones in order */
+        for (int r = 0; r < n; r++) {
             int q = seq ? seq[r] : 0, j = idx ? idx[r] : -1;
+            int lazy = j >= 0 && expect && expect[q] && j < n_expect[q];
+            if (lazy == pass)
+                order[no++] = r;
+        }
+    for (int o = 0; o < n;) {
+        int k = 0;
+        for (; o < n && k < HEAD_ROWS; o++) {
+            int r = order[o], q = seq ? seq[r] : 0, j = idx ? idx[r] : -1;
             int lazy = j >= 0 && expect && expect[q] && j < n_expect[q];
             if (lazy && missed[q]) {
                 *am[r] = -1;
@@ -435,8 +446,10 @@ int llama_cuda_head_rows_until(pn_llama_gpu *g, const int *rows, int n, int **am
         }
         if (k == 0)
             continue;
-        if (llama_cuda_head_rows(g, sel, k, sam, slg) != 0)
+        if (llama_cuda_head_rows(g, sel, k, sam, slg) != 0) {
+            free(order);
             return -1;
+        }
         for (int i = 0; i < k; i++) {
             int q = sseq[i];
 #if defined(PN_LLAMA_CUDA_RED) && PN_LLAMA_CUDA_RED == 14   /* red: a sequence stops after its first batch */
@@ -447,6 +460,7 @@ int llama_cuda_head_rows_until(pn_llama_gpu *g, const int *rows, int n, int **am
                 missed[q] = 1;
         }
     }
+    free(order);
     return 0;
 }
 
@@ -455,20 +469,23 @@ int llama_cuda_head_rows_until(pn_llama_gpu *g, const int *rows, int n, int **am
 static int head_argmax(pn_llama_gpu *g, int lo, int n, int *argmax, int i0, const int *expect, int n_expect,
                        int *missed)
 {
-    int rows[HEAD_ROWS], *am[HEAD_ROWS], idx[HEAD_ROWS];
-    float *lg[HEAD_ROWS] = { 0 };
+    int *rows = malloc((size_t)n * sizeof(int)), **am = malloc((size_t)n * sizeof(int *));
+    int *idx = malloc((size_t)n * sizeof(int));
+    float **lg = calloc((size_t)n, sizeof(float *));
     const int *const ex[1] = { expect };
-    for (int r0 = 0; r0 < n; r0 += HEAD_ROWS) {
-        int k = n - r0 < HEAD_ROWS ? n - r0 : HEAD_ROWS;
-        for (int r = 0; r < k; r++) {
-            rows[r] = lo + r0 + r;
-            am[r] = &argmax[r0 + r];
-            idx[r] = i0 + r0 + r;
-        }
-        if (llama_cuda_head_rows_until(g, rows, k, am, lg, NULL, idx, ex, &n_expect, missed) != 0)
-            return -1;
+    int rc = rows && am && idx && lg ? 0 : -1;
+    for (int r = 0; rc == 0 && r < n; r++) {
+        rows[r] = lo + r;
+        am[r] = &argmax[r];
+        idx[r] = i0 + r;
     }
-    return 0;
+    if (rc == 0)
+        rc = llama_cuda_head_rows_until(g, rows, n, am, lg, NULL, idx, ex, &n_expect, missed);
+    free(rows);
+    free(am);
+    free(idx);
+    free(lg);
+    return rc;
 }
 
 int pn_llama_prefill_argmax_cuda(pn_model *model, const uint32_t *tokens, const float *const *embd_rows,
