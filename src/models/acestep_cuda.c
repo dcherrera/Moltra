@@ -14,6 +14,11 @@
  * @issues None
  * @todo   None
  */
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
+#define _DEFAULT_SOURCE
+#endif
 #include "acestep.h"
 
 #include <stdio.h>
@@ -32,6 +37,7 @@ int pn_ace_backend_cuda(int die, pn_ace_backend *be, char *err, size_t cap)
 
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "../diffusion/pn_dit_ops_cuda.h"
 #include "../diffusion/pn_dit_ops_cuda_internal.h"
@@ -112,14 +118,28 @@ static int lm_attach(pn_model *lm)
     return 0;
 }
 
-/* The die after a stage: free memory, and what each table holds (its peak). */
+static double now_s(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
+}
+
+/* The die after a stage: free memory, what each table holds (its peak), and the time since the last note (both
+ * tables synced first, so a stage's launches count in its own line). */
 static void note(const char *stage)
 {
+    static double last;
+    pn_dit_cuda_sync();
+    pn_voc_cuda_sync();
+    const double t = now_s(), took = last > 0 ? t - last : 0;
+    last = t;
     size_t free_b = 0, total = 0, dpk = 0, vpk = 0;
     pn_dit_cuda_mem(&free_b, &total);
     const size_t d = pn_dit_cuda_bytes(&dpk), v = pn_voc_cuda_bytes(&vpk);
-    fprintf(stderr, "acestep: die after %s: %zu of %zu MiB free; DiT scratch %zu MiB (peak %zu), VAE %zu (peak %zu)\n",
-            stage, free_b >> 20, total >> 20, d >> 20, dpk >> 20, v >> 20, vpk >> 20);
+    fprintf(stderr, "acestep: die after %s: %zu of %zu MiB free; DiT scratch %zu MiB (peak %zu), VAE %zu (peak %zu); "
+            "%.2f s since the last note\n", stage, free_b >> 20, total >> 20, d >> 20, dpk >> 20, v >> 20, vpk >> 20,
+            took);
 }
 
 /* Both tables' kept buffers freed: the DiT's before the VAE runs, the VAE's before the next song's DiT. */
