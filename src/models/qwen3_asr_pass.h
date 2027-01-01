@@ -76,11 +76,11 @@ int pn_asr_prime(pn_model *model, pn_state *state, const float *pcm16k, size_t n
 double pn_asr_segment_min_s(const pn_model *model);
 
 /** A dictation's segments (tests and the trace): how many ended, the live one's first sample (at the stream's rate,
- * from its dictation start), the whole encoder windows primed, and the rows the last decode on the whole audio's
- * state kept (pn_asr_cache_kept). */
+ * from its dictation start), where the last ended one's audio ends, the whole encoder windows primed, and the rows
+ * the last decode on the whole audio's state kept (pn_asr_cache_kept). */
 typedef struct {
     int segs;
-    size_t seg_at;
+    size_t seg_at, ended_at;
     int primed, kept;
 } pn_asr_stream_segs;
 void pn_asr_stream_segs_get(const pn_asr_stream *s, pn_asr_stream_segs *out);
