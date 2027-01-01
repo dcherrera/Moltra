@@ -9,10 +9,12 @@
  *         counted from the segment's first chunk; the stable bytes cover the ended segments; the whole audio's
  *         encoder windows are primed on the stream's first state as they close, so the exact finish keeps them; the
  *         finish equals pn_asr_transcribe of all the audio (the offline text) byte for byte, as without segments;
- *         PN_ASR_SEGMENTS=0 ends none (every pass reads all the audio).
+ *         PN_ASR_SEGMENTS=0 ends none (every pass reads all the audio). A finish draft that keeps missing stops being
+ *         checked after two later batched passes in a row that keep fewer than 4 of its tokens.
  *
  * No child processes. Red proof: -DPN_ASR_SEG_RED=1 (a live pass reads all the audio) fails the live texts;
- * -DPN_ASR_SEG_RED=2 (nothing primed) fails the finish's kept rows.
+ * -DPN_ASR_SEG_RED=2 (nothing primed) fails the finish's kept rows; -DPN_ASR_SEG_RED=3 (a missing draft checked to
+ * its end) fails the two more batched passes.
  *
  * @status Done.
  * @issues None
@@ -138,8 +140,20 @@ static void test_segments(const float *x, size_t n)
         pn_asr_stream_get(s, &info);
         pn_asr_stream_segs_get(s, &sg);
         size_t end = (size_t)llround(info.decoded_s * SR);
-        int chunk_id = (int)((end + chunk - 1) / chunk) - 1, cut = end % chunk != 0;   /* this pass's chunk */
-        if (!cut && sg.segs != seen_segs) {   /* the last pass ended on a pause: its text is final */
+        int chunk_id = (int)(end / chunk) - 1, cut = u == 2;   /* this tick's chunk; two passes: a cut */
+        if (sg.segs != seen_segs) {   /* a segment ended: its text is final */
+            if (cut) {   /* at a pause in the new audio: a pass of it up to there was its last */
+                char *prefix = ref_prefix(raw, chunk_id - seg_chunk0), *nraw = NULL;
+                pn_asr_result r;
+                int ok = pn_asr_pass(g_m, g_ref, x + cur_at, sg.ended_at - cur_at, &g_opts, prefix, NULL, &r,
+                                     &nraw) == 0;
+                free(prefix);
+                free(nraw);
+                free(seg_text);
+                seg_text = ok ? r.text : strdup("");
+                match &= ok;
+                cuts++;
+            }
             char *d = join(done, seg_text);
             free(done);
             done = d;
@@ -156,18 +170,6 @@ static void test_segments(const float *x, size_t n)
         seg_text = ok ? r.text : strdup("");
         free(raw);
         raw = nraw ? nraw : strdup("");
-        if (cut) {   /* a pause in the new audio: this pass, up to it, was the segment's last */
-            char *d = join(done, seg_text);
-            free(done);
-            done = d;
-            free(raw);
-            raw = strdup("");
-            free(seg_text);
-            seg_text = strdup("");
-            seg_chunk0 = chunk_id + 1;
-            cur_at = sg.seg_at;
-            cuts++;
-        }
         seen_segs = sg.segs;
         char *want = sg.segs > 0 ? join(done, seg_text) : strdup(seg_text);
         if (!ok || strcmp(want, info.text) != 0) {
@@ -223,6 +225,29 @@ static void test_segments(const float *x, size_t n)
     free(seg_text);
 }
 
+/* A finish draft that keeps missing (every third token wrong): after two later batched passes in a row that keep
+ * fewer than 4 of its tokens the decode steps, two such passes and no more; the text is still the offline one. */
+static void test_poor_draft(const float *x, size_t n)
+{
+    pn_asr_result off, fin;
+    if (pn_asr_transcribe(g_m, g_ref, x, n, SR, &g_opts, NULL, NULL, &off) != 0)
+        return;
+    int nd = 0;
+    const int *ids = pn_asr_last_ids(&nd);
+    int *draft = nd > 0 ? malloc((size_t)nd * sizeof(int)) : NULL;
+    for (int i = 0; draft && i < nd; i++)
+        draft[i] = i % 3 == 2 ? (ids[i] + 1) % g_m->config.n_vocab : ids[i];
+    int f = draft ? pn_asr_finish(g_m, g_ref, x, n, SR, &g_opts, NULL, draft, nd, &fin) : -1;
+    int passes = pn_asr_last_verify_passes();
+    printf("  a draft with every third token wrong (%d tokens): %d batched passes after the prefill's\n", nd, passes);
+    check(f == 0 && strcmp(fin.text, off.text) == 0 && nd >= 12 && passes == 2,
+          "a draft that keeps missing: two more batched passes, then steps; the offline text");
+    if (f == 0)
+        pn_asr_result_free(&fin);
+    pn_asr_result_free(&off);
+    free(draft);
+}
+
 int main(void)
 {
     char path[256];
@@ -236,8 +261,10 @@ int main(void)
     check(g_m && g_st && g_ref, "the tiny Qwen3-ASR model loads");
     size_t n = (size_t)(17.0 * SR);
     float *x = make_speech(n);
-    if (g_m && g_st && x)
+    if (g_m && g_st && g_ref && x) {
         test_segments(x, n);
+        test_poor_draft(x, 4 * SR);   /* the first 4 s: one dictation piece */
+    }
     free(x);
     pn_state_free(g_st);
     pn_state_free(g_ref);

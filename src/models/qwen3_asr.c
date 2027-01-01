@@ -276,6 +276,7 @@ static int draft_sync(const int *draft, int nd, const uint32_t *out, int n, int 
 }
 
 #define VERIFY_MAX 256   /* draft rows per verify pass */
+#define DRAFT_POOR 4     /* two later verify passes in a row that keep fewer draft tokens end the draft (then steps) */
 
 /* qwen3_asr_pass.h. The prefix is the last pass's text re-encoded, so its ids may split the bytes otherwise. */
 int pn_asr_draft_after_prefix(pn_model *m, const int *draft, int nd, const uint32_t *pre, int np)
@@ -307,8 +308,9 @@ int pn_asr_draft_after_prefix(pn_model *m, const int *draft, int nd, const uint3
  * prompt's (qwen3_asr_cache.h): the state rewinds to them and only the rest is prefilled. With a draft (token ids
  * the text likely reads after the prompt, which ends on the live prefix's n_prefix token rows) the prefill's own
  * batched pass (the decoder's verify) checks the draft's rows appended to the prompt's, so the tokens the last pass
- * wrote cost no steps; later misses check the rest in batched passes. Every token kept is the argmax after the
- * tokens before it, so the text is the greedy decode's; a miss steps until the draft is found again. With
+ * wrote cost no steps; later misses check the rest in batched passes, until two in a row keep fewer than
+ * DRAFT_POOR. Every token kept is the argmax after the tokens before it, so the text is the greedy decode's; a
+ * miss steps until the draft is found again. With
  * check_prefix the same pass checks the prefix: *agreed = how many leading prefix tokens are the greedy one after
  * the rows before them (-1: not checked); all of them = the prompt's text is what the plain decode would write.
  * out (max_new ids, NULL = none) gets the tokens generated; *drafted = tokens taken from the draft. Returns tokens
@@ -395,7 +397,7 @@ static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok
     uint32_t *rows = with_draft ? malloc((VERIFY_MAX + 1) * sizeof(uint32_t)) : NULL;
     int *am = with_draft ? malloc((VERIFY_MAX + 1) * sizeof(int)) : NULL;
     with_draft = with_draft && rows && am;
-    int tok = !ok ? 0 : tok0 >= 0 ? tok0 : argmax(logits, dec.n_vocab), j = 0, known = 0;
+    int tok = !ok ? 0 : tok0 >= 0 ? tok0 : argmax(logits, dec.n_vocab), j = 0, known = 0, poor = 0;
     while (ok && n < max_new) {
         dump_step(steps, n, logits, dec.n_vocab);
         if (is_stop(hp, (uint32_t)tok) || emit(m, raw, fn, user, tok) != 0)
@@ -431,6 +433,11 @@ static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok
                 *drafted += i;
                 tok = am[i];   /* the greedy token after the last kept row */
                 j += i;
+#if !(defined(PN_ASR_SEG_RED) && PN_ASR_SEG_RED == 3)   /* red: check a missing draft to the end */
+                poor = i < b && i < DRAFT_POOR ? poor + 1 : 0;
+                if (poor >= 2)
+                    with_draft = 0;   /* a draft that keeps missing costs a batched pass a token or two: step */
+#endif
                 if (stop)
                     break;
                 continue;
