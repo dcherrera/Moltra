@@ -122,16 +122,7 @@ static int condition(pn_acestep *a, const pn_ace_prompt_in *in, const pn_acestep
     return rc;
 }
 
-/* The backend's memory after `stage`, and its error when `rc` failed. */
-static int be_note(const pn_acestep *a, const char *stage, int rc)
-{
-    char e[256];
-    if (a->be.note)
-        a->be.note(stage);
-    if (rc && a->be.take_error && a->be.take_error(e, sizeof(e)))
-        pn_logf("acestep: %s on the accelerator: %s\n", stage, e);
-    return rc;
-}
+static int be_note(const pn_acestep *a, const char *stage, int rc) { return pn_acestep_be_check(a, stage, rc); }
 
 int pn_acestep_latents(pn_acestep *a, const pn_acestep_req *r, float *x0, pn_diff_step_fn on_step, void *user,
                        pn_ace_dump_fn dump, void *duser)
@@ -190,7 +181,8 @@ int pn_acestep_latents(pn_acestep *a, const pn_acestep_req *r, float *x0, pn_dif
         pn_ace_dit_cond_free(&a->dit, &dc2);
     if (a->be.trim)   /* the DiT's kept buffers: the room the VAE needs */
         a->be.trim();
-    be_note(a, "diffusion", rc != PN_DIFF_OK && rc != PN_DIFF_CANCELLED);
+    if (be_note(a, "diffusion", rc != PN_DIFF_OK && rc != PN_DIFF_CANCELLED) != 0 && rc == PN_DIFF_OK)
+        rc = PN_DIFF_ERROR;
     if (rc == PN_DIFF_OK && r->mode == PN_ACE_REPAINT)  /* the source outside the region, as the reference does */
         pn_ace_latent_splice(x0, r->src, r->n_src, T, L, r->region0, r->region1);
 out:

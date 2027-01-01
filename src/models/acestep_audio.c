@@ -52,21 +52,28 @@ size_t pn_acestep_samples(const pn_acestep *a, int T)
     return a->vae_f && T > 0 ? (size_t)T * (size_t)a->vae.hop : 0;
 }
 
+int pn_acestep_be_check(const pn_acestep *a, const char *stage, int rc)
+{
+    char e[256];
+    if (a->be.note)
+        a->be.note(stage);
+    if (!a->be.take_error || !a->be.take_error(e, sizeof(e)))
+        return rc;
+    pn_logf("acestep: %s on the accelerator: %s\n", stage, e);
+    return rc ? rc : -1;
+}
+
 int pn_acestep_decode(pn_acestep *a, const float *x0, int T, int chunk, int overlap, float *audio,
                       int (*cancel)(void *), void *user, pn_ace_dump_fn dump, void *duser)
 {
     if (!a->vae_f || T <= 0)
         return -1;
     const int dflt = a->be.vae_chunk > 0 ? a->be.vae_chunk : PN_ACE_VAE_CHUNK;
-    const int rc = pn_ace_vae_decode_tiled(&a->vae, x0, T, chunk > 0 ? chunk : dflt,
-                                           overlap > 0 ? overlap : PN_ACE_VAE_OVERLAP, audio, cancel, user);
-    char e[256];
+    int rc = pn_ace_vae_decode_tiled(&a->vae, x0, T, chunk > 0 ? chunk : dflt,
+                                     overlap > 0 ? overlap : PN_ACE_VAE_OVERLAP, audio, cancel, user);
     if (a->be.trim)
         a->be.trim();
-    if (a->be.note)
-        a->be.note("VAE decode");
-    if (rc == -1 && a->be.take_error && a->be.take_error(e, sizeof(e)))
-        pn_logf("acestep: VAE decode on the accelerator: %s\n", e);
+    rc = pn_acestep_be_check(a, "VAE decode", rc);
     if (rc == 0 && dump)
         dump("vae_audio", audio, a->vae.audio_ch, (int)pn_acestep_samples(a, T), duser);
     return rc;

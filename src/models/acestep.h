@@ -123,6 +123,10 @@ size_t pn_acestep_samples(const pn_acestep *a, int T);
 int pn_acestep_decode(pn_acestep *a, const float *x0, int T, int chunk, int overlap, float *audio,
                       int (*cancel)(void *), void *user, pn_ace_dump_fn dump, void *duser);
 
+/** After `stage` on the backend: its memory noted, its error logged. An op that failed there left its output
+ *  unwritten, so the stage failed even when it returned 0: rc, or -1 for such an error. */
+int pn_acestep_be_check(const pn_acestep *a, const char *stage, int rc);
+
 /** The song post-process: planar audio -> interleaved pcm[frames * channels], peak at PN_ACE_PEAK_DBFS (silence
  *  left alone). Returns the gain applied. */
 double pn_acestep_post(const float *audio, int channels, size_t frames, float *pcm);

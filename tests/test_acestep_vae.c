@@ -7,7 +7,7 @@
  *         log alpha / beta and the 1e-9 eps, ConvTranspose1d k = 2s pad s/2, dilated residual units, conv2 without
  *         bias); tiled decode bit-identical to one window when the overlap covers the receptive field, and different
  *         when it does not; the loader's refusals. The song side (acestep_audio.c): decode through the model, the
- *         vae_audio dump, the latent-width check, the -1 dBFS post-process.
+ *         vae_audio dump, the latent-width check, a backend error failing the decode, the -1 dBFS post-process.
  *
  * @status Done.
  * @issues None
@@ -237,7 +237,23 @@ static void on_dump(const char *name, const float *d, int rows, int cols, void *
     saw_audio += strcmp(name, "vae_audio") == 0 && rows == AUD && cols == 50 * 16;
 }
 
-/* The song side through the model: tiled decode as the VAE does it, the dump, the latent-width check. */
+/* A backend whose op failed mid-decode (a scratch it could not allocate: that op's output is left unwritten). */
+static int err_calls;
+static int op_failed(char *err, size_t cap)
+{
+    err_calls++;
+    snprintf(err, cap, "scratch of 4 floats: device out of memory");
+    return 1;
+}
+static int no_error(char *err, size_t cap)
+{
+    (void)err, (void)cap;
+    err_calls++;
+    return 0;
+}
+
+/* The song side through the model: tiled decode as the VAE does it, the dump, the latent-width check; a backend's
+ * error fails the decode though every tile returned 0. */
 static void test_song(const char *path, pn_ace_vae *v)
 {
     enum { T = 50, N = T * 16 };
@@ -255,6 +271,16 @@ static void test_song(const char *path, pn_ace_vae *v)
     CHECK(pn_acestep_decode(&a, lat, T, 0, 0, got, NULL, NULL, NULL, NULL) == 0 &&
           pn_ace_vae_decode(v, lat, T, want) == 0 && memcmp(got, want, sizeof(got)) == 0,
           "default tiles: T within one chunk is not one window");
+    a.be.take_error = op_failed;
+    saw_audio = 0, err_calls = 0;
+    CHECK(pn_acestep_decode(&a, lat, T, 20, 4, got, NULL, NULL, on_dump, NULL) == -1 && saw_audio == 0 &&
+          err_calls == 1, "a decode the backend failed in returned its audio");
+    CHECK(pn_acestep_be_check(&a, "condition", 0) == -1 && pn_acestep_be_check(&a, "condition", -2) == -2,
+          "a stage the backend failed in passed");
+    a.be.take_error = no_error;
+    CHECK(pn_acestep_decode(&a, lat, T, 20, 4, got, NULL, NULL, on_dump, NULL) == 0 && saw_audio == 1 &&
+          pn_acestep_be_check(&a, "condition", 0) == 0, "a clean backend failed");
+    a.be.take_error = NULL;
     pn_acestep_close_vae(&a);
     CHECK(a.vae_f == NULL, "close");
     a.cond.latent_ch = LAT + 1;
