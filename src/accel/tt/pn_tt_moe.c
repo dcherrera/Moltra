@@ -404,7 +404,7 @@ static int moe_place_split(pn_tt_device *device, const unsigned char *gate_up_ti
                 (double)(sub * experts) / (1024.0 * 1024.0), what);
         return -1;
     }
-    staged = malloc((size_t)sub);
+    staged = malloc((size_t)(sub * parts));
     if (!staged)
         return -1;
     memset(gate_up, 0, sizeof(*gate_up));
@@ -422,25 +422,30 @@ static int moe_place_split(pn_tt_device *device, const unsigned char *gate_up_ti
         gate_up->part[k].x = (uint16_t)device->dram[buffer.logical_bank].x;
         gate_up->part[k].y = (uint16_t)device->dram[buffer.logical_bank].y;
     }
-    /* Experts outer: the artifact (an mmap larger than the host's RAM) is read once, in order; parts
-     * outer read each layer `parts` times (measured: load 214 -> 695 s). */
-    for (uint32_t e = 0; e < experts; e++)
-        for (uint32_t k = 0; k < parts; k++) {
-            const unsigned char *g = gate_up_tiles + e * w13;
-            /* RED moe_split_swap: the part's gate and up columns trade places (every value moves). */
-            const uint64_t at_gate = red_swap ? gate_bytes : 0u;
+    /* One expert's parts staged together, its w13 then its w2 read in order, as the one-bank upload reads
+     * them: the artifact is an mmap larger than the host's RAM, and a part at a time read each layer six
+     * times (load 214 -> 695 s), an expert a part at a time hopped between the two tensors (420 s). */
+    for (uint32_t e = 0; e < experts; e++) {
+        const unsigned char *g = gate_up_tiles + e * w13;
+        /* RED moe_split_swap: each part's gate and up columns trade places (every value moves). */
+        const uint64_t at_gate = red_swap ? gate_bytes : 0u;
 
-            memcpy(staged + at_gate, g + (uint64_t)k * gate_bytes, (size_t)gate_bytes);
-            memcpy(staged + (gate_bytes - at_gate), g + (uint64_t)(pairs + k * pp) * gate_up_kt * tile,
+        for (uint32_t k = 0; k < parts; k++)
+            memcpy(staged + k * sub + at_gate, g + (uint64_t)k * gate_bytes, (size_t)gate_bytes);
+        for (uint32_t k = 0; k < parts; k++)
+            memcpy(staged + k * sub + (gate_bytes - at_gate), g + (uint64_t)(pairs + k * pp) * gate_up_kt * tile,
                    (size_t)gate_bytes);
-            memcpy(staged + 2u * gate_bytes, down_tiles + e * w2 + (uint64_t)k * down_bytes, (size_t)down_bytes);
-            if (moe_write_bulk(device, gate_up->part[k].bank, (uint64_t)gate_up->part[k].address + e * sub, staged,
-                               sub) != 0) {
+        for (uint32_t k = 0; k < parts; k++)
+            memcpy(staged + k * sub + 2u * gate_bytes, down_tiles + e * w2 + (uint64_t)k * down_bytes,
+                   (size_t)down_bytes);
+        for (uint32_t k = 0; k < parts; k++)
+            if (moe_write_bulk(device, gate_up->part[k].bank, (uint64_t)gate_up->part[k].address + e * sub,
+                               staged + k * sub, sub) != 0) {
                 fprintf(stderr, "pn_tt: upload failed for %s, part %u, expert %u\n", what, k, e);
                 free(staged);
                 return -1;
             }
-        }
+    }
     free(staged);
     gate_up->bank = gate_up->part[0].bank;
     gate_up->address = gate_up->part[0].address;
