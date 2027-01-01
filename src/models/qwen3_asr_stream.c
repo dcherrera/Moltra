@@ -28,13 +28,14 @@
  * cache (qwen3_asr_cache.h): each recomputes only the mel frames, encoder windows and decoder rows the new audio
  * changes, with the same result.
  * Segments (PN_ASR_SEGMENTS: the least seconds of a segment; 0 = off; unset: SEG_MIN_S where the KV lives on a die,
- * else off): a dictation's passes stop re-reading everything once there is a pause. When the last pass ended on
- * SEG_PAUSE_S of quiet, or a pause lies in the new audio (then this pass ends SEG_PAUSE_S into it), the live
- * segment's text is final; the next segment starts in that pause and its passes read only its own audio, on a
- * second state and cache, with the prefix rule counted from its first chunk. The transcript is the ended segments'
- * texts joined (a space between ASCII words), then the live one's. The finish does not change: the first state
- * and cache hold the whole audio's prompt rows, filled one closed encoder window at a time (pn_asr_prime), and the
- * exact finish decodes all the audio from them with the segments' raw texts joined as its draft.
+ * else off): a dictation's passes stop re-reading everything once there is a pause. When the last pass ended in a
+ * pause (SEG_END_QUIET_S or more into quiet that, with the new audio, lasts SEG_PAUSE_S), the live segment's text
+ * is final; the next segment starts in that pause and its passes read only its own audio, on a second state and
+ * cache, with the prefix rule counted from its first chunk. A segment costs no extra pass. The transcript is the
+ * ended segments' texts joined (a space between ASCII words), then the live one's. The finish does not change: the
+ * first state and cache hold the whole audio's prompt rows, filled one closed encoder window at a time
+ * (pn_asr_prime), and the exact finish decodes all the audio from them with the segments' raw texts joined as its
+ * draft (draft_join).
  * Wake: every interval_s of new audio one re-decode of the last window_s seconds from its last pause (WAKE_PAUSE_S of
  * quiet, the 100 ms measure the split uses; or the session's start, where listening began), no prefix; older audio is
  * dropped. A window with no such start (speech runs across its start: its first word is a fragment) or no sound after
@@ -70,12 +71,14 @@
 #define WAKE_PAUSE_S 0.3   /* wake: a pass starts after this much quiet (keeping 0.1 s of it before the sound) */
 #define WAKE_MAX_TOKENS 12 /* wake: tokens a pass writes (the language header, then the first words) */
 #define SEG_MIN_S 2.0      /* segments: the default least length before a pause ends one (PN_ASR_SEGMENTS) */
-#define SEG_PAUSE_S 0.3    /* segments: a segment ends where its last pass ended on this much quiet */
+#define SEG_PAUSE_S 0.3    /* segments: a segment ends where its last pass ended in a pause this long ... */
+#define SEG_END_QUIET_S 0.1 /* ... at least this far into it */
 #define SEG_BACK_S 0.1     /* segments: the next one starts at least this far back into that quiet */
 #define SEG_LEAD_S 0.2     /* segments: ... and no earlier than this before its first sound */
 
 static double trailing_silence(const pn_asr_stream *s);
 static double quiet_before(const pn_asr_stream *s, size_t end);
+static double quiet_after(const pn_asr_stream *s, size_t end);
 static int exact_from_live(const pn_asr_stream *s);
 static int exact_finish(pn_asr_stream *s, size_t end, pn_asr_result *out);
 
@@ -217,6 +220,23 @@ static char *join_text(const char *a, const char *b)
     return s;
 }
 
+/* Segments: the finish draft's join of raw texts: join_text, and a segment that ends on '.' before one that starts on
+ * a capitalised ASCII word reads on as one sentence (", word"), as the offline decode of one audio mostly writes a
+ * short pause. Only the draft: a wrong guess costs a batched pass, never the text. New string, or NULL. */
+static char *draft_join(const char *a, const char *b)
+{
+    char *t = join_text(a, b);
+    size_t na = a ? strlen(a) : 0;
+    if (!t || na == 0 || t[na - 1] != '.')
+        return t;
+    char *w = t + na + (t[na] == ' ');
+    if (w[0] >= 'A' && w[0] <= 'Z' && w[1] >= 'a' && w[1] <= 'z') {
+        t[na - 1] = ',';
+        w[0] = (char)(w[0] - 'A' + 'a');
+    }
+    return t;
+}
+
 /* The transcript: the ended segments' text, then the live one's. 0, or -1. */
 static int compose_text(pn_asr_stream *s)
 {
@@ -305,7 +325,7 @@ static int seg_end(pn_asr_stream *s, size_t end, size_t pass_end)
         pn_asr_cache_clear(s->seg_cache);
     }
     char *t = s->seg_state && s->seg_cache ? join_text(s->done_text, s->seg_text) : NULL;
-    char *r = t ? (s->segs == 0 ? strdup(s->raw) : join_text(s->done_raw, raw_text_part(s->raw))) : NULL;
+    char *r = t ? (s->segs == 0 ? strdup(s->raw) : draft_join(s->done_raw, raw_text_part(s->raw))) : NULL;
     if (!r) {
         free(t);
         s->seg_min_s = 0;
@@ -350,39 +370,6 @@ static int seg_end(pn_asr_stream *s, size_t end, size_t pass_end)
         pn_logf("qwen3-asr stream: segment %d ended at %.2f s; the next from %.2f s\n", s->segs,
                 (double)(s->base + end) / s->rate, (double)(s->base + s->seg_at) / s->rate);
     return s->seg_text ? 0 : -1;
-}
-
-/* Segments: where a pause in the audio after the last pass's end (end) ends the live segment: SEG_PAUSE_S into a
- * run of quiet 100 ms windows (the trailing_silence measure, windows from the dictation start) that sound follows
- * before pass_end, at least seg_min_s into the segment and past end; the latest such point, or 0 for none. */
-static size_t seg_cut(const pn_asr_stream *s, size_t end, size_t pass_end)
-{
-    size_t win = (size_t)(s->rate / 10), need = (size_t)llround(SEG_PAUSE_S * 10), nw = win ? pass_end / win : 0;
-    if (nw == 0 || pass_end > s->n)
-        return 0;
-    double loudest = 0;
-    for (size_t w = 0; w < nw; w++) {
-        double sum = 0;
-        for (size_t i = 0; i < win; i++)
-            sum += fabsf(s->aud[w * win + i]);
-        loudest = sum / win > loudest ? sum / win : loudest;
-    }
-    double floor = loudest * 0.1 > 1e-3 ? loudest * 0.1 : 1e-3;
-    size_t w0 = end > need * win ? (end - need * win) / win : 0, run = 0, best = 0;
-    for (size_t w = w0; w < nw; w++) {
-        double sum = 0;
-        for (size_t i = 0; i < win; i++)
-            sum += fabsf(s->aud[w * win + i]);
-        if (sum / win < floor) {
-            run++;
-            continue;
-        }
-        size_t c = (w - run + need) * win;   /* SEG_PAUSE_S into the quiet run this sound ends */
-        if (run >= need && c > end && (double)(c - s->seg_at) >= s->seg_min_s * s->rate)
-            best = c;
-        run = 0;
-    }
-    return best;
 }
 
 /* One re-decode of aud[from, from + len) with `prefix`; the raw output and the transcript replace the old. */
@@ -600,25 +587,22 @@ static int run(pn_asr_stream *s, int catch_up)
                 }
                 continue;
             }
-            size_t pass_end = s->done + k * s->chunk, cut = 0;
-            if (s->seg_min_s > 0 && s->raw && end > s->seg_at && end <= s->done) {
-                if ((double)(end - s->seg_at) >= s->seg_min_s * s->rate && quiet_before(s, end) >= SEG_PAUSE_S - 1e-6)
-                    seg_end(s, end, pass_end);   /* the last pass ended on a pause: a new segment */
-                else
-                    cut = seg_cut(s, end, pass_end);   /* a pause in the new audio: this pass ends there */
+            size_t pass_end = s->done + k * s->chunk;
+            if (s->seg_min_s > 0 && s->raw && end > s->seg_at && end <= s->done &&
+                (double)(end - s->seg_at) >= s->seg_min_s * s->rate) {
+                double q = quiet_before(s, end);
+#if defined(PN_ASR_SEG_RED) && PN_ASR_SEG_RED == 4   /* red: only SEG_PAUSE_S of quiet before the end counts */
+                q = q >= SEG_PAUSE_S - 1e-6 ? q : 0;
+#endif
+                if (q >= SEG_END_QUIET_S - 1e-6 && q + quiet_after(s, end) >= SEG_PAUSE_S - 1e-6)
+                    seg_end(s, end, pass_end);   /* the last pass ended in a pause: a new segment */
             }
             char *prefix = next_prefix(s);
             s->done = pass_end;
-            rc = prefix ? redecode(s, 0, cut ? cut : s->done, prefix) : -1;
+            rc = prefix ? redecode(s, 0, s->done, prefix) : -1;
             free(prefix);
             if (rc == 0) {
                 s->chunk_id += (int)k;
-                if (cut && seg_end(s, cut, pass_end) == 0) {   /* that was the segment's last pass: the next one's */
-                    s->seg_chunk0 = s->chunk_id - (int)k;        /* first pass, over these chunks, comes now */
-                    prefix = next_prefix(s);
-                    rc = prefix ? redecode(s, 0, s->done, prefix) : -1;
-                    free(prefix);
-                }
                 set_stable(s);
             }
         }
@@ -646,30 +630,49 @@ int pn_asr_stream_update(pn_asr_stream *s)
     return run(s, 1);
 }
 
-/* Trailing 100 ms windows of aud[0, end) whose mean |x| is under 10 % of the loudest of its windows (and 1e-3), the
- * split's measure. */
+/* The mean |x| of the 100 ms window at aud[at, at + win). */
+static double win_level(const pn_asr_stream *s, size_t at, size_t win)
+{
+    double sum = 0;
+    for (size_t i = 0; i < win; i++)
+        sum += fabsf(s->aud[at + i]);
+    return sum / win;
+}
+
+/* The quiet floor before end: 10 % of the loudest 100 ms window of aud[0, end) (counted back from end), and 1e-3. */
+static double quiet_floor(const pn_asr_stream *s, size_t end, size_t win)
+{
+    double loudest = 0;
+    for (size_t w = 0; w < end / win; w++) {
+        double l = win_level(s, end - (w + 1) * win, win);
+        loudest = l > loudest ? l : loudest;
+    }
+    return loudest * 0.1 > 1e-3 ? loudest * 0.1 : 1e-3;
+}
+
+/* Trailing 100 ms windows of aud[0, end) under quiet_floor, the split's measure. */
 static double quiet_before(const pn_asr_stream *s, size_t end)
 {
     size_t win = (size_t)(s->rate / 10), nw = win ? end / win : 0;
     if (nw == 0)
         return 0;
-    double loudest = 0;
-    for (size_t w = 0; w < nw; w++) {
-        double sum = 0;
-        for (size_t i = 0; i < win; i++)
-            sum += fabsf(s->aud[end - (w + 1) * win + i]);
-        loudest = sum / win > loudest ? sum / win : loudest;
-    }
-    double floor = loudest * 0.1 > 1e-3 ? loudest * 0.1 : 1e-3;
+    double floor = quiet_floor(s, end, win);
     size_t quiet = 0;
-    for (size_t w = 0; w < nw; w++) {
-        double sum = 0;
-        for (size_t i = 0; i < win; i++)
-            sum += fabsf(s->aud[end - (w + 1) * win + i]);
-        if (sum / win >= floor)
-            break;
+    while (quiet < nw && win_level(s, end - (quiet + 1) * win, win) < floor)
         quiet++;
-    }
+    return quiet * 0.1;
+}
+
+/* Leading 100 ms windows of aud[end, n) under the same floor: the pause a pass ending at end is in, on. */
+static double quiet_after(const pn_asr_stream *s, size_t end)
+{
+    size_t win = (size_t)(s->rate / 10);
+    if (win == 0 || end < win)
+        return 0;
+    double floor = quiet_floor(s, end, win);
+    size_t quiet = 0;
+    while (end + (quiet + 1) * win <= s->n && win_level(s, end + quiet * win, win) < floor)
+        quiet++;
     return quiet * 0.1;
 }
 
@@ -797,7 +800,7 @@ static int exact_finish(pn_asr_stream *s, size_t end, pn_asr_result *out)
         return -1;
     if (s->segs == 0)
         return pn_asr_finish(s->model, s->state, y, m, ASR_RATE, &s->opts, s->cache, s->ids, s->n_ids, out);
-    char *raw = join_text(s->done_raw, raw_text_part(s->raw));   /* segments: their raw texts joined, the draft */
+    char *raw = draft_join(s->done_raw, raw_text_part(s->raw));   /* segments: their raw texts joined, the draft */
     int nd = 0, *ids = raw ? pn_asr_text_ids(s->model, raw, &nd) : NULL;
     int rc = pn_asr_finish(s->model, s->state, y, m, ASR_RATE, &s->opts, s->cache, ids, ids ? nd : 0, out);
     free(ids);

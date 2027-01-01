@@ -3,18 +3,20 @@
 /**
  * @file   test_qwen3_asr_segments.c
  * @brief  A dictation in segments (qwen3_asr_stream.c, PN_ASR_SEGMENTS) on the tiny Qwen3-ASR model, CPU: speech
- *         with pauses, pushed in 0.25 s pieces, a pass every 0.75 s. Once a pass ends on a pause (after the least
- *         segment length) the next passes read only the audio from that pause on: every live text equals the ended
- *         segments' texts joined, then pn_asr_pass of the live segment's audio with the reference prefix rule
- *         counted from the segment's first chunk; the stable bytes cover the ended segments; the whole audio's
- *         encoder windows are primed on the stream's first state as they close, so the exact finish keeps them; the
- *         finish equals pn_asr_transcribe of all the audio (the offline text) byte for byte, as without segments;
- *         PN_ASR_SEGMENTS=0 ends none (every pass reads all the audio). A finish draft that keeps missing stops being
- *         checked after two later batched passes in a row that keep fewer than 4 of its tokens.
+ *         with pauses, pushed in 0.25 s pieces, a pass every 0.75 s. Once a pass ends in a pause (after the least
+ *         segment length) the next passes read only the audio from that pause on, with no extra pass: every live
+ *         text equals the ended segments' texts joined, then pn_asr_pass of the live segment's audio with the
+ *         reference prefix rule counted from the segment's first chunk; the stable bytes cover the ended segments;
+ *         the whole audio's encoder windows are primed on the stream's first state as they close, so the exact
+ *         finish keeps them; the finish equals pn_asr_transcribe of all the audio (the offline text) byte for byte,
+ *         as without segments; PN_ASR_SEGMENTS=0 ends none (every pass reads all the audio). A finish draft that
+ *         keeps missing stops being checked after two later batched passes in a row that keep fewer than 4 of its
+ *         tokens.
  *
  * No child processes. Red proof: -DPN_ASR_SEG_RED=1 (a live pass reads all the audio) fails the live texts;
  * -DPN_ASR_SEG_RED=2 (nothing primed) fails the finish's kept rows; -DPN_ASR_SEG_RED=3 (a missing draft checked to
- * its end) fails the two more batched passes.
+ * its end) fails the two more batched passes; -DPN_ASR_SEG_RED=4 (a pass must end SEG_PAUSE_S into the pause)
+ * fails the segments ended.
  *
  * @status Done.
  * @issues None
@@ -129,7 +131,7 @@ static void test_segments(const float *x, size_t n)
     if (!s)
         return;
     size_t chunk = (size_t)(0.75 * SR), step = SR / 4, cur_at = 0;
-    int passes = 0, match = 1, seen_segs = 0, seg_chunk0 = 0, stable_ok = 1, cuts = 0;
+    int passes = 0, match = 1, seen_segs = 0, seg_chunk0 = 0, stable_ok = 1, one_pass = 1;
     char *done = strdup(""), *raw = strdup(""), *seg_text = strdup("");
     pn_asr_stream_info info;
     pn_asr_stream_segs sg;
@@ -140,20 +142,9 @@ static void test_segments(const float *x, size_t n)
         pn_asr_stream_get(s, &info);
         pn_asr_stream_segs_get(s, &sg);
         size_t end = (size_t)llround(info.decoded_s * SR);
-        int chunk_id = (int)(end / chunk) - 1, cut = u == 2;   /* this tick's chunk; two passes: a cut */
-        if (sg.segs != seen_segs) {   /* a segment ended: its text is final */
-            if (cut) {   /* at a pause in the new audio: a pass of it up to there was its last */
-                char *prefix = ref_prefix(raw, chunk_id - seg_chunk0), *nraw = NULL;
-                pn_asr_result r;
-                int ok = pn_asr_pass(g_m, g_ref, x + cur_at, sg.ended_at - cur_at, &g_opts, prefix, NULL, &r,
-                                     &nraw) == 0;
-                free(prefix);
-                free(nraw);
-                free(seg_text);
-                seg_text = ok ? r.text : strdup("");
-                match &= ok;
-                cuts++;
-            }
+        int chunk_id = (int)(end / chunk) - 1;   /* this tick's chunk */
+        one_pass &= u == 1;                      /* a segment's end costs no extra pass */
+        if (sg.segs != seen_segs) {   /* a segment ended where the last pass did: its text is final */
             char *d = join(done, seg_text);
             free(done);
             done = d;
@@ -185,9 +176,10 @@ static void test_segments(const float *x, size_t n)
     }
     pn_asr_stream_get(s, &info);
     pn_asr_stream_segs_get(s, &sg);
-    printf("  %d passes, %d segments ended (%d at a pause inside a pass's new audio), the live one from %.2f s, "
-           "%d windows primed\n", passes, sg.segs, cuts, (double)sg.seg_at / SR, sg.primed);
-    check(sg.segs >= 3 && cuts >= 1, "pauses end segments (at a pass's end, and inside its new audio)");
+    printf("  %d passes, %d segments ended, the live one from %.2f s, %d windows primed\n", passes, sg.segs,
+           (double)sg.seg_at / SR, sg.primed);
+    check(sg.segs >= 3, "each pause ends a segment (a pass ending 0.25 s into it counts: it lasts on)");
+    check(one_pass, "one pass a tick (a segment's end costs none)");
     check(match, "every live text = the ended segments' texts + a pass over the live segment's audio only");
     check(stable_ok, "the ended segments' text counts as stable");
     check(sg.primed >= 1, "the whole audio's closed encoder windows are primed");
