@@ -59,6 +59,7 @@ typedef struct {
     fc_buffer *gate_all, *up_all, *down_all; /* grouped: fc_moe_repack layout */
     int exp_type, gate_up_stride, down_stride;
     pn_q4c_weight *gate_exp, *up_exp, *down_exp;   /* [n_expert] dense (fallback) */
+    uint8_t *keep[3];                       /* probe (PN_QWEN4_WKEEP): gate_all, up_all, down_all read back at upload */
 } pn_q4c_moe;
 
 /** A rank's GDN layer weights (its k-heads, v-heads and output rows). */

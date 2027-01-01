@@ -271,6 +271,8 @@ void pn_q4c_moe_free(pn_q4c_moe *d, int ne) {
     fc_buffer_free(d->gate_all);
     fc_buffer_free(d->up_all);
     fc_buffer_free(d->down_all);
+    for (int i = 0; i < 3; i++)
+        free(d->keep[i]);
     for (int e = 0; d->gate_exp && d->up_exp && d->down_exp && e < ne; e++) {
         pn_q4c_weight_free(&d->gate_exp[e]);
         pn_q4c_weight_free(&d->up_exp[e]);
