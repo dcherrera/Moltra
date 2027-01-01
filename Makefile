@@ -3792,7 +3792,7 @@ tests/test_acestep_lm_fsm: tests/test_acestep_lm_fsm.c tests/acestep_lm_tiny.inc
 	$(CC) $(CFLAGS) $(if $(ACE_LM_RED),-DPN_ACE_LM_RED=$(ACE_LM_RED) src/models/acestep_lm.c) -o $@ tests/test_acestep_lm_fsm.c $(PN_SRC) $(FOUNDRY_SRC) \
 		$(FOUNDRY)/tt/convert/ft_gguf_write.c -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 tests/test_acestep_lm: tests/test_acestep_lm.c tests/acestep_lm_tiny.inc $(ACESTEP_LM_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) $(if $(ACE_RED),-DPN_ACE_CUDA_RED=$(ACE_RED)) -o $@ tests/test_acestep_lm.c $(PN_SRC) $(FOUNDRY_SRC) \
+	$(CC) $(CFLAGS) $(if $(ACE_RED),-DPN_ACE_CUDA_RED=$(ACE_RED)) $(if $(LC_RED),-DPN_LLAMA_CUDA_RED=$(LC_RED)) -o $@ tests/test_acestep_lm.c $(PN_SRC) $(FOUNDRY_SRC) \
 		$(FOUNDRY)/tt/convert/ft_gguf_write.c -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # The ACE-Step engine glue: model directory, caps, status, pn_music_generate's refusals, a bad directory load

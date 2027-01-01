@@ -39,6 +39,7 @@ typedef struct {
     uint64_t seed;
     int use_cot_caption;    /* 1: the CoT's caption replaces the request's (the reference's default) */
     int use_fsm;            /* 1: the plan phase under the CoT state machine */
+    int full_head;          /* on an accelerator, 1: the codes phase reads the full head (tests) */
 } pn_ace_lm_opts;
 
 /** Defaults: temperature 0.85, top-p 0.9, top-k off, CFG 2.0, seed 0, CoT caption on, state machine on. */
@@ -51,6 +52,7 @@ typedef struct pn_ace_lm {
     const void *head;                /* token_embd [vocab][hidden] of the source file (tied head), BF16 / F32 */
     int vocab, hidden, max_seq;
     int on_die;                      /* the model runs on an accelerator: its head there, full logits back */
+    int codes_head;                  /* the accelerator's logits are the codes' rows only (the codes phase) */
 } pn_ace_lm;
 
 /** Load from the LM GGUF (arch qwen3); `f` must stay open while the LM is used. max_seq sizes each row's KV; fmt

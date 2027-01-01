@@ -498,6 +498,23 @@ int llama_cuda_kv_drop(pn_llama_gpu *g)
     return n > 1 ? llama_cuda_kv_sets(g, n) : 0;
 }
 
+void llama_cuda_graphs_drop(pn_llama_gpu *g)
+{
+    if (g->graph) {
+        fc_graph_free(g->graph);
+        g->graph = NULL;
+        pn_graph_capture_dropped(&g->graph_track);
+    }
+    g->graph_kv_cap = 0;
+    for (int i = 0; i + 1 < g->kv_sets; i++) {
+        llama_gpu_kvset *s = &g->parked[i];
+        if (s->graph)
+            fc_graph_free(s->graph);
+        s->graph = NULL;
+        s->graph_kv_cap = 0;
+    }
+}
+
 /* Called with model NULL from kv_move (grow for a restore): only the cap changes. */
 int llama_cuda_kv_bind(pn_model *model, pn_llama_gpu *g, pn_state *state, int need)
 {
@@ -596,7 +613,7 @@ void llama_cuda_decode_step(pn_model *model, pn_llama_gpu *g)
         decode_layer(model, g, layer);
     fc_rms_norm_ctx(g->ctx, g->d_hidden, g->output_norm, g->d_normed, g->n_embd,
                     model->config.rms_norm_eps);
-    llama_gpu_matvec(g->ctx, &g->output, g->d_normed, g->d_logits, g->h_q, g->h_q);
+    llama_gpu_matvec(g->ctx, llama_cuda_head(g), g->d_normed, g->d_logits, g->h_q, g->h_q);
 }
 
 /* Every weight has a device kernel: nothing in the step syncs, so it can be captured. */

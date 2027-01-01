@@ -246,7 +246,7 @@ tm_tensor *pn_llama_prefill_cuda(pn_model *model, const uint32_t *tokens,
     }
     fc_rms_norm_ctx(g->ctx, g->d_hidden, g->output_norm, g->d_normed, g->n_embd,
                     model->config.rms_norm_eps);
-    llama_gpu_matvec(g->ctx, &g->output, g->d_normed, g->d_logits, g->h_q, g->h_q);
+    llama_gpu_matvec(g->ctx, llama_cuda_head(g), g->d_normed, g->d_logits, g->h_q, g->h_q);
     state->pos = pos0 + n_tokens;
     tm_tensor *logits = llama_cuda_logits_out(g);
     if (logits)

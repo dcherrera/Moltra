@@ -9,8 +9,10 @@
  *         state machine fills the missing fields with values from their sets and keeps the given ones. On a CUDA
  *         build, the LM on die 0: a zero-on-demand host KV ring, only the arena admitted, logits as the CPU's; a CFG
  *         plan keeps both rows' KV on the die (no hand-back); the matvecs warp-per-row, the head too, its embedding
- *         rows still read from the die. Red proofs: ACE_RED=2 (the attach keeps the eager ring), ACE_RED=3 (the KV
- *         sets asked for before the CUDA forward: ignored) and ACE_RED=4 (the head block-per-row) fail the die part.
+ *         rows still read from the die; the codes phase's codes-only head gives the full head's codes. Red proofs:
+ *         ACE_RED=2 (the attach keeps the eager ring), ACE_RED=3 (the KV sets asked for before the CUDA forward:
+ *         ignored), ACE_RED=4 (the head block-per-row) and LC_RED=12 (the codes-only head one row late) fail the die
+ *         part.
  *
  * @status Done.
  * @issues None
@@ -225,8 +227,19 @@ static void test_die_lm(pn_gguf_file *f, pn_ace_lm_meta *m)
     const unsigned caps = g->graph_track.lifetime_captures - caps0;
     CHECK(hb1 == hb0, "the CFG rows handed their KV back %ld times", hb1 - hb0);
     CHECK(caps <= 2, "%u decode graphs captured for two rows", caps);
+    /* The codes phase reads only the codes' rows of the head: the same codes as the full head's. */
+    int *full = NULL, nf = 0;
+    o.full_head = 1;
+    CHECK(pn_ace_lm_plan(&d, m, &o, &full, &nf, NULL, NULL) == 0 && nf == nc, "full-head codes: %d", nf);
+    int same = full && codes && nf == nc;
+    for (int i = 0; same && i < nc; i++)
+        same = full[i] == codes[i];
+    CHECK(same, "the codes-only head gave other codes than the full head");
+    CHECK(!d.codes_head, "the head stayed on the codes' rows after the plan");
     printf("test_acestep_lm: die LM: lazy ring, %zu bytes admitted, logits vs CPU max diff %.3g; CFG codes: %ld "
-           "hand-backs, %u graphs\n", (size_t)pn_session_host_bytes(cfg), e, hb1 - hb0, caps);
+           "hand-backs, %u graphs, codes-only head %s\n", (size_t)pn_session_host_bytes(cfg), e, hb1 - hb0, caps,
+           same ? "as the full head" : "DIFFERS");
+    free(full);
     free(codes);
     free(x), free(y), free(ids);
     pn_ace_lm_free(&d);

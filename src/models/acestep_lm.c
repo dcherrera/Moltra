@@ -47,6 +47,18 @@ static void lm_time(const char *phase, int n, int n_rows, double all, double pre
 }
 
 /* Sequences the die's KV handed back to a host ring so far (0 off a die). */
+/* The accelerator's head over the codes' rows only (on) or every row (off): the codes phase reads no other. */
+static void codes_head(pn_ace_lm *lm, int on)
+{
+#ifdef USE_CUDA
+    const int row0 = on ? PN_ACE_TOK_CODE0 : 0, n = on ? PN_ACE_LM_CODES_ALLOWED : 0;
+    if (lm->on_die && pn_llama_cuda_head_rows(lm->model, row0, n) == 0)
+        lm->codes_head = on;
+#else
+    (void)lm, (void)on;
+#endif
+}
+
 static long handbacks(const pn_ace_lm *lm)
 {
     long hb = 0;
@@ -160,9 +172,10 @@ static int feed_die(pn_ace_lm *lm, pn_state *st, const uint32_t *u, int n, float
         else
             t = r;
     }
-    const int ok = t && t->shape[0] == lm->vocab;
+    const int64_t want = lm->codes_head ? PN_ACE_LM_CODES_ALLOWED : lm->vocab;
+    const int ok = t && t->shape[0] == want;
     if (ok)
-        memcpy(lg, t->data, sizeof(float) * (size_t)lm->vocab);
+        memcpy(lg, t->data, sizeof(float) * (size_t)want);
     if (t)
         tm_free(t);
     return ok ? 0 : -1;
@@ -192,8 +205,12 @@ static void head_rows(const pn_ace_lm *lm, const float *h, const float *lg, cons
         pn_ace_lm_head(lm, h, rows, n_rows, out);
         return;
     }
-    for (int i = 0; i < n_rows; i++)
-        out[i] = lg[rows ? rows[i] : i];
+    for (int i = 0; i < n_rows; i++) {
+        const int r = rows ? rows[i] : i;
+        out[i] = !lm->codes_head ? lg[r]
+               : r >= PN_ACE_TOK_CODE0 && r < PN_ACE_TOK_CODE0 + PN_ACE_LM_CODES_ALLOWED ? lg[r - PN_ACE_TOK_CODE0]
+                                                                                        : PN_ACE_NEG;
+    }
 }
 
 int pn_ace_lm_prompt_logits(pn_ace_lm *lm, const int *ids, int n, float *logits)
@@ -547,6 +564,7 @@ int pn_ace_lm_plan(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o,
     const double t0 = now_s();
     const long hb0 = handbacks(lm);
     double tp = 0, tf = 0;
+    codes_head(lm, !o->full_head);
     if (!rows || !out || pn_ace_lm_prompt(lm->tok, meta, PN_ACE_LM_CODES, &pc, &nc) != 0 ||
         row_open(lm, &c, N_ROWS2) != 0 ||
         (use_cfg && (pn_ace_lm_prompt(lm->tok, meta, PN_ACE_LM_CODES_UNCOND, &pu, &nu) != 0 ||
@@ -582,6 +600,7 @@ int pn_ace_lm_plan(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o,
 out:
     row_close(&c);
     row_close(&u);
+    codes_head(lm, 0);
     if (lm->on_die)   /* the die's room for the DiT and the VAE; the next song's rows allocate their KV again */
         pn_llama_kv_drop(lm->model);
     free(pc);

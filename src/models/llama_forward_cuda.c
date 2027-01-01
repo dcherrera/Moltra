@@ -391,6 +391,34 @@ int pn_llama_cuda_kv_sets(pn_model *model, int n)
     return g->on_die ? llama_cuda_kv_sets(g, n) : 0;   /* the host arm reads each state's ring */
 }
 
+int pn_llama_cuda_head_rows(pn_model *model, int row0, int n)
+{
+    pn_llama_gpu *g = model ? (pn_llama_gpu *)model->gpu : NULL;
+    if (!g || !g->output.bytes || n < 0 || row0 < 0 || (n > 0 && row0 + n > g->output.rows))
+        return -1;
+    if (g->head_n == n && (n == 0 || g->head_row0 == row0))
+        return 0;
+    if (g->head_sub.bytes)
+        fc_buffer_free_view(g->head_sub.bytes);
+    memset(&g->head_sub, 0, sizeof(g->head_sub));
+    g->head_row0 = g->head_n = 0;
+    if (n > 0) {
+#if defined(PN_LLAMA_CUDA_RED) && PN_LLAMA_CUDA_RED == 12   /* red: the rows one late */
+        row0 += row0 + n < g->output.rows;
+#endif
+        llama_gpu_weight sub = g->output;
+        sub.bytes = fc_buffer_offset_view(g->output.bytes, (size_t)row0 * (size_t)g->output.row_stride);
+        sub.rows = n;
+        if (!sub.bytes)
+            return -1;
+        g->head_sub = sub;
+        g->head_row0 = row0;
+        g->head_n = n;
+    }
+    llama_cuda_graphs_drop(g);   /* their head launch names the old rows */
+    return 0;
+}
+
 int pn_llama_cuda_kv_drop(pn_model *model)
 {
     if (!model || !model->gpu)
@@ -415,6 +443,9 @@ void pn_llama_gpu_free(pn_model *model)
         qw->embd_row_ctx = NULL;
     }
     llama_cuda_kv_release(model, g);   /* the bound sequence's KV back to its host tensors */
+    if (g->head_sub.bytes)
+        fc_buffer_free_view(g->head_sub.bytes);
+    g->head_sub.bytes = NULL;
     llama_cuda_on_die_free(g);
     if (g->layers) {
         for (int i = 0; i < g->n_layers; i++) {
@@ -540,12 +571,13 @@ static void llama_attn_heads(const float *q, const float *k_cache,
 
 tm_tensor *llama_cuda_logits_out(pn_llama_gpu *g)
 {
-    float *logits_raw = malloc((size_t)g->n_vocab * sizeof(float));
+    const int n = g->head_n > 0 ? g->head_n : g->n_vocab;   /* the head's rows (pn_llama_cuda_head_rows) */
+    float *logits_raw = malloc((size_t)n * sizeof(float));
     if (!logits_raw)
         return NULL;
     fc_sync_ctx(g->ctx);
-    fc_buffer_to_cpu(g->d_logits, logits_raw);
-    int64_t logits_shape[] = { g->n_vocab };
+    fc_buffer_to_cpu_at(g->d_logits, logits_raw, 0, (size_t)n * sizeof(float));
+    int64_t logits_shape[] = { n };
     tm_tensor *logits_t = tm_from_data(logits_raw, logits_shape, 1, TM_F32);
     tm_tensor *logits = logits_t ? tm_clone(logits_t) : NULL;
     if (logits_t) tm_free(logits_t);
@@ -687,7 +719,7 @@ tm_tensor *pn_llama_forward_cuda(pn_model *model, uint32_t token, pn_state *stat
 
     /* Final norm + LM head. */
     fc_rms_norm_ctx(ctx, g->d_hidden, g->output_norm, g->d_normed, n_embd, eps);
-    llama_gpu_matvec(ctx, &g->output, g->d_normed, g->d_logits, g->h_q, g->h_q);
+    llama_gpu_matvec(ctx, llama_cuda_head(g), g->d_normed, g->d_logits, g->h_q, g->h_q);
 
     free(scores);
     tm_tensor *logits = llama_cuda_logits_out(g);

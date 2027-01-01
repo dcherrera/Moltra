@@ -217,6 +217,10 @@ int pn_llama_cuda_kv_sets(pn_model *model, int n);
 /* pn_llama_kv_drop on the CUDA forward. 0, or -1. */
 int pn_llama_cuda_kv_drop(pn_model *model);
 
+/* The head over its rows [row0, row0 + n) only (n 0: every row): the step's head matvec and the logits it returns
+ * (n floats, row row0 first), for a caller that reads no other row. Drops the decode graphs. 0, or -1. */
+int pn_llama_cuda_head_rows(pn_model *model, int row0, int n);
+
 /**
  * Single-die GPU forward for one token. Requires pn_llama_gpu_upload() to have
  * attached a GPU handle. Returns a freshly-allocated logits tm_tensor [n_vocab]

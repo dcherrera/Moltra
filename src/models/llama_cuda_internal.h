@@ -126,7 +126,16 @@ typedef struct {
     int graph_kv_cap;       /* kv_cap the graph was captured with */
     pn_graph_capture_tracker graph_track;
     int graph_logged;
+    /* head rows (pn_llama_cuda_head_rows): the head's matvec and the logits over rows [head_row0, +head_n) */
+    int head_row0, head_n;      /* head_n 0: every row */
+    llama_gpu_weight head_sub;  /* those rows of output (bytes: an offset view of output.bytes) */
 } pn_llama_gpu;
+
+/* The head the step runs: those rows of the tied head, or all of it. */
+static inline const llama_gpu_weight *llama_cuda_head(const pn_llama_gpu *g)
+{
+    return g->head_n > 0 ? &g->head_sub : &g->output;
+}
 
 /* llama_cuda_weights.c */
 int  llama_gpu_weight_upload(fc_cuda_ctx *ctx, llama_gpu_weight *g, const pn_qweight *w,
@@ -156,6 +165,8 @@ int  llama_cuda_kv_release(pn_model *model, pn_llama_gpu *g);
 /* Keep up to n states' KV on the die (1..LLAMA_CUDA_KV_SETS_MAX); fewer hands the extra back. 0, or -1. */
 int  llama_cuda_kv_sets(pn_llama_gpu *g, int n);
 int  llama_cuda_kv_drop(pn_llama_gpu *g);
+/* Every decode graph freed, the active one's and each parked set's (the next step captures again). */
+void llama_cuda_graphs_drop(pn_llama_gpu *g);
 /* One decode step on the die (embedding already in d_hidden, pos in d_pos): every layer,
  * the final norm and the LM head into d_logits. Async; no host sync inside. */
 void llama_cuda_decode_step(pn_model *model, pn_llama_gpu *g);
