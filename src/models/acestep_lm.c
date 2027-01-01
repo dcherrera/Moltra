@@ -271,9 +271,6 @@ static int nuc_bucket(float p)
     return b < 0 ? 0 : b >= NUC_BUCKETS ? NUC_BUCKETS - 1 : b;
 }
 
-/* Every token of s[K] past the top_p nucleus (p descending, ids ascending on ties, the first always kept) set to
- * PN_ACE_NEG in lg, as a sort of all K would: only the buckets whose mass reaches top_p are sorted, and the rest go
- * only when the sorted part's own sum (in the order a full sort sums it) reaches top_p; else all K are sorted. */
 /* Sorted s[n]: each token after the running sum (in this order, as a full sort sums it) reaches top_p masked in lg.
  * Returns the sum. */
 static float mark_past(const tok_p *s, int n, float top_p, float *lg)
@@ -291,6 +288,45 @@ static int nuc_sort_all;
 
 void pn_ace_lm_sample_sort_all(int on) { nuc_sort_all = on != 0; }
 
+static uint32_t desc_key(float p)   /* p >= 0: its bits rise with it, so their complement falls */
+{
+    uint32_t u;
+    memcpy(&u, &p, sizeof(u));
+    return ~u;
+}
+
+/* s[n], ids ascending, into by_p_desc's order (p descending, ids ascending on ties): a stable radix sort on the
+ * float bits, a byte a pass through tmp[n] (the sort-all arm, the tests' reference, keeps qsort). */
+static void sort_desc(tok_p *s, int n, tok_p *tmp)
+{
+    if (nuc_sort_all || !tmp) {
+        qsort(s, (size_t)n, sizeof(*s), by_p_desc);
+        return;
+    }
+    tok_p *src = s, *dst = tmp;
+#if defined(PN_ACE_LM_RED) && PN_ACE_LM_RED == 2
+    for (int shift = 0; shift < 24; shift += 8) {   /* red: the top byte not sorted */
+#else
+    for (int shift = 0; shift < 32; shift += 8) {
+#endif
+        int count[257] = { 0 };
+        for (int i = 0; i < n; i++)
+            count[(desc_key(src[i].p) >> shift & 255u) + 1]++;
+        for (int b = 0; b < 256; b++)
+            count[b + 1] += count[b];
+        for (int i = 0; i < n; i++)
+            dst[count[desc_key(src[i].p) >> shift & 255u]++] = src[i];
+        tok_p *t = src;
+        src = dst, dst = t;
+    }
+    if (src != s)
+        memcpy(s, src, sizeof(*s) * (size_t)n);
+}
+
+/* Every token of s[K] (ids ascending) past the top_p nucleus (p descending, ids ascending on ties, the first always
+ * kept) set to PN_ACE_NEG in lg, as a sort of all K would: only the buckets whose mass reaches top_p are sorted, and
+ * the rest go only when the sorted part's own sum (in the order a full sort sums it) reaches top_p; else all K are
+ * sorted. */
 static void nucleus(tok_p *s, int K, float top_p, float *lg)
 {
     double mass[NUC_BUCKETS] = { 0 };
@@ -299,24 +335,29 @@ static void nucleus(tok_p *s, int K, float top_p, float *lg)
     int B = nuc_sort_all ? NUC_BUCKETS - 1 : 0;
     for (double m = mass[0]; !nuc_sort_all && B + 1 < NUC_BUCKETS && m < (double)top_p + 1e-3; m += mass[++B])
         ;
-    int K1 = 0;
-    for (int i = 0; i < K; i++)
-        if (nuc_bucket(s[i].p) <= B) {
-            const tok_p t = s[K1];
-            s[K1++] = s[i];
-            s[i] = t;
-        }
-    qsort(s, (size_t)K1, sizeof(*s), by_p_desc);
-    const float cum = mark_past(s, K1, top_p, lg);
-    if (cum < top_p && K1 < K) {   /* rounding left the nucleus past the sorted part (nothing marked): all of them */
+    tok_p *w = malloc(sizeof(*w) * 2 * (size_t)K);   /* the sorted part, then the sort's scratch */
+    if (!w) {
         qsort(s, (size_t)K, sizeof(*s), by_p_desc);
         mark_past(s, K, top_p, lg);
         return;
     }
+    int K1 = 0;
+    for (int i = 0; i < K; i++)   /* in order: ids ascending */
+        if (nuc_bucket(s[i].p) <= B)
+            w[K1++] = s[i];
+    sort_desc(w, K1, w + K);
+    const float cum = mark_past(w, K1, top_p, lg);
+    if (cum < top_p && K1 < K) {   /* rounding left the nucleus past the sorted part (nothing marked): all of them */
+        sort_desc(s, K, w);
+        mark_past(s, K, top_p, lg);
+    } else {
 #if !defined(PN_ACE_LM_RED) || PN_ACE_LM_RED != 1   /* red: the tokens past the sorted buckets kept */
-    for (int i = K1; i < K; i++)
-        lg[s[i].id] = PN_ACE_NEG;
+        for (int i = 0; i < K; i++)
+            if (nuc_bucket(s[i].p) > B)
+                lg[s[i].id] = PN_ACE_NEG;
 #endif
+    }
+    free(w);
 }
 
 static int cmp_desc(const void *a, const void *b)
@@ -352,29 +393,35 @@ int pn_ace_lm_sample(float *lg, int V, float temperature, float top_p, int top_k
     float mx = PN_ACE_NEG;
     for (int i = 0; i < V; i++)
         mx = lg[i] > mx ? lg[i] : mx;
+    float *e = NULL;   /* exp(lg - mx) once a token: the probabilities, then the kept tokens' weights */
     if (top_p > 0.0f && top_p < 1.0f) {
         /* full-vocabulary probabilities; only tokens within 16 of the max are sorted (the rest weigh < 1e-7 each) */
+        e = malloc(sizeof(float) * (size_t)V);
+        tok_p *s = e ? malloc(sizeof(*s) * (size_t)V) : NULL;
         float sum = 0.0f;
-        for (int i = 0; i < V; i++)
-            sum += expf(lg[i] - mx);
-        tok_p *s = malloc(sizeof(*s) * (size_t)V);
+        for (int i = 0; s && i < V; i++) {
+            e[i] = expf(lg[i] - mx);
+            sum += e[i];
+        }
         int K = 0;
         for (int i = 0; s && i < V; i++) {
             if (lg[i] >= mx - 16.0f)
-                s[K++] = (tok_p){ i, expf(lg[i] - mx) / sum };
+                s[K++] = (tok_p){ i, e[i] / sum };
             else
                 lg[i] = PN_ACE_NEG;
         }
-        if (s) {
+        if (s)
             nucleus(s, K, top_p, lg);
-            free(s);
-        }
+        else
+            free(e), e = NULL;
+        free(s);
     }
     float sum = 0.0f;
-    for (int i = 0; i < V; i++) {
-        lg[i] = expf(lg[i] - mx);
+    for (int i = 0; i < V; i++) {   /* a masked token weighs exactly 0 (its exp underflows): no exp for it */
+        lg[i] = lg[i] == PN_ACE_NEG ? 0.0f : e ? e[i] : expf(lg[i] - mx);
         sum += lg[i];
     }
+    free(e);
     const float u = (float)((double)(rng_next(r) >> 40) * (1.0 / 16777216.0)) * sum;
     float acc = 0.0f;
     int last = 0;

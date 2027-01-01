@@ -7,7 +7,8 @@
  *         out-of-set values (bpm 999, duration 5, key H) are refused; field names are forced; a forced value is
  *         injected token by token; the caption blocks codes, wraps on an indented line and ends on a field name;
  *         prompt ids byte-exact against strings written here; sampler limits (greedy, top-k 1, nucleus, seeds);
- *         the nucleus shortcut draws as a full sort does, bit for bit. Red proof: ACE_LM_RED=1 (tokens past the sorted buckets kept).
+ *         the nucleus shortcut (a radix sort of its top buckets) draws as a full qsort does, bit for bit. Red proof:
+ *         ACE_LM_RED=1 (tokens past the sorted buckets kept), 2 (the radix sort skips the top byte).
  *
  * @status Done.
  * @issues None

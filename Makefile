@@ -3318,6 +3318,12 @@ build/acestep_lm_bench: tests/acestep_lm_bench.c $(ACESTEP_SRC) $(PN_SRC) $(FOUN
 	$(CC) $(CFLAGS) -o $@ tests/acestep_lm_bench.c $(PN_SRC) $(FOUNDRY_SRC) -lm $(LDFLAGS) $(LDFLAGS_BLAS) \
 		$(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# The LM's codes-phase draw on the host (pn_ace_lm_sample over 64,001 rows): ms per draw, peaked to flat logits.
+build/acestep_sample_bench: tests/acestep_sample_bench.c $(ACESTEP_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ tests/acestep_sample_bench.c $(PN_SRC) $(FOUNDRY_SRC) -lm $(LDFLAGS) $(LDFLAGS_BLAS) \
+		$(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # The ACE-Step turbo sampler loop on toy velocity fields (red proof: tests/host/acestep_sample_red.sh)
 tests/test_acestep_sample: tests/test_acestep_sample.c src/models/acestep_sample.c src/models/acestep_dcw.c \
 		src/models/acestep_dit.c $(DIFFUSION_LIB) $(ALL_HDR)
