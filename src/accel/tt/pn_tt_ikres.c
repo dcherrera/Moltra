@@ -286,6 +286,19 @@ int pn_tt_ikres_conv(pn_tt_ikres *r, uint32_t cur, uint32_t out, int residual, c
     return ikr_run(r, words);
 }
 
+int pn_tt_ikres_conv_at(pn_tt_ikres *r, uint32_t cur, uint32_t out, int residual, const pn_tt_activation *x,
+                        const pn_tt_ikres_buffer *taps, const pn_tt_ikres_buffer *hist, uint32_t step) {
+    const ft_tt_op_ikres_common c = ikr_common(r);
+    const ft_tt_op_operand xo = pn_tt_operand(r->device, x), to = ikr_operand(r, taps->bank, taps->address),
+                           ho = ikr_operand(r, hist->bank, hist->address);
+    uint32_t words[FT_TT_OP_IKRES_WORDS];
+
+    if (cur >= r->vectors || out >= r->vectors || x->tile_count < r->strip_tiles ||
+        ft_tt_op_ikres_conv_words_at(&c, cur, out, residual, &xo, &to, &ho, step, words) != FT_TT_OK)
+        return -1;
+    return ikr_run(r, words);
+}
+
 int pn_tt_ikres_add(pn_tt_ikres *r, uint32_t cur, uint32_t out, const float *v) {
     const ft_tt_op_ikres_common c = ikr_common(r);
     const ft_tt_op_operand vo = ikr_operand(r, r->vbuf.logical_bank, (uint32_t)r->vbuf.address);

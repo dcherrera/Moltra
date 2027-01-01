@@ -117,7 +117,11 @@ struct pn_ik_tt {
     pn_tt_ikres_buffer taps_a[PN_IK_MAX_LAYERS], taps_f[PN_IK_MAX_LAYERS], q_attn[PN_IK_MAX_LAYERS],
         q_ffn[PN_IK_MAX_LAYERS], q_msg[PN_IK_MAX_LAYERS], g_ffn[PN_IK_MAX_LAYERS], q_out, g_out;
     pn_tt_ikres_buffer hist_a[PN_IK_MAX_SLOTS], hist_f[PN_IK_MAX_SLOTS];
-    uint8_t ring_a[PN_IK_MAX_SLOTS], ring_f[PN_IK_MAX_SLOTS]; /* each ring's oldest row */
+    uint32_t ring_a[PN_IK_MAX_SLOTS], ring_f[PN_IK_MAX_SLOTS]; /* each ring's steps (its oldest row: steps % 3) */
+    /* PN_IK_TT_CONV_STEP (default 1): a conv names its history rows by the ring's step count (the ikres counter form),
+     * so its parameter words are linear in the token (the dispatch replay's model); 0 the byte form; 2 RED: one step
+     * ahead (the rows rotate, the logits must differ). */
+    int conv_step;
     pn_tt_activation in3s, msg4, msg_v[PN_IK_CTRL], head_x;
     /* PN_IK_TT_CTL=2 / 3 (build 19): a loop visit's FFN mix and its messages also to the pool (their pieces), the FFN
      * controller's gates and norm one ikres descriptor at two / three pieces; PN_IK_TT_CTL_NORMS=1 the controller's
@@ -978,11 +982,18 @@ static const char *ik_tt_mix_pool(pn_ik_tt *t, const ik_tt_rows *rows, uint32_t 
     return pn_tt_ikres_mix_pool(t->ikr, r, n, nq, q, out, pool_out) != 0 ? "mix to the pool" : NULL;
 }
 
-/* One conv ring step: order oldest first, then the ring's oldest row moves on. */
-static void ik_tt_ring(uint8_t *head, uint32_t order[3]) {
+/* One conv ring step: the history rows oldest first ((steps + k) % 3), x over the oldest, then the ring moves on. */
+static int ik_tt_conv(pn_ik_tt *t, uint32_t cur, uint32_t out, int residual, const pn_tt_activation *x,
+                      const pn_tt_ikres_buffer *taps, const pn_tt_ikres_buffer *hist, uint32_t *steps) {
+    const uint32_t at = *steps + (t->conv_step == 2 ? 1u : 0u);
+    uint32_t order[3];
+
+    (*steps)++;
+    if (t->conv_step)
+        return pn_tt_ikres_conv_at(t->ikr, cur, out, residual, x, taps, hist, at);
     for (uint32_t k = 0; k < 3u; k++)
-        order[k] = (*head + k) % 3u;
-    *head = (uint8_t)((*head + 1u) % 3u);
+        order[k] = (at + k) % 3u;
+    return pn_tt_ikres_conv(t->ikr, cur, out, residual, x, taps, hist, order);
 }
 
 /* One visit on the card. cur / blocks are the token's; `*next` the pool's next free vector. NULL, or the step. */
@@ -992,7 +1003,6 @@ static const char *ik_tt_stream_visit(pn_ik_tt *t, pn_ik_state *st, int il, int 
     const pn_ik_layer *L = &t->m->layers[il];
     const int E = hp->n_embd, swa = hp->is_swa[il];
     const uint32_t a = (*next)++, c2 = (*next)++;
-    uint32_t order[3];
     int sel[64];
     float ids[64];
     double t0 = ik_now();
@@ -1036,10 +1046,9 @@ static const char *ik_tt_stream_visit(pn_ik_tt *t, pn_ik_state *st, int il, int 
     t0 = ik_now();
     if (step)
         return step;
-    ik_tt_ring(&t->ring_a[slot], order);
     if (ip % hp->block == 0)
         blocks->v[blocks->n++] = *cur;
-    if (pn_tt_ikres_conv(t->ikr, *cur, a, ip % hp->block != 0, &t->wo_out, &t->taps_a[il], &t->hist_a[slot], order) != 0)
+    if (ik_tt_conv(t, *cur, a, ip % hp->block != 0, &t->wo_out, &t->taps_a[il], &t->hist_a[slot], &t->ring_a[slot]) != 0)
         return "post-attention conv";
     ik_st_add(t, IK_ST_CONVA, t0);
     t0 = ik_now();
@@ -1076,8 +1085,7 @@ static const char *ik_tt_stream_visit(pn_ik_tt *t, pn_ik_state *st, int il, int 
     ik_st_add(t, IK_ST_MOE, t0);
     t0 = ik_now();
     if (t->stream == 2) {
-        ik_tt_ring(&t->ring_f[slot], order);
-        const int rc = pn_tt_ikres_conv(t->ikr, a, c2, 1, &t->out, &t->taps_f[il], &t->hist_f[slot], order);
+        const int rc = ik_tt_conv(t, a, c2, 1, &t->out, &t->taps_f[il], &t->hist_f[slot], &t->ring_f[slot]);
 
         if (t->moe_handed) { /* the conv waited for down on the card: its completion proves it, else await it */
             const int proven = pn_tt_ikres_gate_done(t->ikr, rc == 0);
@@ -1350,6 +1358,7 @@ int pn_ik_tt_stream(pn_ik_tt *t, int mode) {
     t->m->token_fn = ik_tt_token;
     t->m->token_user = t;
     ik_tt_prefetch_embed(t->m);
+    t->conv_step = getenv("PN_IK_TT_CONV_STEP") ? (int)strtol(getenv("PN_IK_TT_CONV_STEP"), NULL, 10) : 1;
     t->replay_on = getenv("PN_IK_TT_REPLAY") && strcmp(getenv("PN_IK_TT_REPLAY"), "0") != 0;
     t->census = getenv("PN_IK_TT_CENSUS") && strcmp(getenv("PN_IK_TT_CENSUS"), "0") != 0;
     if (t->census)

@@ -53,6 +53,10 @@ int pn_tt_ikres_zero_history(pn_tt_ikres *r, const pn_tt_ikres_buffer *h);
 int pn_tt_ikres_conv(pn_tt_ikres *r, uint32_t cur, uint32_t out, int residual, const pn_tt_activation *x,
                      const pn_tt_ikres_buffer *taps, const pn_tt_ikres_buffer *hist, const uint32_t order[3]);
 
+/** pn_tt_ikres_conv with the ring at step `step`: rows (step + k) % 3, named by the count (linear in the step). */
+int pn_tt_ikres_conv_at(pn_tt_ikres *r, uint32_t cur, uint32_t out, int residual, const pn_tt_activation *x,
+                        const pn_tt_ikres_buffer *taps, const pn_tt_ikres_buffer *hist, uint32_t step);
+
 /** pool[out] = pool[cur] + v, v uploaded from host fp32 (E values). */
 int pn_tt_ikres_add(pn_tt_ikres *r, uint32_t cur, uint32_t out, const float *v);
 
