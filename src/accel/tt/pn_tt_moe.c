@@ -421,7 +421,11 @@ static int moe_place_split(pn_tt_device *device, const unsigned char *gate_up_ti
         gate_up->part[k].address = (uint32_t)buffer.address;
         gate_up->part[k].x = (uint16_t)device->dram[buffer.logical_bank].x;
         gate_up->part[k].y = (uint16_t)device->dram[buffer.logical_bank].y;
-        for (uint32_t e = 0; e < experts; e++) {
+    }
+    /* Experts outer: the artifact (an mmap larger than the host's RAM) is read once, in order; parts
+     * outer read each layer `parts` times (measured: load 214 -> 695 s). */
+    for (uint32_t e = 0; e < experts; e++)
+        for (uint32_t k = 0; k < parts; k++) {
             const unsigned char *g = gate_up_tiles + e * w13;
             /* RED moe_split_swap: the part's gate and up columns trade places (every value moves). */
             const uint64_t at_gate = red_swap ? gate_bytes : 0u;
@@ -437,7 +441,6 @@ static int moe_place_split(pn_tt_device *device, const unsigned char *gate_up_ti
                 return -1;
             }
         }
-    }
     free(staged);
     gate_up->bank = gate_up->part[0].bank;
     gate_up->address = gate_up->part[0].address;
