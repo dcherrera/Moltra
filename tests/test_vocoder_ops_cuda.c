@@ -9,13 +9,15 @@
  *         and GEMM; norms, attention, cuBLAS linear,
  *         STFT), 1e-4 for the harmonic source (phase in float vs double). Also: alloc is
  *         zeroed, views (ptr + n) address the same allocation, an op the die lacks sets the
- *         error, and the error clears once taken; the channel-first GEMM conv equal to the time-major one bit for bit.
+ *         error, and the error clears once taken; the channel-first GEMM conv equal to the time-major one and the
+ *         windowed GEMM conv_transpose to one window, bit for bit.
  *
  *         Red proof: build vocoder_ops_cuda*.c with -DVC_RED=1 (LSTM reverse flag dropped),
  *         2 (concat order swapped), 3 (STFT magnitude and phase swapped), 4 (a reused buffer not
  *         zeroed), 5 (the GEMM conv's im2col padding one off), 6 (gather ignores accumulate), 7 (the
- *         attention bias dropped), 8 (the GEMM conv_transpose one row short on a causal trim) or 9 (the
- *         channel-first GEMM conv's output stride its chunk, not T);
+ *         attention bias dropped), 8 (the GEMM conv_transpose one row short on a causal trim), 9 (the
+ *         channel-first GEMM conv's output stride its chunk, not T) or 10 (the windowed GEMM conv_transpose
+ *         skipping a row a window);
  *         each must fail. Codec shapes: rms_norm, rope_neox, causal-window and cross attention, the
  *         RVQ gather sum, channel_affine, SiLU / clamp, causal conv_transpose1d.
  *
@@ -220,11 +222,44 @@ static void check_conv_cf(void)
     }
 }
 
+/* The GEMM conv_transpose1d in windows of output rows (Y for their input frames only) against one window
+ * (PN_VOC_CUDA_CONVT_WHOLE=1), at the Oobleck VAE's upsamplers (k = 2s, pad s / 2, t_out = t * s): the same bits. */
+static void check_convt_windows(void)
+{
+    setenv("PN_VOC_CUDA_CONV", "gemm", 1);
+    struct { int cin, cout, t, s; } cs[] = { { 256, 128, 70000, 2 }, { 512, 256, 20000, 4 }, { 1024, 512, 3000, 6 } };
+    for (size_t i = 0; i < sizeof(cs) / sizeof(cs[0]); i++) {
+        pn_voc_conv_t1d p = { 1, cs[i].cin, cs[i].t, cs[i].cout, 2 * cs[i].s, cs[i].s, 1, cs[i].s / 2,
+                              cs[i].t * cs[i].s };
+        const size_t n = (size_t)cs[i].cout * p.t_out;
+        pair x = mk((size_t)cs[i].cin * cs[i].t, 141 + i, 1.0f, 0.0f);
+        pair w = mk((size_t)cs[i].cin * cs[i].cout * p.kernel, 151 + i, 0.05f, 0.0f);
+        pair b = mk((size_t)cs[i].cout, 161 + i, 0.1f, 0.0f), y1 = zeros(n), yw = zeros(n);
+        setenv("PN_VOC_CUDA_CONVT_WHOLE", "1", 1);
+        G->conv_transpose1d(&p, &x.g, &w.g, &b.g, &y1.g);
+        unsetenv("PN_VOC_CUDA_CONVT_WHOLE");
+        G->conv_transpose1d(&p, &x.g, &w.g, &b.g, &yw.g);
+        no_error("conv_transpose1d in windows");
+        float *a = malloc(sizeof(float) * n), *c = malloc(sizeof(float) * n);
+        G->download(a, &y1.g, n);
+        G->download(c, &yw.g, n);
+        size_t bad = 0;
+        for (size_t j = 0; j < n; j++)
+            bad += memcmp(&a[j], &c[j], sizeof(float)) != 0;
+        CHECK(bad == 0, "conv_transpose1d %d -> %d s%d: windows differ from one in %zu of %zu", cs[i].cin, cs[i].cout,
+              cs[i].s, bad, n);
+        free(a);
+        free(c);
+        drop(&x); drop(&w); drop(&b); drop(&y1); drop(&yw);
+    }
+}
+
 static void check_conv(void)
 {
     check_conv_mode("direct");
     check_conv_mode("gemm");
     check_conv_cf();
+    check_convt_windows();
     unsetenv("PN_VOC_CUDA_CONV");
 }
 

@@ -164,26 +164,47 @@ int vc_convt1d_gemm(const fc_voc_conv1d_shape *s, fc_buffer *x, fc_buffer *w, fc
     const int rows = s->T_out;
 #endif
     size_t nk = (size_t)s->Cout * s->K;
-    fc_buffer *xt = vc_tmp((size_t)s->T_in * s->Cin), *ym = vc_tmp((size_t)s->T_in * nk);
+    /* Y for the input frames a window of output rows reads, VC_COL_FLOATS at a time (a whole-tile Y is twice the
+     * output); one window when it all fits, or with PN_VOC_CUDA_CONVT_WHOLE=1 (the tests compare the two) */
+    int in_cap = (int)(VC_COL_FLOATS / nk), n_out = rows;
+    const char *whole = getenv("PN_VOC_CUDA_CONVT_WHOLE");
+    if (in_cap < s->T_in && !(whole && whole[0] == '1') &&
+        (in_cap - (s->K + s->stride - 1) / s->stride - 2) * s->stride >= 1)
+        n_out = (in_cap - (s->K + s->stride - 1) / s->stride - 2) * s->stride;
+    else
+        in_cap = s->T_in;
+    fc_buffer *xt = vc_tmp((size_t)s->T_in * s->Cin), *ym = vc_tmp((size_t)in_cap * nk);
     fc_buffer *yt = vc_tmp((size_t)s->T_out * s->Cout);
     int rc = xt && ym && yt ? 0 : -1;
     fc_convt1d_shape cs = { s->T_in, s->Cout, s->K, s->stride, s->pad_left, (int)nk, s->Cout };
     for (int b = 0; rc == 0 && b < s->B; b++) {
         rc = to_rows(x, (size_t)b * s->Cin * s->T_in, xt, s->Cin, s->T_in);
-        if (rc == 0) {   /* Y [T_in][Cout K] = xt [T_in][Cin] x W [Cin][Cout K] */
-            rc = fc_sgemm_nn_ctx(vc_g.fc, xt, s->Cin, w, (int)nk, ym, (int)nk, s->T_in, (int)nk,
-                                 s->Cin);
+#if VC_RED == 10
+        for (int t0 = 0; rc == 0 && t0 < rows; t0 += n_out + (n_out < rows)) {   /* red: a row skipped a window */
+#else
+        for (int t0 = 0; rc == 0 && t0 < rows; t0 += n_out) {
+#endif
+            const int n = rows - t0 < n_out ? rows - t0 : n_out;
+            int first, last;
+            fc_col2im_1d_rows(t0, n, s->T_in, s->K, s->stride, s->pad_left, &first, &last);
+            if (first > last)   /* rows no input frame reaches: col2im writes the bias alone */
+                first = 0, last = 0;
+            const int m = last - first + 1;
+            fc_buffer *xv = m <= in_cap ? fc_buffer_offset_view(xt, (size_t)first * s->Cin * sizeof(float)) : NULL;
+            /* Y [m][Cout K] = xt [first, last][Cin] x W [Cin][Cout K] */
+            rc = xv ? fc_sgemm_nn_ctx(vc_g.fc, xv, s->Cin, w, (int)nk, ym, (int)nk, m, (int)nk, s->Cin) : -1;
             vc_rc(rc, "conv_t gemm: cuBLAS");
-        }
-        if (rc == 0) {
-            rc = fc_col2im_1d_ctx(vc_g.fc, ym, bias, yt, &cs, 0, rows, 0, s->T_in);
-            vc_rc(rc, "conv_t gemm: col2im");
+            vc_put(xv);
+            if (rc == 0) {
+                rc = fc_col2im_1d_ctx(vc_g.fc, ym, bias, yt, &cs, t0, n, first, m);
+                vc_rc(rc, "conv_t gemm: col2im");
+            }
         }
         if (rc == 0)
             rc = from_rows(yt, y, (size_t)b * s->Cout * s->T_out, s->Cout, s->T_out);
     }
     vc_tmp_put(xt, (size_t)s->T_in * s->Cin);
-    vc_tmp_put(ym, (size_t)s->T_in * nk);
+    vc_tmp_put(ym, (size_t)in_cap * nk);
     vc_tmp_put(yt, (size_t)s->T_out * s->Cout);
     return rc;
 }
