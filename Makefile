@@ -439,6 +439,7 @@ PN_SRC = \
 	src/models/llama_cuda_weights.c \
 	src/models/llama_cuda_attn.c \
 	src/models/llama_cuda_prefill.c \
+	src/models/llama_cuda_multi.c \
 	src/models/llama_forward_tt.c \
 	src/models/pixtral_vision.c \
 	src/models/phi3.c \
@@ -698,7 +699,7 @@ LOCAL_SRC = $(wildcard src/local/*.c)
 MONOCYPHER_SRC = lib/monocypher/monocypher.c lib/monocypher/monocypher-ed25519.c
 # POST /v1/audio/transcriptions: multipart parser, request / response bodies, the route.
 QWEN3_ASR_SERVE_SRC = src/serve/multipart.c src/serve/transcription_request.c src/serve/openai_audio.c \
-                      src/serve/openai_audio_stream.c src/serve/asr_backend.c
+                      src/serve/openai_audio_stream.c src/serve/asr_backend.c src/serve/asr_gang.c
 SERVE_SRC += $(QWEN3_ASR_SERVE_SRC)
 # POST /v1/audio/generations (songs): request / response bodies, the route.
 ACESTEP_SERVE_SRC = src/serve/music_backend.c src/serve/music_request.c src/serve/openai_music.c
@@ -3680,8 +3681,8 @@ tests/asr_g1c: tests/asr_g1c.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/asr_g1c.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # What a live dictation costs on a real model (pn_asr_stream_*; not in the suite).
-tests/asr_stream_bench: tests/asr_stream_bench.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/asr_stream_bench.c $(PN_SRC) $(FOUNDRY_SRC) \
+tests/asr_stream_bench: tests/asr_stream_bench.c src/serve/asr_gang.c src/serve/asr_gang.h $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/asr_stream_bench.c src/serve/asr_gang.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # A .ingot Qwen3-ASR model vs its plain GGUF (tiny model; CPU, or ONE die a layer at a time).
 QWEN3_ASR_TINY_SRC = tests/qwen3_asr_tiny.c tests/qwen4exp_tiny_meta.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
@@ -3692,6 +3693,12 @@ tests/test_qwen3_asr_ingot: tests/test_qwen3_asr_ingot.c $(QWEN3_ASR_TINY_SRC) $
 tests/test_qwen3_asr_stream: tests/test_qwen3_asr_stream.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_stream.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# Pass rounds: three dictations on threads, their decoder rows stacked on the die (forced one at a time elsewhere),
+# each = alone byte for byte (tiny model).
+tests/test_asr_gang: tests/test_asr_gang.c src/serve/asr_gang.c src/serve/asr_gang.h $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_asr_gang.c src/serve/asr_gang.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # Two live dictations on one model in turns = each alone (tiny model; CPU, Metal, or one die with two KV sets).
 tests/test_asr_multi_session: tests/test_asr_multi_session.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_asr_multi_session.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \

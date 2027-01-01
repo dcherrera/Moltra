@@ -194,3 +194,84 @@ out:
     free(xv);
     return rc;
 }
+
+/* pn_asr_encode_multi (qwen3_asr.h): each clip's windows stemmed as pn_asr_encode stems them, then every window of
+ * every clip through one run of the layers (their windows side by side in the attention), ln_post and the
+ * projections; each clip's rows back into its out. */
+int pn_asr_encode_multi(const pn_asr_ops *ops, const pn_asr_hparams *hp, const pn_asr_encoder_weights *w,
+                        const float *const *mel, const int *n_frames, int n, float *const *out, int *n_tok)
+{
+    if (n <= 0 || hp->window_frames < hp->chunk_frames || hp->n_layer > PN_ASR_MAX_ENC_LAYERS)
+        return -1;
+    if (n == 1 || !ops->rows_invariant) {
+        for (int i = 0; i < n; i++)
+            if (pn_asr_encode(ops, hp, w, mel[i], n_frames[i], out[i], &n_tok[i]) != 0)
+                return -1;
+        return 0;
+    }
+    int per_win = hp->window_frames / hp->chunk_frames, d = hp->d_model, od = hp->out_dim, nw = 0, total = 0;
+    for (int i = 0; i < n; i++) {
+        if (n_frames[i] <= 0)
+            return -1;
+        int nc = (n_frames[i] + hp->chunk_frames - 1) / hp->chunk_frames;
+        nw += (nc + per_win - 1) / per_win;
+        total += nc * PN_ASR_CHUNK_TOKENS;   /* at most: a tail chunk keeps fewer */
+    }
+    int *win = malloc((size_t)(nw + 1) * sizeof(int)), *owner = malloc((size_t)nw * sizeof(int)), rc = -1;
+    size_t nd = (size_t)total * (size_t)d;
+    float *xv = malloc(nd * sizeof(float)), *yo = malloc((size_t)total * (size_t)od * sizeof(float));
+    enc_bufs b;
+    void *c = ops->ctx;
+    memset(&b, 0, sizeof(b));
+    pn_asr_buf p1 = { 0 }, p2 = { 0 };
+    if (!win || !owner || !xv || !yo || ops->alloc(c, &b.h, nd) || ops->alloc(c, &b.t, nd) || ops->alloc(c, &b.q, nd) ||
+        ops->alloc(c, &b.k, nd) || ops->alloc(c, &b.v, nd) || ops->alloc(c, &b.a, nd) ||
+        ops->alloc(c, &b.f, (size_t)total * (size_t)hp->ffn) || ops->alloc(c, &p1, nd) ||
+        ops->alloc(c, &p2, (size_t)total * (size_t)od))
+        goto out;
+    int k = 0, t = 0;
+    for (int i = 0; i < n; i++) {   /* every window's stem, alone, as pn_asr_encode runs it */
+        int nc = (n_frames[i] + hp->chunk_frames - 1) / hp->chunk_frames;
+        for (int c0 = 0; c0 < nc; c0 += per_win) {
+            int m = nc - c0 < per_win ? nc - c0 : per_win, nt = 0;
+            if (stem_tokens(ops, hp, w, mel[i], n_frames[i], c0, m, xv + (size_t)t * (size_t)d, &nt) != 0)
+                goto out;
+            win[k] = t;
+            owner[k++] = i;
+            t += nt;
+        }
+    }
+    win[nw] = t;
+    size_t td = (size_t)t * (size_t)d;
+    if (ops->upload(c, &b.h, xv, td))
+        goto out;
+    for (int l = 0; l < hp->n_layer; l++)
+        if (layer(ops, hp, &w->layer[l], &b, t, win, nw) != 0)
+            goto out;
+    if (ops->layer_norm_bias(c, &b.t, &b.h, &w->ln_post_g, &w->ln_post_b, t, d, hp->ln_eps) ||
+        ops->gemm_bias(c, &p1, &b.t, &w->proj1, &w->proj1_b, t) || ops->gelu_erf(c, &p1, td) ||
+        ops->gemm_bias(c, &p2, &p1, &w->proj2, &w->proj2_b, t) || ops->download(c, yo, &p2, (size_t)t * (size_t)od))
+        goto out;
+    for (int i = 0; i < n; i++)
+        n_tok[i] = 0;
+    for (int j = 0; j < nw; j++) {   /* each window's rows to its clip, in order */
+        int i = owner[j], rows = win[j + 1] - win[j];
+        memcpy(out[i] + (size_t)n_tok[i] * (size_t)od, yo + (size_t)win[j] * (size_t)od,
+               (size_t)rows * (size_t)od * sizeof(float));
+        n_tok[i] += rows;
+    }
+    rc = 0;
+out:
+    for (pn_asr_buf *bb = &b.h; bb <= &b.f; bb++)
+        if (bb->p)
+            ops->release(c, bb);
+    if (p1.p)
+        ops->release(c, &p1);
+    if (p2.p)
+        ops->release(c, &p2);
+    free(win);
+    free(owner);
+    free(xv);
+    free(yo);
+    return rc;
+}

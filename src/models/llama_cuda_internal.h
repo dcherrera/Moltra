@@ -115,6 +115,7 @@ typedef struct {
     unsigned long kv_clock; /* counts switches (llama_gpu_kvset.used) */
     long kv_handbacks;      /* a sequence's rows copied back to its host ring for another's */
     fc_buffer *d_pos;       /* int32 [1]: the decode position (graph input) */
+    fc_buffer *d_pos_multi; /* int32 [PN_LLAMA_MULTI_MAX]: each stacked step's position (llama_cuda_multi.c) */
     fc_buffer *m_scr, *l_scr, *acc_scr;   /* flash-decode split scratch */
     int kps, splits_cap;    /* decode split plan (fixed grid: graph-stable) */
     llama_gpu_batch batch;  /* prefill scratch (grown on demand) */
@@ -155,6 +156,12 @@ int  llama_cuda_kv_bind(pn_model *model, pn_llama_gpu *g, pn_state *state, int n
 int  llama_cuda_kv_release(pn_model *model, pn_llama_gpu *g);
 /* Keep up to n states' KV on the die (1..LLAMA_CUDA_KV_SETS_MAX); fewer hands the extra back. 0, or -1. */
 int  llama_cuda_kv_sets(pn_llama_gpu *g, int n);
+/* The set holding kv (active or parked) now has positions [0, valid) on the die. */
+void llama_cuda_kv_mark_valid(pn_llama_gpu *g, pn_llama_kv_cache *kv, int valid);
+/* d_pos_multi allocated (n <= PN_LLAMA_MULTI_MAX). 0, or -1. */
+int  llama_cuda_multi_pos(pn_llama_gpu *g, int n);
+/* The decode attention scale (the red build's wrong one included). */
+float llama_cuda_decode_scale(int head_dim);
 /* One decode step on the die (embedding already in d_hidden, pos in d_pos): every layer,
  * the final norm and the LM head into d_logits. Async; no host sync inside. */
 void llama_cuda_decode_step(pn_model *model, pn_llama_gpu *g);
@@ -175,6 +182,8 @@ void llama_cuda_stage_rows(pn_model *model, pn_llama_gpu *g, const uint32_t *tok
 /* Rows rows[0, n) of batch.normed through the LM head: am[k] gets row k's argmax, or lg[k] (when set) its logits
  * (row-invariant mode: the argmax rows by the row-invariant GEMM). 0, or -1. */
 int  llama_cuda_head_rows(pn_llama_gpu *g, const int *rows, int n, int **am, float **lg);
+/* Layers a stacked call holds KV pointers for (llama_cuda_multi.c). */
+#define LLAMA_CUDA_MULTI_LAYERS 64
 
 /* llama_forward_cuda.c */
 tm_tensor *llama_cuda_logits_out(pn_llama_gpu *g);

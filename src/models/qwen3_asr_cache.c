@@ -188,7 +188,7 @@ int pn_asr_cache_encode(pn_asr_cache *c, const pn_asr_ops *ops, const pn_asr_hpa
         for (size_t t = 0; t < fs; t++)
             mel[m * fs + t] = pn_log_mel_scale(c->raw[(k0 * win_f + t) * nm + m], floor);
     int ns = 0;
-    if (pn_asr_encode(ops, hp, w, mel, (int)fs, c->emb + k0 * per * od, &ns) != 0)
+    if (pn_asr_encode_dev(ops, hp, w, mel, (int)fs, c->emb + k0 * per * od, &ns) != 0)
         goto fail;
     free(mel);
     mel = NULL;

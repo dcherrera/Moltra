@@ -110,6 +110,9 @@ typedef struct pn_asr_ops {
     /* x[t][c] += pe[p][c], p = t - chunk_start[k] (positions restart every chunk); pe[p] = [sin(p * f_i) | cos(p * f_i)],
      * f_i = exp(-ln(10000) * i / (d / 2 - 1)), i < d / 2 (the reference SinusoidsPositionEmbedding) */
     int (*sinusoid_pe_add)(void *ctx, pn_asr_buf *x, int n_tok, int d, const int *chunk_start, int n_chunks);
+    /* 1: every op gives a row (a window, for the attention) the bits it gets in any other call, so windows of
+     * several clips may share the layers' calls (pn_asr_encode_multi). */
+    int rows_invariant;
 } pn_asr_ops;
 
 /** The C reference backend (host buffers). */
@@ -153,6 +156,47 @@ typedef struct pn_asr_decoder {
 
 struct pn_model;
 struct pn_state;
+struct pn_llama_seq;
+
+/**
+ * A thread's device hook (pn_asr_set_device_hook): while one is set, the ASR core on that thread hands its
+ * decoder's prefill, step and verify to rows() (a pn_llama_seq each, pn_llama_rows_multi's contract) and runs its
+ * other device work (the encoder, a state reset) through exclusive(fn, arg), which returns fn(arg). A caller that
+ * stacks several threads' passes (the serve's pass rounds) runs their rows in one forward. NULL: direct calls.
+ */
+typedef struct pn_asr_encode_call {
+    const pn_asr_ops *ops;
+    const pn_asr_hparams *hp;
+    const struct pn_asr_encoder_weights *w;
+    const float *mel;
+    int n_frames;
+    float *out;
+    int *n_tok;
+} pn_asr_encode_call;
+
+typedef struct pn_asr_device_hook {
+    void *ctx;
+    int (*rows)(void *ctx, struct pn_llama_seq *seq);
+    int (*exclusive)(void *ctx, int (*fn)(void *), void *arg);
+    int (*encode)(void *ctx, pn_asr_encode_call *call);   /* NULL: the encoder through exclusive() */
+} pn_asr_device_hook;
+
+/** This thread's hook (NULL clears it). The hook must outlive its use. */
+void pn_asr_set_device_hook(const pn_asr_device_hook *h);
+/** This thread's hook, or NULL. */
+const pn_asr_device_hook *pn_asr_device_hook_get(void);
+/** fn(arg) through this thread's hook, or directly without one. */
+int pn_asr_device_run(int (*fn)(void *), void *arg);
+/** pn_asr_encode through this thread's device hook (the mel and the rest of the host work stay on the thread). */
+int pn_asr_encode_dev(const pn_asr_ops *ops, const pn_asr_hparams *hp, const struct pn_asr_encoder_weights *w,
+                      const float *mel, int n_frames, float *out, int *n_tok);
+/** Several clips' pn_asr_encode in one pass through the layers: each clip's windows stemmed alone, then every
+ * window of every clip through the layers' calls at once. With ops->rows_invariant each out[i] is clip i's
+ * pn_asr_encode bit for bit; without it the clips run one at a time. 0, or -1. */
+int pn_asr_encode_multi(const pn_asr_ops *ops, const pn_asr_hparams *hp, const struct pn_asr_encoder_weights *w,
+                        const float *const *mel, const int *n_frames, int n, float *const *out, int *n_tok);
+/** Seconds this thread spent in pn_asr_encode_dev (waits included) since the last call (the trace). */
+double pn_asr_encode_dev_take(void);
 
 /**
  * The CPU decoder on a loaded dense Qwen3 / Llama model and a state of it (both stay the caller's and must outlive
