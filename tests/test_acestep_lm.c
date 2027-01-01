@@ -8,8 +8,9 @@
  *         and not for another; teacher forcing's first row is the codes prompt's logits; the plan phase under the
  *         state machine fills the missing fields with values from their sets and keeps the given ones. On a CUDA
  *         build, the LM on die 0: a zero-on-demand host KV ring, only the arena admitted, logits as the CPU's; a CFG
- *         plan keeps both rows' KV on the die (no hand-back). Red proofs: ACE_RED=2 (the attach keeps the eager
- *         ring) and ACE_RED=3 (the KV sets asked for before the CUDA forward: ignored) fail the die part.
+ *         plan keeps both rows' KV on the die (no hand-back); the matvecs warp-per-row, the head too, its embedding
+ *         rows still read from the die. Red proofs: ACE_RED=2 (the attach keeps the eager ring), ACE_RED=3 (the KV
+ *         sets asked for before the CUDA forward: ignored) and ACE_RED=4 (the head block-per-row) fail the die part.
  *
  * @status Done.
  * @issues None
@@ -32,6 +33,7 @@
 #include "../src/models/llama.h"
 #ifdef USE_CUDA
 #include "../src/models/llama_cuda_internal.h"
+#include "cuda/fc_cuda_rows.h"
 #endif
 
 static int failures;
@@ -196,6 +198,12 @@ static void test_die_lm(pn_gguf_file *f, pn_ace_lm_meta *m)
     CHECK(kv && kv->lazy_map, "a row's host KV ring is not zero-on-demand");
     if (st)
         pn_state_free(st);
+    const pn_llama_gpu *g = d.model->gpu;
+    const pn_llama_qweights *qw = d.model->weights;
+    if (fc_matvec_rows_available_ctx(g->ctx))   /* the head too: its embedding rows still read back from the die */
+        CHECK(g->layers[0].wq.warp_rows && g->output.warp_rows && qw->embd_row_ctx == g,
+              "warp-per-row: layers %d, head %d, embedding rows from the die %d", g->layers[0].wq.warp_rows,
+              g->output.warp_rows, qw->embd_row_ctx == g);
     int *ids = NULL, n = 0;
     pn_ace_lm_prompt(LM.tok, m, PN_ACE_LM_CODES, &ids, &n);
     float *x = malloc(sizeof(float) * TINY_VOCAB), *y = malloc(sizeof(float) * TINY_VOCAB);
@@ -208,7 +216,6 @@ static void test_die_lm(pn_gguf_file *f, pn_ace_lm_meta *m)
     pn_ace_lm_opts o;
     pn_ace_lm_defaults(&o);
     o.seed = 11;
-    const pn_llama_gpu *g = d.model->gpu;
     const unsigned caps0 = g->graph_track.lifetime_captures;
     long hb0 = 0, hb1 = 0;
     int *codes = NULL, nc = 0;

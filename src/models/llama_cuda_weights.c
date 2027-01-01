@@ -73,9 +73,10 @@ static void dense_row_f32(const pn_qweight *w, int r, float *out)
     dense_bytes_f32((int)w->type, (const unsigned char *)w->data + (size_t)r * w->row_stride, w->cols, out);
 }
 
+/* The stored values, whichever matvec kernel reads them (warp_rows changes the products' rounding, not the rows). */
 int llama_gpu_weight_row_exact(const llama_gpu_weight *g)
 {
-    return g->bytes && !g->warp_rows && (g->type == GGUF_QUANT_F32 || g->type == GGUF_QUANT_F16 || g->type == GGUF_QUANT_BF16);
+    return g->bytes && (g->type == GGUF_QUANT_F32 || g->type == GGUF_QUANT_F16 || g->type == GGUF_QUANT_BF16);
 }
 
 int llama_gpu_weight_row_f32(const llama_gpu_weight *g, int r, unsigned char *raw, float *out)

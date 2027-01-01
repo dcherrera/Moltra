@@ -58,9 +58,9 @@ static int te_attach(pn_model *te)
     return 0;
 }
 
-/* The LM layers' dense weights onto the warp-per-row matvecs (fc_cuda_rows.h: 2-3x on these Qwen3 1.7B shapes in the
- * TTS talker); the tied head stays block-per-row (the embedding rows are read from it). Before the first decode, so
- * each set's captured graph has them. PN_ACE_LM_NO_ROWS=1 keeps the old kernel. 1 when they opted in. */
+/* The LM's dense weights onto the warp-per-row matvecs (fc_cuda_rows.h: 2-3x on these Qwen3 1.7B shapes in the TTS
+ * talker), the tied head too (its embedding rows read back as stored whichever kernel runs it). Before the first
+ * decode, so each set's captured graph has them. PN_ACE_LM_NO_ROWS=1 keeps the old kernel. 1 when they opted in. */
 static int lm_rows(pn_model *lm)
 {
     pn_llama_gpu *g = lm->gpu;
@@ -73,6 +73,9 @@ static int lm_rows(pn_model *lm)
         for (size_t j = 0; j < sizeof(w) / sizeof(w[0]); j++)
             w[j]->warp_rows = 1;
     }
+#if !defined(PN_ACE_CUDA_RED) || PN_ACE_CUDA_RED != 4   /* red 4: the head stays block-per-row */
+    g->output.warp_rows = 1;
+#endif
     return 1;
 }
 
