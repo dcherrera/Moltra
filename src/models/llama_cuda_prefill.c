@@ -33,6 +33,7 @@
 #ifdef USE_CUDA
 
 #include "cuda/fc_cuda_encoder.h"
+#include "llama_cuda_prof.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -190,9 +191,11 @@ static int prefill_layer(pn_model *model, pn_llama_gpu *g, int layer, int pos0, 
     float eps = cfg->rms_norm_eps;
 
     fc_rms_norm_nx_ctx(ctx, b->x, d->attn_norm, b->normed, g->n_embd, eps, n);
+    pn_cuda_prof_mark(ctx, PF_NORM);
     proj(g, gemm, &d->wq, b->normed, b->q, n);
     proj(g, gemm, &d->wk, b->normed, b->k, n);
     proj(g, gemm, &d->wv, b->normed, b->v, n);
+    pn_cuda_prof_mark(ctx, PF_QKV);
     fc_qk_rms_norm_ctx(ctx, b->q, d->q_norm, n * g->n_head, g->head_dim, eps);
     fc_qk_rms_norm_ctx(ctx, b->k, d->k_norm, n * g->n_kv_head, g->head_dim, eps);
     int rope_pos0 = LLAMA_CUDA_ROPE_POS0(pos0);
@@ -200,8 +203,10 @@ static int prefill_layer(pn_model *model, pn_llama_gpu *g, int layer, int pos0, 
                                 cfg->rope_theta, n);
     fc_rope_neox_partial_nx_ctx(ctx, b->k, g->n_kv_head, g->head_dim, cfg->rope_dim, rope_pos0,
                                 cfg->rope_theta, n);
+    pn_cuda_prof_mark(ctx, PF_QKROPE);
     fc_attn_kv_append_ctx(ctx, b->k, b->v, d->k_cache, d->v_cache, g->n_kv_head, g->head_dim,
                           g->kv_cap, pos0, n);
+    pn_cuda_prof_mark(ctx, PF_KVAPP);
     if ((gemm != 2 || fc_attn_prefill_qt_ctx(ctx, b->q, d->k_cache, d->v_cache, b->attn, g->n_head, g->n_kv_head,
                                              g->head_dim, g->kv_cap, pos0, n,
                                              LLAMA_CUDA_PREFILL_SCALE(g->head_dim)) != 0) &&
@@ -209,15 +214,23 @@ static int prefill_layer(pn_model *model, pn_llama_gpu *g, int layer, int pos0, 
                                   g->n_kv_head, g->head_dim, g->kv_cap, pos0, n, 0, 0,
                                   LLAMA_CUDA_PREFILL_SCALE(g->head_dim)) != 0)
         return -1;
+    pn_cuda_prof_mark(ctx, PF_ATTN);
     proj(g, gemm, &d->wo, b->attn, b->proj, n);
+    pn_cuda_prof_mark(ctx, PF_O);
     fc_add_ctx(ctx, b->x, b->proj, b->x, n * g->n_embd);
+    pn_cuda_prof_mark(ctx, PF_ADD);
 
     fc_rms_norm_nx_ctx(ctx, b->x, d->ffn_norm, b->normed, g->n_embd, eps, n);
+    pn_cuda_prof_mark(ctx, PF_NORM);
     proj(g, gemm, &d->w_gate, b->normed, b->gate, n);
     proj(g, gemm, &d->w_up, b->normed, b->up, n);
+    pn_cuda_prof_mark(ctx, PF_GATEUP);
     fc_moe_silu_mul_ctx(ctx, b->gate, b->up, b->gate, n * g->n_ff);
+    pn_cuda_prof_mark(ctx, PF_SILU);
     proj(g, gemm, &d->w_down, b->gate, b->proj, n);
+    pn_cuda_prof_mark(ctx, PF_DOWN);
     fc_add_ctx(ctx, b->x, b->proj, b->x, n * g->n_embd);
+    pn_cuda_prof_mark(ctx, PF_ADD);
     return 0;
 }
 
@@ -239,8 +252,10 @@ void llama_cuda_stage_rows(pn_model *model, pn_llama_gpu *g, const uint32_t *tok
 static void stage_rows(pn_model *model, pn_llama_gpu *g, const uint32_t *tokens,
                        const float *const *embd_rows, int i0, int n)
 {
+    pn_cuda_prof_begin(g->ctx);
     llama_cuda_stage_rows(model, g, tokens, embd_rows, i0, n, 0);
     fc_buffer_from_cpu_n(g->batch.x, g->h_rows, (size_t)n * g->n_embd * sizeof(float));
+    pn_cuda_prof_mark(g->ctx, PF_STAGE);
 }
 
 tm_tensor *pn_llama_prefill_cuda(pn_model *model, const uint32_t *tokens,
@@ -282,6 +297,7 @@ tm_tensor *pn_llama_prefill_cuda(pn_model *model, const uint32_t *tokens,
     llama_gpu_matvec(g->ctx, &g->output, g->d_normed, g->d_logits, g->h_q, g->h_q);
     state->pos = pos0 + n_tokens;
     tm_tensor *logits = llama_cuda_logits_out(g);
+    pn_cuda_prof_mark(g->ctx, PF_HEAD);
     if (logits)
         llama_cuda_hidden_out(g, state);
     return logits;
@@ -451,8 +467,10 @@ int pn_llama_prefill_argmax_cuda(pn_model *model, const uint32_t *tokens, const 
             continue;
         fc_rms_norm_nx_ctx(g->ctx, g->batch.x, g->output_norm, g->batch.normed, g->n_embd,
                            model->config.rms_norm_eps, n);
+        pn_cuda_prof_mark(g->ctx, PF_NORM);
         if (head_argmax(g, lo, n - lo, argmax + i0 + lo - from) != 0)
             return -1;
+        pn_cuda_prof_mark(g->ctx, PF_HEAD);
     }
     return 0;
 }

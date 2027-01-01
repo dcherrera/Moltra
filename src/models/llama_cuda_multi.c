@@ -26,6 +26,7 @@
  * makes the call run the sequences one at a time instead).
  */
 #include "llama_cuda_internal.h"
+#include "llama_cuda_prof.h"
 
 #ifdef USE_CUDA
 
@@ -107,12 +108,15 @@ static int rows_layer(pn_model *model, pn_llama_gpu *g, int layer, int c, const 
     const llama_gpu_weight *qkv[3] = { &d->wq, &d->wk, &d->wv };
     fc_buffer *out3[3] = { b->q, b->k, b->v };
     fc_rms_norm_nx_ctx(ctx, b->x, d->attn_norm, b->normed, g->n_embd, eps, c);
+    pn_cuda_prof_mark(ctx, PF_NORM);
     for (int i = 0; i < 3; i++)
         if (fc_gemm_nt_ctx(ctx, b->normed, qkv[i]->bytes, out3[i], c, qkv[i]->rows, qkv[i]->cols, qkv[i]->row_stride,
                            qkv[i]->type == GGUF_QUANT_BF16) != 0)
             return -1;
+    pn_cuda_prof_mark(ctx, PF_QKV);
     fc_qk_rms_norm_ctx(ctx, b->q, d->q_norm, c * g->n_head, g->head_dim, eps);
     fc_qk_rms_norm_ctx(ctx, b->k, d->k_norm, c * g->n_kv_head, g->head_dim, eps);
+    pn_cuda_prof_mark(ctx, PF_QKROPE);
     size_t qrow = (size_t)g->q_rows * sizeof(float), krow = (size_t)g->k_rows * sizeof(float);
     for (int s = 0; s < ns; s++) {
         const seq_kv *q = &kv[sg[s].seq];
@@ -123,7 +127,9 @@ static int rows_layer(pn_model *model, pn_llama_gpu *g, int layer, int c, const 
         if (rc == 0) {
             fc_rope_neox_partial_nx_ctx(ctx, vq, g->n_head, g->head_dim, cfg->rope_dim, pos, cfg->rope_theta, n);
             fc_rope_neox_partial_nx_ctx(ctx, vk, g->n_kv_head, g->head_dim, cfg->rope_dim, pos, cfg->rope_theta, n);
+            pn_cuda_prof_mark(ctx, PF_QKROPE);
             fc_attn_kv_append_ctx(ctx, vk, vv, q->k[layer], q->v[layer], g->n_kv_head, g->head_dim, q->cap, pos, n);
+            pn_cuda_prof_mark(ctx, PF_KVAPP);
             rc = fc_attn_prefill_qt_ctx(ctx, vq, q->k[layer], q->v[layer], va, g->n_head, g->n_kv_head, g->head_dim,
                                         q->cap, pos, n, scale);
             if (rc != 0)   /* a shape it does not take: the one-row-a-block kernel (also a row's own bits) */
@@ -136,23 +142,31 @@ static int rows_layer(pn_model *model, pn_llama_gpu *g, int layer, int c, const 
         fc_buffer_free_view(va);
         if (rc != 0)
             return -1;
+        pn_cuda_prof_mark(ctx, PF_ATTN);
     }
     const llama_gpu_weight *ff[3] = { &d->w_gate, &d->w_up, &d->w_down };
     if (fc_gemm_nt_ctx(ctx, b->attn, d->wo.bytes, b->proj, c, d->wo.rows, d->wo.cols, d->wo.row_stride,
                        d->wo.type == GGUF_QUANT_BF16) != 0)
         return -1;
+    pn_cuda_prof_mark(ctx, PF_O);
     fc_add_ctx(ctx, b->x, b->proj, b->x, c * g->n_embd);
+    pn_cuda_prof_mark(ctx, PF_ADD);
     fc_rms_norm_nx_ctx(ctx, b->x, d->ffn_norm, b->normed, g->n_embd, eps, c);
+    pn_cuda_prof_mark(ctx, PF_NORM);
     if (fc_gemm_nt_ctx(ctx, b->normed, ff[0]->bytes, b->gate, c, ff[0]->rows, ff[0]->cols, ff[0]->row_stride,
                        ff[0]->type == GGUF_QUANT_BF16) != 0 ||
         fc_gemm_nt_ctx(ctx, b->normed, ff[1]->bytes, b->up, c, ff[1]->rows, ff[1]->cols, ff[1]->row_stride,
                        ff[1]->type == GGUF_QUANT_BF16) != 0)
         return -1;
+    pn_cuda_prof_mark(ctx, PF_GATEUP);
     fc_moe_silu_mul_ctx(ctx, b->gate, b->up, b->gate, c * g->n_ff);
+    pn_cuda_prof_mark(ctx, PF_SILU);
     if (fc_gemm_nt_ctx(ctx, b->gate, ff[2]->bytes, b->proj, c, ff[2]->rows, ff[2]->cols, ff[2]->row_stride,
                        ff[2]->type == GGUF_QUANT_BF16) != 0)
         return -1;
+    pn_cuda_prof_mark(ctx, PF_DOWN);
     fc_add_ctx(ctx, b->x, b->proj, b->x, c * g->n_embd);
+    pn_cuda_prof_mark(ctx, PF_ADD);
     return 0;
 }
 
@@ -188,6 +202,7 @@ static int rows_multi(pn_model *model, pn_llama_gpu *g, pn_llama_seq *s, int n)
     int si = 0, sj = 0;   /* the next row to stage: sequence si, its row sj */
     for (int r0 = 0; r0 < total; r0 += chunk) {
         int c = total - r0 < chunk ? total - r0 : chunk, ns = 0, at = 0;
+        pn_cuda_prof_begin(g->ctx);
         while (at < c) {   /* this chunk's segments */
             int take = s[si].n - sj < c - at ? s[si].n - sj : c - at;
             sg[ns++] = (segment){ si, sj, at, take };
@@ -200,6 +215,7 @@ static int rows_multi(pn_model *model, pn_llama_gpu *g, pn_llama_seq *s, int n)
             }
         }
         fc_buffer_from_cpu_n(g->batch.x, g->h_rows, (size_t)c * g->n_embd * sizeof(float));
+        pn_cuda_prof_mark(g->ctx, PF_STAGE);
         for (int l = 0; l < g->n_layers; l++)
             if (rows_layer(model, g, l, c, sg, ns, kv) != 0) {
                 fprintf(stderr, "llama: stacked prefill refused (layer %d, %d rows)\n", l, c);
@@ -220,6 +236,7 @@ static int rows_multi(pn_model *model, pn_llama_gpu *g, pn_llama_seq *s, int n)
                                model->config.rms_norm_eps, c);
             if (head_rows(model, g, hr, nh, am, lg) != 0)
                 goto out;
+            pn_cuda_prof_mark(g->ctx, PF_HEAD);
         }
         for (int k = 0; k < ns; k++)
             llama_cuda_kv_mark_valid(g, (pn_llama_kv_cache *)s[sg[k].seq].state->kv_cache,

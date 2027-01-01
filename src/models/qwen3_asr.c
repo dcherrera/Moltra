@@ -34,6 +34,7 @@
 #include "qwen3_asr_parse.h"
 #include "qwen3_asr_cache.h"
 #include "qwen3_asr_pass.h"
+#include "llama_cuda_prof.h"
 
 #define MAX_SECONDS 1200.0
 #define MIN_SECONDS 0.5
@@ -638,6 +639,14 @@ static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr
                 (double)m / hp->sample_rate, n_audio, stable, t.n, t.n - keep, 1e3 * out->prefill_s,
                 1e3 * out->encode_s, 1e3 * enc_dev_s, agreed, n_check, out->n_tokens, drafted, nd, g_vpasses,
                 1e3 * out->decode_s, out->n_tokens > 0 ? 1e3 * out->decode_s / out->n_tokens : 0.0);
+    if (getenv("PN_ASR_TRACE") && pn_cuda_prof_on()) {   /* the pass's die time op by op (llama_cuda_prof.h) */
+        double pms[PF_N];
+        long pn[PF_N];
+        char line[768];
+        pn_cuda_prof_take(pms, pn);
+        pn_cuda_prof_format(pms, pn, line, (int)sizeof line);
+        pn_logf("qwen3-asr prof: %s\n", line);
+    }
 #ifdef USE_CUDA
     if (getenv("PN_ASR_TRACE") && model->forward == pn_llama_forward_cuda) {   /* the sessions' KV on the die */
         int resident = 0;
