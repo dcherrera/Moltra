@@ -7,8 +7,9 @@
  *         bit); the codes phase gives exactly int(duration * 5) codes in 0 .. 63,999, the same for the same seed
  *         and not for another; teacher forcing's first row is the codes prompt's logits; the plan phase under the
  *         state machine fills the missing fields with values from their sets and keeps the given ones. On a CUDA
- *         build, the LM on die 0: a zero-on-demand host KV ring, only the arena admitted, logits as the CPU's.
- *         Red proof: ACE_RED=2 (the attach keeps the eager ring) fails the die part.
+ *         build, the LM on die 0: a zero-on-demand host KV ring, only the arena admitted, logits as the CPU's; a CFG
+ *         plan keeps both rows' KV on the die (no hand-back). Red proofs: ACE_RED=2 (the attach keeps the eager
+ *         ring) and ACE_RED=3 (the KV sets asked for before the CUDA forward: ignored) fail the die part.
  *
  * @status Done.
  * @issues None

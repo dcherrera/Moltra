@@ -61,9 +61,17 @@ static int lm_attach(pn_model *lm)
     size_t free0 = 0, free1 = 0, total = 0;
     pn_dit_cuda_mem(&free0, &total);
     if (!fc || !lm || pn_llama_gpu_upload_on(lm, PN_LLAMA_GPU_NATIVE, fc) != 0 || !pn_llama_model_gpu_loaded(lm) ||
-        !pn_llama_cuda_attention_on_die(lm) || pn_llama_kv_sets(lm, ACE_LM_KV_SETS) != 0)
+        !pn_llama_cuda_attention_on_die(lm))
+        return -1;
+#if defined(PN_ACE_CUDA_RED) && PN_ACE_CUDA_RED == 3   /* red 3: the sets asked for before the forward (ignored) */
+    if (pn_llama_kv_sets(lm, ACE_LM_KV_SETS) != 0)
         return -1;
     lm->forward = pn_llama_forward_cuda;
+#else
+    lm->forward = pn_llama_forward_cuda;   /* first: pn_llama_kv_sets acts only on the CUDA forward */
+    if (pn_llama_kv_sets(lm, ACE_LM_KV_SETS) != 0)
+        return -1;
+#endif
 #if !defined(PN_ACE_CUDA_RED) || PN_ACE_CUDA_RED != 2   /* red 2: the eager ring stays */
     lm->config.host_kv_lazy = 1;   /* the KV lives on the die: each row's host ring is zero-on-demand, not charged */
 #endif
