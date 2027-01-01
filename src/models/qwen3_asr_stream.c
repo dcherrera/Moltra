@@ -115,6 +115,7 @@ struct pn_asr_stream {
     char *seg_text;           /* the live segment's transcript (text is done_text + it) */
     char *done_text, *done_raw; /* the ended segments' transcript; their raw text (the finish's draft) */
     int primed;               /* whole encoder windows of the audio in state / cache */
+    size_t ended_at;          /* where the last ended segment's audio ends */
 };
 
 static double now_ms(void)
@@ -315,6 +316,7 @@ static int seg_end(pn_asr_stream *s, size_t end, size_t pass_end)
     s->done_text = t;
     s->done_raw = r;
     s->segs++;
+    s->ended_at = end;
     size_t back = (size_t)(SEG_BACK_S * s->rate), lead = (size_t)(SEG_LEAD_S * s->rate), win = (size_t)(s->rate / 10);
     size_t lo = end > back ? end - back : 0, at = lo, nw = win ? s->n / win : 0;
     double loudest = 0;
@@ -611,8 +613,12 @@ static int run(pn_asr_stream *s, int catch_up)
             free(prefix);
             if (rc == 0) {
                 s->chunk_id += (int)k;
-                if (cut)
-                    seg_end(s, cut, pass_end + s->chunk);   /* that was the segment's last pass */
+                if (cut && seg_end(s, cut, pass_end) == 0) {   /* that was the segment's last pass: the next one's */
+                    s->seg_chunk0 = s->chunk_id - (int)k;        /* first pass, over these chunks, comes now */
+                    prefix = next_prefix(s);
+                    rc = prefix ? redecode(s, 0, s->done, prefix) : -1;
+                    free(prefix);
+                }
                 set_stable(s);
             }
         }
@@ -679,6 +685,7 @@ void pn_asr_stream_segs_get(const pn_asr_stream *s, pn_asr_stream_segs *out)
         return;
     out->segs = s->segs;
     out->seg_at = s->seg_at;
+    out->ended_at = s->ended_at;
     out->primed = s->primed;
     out->kept = pn_asr_cache_kept(s->cache);
 }
