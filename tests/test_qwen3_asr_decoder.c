@@ -298,7 +298,7 @@ int main(void)
             want[i] = ls[v] > ls[want[i]] ? v : want[i];
     }
     CHECK(dec.reset(dec.ctx) == 0 && dec.prefill(dec.ctx, toks, NULL, NULL, 3, ls, NULL) == 0);
-    CHECK(dec.verify(dec.ctx, draft, NULL, NULL, 5, 0, am) == 0 && st->pos == 8);
+    CHECK(dec.verify(dec.ctx, draft, NULL, NULL, 5, 0, NULL, 0, am) == 0 && st->pos == 8);
     CHECK(memcmp(am, want, sizeof(am)) == 0);
 
     st->pos = 5;   /* keep rows 4, 6; reject 5, 2, 7 */
@@ -327,7 +327,7 @@ int main(void)
             for (int v = 1; v < V; v++)
                 w6[1 + i] = lp[v] > lp[w6[1 + i]] ? v : w6[1 + i];
         }
-        CHECK(dec.reset(dec.ctx) == 0 && dec.verify(dec.ctx, all, row, use8, 8, 2, g) == 0 && st->pos == 8);
+        CHECK(dec.reset(dec.ctx) == 0 && dec.verify(dec.ctx, all, row, use8, 8, 2, NULL, 0, g) == 0 && st->pos == 8);
         CHECK(memcmp(g, w6, sizeof(g)) == 0);
         free(row);
     }

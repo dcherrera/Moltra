@@ -343,7 +343,7 @@ int pn_llama_hidden_rows_cuda(pn_model *model, const uint32_t *tokens, int n_tok
     return 0;
 }
 
-#define HEAD_ROWS 32   /* rows per LM-head batch in pn_llama_prefill_argmax_cuda */
+#define HEAD_ROWS 64   /* rows per LM-head batch in pn_llama_prefill_argmax_cuda: one whole GEMM row tile */
 
 /* The head scratch: HEAD_ROWS normed rows, their logits on the die and on the host. 0, or -1. */
 static int head_scratch(pn_llama_gpu *g)
@@ -424,26 +424,97 @@ int llama_cuda_head_rows(pn_llama_gpu *g, const int *rows, int n, int **am, floa
     return 0;
 }
 
-/* b->normed's n final-normed rows from row lo through the head: each row's argmax (llama_cuda_head_rows). */
-static int head_argmax(pn_llama_gpu *g, int lo, int n, int *argmax)
+/* Head rows rows[0, n) of b->normed (llama_cuda_head_rows), HEAD_ROWS at a time, with an early stop: row i is of
+ * sequence seq[i] (an index into expect / n_expect / missed) at its argmax index idx[i] (-1: a logits row, or no
+ * expect). A row with idx < that sequence's n_expect is skipped (*am = -1) once the sequence has missed: an
+ * earlier such row's argmax differed from expect[idx]. The rows always wanted go first (with the first expected rows
+ * in the same batch), then the expected rows in order, so every row up to a sequence's first miss, and every row
+ * past its n_expect, gets its argmax. 0, or -1. */
+int llama_cuda_head_rows_until(pn_llama_gpu *g, const int *rows, int n, int **am, float **lg, const int *seq,
+                               const int *idx, const int *const *expect, const int *n_expect, int *missed)
 {
-    int rows[HEAD_ROWS], *am[HEAD_ROWS];
-    float *lg[HEAD_ROWS] = { 0 };
-    for (int r0 = 0; r0 < n; r0 += HEAD_ROWS) {
-        int k = n - r0 < HEAD_ROWS ? n - r0 : HEAD_ROWS;
-        for (int r = 0; r < k; r++) {
-            rows[r] = lo + r0 + r;
-            am[r] = &argmax[r0 + r];
+    int sel[HEAD_ROWS], *sam[HEAD_ROWS], sseq[HEAD_ROWS], sidx[HEAD_ROWS];
+    float *slg[HEAD_ROWS];
+    int *order = malloc((size_t)(n > 0 ? n : 1) * sizeof(int)), no = 0;
+    if (!order)
+        return -1;
+    for (int pass = 0; pass < 2; pass++)   /* the rows always wanted first, then the expected ones in order */
+        for (int r = 0; r < n; r++) {
+            int q = seq ? seq[r] : 0, j = idx ? idx[r] : -1;
+            int lazy = j >= 0 && expect && expect[q] && j < n_expect[q];
+            if (lazy == pass)
+                order[no++] = r;
         }
-        if (llama_cuda_head_rows(g, rows, k, am, lg) != 0)
+    for (int o = 0; o < n;) {
+        int k = 0;
+        for (; o < n && k < HEAD_ROWS; o++) {
+            int r = order[o], q = seq ? seq[r] : 0, j = idx ? idx[r] : -1;
+            int lazy = j >= 0 && expect && expect[q] && j < n_expect[q];
+            if (lazy && missed[q]) {
+                *am[r] = -1;
+                continue;
+            }
+            sel[k] = rows[r];
+            sam[k] = am[r];
+            slg[k] = lg[r];
+            sseq[k] = lazy ? q : -1;
+            sidx[k++] = j;
+        }
+        if (k == 0)
+            continue;
+        if (llama_cuda_head_rows(g, sel, k, sam, slg) != 0) {
+            free(order);
             return -1;
+        }
+        for (int i = 0; i < k; i++) {
+            int q = sseq[i];
+#if defined(PN_LLAMA_CUDA_RED) && PN_LLAMA_CUDA_RED == 14   /* red: a sequence stops after its first batch */
+            if (q >= 0)
+                missed[q] = 1;
+#endif
+            if (q >= 0 && !missed[q] && *sam[i] != expect[q][sidx[i]])
+                missed[q] = 1;
+        }
     }
+    free(order);
     return 0;
+}
+
+/* b->normed's n final-normed rows from row lo through the head: each row's argmax, row i at argmax index i0 + i
+ * (the early stop of llama_cuda_head_rows_until: expect NULL for none). */
+static int head_argmax(pn_llama_gpu *g, int lo, int n, int *argmax, int i0, const int *expect, int n_expect,
+                       int *missed)
+{
+    int *rows = malloc((size_t)n * sizeof(int)), **am = malloc((size_t)n * sizeof(int *));
+    int *idx = malloc((size_t)n * sizeof(int));
+    float **lg = calloc((size_t)n, sizeof(float *));
+    const int *const ex[1] = { expect };
+    int rc = rows && am && idx && lg ? 0 : -1;
+    for (int r = 0; rc == 0 && r < n; r++) {
+        rows[r] = lo + r;
+        am[r] = &argmax[r];
+        idx[r] = i0 + r;
+    }
+    if (rc == 0)
+        rc = llama_cuda_head_rows_until(g, rows, n, am, lg, NULL, idx, ex, &n_expect, missed);
+    free(rows);
+    free(am);
+    free(idx);
+    free(lg);
+    return rc;
 }
 
 int pn_llama_prefill_argmax_cuda(pn_model *model, const uint32_t *tokens, const float *const *embd_rows,
                                  int n_tokens, int from, pn_state *state, int *argmax)
 {
+    return pn_llama_prefill_argmax_until_cuda(model, tokens, embd_rows, n_tokens, from, NULL, 0, state, argmax);
+}
+
+int pn_llama_prefill_argmax_until_cuda(pn_model *model, const uint32_t *tokens, const float *const *embd_rows,
+                                       int n_tokens, int from, const int *expect, int n_expect, pn_state *state,
+                                       int *argmax)
+{
+    int missed = 0;
     pn_llama_gpu *g = (pn_llama_gpu *)model->gpu;
     if (!g || !g->on_die || !state || !tokens || !argmax || n_tokens <= 0 || from < 0 || from >= n_tokens ||
         !all_have_nx(g) || !llama_gpu_weight_has_nx(&g->output))
@@ -468,7 +539,7 @@ int pn_llama_prefill_argmax_cuda(pn_model *model, const uint32_t *tokens, const 
         fc_rms_norm_nx_ctx(g->ctx, g->batch.x, g->output_norm, g->batch.normed, g->n_embd,
                            model->config.rms_norm_eps, n);
         pn_cuda_prof_mark(g->ctx, PF_NORM);
-        if (head_argmax(g, lo, n - lo, argmax + i0 + lo - from) != 0)
+        if (head_argmax(g, lo, n - lo, argmax + i0 + lo - from, i0 + lo - from, expect, n_expect, &missed) != 0)
             return -1;
         pn_cuda_prof_mark(g->ctx, PF_HEAD);
     }

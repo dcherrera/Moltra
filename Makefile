@@ -3712,6 +3712,12 @@ tests/test_asr_gang: tests/test_asr_gang.c src/serve/asr_gang.c src/serve/asr_ga
 	$(CC) $(CFLAGS) -o $@ tests/test_asr_gang.c src/serve/asr_gang.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# Greedy rows with an expected leading run (pn_llama_prefill_argmax_until, pn_llama_seq.expect) = the full ones where
+# they are wanted, alone and stacked; on the die the head stops after the first miss (tiny model).
+tests/test_llama_argmax_until: tests/test_llama_argmax_until.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_llama_argmax_until.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # Two live dictations on one model in turns = each alone (tiny model; CPU, Metal, or one die with two KV sets).
 tests/test_asr_multi_session: tests/test_asr_multi_session.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_asr_multi_session.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
