@@ -213,10 +213,23 @@ static fc_buffer *part_logits(const pn_q4c *g, int i, int slots) {
 
 int pn_q4c_head_topk_parts(const pn_q4c *g) { return head_parts(g); }
 
+/* ids[0..k) ascending (insertion sort: k <= FC_TOPK_MAX). */
+static void sort_ids(uint32_t *ids, int k) {
+    for (int i = 1; i < k; i++) {
+        const uint32_t v = ids[i];
+        int j = i;
+        for (; j > 0 && ids[j - 1] > v; j--)
+            ids[j] = ids[j - 1];
+        ids[j] = v;
+    }
+}
+
 /* Row t of n: the parts' pair lists (each in descending value, ties by lower id) merged into the
- * row's k largest, written at their ids, -inf elsewhere. */
+ * row's k largest, written at their ids, -inf elsewhere. The ids written go to tk_ids row t,
+ * ascending (the sampler's survivor hint). */
 static void topk_present(const pn_q4c *g, int n, int t, float *row) {
     const int k = g->topk, V = g->m->hp.n_vocab, parts = head_parts(g);
+    uint32_t *ids = g->tk_ids + (size_t)t * (size_t)k;
     int at[FC_PLE_MAX_SHARDS > PN_Q4C_MAX_RANK ? FC_PLE_MAX_SHARDS : PN_Q4C_MAX_RANK] = { 0 };
     for (int i = 0; i < V; i++)
         row[i] = -INFINITY;
@@ -232,8 +245,10 @@ static void topk_present(const pn_q4c *g, int n, int t, float *row) {
                 b = i;
         }
         const size_t o = ((size_t)b * (size_t)n + (size_t)t) * (size_t)k + (size_t)at[b]++;
-        row[part_v0(g, b) + g->tk_idx[o]] = g->tk_val[o];
+        ids[j] = (uint32_t)(part_v0(g, b) + g->tk_idx[o]);
+        row[ids[j]] = g->tk_val[o];
     }
+    sort_ids(ids, k);
 }
 
 int pn_q4c_head_topk(pn_q4c *g, int n, int slots, float *logits) {
@@ -257,6 +272,16 @@ int pn_q4c_head_topk(pn_q4c *g, int n, int slots, float *logits) {
     g->tk_n = n;
     g->tk_slots = slots;
     return 0;
+}
+
+int pn_qwen4exp_cuda_row_ids(const pn_q4c *g, int seq, const uint32_t **ids) {
+    int t = -1;
+    for (int u = 0; g && u < g->tk_n; u++)
+        t = g->tk_seq[u] == seq ? u : t;
+    if (t < 0 || !ids)
+        return -1;
+    *ids = g->tk_ids + (size_t)t * (size_t)g->topk;
+    return g->topk;
 }
 
 int pn_qwen4exp_cuda_dense_row(pn_q4c *g, int seq, float *out) {

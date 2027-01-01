@@ -1165,6 +1165,7 @@ TESTS_NOT_IN_SUITE = \
 	test_tt_kv_append_split \
 	test_tt_kv_rotate \
 	test_tt_mixw_arm \
+	test_tt_moe_split \
 	test_tt_oncard_dispatch \
 	test_tt_prefill_parity \
 	test_tt_q38_conv_share \
@@ -1735,6 +1736,12 @@ tests/test_tt_bridge_gate: tests/test_tt_bridge_gate.c $(PN_OBJ) $(FOUNDRY_OBJ) 
 # of a pulled eltwise split gated, nothing gated otherwise. Needs USE_TT=1, not a card.
 tests/test_tt_eltwise_join: tests/test_tt_eltwise_join.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_tt_eltwise_join.c $(PN_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The MoE expert stacks split over DRAM banks (PN_TT_MOE_EXPERT_BANKS): every tile where the readers look, on a
+# host device. Needs USE_TT=1, not a card.
+tests/test_tt_moe_split: tests/test_tt_moe_split.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_tt_moe_split.c $(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Inkling 2's card defaults (the MoE pull, the pull on every split, the MoE bridge) and the operator's

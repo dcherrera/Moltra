@@ -17,7 +17,9 @@
  * repeat window, with a `dense_row` refill wired in (a refill must void the hint). Every arm
  * B must have used the hint (pn_sampler_row_hint_uses advances), or the comparison is vacuous.
  *
- * `--selftest`: arm B's list misses the row's best survivor; greedy must then DIFFER — the
+ * Arm C hands the same list apart from the row (pn_sampler_row_hint_ids, the Qwen4 K80 top-k rows).
+ *
+ * `--selftest`: arm B's (and C's) list misses the row's best survivor; greedy must then DIFFER — the
  * gate can go red.
  */
 #include "../src/core/engine.h"
@@ -94,17 +96,18 @@ static tm_tensor *hinted_tensor(const float *row, int n, int drop_best)
 }
 
 static uint32_t draw(float *row, int n, pn_sampling_params p, uint32_t *recent, int n_recent,
-                     uint64_t seed, tm_tensor *hint)
+                     uint64_t seed, tm_tensor *hint, const uint32_t *ids, int n_ids)
 {
     p.rng_seeded = 1;
     p.rng_state = pn_seed_to_rng_state(seed);
     if (hint) pn_sampler_row_hint(hint);
+    if (ids) pn_sampler_row_hint_ids(row, ids, n_ids);
     return pn_sample_next_token(row, n, &p, recent, n_recent);
 }
 
 /* 1 match, 0 mismatch, -1 vacuous (the hint was not used). */
 static int compare(int n, int k, int ties, float temp, int top_k, float top_p, float rp,
-                   int refill, uint64_t seed, int red)
+                   int refill, uint64_t seed, int red, int by_ids)
 {
     float *row = malloc((size_t)n * sizeof(float)), *a = malloc((size_t)n * sizeof(float));
     uint32_t recent[16];
@@ -131,10 +134,14 @@ static int compare(int n, int k, int ties, float temp, int top_k, float top_p, f
         p.dense_ctx = (void *)(uintptr_t)seed;
     }
     memcpy(a, row, (size_t)n * sizeof(float));
-    ta = draw(a, n, p, recent, 16, seed, NULL);
+    ta = draw(a, n, p, recent, 16, seed, NULL, NULL, 0);
     t = hinted_tensor(row, n, red);
     uses = pn_sampler_row_hint_uses();
-    tb = draw((float *)t->data, n, p, recent, 16, seed, t);
+    if (by_ids) /* the plain-row entry: the same list, held apart from the row */
+        tb = draw((float *)t->data, n, p, recent, 16, seed, NULL,
+                  (const uint32_t *)((float *)t->data + n), (int)t->nnz);
+    else
+        tb = draw((float *)t->data, n, p, recent, 16, seed, t, NULL, 0);
     {
         const int used = pn_sampler_row_hint_uses() > uses;
 
@@ -160,10 +167,13 @@ int main(int argc, char **argv)
         int bad = 0, cases = 0;
 
         printf("SELFTEST: the hint misses the best survivor — greedy must go RED\n");
-        for (uint64_t s = 1; s <= 40; s++, cases++)
-            bad += compare(VOCAB, 8, 0, 0.0f, 0, 1.0f, 1.0f, 0, s, 1) == 0;
-        printf("  %d cases, %d mismatches\n", cases, bad);
-        if (bad == 0) {
+        int bad_ids = 0;
+        for (uint64_t s = 1; s <= 40; s++, cases++) {
+            bad += compare(VOCAB, 8, 0, 0.0f, 0, 1.0f, 1.0f, 0, s, 1, 0) == 0;
+            bad_ids += compare(VOCAB, 8, 0, 0.0f, 0, 1.0f, 1.0f, 0, s, 1, 1) == 0;
+        }
+        printf("  %d cases, %d mismatches (tensor hint), %d (ids hint)\n", cases, bad, bad_ids);
+        if (bad == 0 || bad_ids == 0) {
             printf("SELFTEST FAILED: a wrong hint still matched\n");
             return 1;
         }
@@ -176,25 +186,29 @@ int main(int argc, char **argv)
     for (size_t c = 0; c < sizeof topps / sizeof *topps; c++)
     for (size_t d = 0; d < sizeof rps / sizeof *rps; d++)
     for (size_t e = 0; e < sizeof ks / sizeof *ks; e++)
-    for (int ties = 0; ties < 2; ties++) {
-        int r = compare(VOCAB, ks[e], ties, temps[a], topks[b], topps[c], rps[d], 0, seed++, 0);
+    for (int ties = 0; ties < 2; ties++)
+    for (int by_ids = 0; by_ids < 2; by_ids++) {
+        int r = compare(VOCAB, ks[e], ties, temps[a], topks[b], topps[c], rps[d], 0, seed, 0, by_ids);
 
+        seed += by_ids;
         g_checks++;
         if (r < 0) { vacuous++; g_fail++; }
         else if (r == 0) {
             g_fail++;
-            printf("  FAIL: temp %.2f top_k %d top_p %.2f rp %.2f k %d ties %d\n",
-                   (double)temps[a], topks[b], (double)topps[c], (double)rps[d], ks[e], ties);
+            printf("  FAIL: temp %.2f top_k %d top_p %.2f rp %.2f k %d ties %d ids %d\n",
+                   (double)temps[a], topks[b], (double)topps[c], (double)rps[d], ks[e], ties, by_ids);
         }
     }
-    printf("Production vocab, greedy and 0.8/40/0.9\n");
-    for (uint64_t s = 500; s < 540; s++) {
-        int r1 = compare(248320, 8, 0, 0.0f, 0, 1.0f, 1.0f, 0, s, 0);
-        int r2 = compare(248320, 64, 0, 0.8f, 40, 0.9f, 1.0f, 1, s, 0);
+    printf("Production vocab, greedy, 0.8/40/0.9 and 0.6/20/0.95 (the Qwen4 serve's sampling, 128 survivors)\n");
+    for (uint64_t s = 500; s < 540; s++)
+    for (int by_ids = 0; by_ids < 2; by_ids++) {
+        int r1 = compare(248320, 8, 0, 0.0f, 0, 1.0f, 1.0f, 0, s, 0, by_ids);
+        int r2 = compare(248320, 64, 0, 0.8f, 40, 0.9f, 1.0f, 1, s, 0, by_ids);
+        int r3 = compare(248320, 128, 0, 0.6f, 20, 0.95f, 1.0f, 1, s, 0, by_ids);
 
-        g_checks += 2;
-        g_fail += (r1 != 1) + (r2 != 1);
-        vacuous += (r1 < 0) + (r2 < 0);
+        g_checks += 3;
+        g_fail += (r1 != 1) + (r2 != 1) + (r3 != 1);
+        vacuous += (r1 < 0) + (r2 < 0) + (r3 < 0);
     }
     printf("  %d comparisons, %d failures (%d vacuous)\n", g_checks, g_fail, vacuous);
     printf("%s\n", g_fail ? "FAIL" : "PASS");
