@@ -1135,9 +1135,12 @@ TESTS_NOT_IN_SUITE = \
 	test_qwen4exp_forward_cuda_wide \
 	test_qwen4exp_hc_cuda \
 	test_qwen4exp_mtp_cuda \
+	test_qwen4exp_mtp_cuda_wide \
 	test_qwen4exp_ple_cuda \
 	test_qwen4exp_prefill_cuda \
+	test_qwen4exp_prefill_cuda_wide \
 	test_qwen4exp_slots_cuda \
+	test_qwen4exp_slots_cuda_wide \
 	test_sampler_parity \
 	test_sampler_row_hint \
 	test_serve_sched_prefix_cache \
@@ -2472,11 +2475,21 @@ tests/test_qwen4exp_slots_cuda: tests/test_qwen4exp_slots_cuda.c $(QWEN4EXP_TINY
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_slots_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# The same on the wide tiny model (six GDN k-heads), with 1 stage x 6 ranks when QWEN4EXP_G3_DEVICES lists six dies.
+tests/test_qwen4exp_slots_cuda_wide: tests/test_qwen4exp_slots_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -DQWEN4EXP_TINY_WIDE -o $@ tests/test_qwen4exp_slots_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # Qwen4 MTP speculative decoding on the K80 forward (tiny model): verify rows = steps bit for bit,
 # the state digest after every commit = the steps', MTP drafts vs the CPU block, greedy decode by
 # draft + verify = plain greedy. Red: tests/host/qwen4exp_mtp_cuda_red.sh.
 tests/test_qwen4exp_mtp_cuda: tests/test_qwen4exp_mtp_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_mtp_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The same on the wide tiny model (six GDN k-heads), with 1 stage x 6 ranks when QWEN4EXP_G3_DEVICES lists six dies.
+tests/test_qwen4exp_mtp_cuda_wide: tests/test_qwen4exp_mtp_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -DQWEN4EXP_TINY_WIDE -o $@ tests/test_qwen4exp_mtp_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Qwen4 MTP on the K80, real model: greedy decode by draft + verify vs plain (LOSSLESS), accepted
@@ -2500,6 +2513,11 @@ tests/qwen4exp_slots_k80: tests/qwen4exp_slots_k80.c $(PN_OBJ) $(FOUNDRY_OBJ) $(
 # tests/host/qwen4exp_prefill_cuda_red.sh.
 tests/test_qwen4exp_prefill_cuda: tests/test_qwen4exp_prefill_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen4exp_prefill_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The same on the wide tiny model (six GDN k-heads), with 1 stage x 6 ranks when QWEN4EXP_G3_DEVICES lists six dies.
+tests/test_qwen4exp_prefill_cuda_wide: tests/test_qwen4exp_prefill_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -DQWEN4EXP_TINY_WIDE -o $@ tests/test_qwen4exp_prefill_cuda.c $(QWEN4EXP_TINY_SRC) $(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Qwen4 prefill on the real model, six K80 dies: prefill tok/s at 8k / 32k / 128k and the ids
