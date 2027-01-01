@@ -577,6 +577,8 @@ int pn_ace_lm_plan(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o,
     pn_ace_rng rng;
     pn_ace_rng_seed(&rng, o->seed);
     const int use_cfg = o->cfg > 1.0f;
+    const char *np = getenv("PN_ACE_LM_NO_PAIR");   /* a measurement arm: each CFG row stepped alone */
+    const int alone = o->no_pair || (np && np[0] == '1');
     const double t0 = now_s();
     const long hb0 = handbacks(lm);
     double tp = 0, tf = 0;
@@ -604,7 +606,7 @@ int pn_ace_lm_plan(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o,
         out[i] = k > 0 ? k - 1 : 0;
         const int tok = PN_ACE_TOK_CODE0 + out[i];
         const double f0 = now_s();
-        if (i + 1 < target && (use_cfg ? pair_feed(lm, &c, &u, tok, o->no_pair) : row_feed(lm, &c, &tok, 1)) != 0)
+        if (i + 1 < target && (use_cfg ? pair_feed(lm, &c, &u, tok, alone) : row_feed(lm, &c, &tok, 1)) != 0)
             goto out;
         tf += now_s() - f0;
     }
