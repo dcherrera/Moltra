@@ -7,7 +7,8 @@
  *         table's scratch: exact, half the memory of F32), the text encoder's layers on the same context (a lazy
  *         BF16 view uploaded layer by layer, every row out of the on-die prefill), the 5 Hz LM there too (BF16 as
  *         stored, its tied head on the die: full logits back per token; its layers on warp-per-row matvecs; both CFG
- *         rows' KV resident, dropped after the plan), the Oobleck VAE on the CUDA vocoder table in 256-frame tiles.
+ *         rows' KV resident, dropped after the plan), the Oobleck VAE on the CUDA vocoder table in 256-frame tiles
+ *         (PN_ACE_VAE_CHUNK=<frames>: another tile, for a measurement).
  *
  * @status None
  * @issues None
@@ -139,7 +140,8 @@ int pn_ace_backend_cuda(int die, pn_ace_backend *be, char *err, size_t cap)
     be->vae = vae;
     be->te_attach = te_attach;
     be->lm_attach = lm_attach;
-    be->vae_chunk = ACE_DIE_VAE_CHUNK;
+    const char *chunk = getenv("PN_ACE_VAE_CHUNK");   /* a measurement arm: another tile on the die */
+    be->vae_chunk = chunk && atoi(chunk) > 0 ? atoi(chunk) : ACE_DIE_VAE_CHUNK;
     be->trim = trim;
     be->note = note;
     be->take_error = take_error;
