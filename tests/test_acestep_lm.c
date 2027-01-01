@@ -29,6 +29,9 @@
 #include "../src/models/acestep.h"
 #include "../src/models/acestep_lm.h"
 #include "../src/models/llama.h"
+#ifdef USE_CUDA
+#include "../src/models/llama_cuda_internal.h"
+#endif
 
 static int failures;
 #define CHECK(cond, ...)                                                                                     \
@@ -169,8 +172,9 @@ static void test_bf16_view(pn_gguf_file *f, const pn_ace_lm_meta *m)
 }
 
 /* The LM attached to a CUDA die (pn_ace_backend_cuda's lm_attach): each row's host KV ring is zero-on-demand and
- * host admission charges only the arena, and its codes-prompt logits match the CPU's. CPU builds: skipped. */
-static void test_die_lm(pn_gguf_file *f, const pn_ace_lm_meta *m)
+ * host admission charges only the arena, its codes-prompt logits match the CPU's, and a CFG plan keeps both rows'
+ * KV on the die (no hand-back, a graph per row). CPU builds: skipped. */
+static void test_die_lm(pn_gguf_file *f, pn_ace_lm_meta *m)
 {
 #ifdef USE_CUDA
     char why[256] = "";
@@ -199,8 +203,23 @@ static void test_die_lm(pn_gguf_file *f, const pn_ace_lm_meta *m)
     for (int v = 0; v < TINY_VOCAB; v++)
         e = fmax(e, fabs(x[v] - y[v])), mag = fmax(mag, fabs(x[v]));
     CHECK(e <= 1e-3 * fmax(1.0, mag), "die vs CPU logits: %.3g (magnitude %.3g)", e, mag);
-    printf("test_acestep_lm: die LM: lazy ring, %zu bytes admitted, logits vs CPU max diff %.3g\n",
-           (size_t)pn_session_host_bytes(cfg), e);
+    /* The codes phase with CFG: both rows stay on the die (no hand-back), one decode graph each. */
+    pn_ace_lm_opts o;
+    pn_ace_lm_defaults(&o);
+    o.seed = 11;
+    const pn_llama_gpu *g = d.model->gpu;
+    const unsigned caps0 = g->graph_track.lifetime_captures;
+    long hb0 = 0, hb1 = 0;
+    int *codes = NULL, nc = 0;
+    pn_llama_cuda_kv_stats(d.model, NULL, &hb0, NULL);
+    CHECK(pn_ace_lm_plan(&d, m, &o, &codes, &nc, NULL, NULL) == 0 && nc == 13, "die codes: %d (want 13)", nc);
+    pn_llama_cuda_kv_stats(d.model, NULL, &hb1, NULL);
+    const unsigned caps = g->graph_track.lifetime_captures - caps0;
+    CHECK(hb1 == hb0, "the CFG rows handed their KV back %ld times", hb1 - hb0);
+    CHECK(caps <= 2, "%u decode graphs captured for two rows", caps);
+    printf("test_acestep_lm: die LM: lazy ring, %zu bytes admitted, logits vs CPU max diff %.3g; CFG codes: %ld "
+           "hand-backs, %u graphs\n", (size_t)pn_session_host_bytes(cfg), e, hb1 - hb0, caps);
+    free(codes);
     free(x), free(y), free(ids);
     pn_ace_lm_free(&d);
 #else

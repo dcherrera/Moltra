@@ -38,11 +38,25 @@ static double now_s(void)
 
 /* A phase's time: the prompts' rows and prefill, each generated token's forwards (per row), the rest (head picks,
  * CFG, mask, sampling) per token. */
-static void lm_time(const char *phase, int n, int n_rows, double all, double prefill, double fwd)
+static void lm_time(const char *phase, int n, int n_rows, double all, double prefill, double fwd, long hb)
 {
     const int k = n > 0 ? n : 1;
     pn_logf("acestep lm: %s %d tokens in %.1f s: prompts %.1f s, forward %.1f ms per row, head + sample %.1f ms "
-            "per token\n", phase, n, all, prefill, 1e3 * fwd / k / n_rows, 1e3 * (all - prefill - fwd) / k);
+            "per token, %ld KV hand-backs\n", phase, n, all, prefill, 1e3 * fwd / k / n_rows,
+            1e3 * (all - prefill - fwd) / k, hb);
+}
+
+/* Sequences the die's KV handed back to a host ring so far (0 off a die). */
+static long handbacks(const pn_ace_lm *lm)
+{
+    long hb = 0;
+#ifdef USE_CUDA
+    if (lm->on_die)
+        pn_llama_cuda_kv_stats(lm->model, NULL, &hb, NULL);
+#else
+    (void)lm;
+#endif
+    return hb;
 }
 
 void pn_ace_lm_defaults(pn_ace_lm_opts *o)
@@ -370,6 +384,7 @@ static int plan_cot(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o
     const float cfg = o->use_cot_caption ? 1.0f : o->cfg;  /* CFG bends free text: off while the caption is written */
     int *pc = NULL, *pu = NULL, nc = 0, nu = 0, rc = -1, n_gen = 0;
     const double t0 = now_s();
+    const long hb0 = handbacks(lm);
     double tp = 0, tf = 0;
     int *gen = malloc(sizeof(int) * PN_ACE_LM_PLAN_BUDGET);
     row_t c = { 0 }, u = { 0 };
@@ -427,7 +442,7 @@ static int plan_cot(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o
             goto out;
         tf += now_s() - f0;
     }
-    lm_time("CoT", n_gen, u.st ? 2 : 1, now_s() - t0, tp, tf);
+    lm_time("CoT", n_gen, u.st ? 2 : 1, now_s() - t0, tp, tf, handbacks(lm) - hb0);
     char *text = detok(lm, gen, n_gen);
     if (text) {
         if (!pn_ace_lm_parse_cot(text, meta, o->use_cot_caption))
@@ -478,6 +493,7 @@ int pn_ace_lm_plan(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o,
     pn_ace_rng_seed(&rng, o->seed);
     const int use_cfg = o->cfg > 1.0f;
     const double t0 = now_s();
+    const long hb0 = handbacks(lm);
     double tp = 0, tf = 0;
     if (!rows || !out || pn_ace_lm_prompt(lm->tok, meta, PN_ACE_LM_CODES, &pc, &nc) != 0 ||
         row_open(lm, &c, N_ROWS2) != 0 ||
@@ -506,7 +522,7 @@ int pn_ace_lm_plan(pn_ace_lm *lm, pn_ace_lm_meta *meta, const pn_ace_lm_opts *o,
             goto out;
         tf += now_s() - f0;
     }
-    lm_time("codes", target, use_cfg ? 2 : 1, now_s() - t0, tp, tf);
+    lm_time("codes", target, use_cfg ? 2 : 1, now_s() - t0, tp, tf, handbacks(lm) - hb0);
     *codes = out;
     *n_codes = target;
     out = NULL;
