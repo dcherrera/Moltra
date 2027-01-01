@@ -3281,6 +3281,12 @@ build/acestep_stage_run: tests/acestep_stage_run.c $(ACESTEP_SRC) $(PN_SRC) $(FO
 	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tests/acestep_stage_run.c src/serve/json_reader.c src/serve/json_writer.c \
 		$(PN_SRC) $(FOUNDRY_SRC) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# Where the ACE-Step LM's decode step goes on a CUDA die (the head, a layer's matvecs for one row and two).
+build/acestep_lm_bench: tests/acestep_lm_bench.c $(ACESTEP_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ tests/acestep_lm_bench.c $(PN_SRC) $(FOUNDRY_SRC) -lm $(LDFLAGS) $(LDFLAGS_BLAS) \
+		$(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # The ACE-Step turbo sampler loop on toy velocity fields (red proof: tests/host/acestep_sample_red.sh)
 tests/test_acestep_sample: tests/test_acestep_sample.c src/models/acestep_sample.c src/models/acestep_dcw.c \
 		src/models/acestep_dit.c $(DIFFUSION_LIB) $(ALL_HDR)
