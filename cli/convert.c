@@ -23,6 +23,7 @@
 #include "../src/convert/qwen3asr_convert.h"
 #include "../src/convert/qwen3tts_convert.h"
 #include "../src/convert/rife_convert.h"
+#include "../src/convert/voicechat_convert.h"
 #include "../src/convert/zimage_convert.h"
 
 static void print_usage(const char *prog) {
@@ -30,6 +31,8 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "       %s kokoro <hf_dir> <misaki_dir> -o <out.gguf> [--revision R]\n", prog);
     fprintf(stderr, "       %s rife <flownet.pkl> <out.gguf>\n", prog);
     fprintf(stderr, "       %s z-image <hf_dir> <out.gguf> [--repo R] [--revision REV] [--metadata-only]\n",
+            prog);
+    fprintf(stderr, "       %s voicechat <model_dir> <llm_dir> <out.gguf> [--source R] [--llm-source R] [--metadata-only]\n",
             prog);
     fprintf(stderr, "\nOptions:\n");
     fprintf(stderr, "  --inspect   Print tensor table and exit (no conversion)\n");
@@ -75,6 +78,8 @@ int main(int argc, char **argv) {
         return pn_acestep_convert_main(argc - 1, argv + 1);
     if (argc >= 2 && strcmp(argv[1], "qwen3tts") == 0)
         return pn_qwen3tts_convert_main(argc - 1, argv + 1);
+    if (argc >= 2 && strcmp(argv[1], "voicechat") == 0)
+        return pn_voicechat_convert_main(argc - 1, argv + 1);
 
     const char *input = NULL;
     const char *output = NULL;
