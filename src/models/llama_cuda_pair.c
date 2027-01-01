@@ -93,7 +93,10 @@ static llama_gpu_pair *pair_get(pn_llama_gpu *g)
 static void matvec2(fc_cuda_ctx *ctx, pn_llama_gpu *g, const llama_gpu_weight *w, pair_buf *x, fc_buffer *y_all,
                     fc_buffer *y_row1)
 {
-    if (w->warp_rows && w->bytes && fc_matvec_rows2_available_ctx(ctx)) {
+    static int one_row = -1;   /* PN_LLAMA_PAIR_NO_WR2=1: always two one-row launches (a diagnosis arm) */
+    if (one_row < 0)
+        one_row = getenv("PN_LLAMA_PAIR_NO_WR2") && getenv("PN_LLAMA_PAIR_NO_WR2")[0] == '1';
+    if (!one_row && w->warp_rows && w->bytes && fc_matvec_rows2_available_ctx(ctx)) {
         int rc = -1;
         if (w->type == GGUF_QUANT_BF16)
             rc = fc_matvec_bf16_wr2_ctx(ctx, w->bytes, x->all, y_all, w->rows, w->cols, w->row_stride);

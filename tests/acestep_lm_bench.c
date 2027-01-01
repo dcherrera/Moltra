@@ -7,7 +7,9 @@
  *         tied head's matvec (warp-per-row and block-per-row), one layer's seven matvecs (one row warp-per-row
  *         against two rows through the batched kernel: what a two-row CFG step would read), and the logits download.
  *
- * Usage: acestep_lm_bench <acestep-5Hz-lm-1.7B.gguf> [steps]   (CUDA builds; die 0)
+ * Usage: acestep_lm_bench <acestep-5Hz-lm-1.7B.gguf> [steps] [pair]   (CUDA builds; die 0)
+ *        pair: two states stepped together against two stepped one at a time (the same prompts): logits bit for
+ *        bit each step, else the first step that differs
  *
  * @status Done.
  * @issues None
@@ -18,8 +20,10 @@
 #else
 #define _DEFAULT_SOURCE
 #endif
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 #include "../src/core/engine.h"
@@ -60,6 +64,65 @@ static double time_matvec(pn_llama_gpu *g, const llama_gpu_weight *w, fc_buffer 
     return 1e3 * (now_s() - t0) / reps;
 }
 
+/* Two states stepped together (pn_llama_forward_cuda_pair) against two more with the same prompts stepped one at a
+ * time: their logits bit for bit each step, else the first step and row that differ and by how much. 0 when all
+ * matched. */
+static int pair_check(pn_model *m, int steps)
+{
+    pn_llama_gpu *g = m->gpu;
+    const int n = g->output.rows;
+    if (pn_llama_kv_sets(m, 4) != 0)
+        return 1;
+    pn_state *st[4];
+    uint32_t p[2][48];
+    for (int i = 0; i < 48; i++)
+        p[0][i] = 1000u + (uint32_t)i, p[1][i] = 20000u + 7u * (uint32_t)i;
+    for (int r = 0; r < 4; r++) {
+        st[r] = pn_state_new(m);
+        tm_tensor *t = st[r] ? pn_llama_prefill(m, p[r & 1], NULL, (r & 1) ? 40 : 48, st[r]) : NULL;
+        if (!t)
+            return 1;
+        tm_free(t);
+    }
+    float *a[2] = { malloc(sizeof(float) * (size_t)n), malloc(sizeof(float) * (size_t)n) };
+    int same = 0, first = -1, first_row = -1;
+    double worst = 0;
+    for (int s = 0; s < steps && a[0] && a[1]; s++) {
+        const uint32_t tok[2] = { 5000u + (uint32_t)s, 9000u + 3u * (uint32_t)s };
+        pn_state *pair[2] = { st[0], st[1] };
+        if (pn_llama_forward_cuda_pair(m, tok, pair, a[0], a[1], n) != 0) {
+            printf("acestep_lm_bench: pair step %d refused\n", s);
+            return 1;
+        }
+        int ok = 1;
+        for (int r = 0; r < 2; r++) {
+            tm_tensor *t = m->forward(m, tok[r], st[2 + r]);
+            if (!t)
+                return 1;
+            const float *b = (const float *)t->data;
+            for (int v = 0; v < n; v++)
+                if (a[r][v] != b[v]) {
+                    const double d = fabs((double)a[r][v] - (double)b[v]);
+                    worst = d > worst ? d : worst;
+                    if (ok && first < 0)
+                        first = s, first_row = r;
+                    ok = 0;
+                }
+            tm_free(t);
+        }
+        same += ok;
+    }
+    printf("acestep_lm_bench: pair vs one row: %d of %d steps bit for bit", same, steps);
+    if (first >= 0)
+        printf("; first difference at step %d (row %d), worst |d| %.3g", first, first_row, worst);
+    printf(" (pair steps %ld)\n", g->pair_steps);
+    free(a[0]);
+    free(a[1]);
+    for (int r = 0; r < 4; r++)
+        pn_state_free(st[r]);
+    return first >= 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -78,6 +141,12 @@ int main(int argc, char **argv)
     }
     pn_model *m = lm.model;
     pn_llama_gpu *g = m->gpu;
+    if (argc > 3 && strcmp(argv[3], "pair") == 0) {   /* the two-row step against one row at a time */
+        const int rc = pair_check(m, steps);
+        pn_ace_lm_free(&lm);
+        pn_gguf_close(f);
+        return rc;
+    }
     pn_state *st = pn_state_new(m);
     uint32_t prompt[64];
     for (int i = 0; i < 64; i++)
