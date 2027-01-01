@@ -980,8 +980,11 @@ static void moe_plant_pull_table(pn_tt_device *device, struct pn_tt_moe *moe)
      * The cause, found 2026-12-31: a done word left from the last process (moe_clear_done_word);
      * Inkling turns the pull on by default (inkling2_tt.c). */
     moe->pull = false;
-    /* the leader's table holds kPullMaxMembers (64, foundry resident_queue_protocol.h) */
-    if (pn_tt_env_u32("PN_TT_MOE_PULL", 0u) == 0u || moe->member_count < 2u || moe->member_count > 64u ||
+    /* the leader's table holds kPullMaxMembers (64, foundry resident_queue_protocol.h); the NVFP4 expert program's
+     * FT_TT_MOE_PULL_MAX_MEMBERS (72) */
+    const uint32_t most = moe->shape.format == PN_TT_MOE_FORMAT_NVFP4 ? FT_TT_MOE_PULL_MAX_MEMBERS : 64u;
+
+    if (pn_tt_env_u32("PN_TT_MOE_PULL", 0u) == 0u || moe->member_count < 2u || moe->member_count > most ||
         !moe->cache[0])
         return;
     table[0] = PN_TT_MOE_PULL_MAGIC;
