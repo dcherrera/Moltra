@@ -4,7 +4,8 @@
  * @file test_tt_inkling_defaults.c
  * @brief Inkling 2's card defaults (pn_ik_tt_env_defaults, pn_ik_tt_moe_bridge_on), no card:
  *   - unset: the MoE's completion pull (PN_TT_MOE_PULL=1), the pull on every split
- *     (PN_TT_GROUP_PULL=2), streaming reads and 84 register windows are set; the bridge arms with
+ *     (PN_TT_GROUP_PULL=2), streaming reads, 84 register windows and the experts over 6 DRAM banks
+ *     (PN_TT_MOE_EXPERT_BANKS=6) are set; the bridge arms with
  *     the card scale;
  *   - an operator's own value wins (=0 stays 0);
  *   - PN_IK_TT_MOE_BRIDGE=0, or no card scale: no bridge.
@@ -38,7 +39,8 @@ static bool env_is(const char *name, const char *want)
 }
 
 static const char *const k_vars[] = { "PN_TT_MOE_PULL", "PN_TT_GROUP_PULL", "FT_TT_STREAM_READS",
-                                      "FT_TT_UDRV_REGISTER_WINDOWS", "PN_IK_TT_MOE_BRIDGE" };
+                                      "FT_TT_UDRV_REGISTER_WINDOWS", "PN_IK_TT_MOE_BRIDGE",
+                                      "PN_TT_MOE_EXPERT_BANKS" };
 
 static void clear_vars(void)
 {
@@ -54,6 +56,7 @@ static void test_unset(void)
     check(env_is("PN_TT_GROUP_PULL", "2"), "unset: the pull on every split");
     check(env_is("FT_TT_STREAM_READS", "1"), "unset: streaming reads on");
     check(env_is("FT_TT_UDRV_REGISTER_WINDOWS", "84"), "unset: 84 register windows");
+    check(env_is("PN_TT_MOE_EXPERT_BANKS", "6"), "unset: the experts over 6 banks");
     check(pn_ik_tt_moe_bridge_on(1) == 1, "unset: the bridge arms with the card scale");
     check(pn_ik_tt_moe_bridge_on(0) == 0, "no card scale: no bridge");
 }
@@ -65,10 +68,12 @@ static void test_operator_wins(void)
     setenv("PN_TT_GROUP_PULL", "0", 1);
     setenv("FT_TT_STREAM_READS", "0", 1);
     setenv("PN_IK_TT_MOE_BRIDGE", "0", 1);
+    setenv("PN_TT_MOE_EXPERT_BANKS", "0", 1);
     pn_ik_tt_env_defaults();
     check(env_is("PN_TT_MOE_PULL", "0"), "PN_TT_MOE_PULL=0 kept");
     check(env_is("PN_TT_GROUP_PULL", "0"), "PN_TT_GROUP_PULL=0 kept");
     check(env_is("FT_TT_STREAM_READS", "0"), "FT_TT_STREAM_READS=0 kept");
+    check(env_is("PN_TT_MOE_EXPERT_BANKS", "0"), "PN_TT_MOE_EXPERT_BANKS=0 kept");
     check(pn_ik_tt_moe_bridge_on(1) == 0, "PN_IK_TT_MOE_BRIDGE=0: no bridge");
     setenv("PN_IK_TT_MOE_BRIDGE", "1", 1);
     check(pn_ik_tt_moe_bridge_on(1) == 1, "PN_IK_TT_MOE_BRIDGE=1: the bridge");

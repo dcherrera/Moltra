@@ -1667,6 +1667,9 @@ void pn_ik_tt_env_defaults(void) {
     setenv("FT_TT_UDRV_REGISTER_WINDOWS", "84", 0);
     setenv("PN_TT_MOE_PULL", "1", 0);
     setenv("PN_TT_GROUP_PULL", "2", 0);
+    /* Each layer's experts over 6 DRAM banks (pn_tt_moe_place_split): a visit's weight reads stop queueing on
+     * one bank; bit-exact, 4.91 -> 5.30 tok/s (measured 2027-01-01). */
+    setenv("PN_TT_MOE_EXPERT_BANKS", "6", 0);
 }
 
 int pn_ik_tt_moe_bridge_on(int card_scale) {
