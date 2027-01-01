@@ -249,15 +249,22 @@ static void vc_put_buf(fc_buffer *b, size_t cls)
 fc_buffer *vc_tmp(size_t n)
 {
     fc_buffer *b = vc_get(vc_class((n ? n : 1) * sizeof(float)));
-    if (!b)
+    if (!b) {
         vc_fail("scratch of %zu floats: device out of memory", n);
+        return NULL;
+    }
+    vc_g.bytes += (n ? n : 1) * sizeof(float);   /* an op's scratch counts in the table's bytes and peak */
+    if (vc_g.bytes > vc_g.peak)
+        vc_g.peak = vc_g.bytes;
     return b;
 }
 
 void vc_tmp_put(fc_buffer *b, size_t n)
 {
-    if (b)
+    if (b) {
         vc_put_buf(b, vc_class((n ? n : 1) * sizeof(float)));
+        vc_g.bytes -= (n ? n : 1) * sizeof(float);
+    }
 }
 
 /* The GEMM path for a groups-1 conv big enough to pay for its transposes. */
