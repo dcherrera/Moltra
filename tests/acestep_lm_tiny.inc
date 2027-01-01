@@ -5,11 +5,14 @@
  * merges: one token per byte, ids 0..255 in byte order) padded to the real vocabulary of 217,204 with the real
  * special ids (<|endoftext|> 151643, <|im_start|> / <|im_end|>, <think> / </think>, <|audio_code_0..65534|> from
  * 151669), and, when asked, a 1-layer BF16 Qwen3 with hidden 16 and a tied head. Include after <stdio.h>, <stdlib.h>,
- * <string.h>, ft_gguf_write.h and gguf_kv_write.h.
+ * <string.h>, ft_gguf_write.h and gguf_kv_write.h; TINY_HD (the head size, default 8) may be defined first.
  */
 #define TINY_VOCAB 217204
 #define TINY_H 16
 #define TINY_FF 24
+#ifndef TINY_HD
+#define TINY_HD 8   /* 2 query heads, 1 KV head */
+#endif
 
 static char *tiny_tok[TINY_VOCAB];
 
@@ -84,12 +87,12 @@ static void tiny_build(void)
     tiny_add("token_embd.weight", TINY_VOCAB, TINY_H, 0, 1.0f);
     tiny_add("output_norm.weight", TINY_H, 0, 1, 0.3f);
     tiny_add("blk.0.attn_norm.weight", TINY_H, 0, 1, 0.2f);
-    tiny_add("blk.0.attn_q.weight", 2 * 8, TINY_H, 0, 0.3f);
-    tiny_add("blk.0.attn_k.weight", 8, TINY_H, 0, 0.3f);
-    tiny_add("blk.0.attn_v.weight", 8, TINY_H, 0, 0.3f);
-    tiny_add("blk.0.attn_output.weight", TINY_H, 2 * 8, 0, 0.3f);
-    tiny_add("blk.0.attn_q_norm.weight", 8, 0, 1, 0.3f);
-    tiny_add("blk.0.attn_k_norm.weight", 8, 0, 1, 0.3f);
+    tiny_add("blk.0.attn_q.weight", 2 * TINY_HD, TINY_H, 0, 0.3f);
+    tiny_add("blk.0.attn_k.weight", TINY_HD, TINY_H, 0, 0.3f);
+    tiny_add("blk.0.attn_v.weight", TINY_HD, TINY_H, 0, 0.3f);
+    tiny_add("blk.0.attn_output.weight", TINY_H, 2 * TINY_HD, 0, 0.3f);
+    tiny_add("blk.0.attn_q_norm.weight", TINY_HD, 0, 1, 0.3f);
+    tiny_add("blk.0.attn_k_norm.weight", TINY_HD, 0, 1, 0.3f);
     tiny_add("blk.0.ffn_norm.weight", TINY_H, 0, 1, 0.2f);
     tiny_add("blk.0.ffn_gate.weight", TINY_FF, TINY_H, 0, 0.3f);
     tiny_add("blk.0.ffn_up.weight", TINY_FF, TINY_H, 0, 0.3f);
@@ -106,8 +109,8 @@ static int tiny_write(const char *path, const char *arch, int with_model)
     ft_gguf_kv_add_u32(&kv, "qwen3.feed_forward_length", TINY_FF);
     ft_gguf_kv_add_u32(&kv, "qwen3.attention.head_count", 2);
     ft_gguf_kv_add_u32(&kv, "qwen3.attention.head_count_kv", 1);
-    ft_gguf_kv_add_u32(&kv, "qwen3.attention.key_length", 8);
-    ft_gguf_kv_add_u32(&kv, "qwen3.attention.value_length", 8);
+    ft_gguf_kv_add_u32(&kv, "qwen3.attention.key_length", TINY_HD);
+    ft_gguf_kv_add_u32(&kv, "qwen3.attention.value_length", TINY_HD);
     ft_gguf_kv_add_u32(&kv, "qwen3.context_length", 32768);
     ft_gguf_kv_add_f32(&kv, "qwen3.rope.freq_base", 1000000.0f);
     ft_gguf_kv_add_f32(&kv, "qwen3.attention.layer_norm_rms_epsilon", 1e-6f);

@@ -41,6 +41,7 @@ static int failures;
         }                                                                                                    \
     } while (0)
 
+#define TINY_HD 16   /* the die's attention takes head sizes in multiples of 16 */
 #include "acestep_lm_tiny.inc"
 
 #define NR (1 + PN_ACE_LM_CODES_ALLOWED)
