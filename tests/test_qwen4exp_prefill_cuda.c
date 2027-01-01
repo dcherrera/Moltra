@@ -13,7 +13,8 @@
  *     where the steps' top-2 gap < PF_TIE_GAP, counted and printed, never hidden) and log-probs
  *     within PF_LP; with the fp32 indexer also the CPU reference's logits within G3_TOL;
  *   - layouts (2 x 1, 1 x 2, 2 x 2 + 2; devices from QWEN4EXP_G3_DEVICES): the chunked prefill's
- *     logits and h bit-identical to the chunked prefill on one die;
+ *     logits and h bit-identical to the chunked prefill on one die. The wide build (QWEN4EXP_TINY_WIDE,
+ *     six GDN k-heads) runs only the layouts, plus 1 x 6 over three boards when six devices are listed;
  *   - overlap (2 x 1 and 2 x 2 + 2, passes of 16 tokens, no h): a prefill whose passes overlap their
  *     stages (opts.serial_prefill 0) leaves the bits of passes drained one by one: last logits,
  *     N_AFTER greedy steps and every rank's raw K / V cache bytes;
@@ -59,6 +60,11 @@
 #define BAD 1e30f
 #define KVD (TINY_N_HEAD_KV * TINY_HEAD_DIM)
 #define FLIP_BLOCKS 2      /* blocks of 32 a boundary flip may move in its (position, layer) */
+#ifdef QWEN4EXP_TINY_WIDE
+#define WIDE_SHAPES 1      /* the wide build's layouts also run 1 stage x 6 ranks */
+#else
+#define WIDE_SHAPES 0
+#endif
 
 static int g_bad, g_ties, g_flips;
 static int g_kv;   /* pn_qwen4exp_kv_type of every run (layout() and run_cpu) */
@@ -429,15 +435,20 @@ static void test_layouts(void) {
     pn_qwen4exp_model *m = gg ? pn_qwen4exp_load(gg, NULL) : NULL;
     ASSERT_NOT_NULL(m);
     run_out *a = calloc(1, sizeof(*a)), *b = calloc(1, sizeof(*b));
-    static const int shapes[][3] = { { 2, 1, 0 }, { 1, 2, 0 }, { 2, 2, 2 } };
+    static const int shapes[][3] = { { 2, 1, 0 }, { 1, 2, 0 }, { 2, 2, 2 } }, wide[3] = { 1, 6, 0 };
     const schedule sc = { "edge|9", 2, { EDGE + 1, 9 } };
-    for (size_t i = 0; m && a && b && i < sizeof(shapes) / sizeof(shapes[0]); i++) {
+    for (size_t i = 0; m && a && b && i < sizeof(shapes) / sizeof(shapes[0]) + WIDE_SHAPES; i++) {
         int diff = 0;
+        if (i >= sizeof(shapes) / sizeof(shapes[0]) && g_n_dev < 6) {
+            printf("    1 stage x 6 ranks: skipped (needs 6 devices)\n");
+            continue;
+        }
         for (int k = 1; k <= 3; k += 2) {
             uint32_t ids[MAX_PROMPT];
             const int n = prompt(k, ids);
             const pn_qwen4exp_cuda_opts o1 = layout(1, 1, 0, 1, 0);   /* the run's KV type */
-            const pn_qwen4exp_cuda_opts on = layout(shapes[i][0], shapes[i][1], shapes[i][2], 1, 0);
+            const int *sh = i < sizeof(shapes) / sizeof(shapes[0]) ? shapes[i] : wide;
+            const pn_qwen4exp_cuda_opts on = layout(sh[0], sh[1], sh[2], 1, 0);
             memset(a, 0, sizeof(*a));
             memset(b, 0, sizeof(*b));
             diff += run_gpu(m, &o1, ids, n, &sc, NULL, a) != 0 || run_gpu(m, &on, ids, n, &sc, NULL, b) != 0 ||
@@ -445,8 +456,8 @@ static void test_layouts(void) {
                     memcmp(a->h, b->h, (size_t)n * HCD * sizeof(float)) != 0 ||
                     memcmp(a->after, b->after, sizeof(a->after)) != 0;
         }
-        printf("    %d stage(s) x %d rank(s) + %d engram: %s\n", shapes[i][0], shapes[i][1], shapes[i][2],
-               diff ? "DIFFERS" : "bit-identical");
+        const int *sh = i < sizeof(shapes) / sizeof(shapes[0]) ? shapes[i] : wide;
+        printf("    %d stage(s) x %d rank(s) + %d engram: %s\n", sh[0], sh[1], sh[2], diff ? "DIFFERS" : "bit-identical");
         g_bad += diff != 0;
     }
     free(a);
@@ -545,14 +556,18 @@ int main(void) {
     setenv("QWEN35_KV_Q4_WIN", "8", 1);
     printf("test_qwen4exp_prefill_cuda (chunked vs steps: tol %.0e, log-prob %.0e, tie gap %.0e)\n",
            (double)PF_TOL, (double)PF_LP, (double)PF_TIE_GAP);
+#ifndef QWEN4EXP_TINY_WIDE
     RUN_TEST(f32_indexer);
     RUN_TEST(f16_indexer);
+#endif
     RUN_TEST(layouts);
+#ifndef QWEN4EXP_TINY_WIDE
     RUN_TEST(overlap);
     RUN_TEST(kv16);
     RUN_TEST(kv8);
     RUN_TEST(kv4);
     RUN_TEST(kv8w);
+#endif
     TEST_REPORT();
     printf("tie flips (counted, allowed): %d\n", g_ties);
     printf("quantized-KV boundary flips (counted, allowed): %d\n", g_flips);

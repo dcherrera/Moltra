@@ -10,7 +10,8 @@
  *   - N_AFTER batched steps per conversation in changing subsets and orders (1, 2, 3 and 4 rows):
  *     every row's logits BIT-IDENTICAL to the reference's at that position;
  *   - refusals: a repeated sequence, an unknown one, a full one; a refused call steps nothing;
- *   - layouts: one die, and 2 TP2 stages + 2 engram dies (devices from QWEN4EXP_G3_DEVICES);
+ *   - layouts: one die, and 2 TP2 stages + 2 engram dies (devices from QWEN4EXP_G3_DEVICES); the wide
+ *     build (QWEN4EXP_TINY_WIDE, six GDN k-heads) also 1 stage x 6 ranks when six devices are listed;
  *   - every KV format: fp32, f16, Q8_0, Q4 and Q8W (sink 2, window 8, so the Q4 / Q8_0 body is read).
  * Red proof: tests/host/qwen4exp_slots_cuda_red.sh.
  * Build (CUDA host): make USE_CUDA=1 tests/test_qwen4exp_slots_cuda
@@ -193,6 +194,13 @@ static void test_layouts(void) {
         for (int kv = PN_QWEN4EXP_KV_FP32; kv <= PN_QWEN4EXP_KV_Q8W; kv++) {
             run_layout(m, 1, 1, 0, kv);
             run_layout(m, 2, 2, 2, kv);
+#ifdef QWEN4EXP_TINY_WIDE
+            /* six ranks in one stage over three boards (QWEN4EXP_G3_DEVICES lists each board's dies in pairs) */
+            if (g_n_dev >= 6)
+                run_layout(m, 1, 6, 0, kv);
+            else
+                printf("  layout 1x6: skipped (needs 6 devices)\n");
+#endif
         }
     }
     pn_qwen4exp_free(m);
