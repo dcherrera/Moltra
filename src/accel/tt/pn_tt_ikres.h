@@ -92,4 +92,13 @@ int pn_tt_ikres_hand_off_done(pn_tt_ikres *r, int consumer_ok);
 /** Hand-offs the reduce proved. */
 uint64_t pn_tt_ikres_hand_offs(const pn_tt_ikres *r);
 
+/** THE TOKEN BRIDGE's ikres end: the next ikres descriptor (awaited as usual) waits on the card for `producer`. -1 (nothing
+ *  recorded) when either side is not running, the residency is due to idle-retire, or a gate is already armed. */
+int pn_tt_ikres_gate_next(pn_tt_ikres *r, const pn_tt_residency *producer);
+/** After that descriptor: 1 when the gate went out with it, with no re-arm since, and `consumer_ok` (it completed):
+ *  the producer's work is proven; else 0. Clears the gate either way. */
+int pn_tt_ikres_gate_done(pn_tt_ikres *r, int consumer_ok);
+/* NEVER TWO ikres DESCRIPTORS IN FLIGHT: the program's L1 staging is not flow-controlled across descriptors (a second
+ * one issued behind an unawaited first hung a compute processor and wedged the core, 2027-01-01). */
+
 #endif /* PN_TT_IKRES_H */

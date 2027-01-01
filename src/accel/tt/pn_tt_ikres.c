@@ -42,6 +42,8 @@ struct pn_tt_ikres {
     int pending;        /* one went out unawaited: a hand-off or an await owes it */
     int handed;         /* its completion is the reduce's gate (pn_tt_ikres_hand_off) */
     uint64_t hand_offs; /* hand-offs proven by the reduce */
+    int gated;            /* the next descriptor carries a producer's gate (pn_tt_ikres_gate_next) */
+    uint64_t gate_rearms; /* `rearms` when it was armed: a re-arm drops the gate */
 };
 
 static double ikr_now(void) {
@@ -117,6 +119,10 @@ static int ikr_run(pn_tt_ikres *r, const uint32_t words[FT_TT_OP_IKRES_WORDS]) {
         return -1;
     /* idle-retired (a serve between requests): armed again on its core, its replica table put back */
     if (!pn_tt_residency_enqueue_ready(&r->member)) {
+        if (r->gated) { /* the re-arm would drop the gate: this descriptor would not wait for its producer */
+            fprintf(stderr, "pn_tt: ikres: a gated descriptor found the residency retired\n");
+            return -1;
+        }
         pn_tt_residency_release(&r->member);
         if (ikr_arm_member(r) != 0 ||
             pn_tt_publish_replica_map_to(r->device, &r->member, "the ikres residency") != 0) {
@@ -414,6 +420,28 @@ int pn_tt_ikres_hand_off_done(pn_tt_ikres *r, int consumer_ok) {
 
 uint64_t pn_tt_ikres_hand_offs(const pn_tt_ikres *r) {
     return r ? r->hand_offs : 0u;
+}
+
+int pn_tt_ikres_gate_next(pn_tt_ikres *r, const pn_tt_residency *producer) {
+    if (!r || !producer || r->gated || pn_tt_residency_retire_due(&r->member))
+        return -1;
+    /* RED PROOF ikres_gate_drop: no gate written, the caller's await still skipped (the descriptor races its producer) */
+    if (!pn_tt_red("ikres_gate_drop") && pn_tt_residency_gate_next(&r->member, producer) != 0)
+        return -1;
+    r->gated = 1;
+    r->gate_rearms = r->rearms;
+    return 0;
+}
+
+int pn_tt_ikres_gate_done(pn_tt_ikres *r, int consumer_ok) {
+    int taken;
+
+    if (!r || !r->gated)
+        return 0;
+    taken = !r->member.gate_set && r->rearms == r->gate_rearms;
+    r->member.gate_set = false;
+    r->gated = 0;
+    return consumer_ok && taken;
 }
 
 #endif /* USE_TT */
