@@ -14,7 +14,7 @@
  * Red proofs: CUDA -DPN_LLAMA_CUDA_RED=12 (a stacked call attends every segment on the first sequence's KV) and
  * =13 (every stacked step at the first sequence's position) fail it; -DPN_ASR_GANG_RED=1 (a step runs only its
  * first call and marks the rest done) fails it on every build; =2 (stacked encoders all on the first clip's mel)
- * fails it where encoders stack (the die).
+ * fails it where encoders stack (the die, with PN_ASR_CUDA_GEMM=rows, which the test sets).
  * Threads: three dictation threads (fixed) plus the gang's one runner; no child processes.
  */
 #include <math.h>
@@ -146,6 +146,7 @@ int main(void)
     snprintf(path, sizeof path, "%s/tiny-qwen3asr.gguf", DIR);
     printf("test_asr_gang\n");
     setenv("PN_ASR_FINISH", "exact", 1);
+    setenv("PN_ASR_CUDA_GEMM", "rows", 1);   /* the die: the encoder row-invariant, so a round's encoders stack */
 #ifdef USE_METAL
     pn_load_opts lo = { 0 };
     lo.metal = 1;
