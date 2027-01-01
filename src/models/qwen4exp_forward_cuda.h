@@ -318,7 +318,7 @@ int pn_qwen4exp_cuda_step_pipe(pn_qwen4exp_cuda *g, const int *seqs, const uint3
  * top_k <= k with no penalty, bias or mask). k = 0 (the default): full rows. A row with fewer
  * than k finite logits is read in full.
  *
- * @return  0, or -1 (stderr: k outside 0..FC_TOPK_MAX, or the head not on the engram dies)
+ * @return  0, or -1 (stderr: k outside 0..FC_TOPK_MAX)
  *
  * Thread-safe: no. Reentrant: no. Signal-safe: no
  */
@@ -326,7 +326,7 @@ int pn_qwen4exp_cuda_set_topk(pn_qwen4exp_cuda *g, int k);
 
 /**
  * The full logits row of sequence seq from the last call that returned top-k rows (its row is
- * still on the engram dies until the next step, prefill or pipelined call): the sampler's dense
+ * still on the lm_head dies until the next step, prefill or pipelined call): the sampler's dense
  * refill (pn_sampling_params.dense_row) for a row its top-k cannot decide.
  *
  * @param out  out [n_vocab]
@@ -376,6 +376,30 @@ int pn_qwen4exp_cuda_commit(pn_qwen4exp_cuda *g, int seq, int n_accept);
  * Thread-safe: no. Reentrant: no. Signal-safe: no
  */
 uint64_t pn_qwen4exp_cuda_seq_digest(pn_qwen4exp_cuda *g, int seq);
+
+/** Parts of pn_qwen4exp_cuda_weight_digest. */
+enum { PN_Q4C_WD_HC, PN_Q4C_WD_GDN, PN_Q4C_WD_QSA, PN_Q4C_WD_MOE, PN_Q4C_WD_EXPERTS, PN_Q4C_WD_PARTS };
+
+/**
+ * Test probe: a digest (FNV-1a 64) of the device bytes of one part of trunk layer il's weights on
+ * rank p (HC mixers, GDN, QSA, router + shared expert, routed experts); il == n_layer: the head
+ * (its HC mixer under PN_Q4C_WD_HC, lm_head under PN_Q4C_WD_MOE). Two loads with equal digests
+ * hold equal weights.
+ * @return  The digest (the empty digest when the rank holds none of that part), or 0 (bad il / p,
+ *          host memory)
+ * Thread-safe: no. Reentrant: no. Signal-safe: no
+ */
+uint64_t pn_qwen4exp_cuda_weight_digest(pn_qwen4exp_cuda *g, int il, int p, int part);
+
+/**
+ * Test probe: layer il rank p's grouped experts (gate_all, up_all, down_all) now against the bytes
+ * kept at upload (PN_QWEN4_WKEEP="il:p"): for each, diff[i] = { bytes differing, first, last
+ * differing offset, buffer bytes, kept byte at first, byte now at first }. restore: then write the
+ * kept bytes back to the device.
+ * @return  0, or -1 when nothing was kept for il, p (or host memory)
+ * Thread-safe: no. Reentrant: no. Signal-safe: no
+ */
+int pn_qwen4exp_cuda_expert_check(pn_qwen4exp_cuda *g, int il, int p, size_t diff[3][6], int restore);
 
 /** 1 when the handle has the MTP head (opts.mtp), else 0. */
 int pn_qwen4exp_cuda_has_mtp(const pn_qwen4exp_cuda *g);

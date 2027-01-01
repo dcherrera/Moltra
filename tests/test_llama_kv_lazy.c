@@ -8,6 +8,11 @@
  *         eager one (the CPU path writes and reads the ring), again after the reset, with nothing
  *         resident after pn_state_reset.
  *
+ * CUDA build (one die, tests/run_die_tests.sh): the die arm (attention on the die) takes the lazy ring
+ * at load by itself and its passes leave it unwritten (the die holds the KV); the host arm
+ * (PN_LLAMA_CUDA_HOST_ATTN=1: attention on the host) writes and reads it as the CPU path does.
+ * Red proof: -DPN_LLAMA_CUDA_RED=10 keeps a die-resident load's host ring eager (the die arm fails).
+ *
  * Residency is read with mincore(2). No child processes.
  *
  * @status Done.
@@ -106,7 +111,9 @@ static int transcribe(pn_model *m, pn_state *st, const float *pcm, size_t n, cha
     return t;
 }
 
-static void test_asr(const float *pcm, size_t n)
+/* die: attention on the die (a CUDA build's default load), else on the host (the CPU, or the die's
+ * PN_LLAMA_CUDA_HOST_ATTN=1 arm). */
+static void test_asr(const float *pcm, size_t n, int die)
 {
     char path[256];
     snprintf(path, sizeof path, "%s/tiny-qwen3asr.gguf", DIR);
@@ -114,6 +121,12 @@ static void test_asr(const float *pcm, size_t n)
     check(m != NULL, "the tiny Qwen3-ASR model loads");
     if (!m)
         return;
+#ifdef USE_CUDA
+    check(pn_llama_cuda_attention_on_die(m) == die, die ? "attention on the die" : "attention on the host");
+#endif
+    check(m->config.host_kv_lazy == die, die ? "the die-resident load takes a lazy ring by itself"
+                                             : "a host-attention load keeps the eager ring");
+    m->config.host_kv_lazy = 0;   /* the eager reference */
     uint64_t eager_bytes = pn_session_host_bytes(&m->config);
     pn_state *st = pn_state_new(m);
     char want[2048] = "", got[2048] = "", again[2048] = "";
@@ -138,7 +151,10 @@ static void test_asr(const float *pcm, size_t n)
     printf("  eager %d tokens \"%.50s\"\n  lazy  %d tokens \"%.50s\"\n", wn, want, gn, got);
     check(gn == wn && strcmp(got, want) == 0, "the same transcript with a lazy ring");
     check(an == wn && strcmp(again, want) == 0, "and again after the reset inside the next pass");
-    check(used > 0, "the CPU path wrote the ring (the comparison reads it)");
+    if (die)
+        check(used == 0, "the die holds the KV: the passes leave the host ring unwritten");
+    else
+        check(used > 0, "the host path wrote the ring (the comparison reads it)");
     pn_state_reset(st);
     check(resident(kv) == 0, "nothing resident after pn_state_reset");
     pn_state_free(st);
@@ -156,8 +172,19 @@ int main(void)
     for (size_t i = 0; pcm && i < n; i++)
         pcm[i] = 0.3f * sinf(2.0f * 3.14159265f * 220.0f * (float)i / SR) +
                  0.1f * sinf(2.0f * 3.14159265f * 1250.0f * (float)i / SR) * (float)(i % 4000) / 4000.0f;
+#ifdef USE_CUDA
+    if (pcm) {
+        printf(" die arm\n");
+        test_asr(pcm, n, 1);
+        printf(" host-attention arm\n");
+        setenv("PN_LLAMA_CUDA_HOST_ATTN", "1", 1);
+        test_asr(pcm, n, 0);
+        unsetenv("PN_LLAMA_CUDA_HOST_ATTN");
+    }
+#else
     if (pcm)
-        test_asr(pcm, n);
+        test_asr(pcm, n, 0);
+#endif
     free(pcm);
     printf(g_failed ? "test_llama_kv_lazy: FAILED\n" : "test_llama_kv_lazy: all passed\n");
     return g_failed;

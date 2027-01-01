@@ -279,6 +279,7 @@ argus_build.log
 build_65.log
 tests/test_qwen4exp_slots
 tests/qwen4exp_slots_k80
+tests/k80_die_retention
 tests/test_qwen4exp_slots_cuda
 
 # Inkling 2 Mini CPU reference test binaries

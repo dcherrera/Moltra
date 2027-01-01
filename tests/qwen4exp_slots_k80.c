@@ -13,7 +13,7 @@
  *         |log-prob delta| of the reference's id. Lines "REFHASH conv=c .. hash=.." (FNV of the
  *         reference's logits rows: equal across two builds iff their one-token steps agree to the
  *         bit), "GATE conv=c L=.. bits=a/b flips=f ties=t lp_max=..", "GATE_RULE PASS|FAIL"
- *         (every row bit-identical).
+ *         (every row bit-identical). $QWEN4EXP_WHASH=1: then "WHASH .." (weight digests, as taps).
  *   tput  max(slots) sequences prefilled to L_TP tokens each; for each N in slots: n_gen batched
  *         steps of sequences 0..N-1 (greedy per row), timed; N = 1 also through the one-token
  *         step. Lines "TPUT N=.. ms/step=.. agg_tok/s=.. slot_tok/s=..", "SOLO ms/token=..".
@@ -57,12 +57,20 @@
  *         ordered on the dies' streams) off vs on with direct / graph / megakernel segments, graph
  *         mode's schedule, then the pipelined step at N = 2, 4: every row hashes as direct's;
  *         "DX phase=.. arm=.. tok/s=..", "DX pipe N=.. arm=..", "DX_RULE PASS|FAIL".
+ *   taps  (handle built with taps) conversation 0's lens[0] ids prefilled, then n_gen one-token
+ *         steps; after the prefill and after each step every trunk layer's residual and the logits
+ *         go to the file $QWEN4EXP_TAPS (raw floats). With $QWEN4EXP_TAPS_REF (an earlier taps file,
+ *         e.g. another layout's) each point prints "TAPS at=.. first_layer=.. max_rel=..": the
+ *         first layer that is not bit-identical (-1: none) and "TAPS_DIFF .." (where it differs),
+ *         and "TAPS_RULE PASS|FAIL". $QWEN4EXP_WHASH=1: first "WHASH il=.. p=.." (weight digests).
+ *         $PN_QWEN4_WKEEP="il:p": "WKEEP .." (those experts now vs at upload); $QWEN4EXP_WKEEP_WATCH=S: then
+ *         restored and checked once a second for S seconds, "WWATCH t=.." on each change.
  * Every mode prints the per-sequence bytes on the fullest trunk die and each die's used MiB.
  * Argus Assay lines: gate_bits_rows / gate_rows / gate_flips / gate_ties / gate_lp_max (results);
  * agg_tps / slot_tps / step_ms at step=N; solo_tps; fit_seqs, seq_mib, die<i>_mib (results);
  * pipe: slots_tps / pipe_tps at step=N, pipe_diff (result).
  * Usage: qwen4exp_slots_k80 <model.gguf> <engram.gguf> <prompt_ids>
- *        <mode gate|tput|fit|pipe|graph|pgraph|megak|pmegak|dx> <cap>
+ *        <mode gate|tput|fit|pipe|graph|pgraph|megak|pmegak|dx|taps> <cap>
  *        <lens a,b,..> <n_gen> <slots a,b,..> <chunk> <dies a,b,c,d,e,f>
  *   gate, graph, megak: lens = the conversations' prompt lengths; tput, pipe, pgraph, pmegak:
  *   lens[0] = L_TP;
@@ -75,6 +83,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "../src/formats/gguf.h"
 #include "../src/formats/gguf_ingot.h"
@@ -251,6 +260,8 @@ static int gate_batched(run_ctx *r, int n_conv, const uint32_t *gen, const float
     return ok ? 0 : -1;
 }
 
+static void print_whash(run_ctx *r);
+
 static int run_gate(run_ctx *r, const int *lens, int n_conv) {
     const size_t V = (size_t)r->V;
     int max_len = 0;
@@ -295,6 +306,7 @@ static int run_gate(run_ctx *r, const int *lens, int n_conv) {
         printf("GATE_RULE %s (every row bit-identical to the conversation alone)\n",
                all.bits == all.rows ? "PASS" : "FAIL");
     }
+    print_whash(r);   /* after the run: a weight byte that flipped during it stays flipped */
     free(ids);
     free(gen);
     free(want);
@@ -968,6 +980,134 @@ static int run_pmegak(run_ctx *r, int L, const int *slots, int n_slots) {
 
 /* ---- dx mode: the device hand-off (stream-ordered cross-die copies) off vs on ---- */
 
+/* One taps point (after the prefill, or after step at): every trunk layer's residual, then the logits,
+ * written to out; against ref (same layout of floats) the first layer not bit-identical and the
+ * largest relative difference over the point. 0 equal (or no ref), 1 differs, -1 error. */
+static int taps_point(run_ctx *r, int at, const float *lg, FILE *out, FILE *ref, float *buf) {
+    const pn_qwen4exp_hparams *hp = &r->m->hp;
+    const size_t hcd = (size_t)hp->hc_count * (size_t)hp->n_embd;
+    int first = -1;
+    double rel = 0;
+    for (int il = 0; il <= hp->n_layer; il++) {   /* il == n_layer: the logits */
+        const float *x = il < hp->n_layer ? pn_qwen4exp_cuda_layer_out(r->g, il) : lg;
+        const size_t n = il < hp->n_layer ? hcd : (size_t)r->V;
+        if (!x || fwrite(x, sizeof(float), n, out) != n)
+            return -1;
+        if (!ref)
+            continue;
+        if (fread(buf, sizeof(float), n, ref) != n)
+            return -1;
+        double dmax = 0, xmax = 0;
+        for (size_t i = 0; i < n; i++) {
+            dmax = fmax(dmax, fabs((double)x[i] - (double)buf[i]));
+            xmax = fmax(xmax, fabs((double)buf[i]));
+        }
+        if (first < 0 && memcmp(x, buf, n * sizeof(float)) != 0) {
+            first = il;   /* where it differs: the count, then up to 8 runs of float positions */
+            size_t nd = 0;
+            char runs[256] = "";
+            int nr = 0;
+            for (size_t i = 0; i < n; i++) {
+                if (memcmp(&x[i], &buf[i], sizeof(float)) == 0)
+                    continue;
+                size_t j = i;
+                while (j + 1 < n && memcmp(&x[j + 1], &buf[j + 1], sizeof(float)) != 0)
+                    j++;
+                if (nr++ < 8) {
+                    const size_t ln = strlen(runs);
+                    snprintf(runs + ln, sizeof(runs) - ln, " %zu-%zu", i, j);
+                }
+                nd += j - i + 1;
+                i = j;
+            }
+            printf("TAPS_DIFF at=%d layer=%d n=%zu of %zu runs=%d:%s\n", at, il, nd, n, nr, runs);
+        }
+        rel = fmax(rel, xmax > 0 ? dmax / xmax : dmax);
+    }
+    if (ref)
+        printf("TAPS at=%d first_layer=%d max_rel=%.3e%s\n", at, first, rel,
+               first == hp->n_layer ? " (logits only)" : "");
+    return first >= 0;
+}
+
+/* taps mode: conversation 0's lens[0] ids prefilled, then n_gen greedy one-token steps; a taps point
+ * after the prefill and after each step. */
+/* $QWEN4EXP_WHASH=1: every layer's weight digests, per rank ("WHASH il=.. p=.."; il = n_layer is the head). */
+static void print_whash(run_ctx *r) {
+    const pn_qwen4exp_hparams *hp = &r->m->hp;
+    const char *wh = getenv("QWEN4EXP_WHASH");
+    for (int il = 0; wh && wh[0] == '1' && il <= hp->n_layer; il++)
+        for (int p = 0; p < 2 * PN_QWEN4EXP_CUDA_MAX_STAGES; p++) {
+            uint64_t d[PN_Q4C_WD_PARTS];
+            for (int part = 0; part < PN_Q4C_WD_PARTS; part++)
+                d[part] = pn_qwen4exp_cuda_weight_digest(r->g, il, p, part);
+            if (!d[0])
+                break;   /* past the last rank */
+            printf("WHASH il=%d p=%d hc=%016llx gdn=%016llx qsa=%016llx moe=%016llx exp=%016llx\n", il, p,
+                   (unsigned long long)d[0], (unsigned long long)d[1], (unsigned long long)d[2],
+                   (unsigned long long)d[3], (unsigned long long)d[4]);
+        }
+}
+
+static int run_taps(run_ctx *r, const int *lens) {
+    const char *path = getenv("QWEN4EXP_TAPS"), *rpath = getenv("QWEN4EXP_TAPS_REF");
+    const pn_qwen4exp_hparams *hp = &r->m->hp;
+    const size_t hcd = (size_t)hp->hc_count * (size_t)hp->n_embd;
+    const size_t big = hcd > (size_t)r->V ? hcd : (size_t)r->V;
+    FILE *out = path ? fopen(path, "wb") : NULL, *ref = rpath ? fopen(rpath, "rb") : NULL;
+    uint32_t *ids = malloc((size_t)lens[0] * sizeof(uint32_t));
+    float *lg = malloc((size_t)r->V * sizeof(float)), *buf = malloc(big * sizeof(float));
+    print_whash(r);
+    const char *wk = getenv("PN_QWEN4_WKEEP");   /* "il:p": that layer-rank's experts now vs at upload */
+    const char *ww = getenv("QWEN4EXP_WKEEP_WATCH");   /* seconds: restore, then check once a second */
+    const int watch = ww ? atoi(ww) : 0;
+    int ki = -1, kp = -1;
+    size_t kd[3][6];
+    if (wk && sscanf(wk, "%d:%d", &ki, &kp) == 2 && pn_qwen4exp_cuda_expert_check(r->g, ki, kp, kd, watch > 0) == 0) {
+        for (int i = 0; i < 3; i++)
+            printf("WKEEP il=%d p=%d %s: %zu bytes differ (first %zu last %zu of %zu; kept 0x%02zx now 0x%02zx)\n",
+                   ki, kp, i == 0 ? "gate" : i == 1 ? "up" : "down", kd[i][0], kd[i][1], kd[i][2], kd[i][3],
+                   kd[i][4], kd[i][5]);
+        for (int t = 1; t <= watch; t++) {   /* idle: nothing of ours runs on the dies */
+            sleep(1);
+            if (pn_qwen4exp_cuda_expert_check(r->g, ki, kp, kd, 1) != 0)
+                break;
+            if (kd[0][0] + kd[1][0] + kd[2][0])
+                printf("WWATCH t=%d s: differ again: gate %zu up %zu (first %zu, 0x%02zx -> 0x%02zx) down %zu\n", t,
+                       kd[0][0], kd[1][0], kd[1][1], kd[1][4], kd[1][5], kd[2][0]);
+        }
+        if (watch)
+            printf("WWATCH done (%d s)\n", watch);
+    } else if (wk) {
+        printf("WKEEP %s: nothing kept\n", wk);
+    }
+    int ok = out && (!rpath || ref) && ids && lg && buf && pn_qwen4exp_cuda_seqs(r->g, 1) == 0 &&
+             prefill_seq(r, 0, 0, lens[0], ids, lg) == 0;
+    int diff = 0;
+    if (!out)
+        fprintf(stderr, "taps: set QWEN4EXP_TAPS to an output file\n");
+    for (int at = 0; ok && at <= r->n_gen; at++) {
+        if (at > 0) {
+            float gap;
+            double lp;
+            ok = pn_qwen4exp_cuda_step(r->g, (uint32_t)top(lg, r->V, &gap, 0, &lp), lg, NULL) == 0;
+        }
+        const int d = ok ? taps_point(r, at, lg, out, ref, buf) : -1;
+        ok = d >= 0;
+        diff |= d > 0;
+    }
+    if (ref)
+        printf("TAPS_RULE %s\n", ok && !diff ? "PASS" : "FAIL");
+    if (out)
+        fclose(out);
+    if (ref)
+        fclose(ref);
+    free(ids);
+    free(lg);
+    free(buf);
+    return ok && !diff ? 0 : -1;
+}
+
 /* lens as graph mode. Arms (each from the same checkpoints, the graph mode's schedule): direct,
  * graph (capture, replay), megakernel (record, replay), each with the hand-off off then on; every
  * row must hash as the first arm's. Then the pipelined step at N = 2 and 4 (L = lens[0] / 2,
@@ -1152,6 +1292,7 @@ int main(int argc, char **argv) {
     o.kv_type = kv_type;
     o.chunk = chunk;
     o.cap = cap;
+    o.taps = strcmp(mode, "taps") == 0;
     const double t0 = now();
     run_ctx r = { m, pn_qwen4exp_cuda_new(m, &o), file, nf, m->hp.n_vocab, chunk, n_gen };
     if (!r.g) {
@@ -1188,6 +1329,8 @@ int main(int argc, char **argv) {
         rc = run_pmegak(&r, lens[0], slots, ns);
     else if (strcmp(mode, "dx") == 0)
         rc = run_dx(&r, lens, nl);
+    else if (strcmp(mode, "taps") == 0)
+        rc = run_taps(&r, lens);
     print_dies(dies, 1);
     printf("RESULT %s\n", rc == 0 ? "PASS" : "FAIL");
     pn_qwen4exp_cuda_free(r.g);

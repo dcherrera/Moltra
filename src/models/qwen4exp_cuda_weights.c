@@ -560,6 +560,20 @@ int pn_q4c_shards_upload(pn_q4c *g) {
     return rc;
 }
 
+/* Probe: PN_QWEN4_WKEEP="il:p" keeps that layer-rank's grouped expert bytes as uploaded (read back
+ * at once), for pn_qwen4exp_cuda_expert_check. */
+static void experts_keep(pn_q4c_moe *d, fc_cuda_ctx *ctx, int p, int il) {
+    const char *e = getenv("PN_QWEN4_WKEEP");
+    int ki = -1, kp = -1;
+    if (!e || sscanf(e, "%d:%d", &ki, &kp) != 2 || ki != il || kp != p || !d->grouped)
+        return;
+    fc_buffer *b[3] = { d->gate_all, d->up_all, d->down_all };
+    fc_sync_ctx(ctx);
+    for (int i = 0; i < 3; i++)
+        if ((d->keep[i] = malloc(fc_buffer_size(b[i]) ? fc_buffer_size(b[i]) : 1)) != NULL)
+            fc_buffer_to_cpu_n(b[i], d->keep[i], fc_buffer_size(b[i]));
+}
+
 /* Layer il (the MTP block at n_layer) on rank p: both HC mixers whole, the block and the MoE as
  * the rank's split. */
 static int layer_upload(pn_q4c *g, int p, int il) {
@@ -583,6 +597,7 @@ static int layer_upload(pn_q4c *g, int p, int il) {
     if (pn_q4c_moe_upload(g, d->ctx, p, il, &d->moe) != 0)
         return -1;
     pn_q4c_ledger_add(g, d->ctx, PN_Q4C_MEM_MOE, mark);
+    experts_keep(&d->moe, d->ctx, p, il);
     return 0;
 }
 
