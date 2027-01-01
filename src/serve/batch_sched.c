@@ -2832,7 +2832,8 @@ int bs_slot_finalize(pn_batch_sched *sched, int idx)
     memcpy(sl->hist, sl->ct, (size_t)n_ctx * sizeof(uint32_t));
     sl->hist_n = n_ctx;
     bs_slot_publish_projections(sl, n_ctx);
-    snprintf(sl->sid, sizeof(sl->sid), "%s", sl->armed_sid);
+    _Static_assert(sizeof(sl->sid) == sizeof(sl->armed_sid), "sid and armed_sid are one size");
+    memcpy(sl->sid, sl->armed_sid, sizeof(sl->sid));   /* two fields of one slot (gcc's -Wrestrict cannot tell) */
     sl->armed_sid[0] = '\0';   /* consumed */
     pthread_mutex_unlock(&sched->mu);
     return 0;

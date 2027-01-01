@@ -250,7 +250,7 @@ static void chunk_partial(uint32_t row, uint32_t first, uint32_t end, partial *o
 static void merge_by_plan(const pn_tt_attn_splitk_geometry *g, const pn_tt_attn_splitk_plan *plan,
                           uint32_t row, uint32_t live, uint32_t drop, double *out)
 {
-    partial acc, part;
+    partial acc = { 0 }, part;
     int first = 1;
 
     for (uint32_t d = 0; d < plan->chunk_count; d++) { /* group 0's slots */

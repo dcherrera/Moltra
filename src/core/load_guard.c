@@ -110,7 +110,8 @@ int pn_load_guard_cpu_host_fit(const char *path)
     if (pn_host_admit_check(need, what, "use a smaller quant or model, or free host memory",
                             why, sizeof(why)) == 0)
         return 0;
-    snprintf(msg, sizeof(msg), "host RAM: %s", why);
+    if (snprintf(msg, sizeof(msg), "host RAM: %s", why) >= (int)sizeof(msg))
+        memcpy(msg + sizeof(msg) - 4, "...", 4);   /* cut to the refusal buffer: say so */
     set_load_refusal(msg);
     return -1;
 }
@@ -131,9 +132,10 @@ void pn_load_guard_refuse_accel(const char *path, const int *dies, int n_dies)
         snprintf(why, sizeof(why), "%s did not take it (upload failed, no device visible, or "
                  "no accelerator forward for this architecture)", where);
     char msg[PN_LOAD_REFUSAL_LEN];
-    snprintf(msg, sizeof(msg), "%s not loaded: %s. No CPU fallback: try a smaller context, "
-             "fewer users or a smaller quant (--cpu runs it on the host CPU)",
-             base_name(path), why);
+    if (snprintf(msg, sizeof(msg), "%s not loaded: %s. No CPU fallback: try a smaller context, "
+                 "fewer users or a smaller quant (--cpu runs it on the host CPU)",
+                 base_name(path), why) >= (int)sizeof(msg))
+        memcpy(msg + sizeof(msg) - 4, "...", 4);   /* cut to the refusal buffer: say so */
     set_load_refusal(msg);
 }
 

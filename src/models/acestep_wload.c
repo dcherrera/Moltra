@@ -129,7 +129,9 @@ int pn_ace_w_linear(pn_ace_owner *o, pn_gguf_file *f, const char *prefix, int ou
 {
     char name[192];
     const pn_gguf_tensor_info *ti;
-    snprintf(name, sizeof(name), "%s.weight", prefix);
+    const int nw = snprintf(name, sizeof(name), "%s.weight", prefix);
+    if (nw < 0 || (size_t)nw >= sizeof(name))   /* a cut name would look up another tensor */
+        return -1;
     const void *d = pn_ace_w_tensor(f, name, (uint64_t)in, (uint64_t)out, 0, &ti);
     if (!d)
         return -1;

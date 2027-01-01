@@ -63,6 +63,15 @@ static uint32_t tz_rng(uint32_t *s) {
     return *s >> 8;
 }
 
+/* `base` + `sfx` into n: a name too long for n fails the test (cut, it would name another tensor). */
+static inline const char *tz_name(char *n, size_t cap, const char *base, const char *sfx) {
+    if (snprintf(n, cap, "%s%s", base, sfx) >= (int)cap) {
+        fprintf(stderr, "tensor name too long: %s%s\n", base, sfx);
+        exit(1);
+    }
+    return n;
+}
+
 /* Round to bf16 (nearest even). */
 static uint16_t tz_bf16(float f) {
     uint32_t x;
@@ -104,19 +113,19 @@ static const float *tz_get(const tz_model *m, const char *name) {
 /* A linear `out` x `in` (GGUF dims in, out) at 1/sqrt(in) scale, plus `.bias` when asked. */
 static void tz_lin(tz_model *m, const char *base, int out, int in, int bias) {
     char n[96];
-    snprintf(n, sizeof(n), "%s.weight", base);
+    tz_name(n, sizeof(n), base, ".weight");
     tz_add(m, n, 2, (uint64_t)in, (uint64_t)out, 0, 0, 0.0f, 1.7f / sqrtf((float)in));
     if (bias) {
-        snprintf(n, sizeof(n), "%s.bias", base);
+        tz_name(n, sizeof(n), base, ".bias");
         tz_add(m, n, 1, (uint64_t)out, 0, 0, 0, 0.0f, 0.1f);
     }
 }
 
 static void tz_conv(tz_model *m, const char *base, int out, int in, int k) {
     char n[96];
-    snprintf(n, sizeof(n), "%s.weight", base);
+    tz_name(n, sizeof(n), base, ".weight");
     tz_add(m, n, 4, (uint64_t)k, (uint64_t)k, (uint64_t)in, (uint64_t)out, 0.0f, 1.7f / sqrtf((float)(in * k * k)));
-    snprintf(n, sizeof(n), "%s.bias", base);
+    tz_name(n, sizeof(n), base, ".bias");
     tz_add(m, n, 1, (uint64_t)out, 0, 0, 0, 0.0f, 0.1f);
 }
 
@@ -319,8 +328,9 @@ static int tz_write(const tz_model *m, const char *path, const char *skip) {
     return rc;
 }
 
-/* The text encoder alone as a plain F32 Qwen3 GGUF (the same values), for comparing paths. */
-static int tz_write_qwen3(const tz_model *m, const char *path) {
+/* The text encoder alone as a plain F32 Qwen3 GGUF (the same values), for comparing paths. Inline: not
+ * every test that includes this compares paths. */
+static inline int tz_write_qwen3(const tz_model *m, const char *path) {
     ft_gguf_kv_buffer kv = { 0 };
     ft_gguf_kv_add_string(&kv, "general.architecture", "qwen3");
     tz_te_kv(&kv, "qwen3");

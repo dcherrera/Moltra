@@ -703,7 +703,9 @@ static int merge_piece(pn_asr_result *all, const pn_asr_result *p, int first)
     last = last ? last + 1 : all->language;
     if (p->language[0] && strcmp(last, p->language) != 0) {
         size_t l = strlen(all->language);
-        snprintf(all->language + l, sizeof(all->language) - l, "%s%s", l ? "," : "", p->language);
+        if (snprintf(all->language + l, sizeof(all->language) - l, "%s%s", l ? "," : "", p->language) >=
+            (int)(sizeof(all->language) - l))
+            all->language[l] = '\0';   /* no room: the list keeps whole languages only */
     }
     all->no_speech = (first || all->no_speech) && p->no_speech;
     all->n_tokens += p->n_tokens;

@@ -82,6 +82,27 @@ jobs:
         if: matrix.shard == 4
         run: make -j4 PORTABLE=1 USE_BLAS=1 libmoltra.a >build/lib_build.log 2>&1 && sh tests/lib_names.sh || { tail -50 build/lib_build.log; exit 1; }
 
+  # gcc 15 with -Werror over the binary and every host test (compile only), in Ubuntu 26.04,
+  # whose compiler it is: it refuses code that clang and the runner's gcc pass. Locally:
+  # scripts/pre_pr_check.sh step 5 (GCC_WERROR=1), in a scratch checkout.
+  gcc15-werror:
+    name: gcc 15 -Werror
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    timeout-minutes: 40
+    steps:
+      - name: Tools (gcc 15, make, git, OpenBLAS headers)
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends gcc-15 make git ca-certificates libopenblas-dev perl
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: gcc 15 -Werror (scripts/gcc15_check.sh)
+        run: git config --global --add safe.directory "$PWD" && GCC_WERROR=1 sh scripts/gcc15_check.sh .
+
   # The required check: its name is what branch protection matches.
   host-tests-ubuntu:
     name: host-tests (ubuntu-latest)

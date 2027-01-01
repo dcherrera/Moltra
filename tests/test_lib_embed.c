@@ -94,7 +94,7 @@ static int write_tiny(const char *path)
     do {                                                                                                         \
         bufs[n] = (data);                                                                                        \
         t[n] = (ft_gguf_write_tensor){ (nm), (b) > 1 ? 2u : 1u, { (a), (b), 1, 1 }, 0u /* F32 */, bufs[n],     \
-                                       (uint64_t)(a) * (b) * 4 };                                                  \
+                                       (uint64_t)(a) * (b) * 4, NULL, NULL };                                    \
         n++;                                                                                                     \
     } while (0)
     TENSOR("token_embd.weight", D, V, noise((size_t)D * V, 1, 0.5f));

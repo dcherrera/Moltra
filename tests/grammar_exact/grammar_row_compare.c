@@ -16,7 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define GRC_TEXT 12
+#define GRC_TEXT 16
 
 static char *g_texts;              /* n_vocab texts of GRC_TEXT bytes: "@@<id>" */
 static int g_texts_n;

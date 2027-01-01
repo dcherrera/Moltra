@@ -87,11 +87,13 @@ static int mixw_add_q_halves(pn_qwen35_tt_mixw_census *c, const pn_qwen35_tt_mix
 {
     char name[PN_QWEN35_TT_MIXW_NAME_BYTES];
 
-    snprintf(name, sizeof(name), "%s (Q half)", placement_prefix);
+    if (snprintf(name, sizeof(name), "%s (Q half)", placement_prefix) >= (int)sizeof(name))
+        return -1;   /* a cut name would name another placement */
     if (mixw_add(c, name, group, NULL, s->embd_tiles, s->head_tiles, 1u,
                  PN_TT_MIXW_PLACE_STAGED) != 0)
         return -1;
-    snprintf(name, sizeof(name), "%s (gate half)", placement_prefix);
+    if (snprintf(name, sizeof(name), "%s (gate half)", placement_prefix) >= (int)sizeof(name))
+        return -1;
     return mixw_add(c, name, group, NULL, s->embd_tiles, s->head_tiles, 1u,
                     PN_TT_MIXW_PLACE_STAGED);
 }

@@ -187,7 +187,7 @@ static void check_determinism(pn_model *m, pn_state *s, const ref_set *r, const 
     printf("determinism:\n");
     size_t bytes = (size_t)r->n_texts * r->dim * sizeof(float);
     float *rev = malloc(bytes), *again = malloc(bytes);
-    int order[MAX_TEXTS];
+    int order[MAX_TEXTS] = { 0 };
     for (int i = 0; i < r->n_texts; i++) order[i] = r->n_texts - 1 - i;
     embed_all(m, s, r, order, rev);
     CHECK(memcmp(fwd, rev, bytes) == 0, "reverse order changed a vector");
