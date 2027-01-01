@@ -140,14 +140,21 @@ static void run_calls(asr_gang *g, gang_call **calls, int n)
     }
     if (ne > 0)
         run_encodes(enc, ne);
-    if (k == 0)
+    if (k == 0) {
+        g->most = ne > g->most ? ne : g->most;
         return;
+    }
+    int steps = 0;
+    for (int i = 0; i < k; i++)
+        steps += seqs[i].n == 1 && seqs[i].from < 0;
     pn_llama_rows_multi(g->model, seqs, k);
     for (int i = 0; i < k; i++) {
         *rows[i]->seq = seqs[i];
         rows[i]->rc = seqs[i].rc;
     }
-    g->most = k > g->most ? k : g->most;
+    int most = steps > k - steps ? steps : k - steps;   /* the larger stacked call: steps, or prompt rows */
+    most = ne > most ? ne : most;
+    g->most = most > g->most ? most : g->most;
 }
 
 /* Until every member has a call posted, or calls have waited GANG_WAIT_US with no new one (the rest are busy on
@@ -296,6 +303,13 @@ void asr_gang_leave(asr_gang *g)
     pthread_mutex_lock(&g->mu);
     g->members--;
     pthread_cond_signal(&g->cv_post);
+    pthread_mutex_unlock(&g->mu);
+}
+
+void asr_gang_set_wait_us(asr_gang *g, long us)
+{
+    pthread_mutex_lock(&g->mu);
+    g->wait_us = us >= 0 && us < 1000000 ? us : 1000000;
     pthread_mutex_unlock(&g->mu);
 }
 

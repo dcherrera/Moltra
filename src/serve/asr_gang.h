@@ -42,7 +42,10 @@ void asr_gang_enter(asr_gang *g);
 /** Leave the round (the thread's device hook is cleared). */
 void asr_gang_leave(asr_gang *g);
 
-/** Rounds run and the largest stacked call so far (tests and the trace). */
+/** How long posted calls wait for members busy on the host (PN_ASR_GANG_WAIT_US at creation; tests). */
+void asr_gang_set_wait_us(asr_gang *g, long us);
+
+/** Rounds run and the largest stacked call so far: steps, prompt rows or encoders of that many sessions (tests). */
 void asr_gang_stats(const asr_gang *g, unsigned long *rounds, int *most_stacked);
 
 #endif /* PN_ASR_GANG_H */

@@ -180,9 +180,14 @@ int main(void)
     }
     check(ok && !same(&alone[0].out, &alone[1].out), "each dictation alone: several live passes, different texts");
 
+    setenv("PN_ASR_GANG_WAIT_US", "1000000", 1);   /* a step waits for every member: the calls meet and stack */
     asr_gang *g = asr_gang_for(g_m, &g_model_lock, take, give);
     check(g != NULL, "the model has a gang");
-    if (g) {
+    for (int pass = 0; g && pass < 2; pass++) {
+        if (pass == 1) {   /* no waiting: other calls share each step; the texts stay the same */
+            setenv("PN_ASR_GANG_WAIT_US", "0", 1);
+            asr_gang_set_wait_us(g, 0);
+        }
         pthread_t th[N_DICT];
         int started[N_DICT] = { 0 };
         for (int i = 0; i < N_DICT; i++) {
@@ -195,17 +200,18 @@ int main(void)
         unsigned long rounds = 0;
         int most = 0;
         asr_gang_stats(g, &rounds, &most);
-        printf("  %lu rounds, the largest stacked call %d sequences, encoders %s\n", rounds, most,
-               stacks ? "stacked where their calls meet" : "one at a time");
+        printf("  %s: %lu rounds, the largest stacked call %d sessions\n", pass ? "no wait" : "wait for all", rounds,
+               most);
         for (int i = 0; i < N_DICT; i++) {
             int eq = started[i] && !ganged[i].err && same(&ganged[i].out, &alone[i].out);
             printf("  %c in rounds: %d live texts, finish \"%.40s\"%s\n", 'A' + i, ganged[i].out.n,
                    ganged[i].out.finish ? ganged[i].out.finish : "(none)", eq ? "" : " (differs from alone)");
             ok &= eq;
         }
-        check(ok, "three dictations at once in rounds: each = alone, byte for byte");
-        if (stacks)
-            check(most >= 2, "their rows ran stacked (a call held 2 or more sequences)");
+        check(ok, pass ? "rounds that do not wait: each = alone, byte for byte"
+                       : "three dictations at once in rounds: each = alone, byte for byte");
+        if (stacks && pass == 0)
+            check(most >= 2, "their steps, rows or encoders ran stacked (a call of one kind held 2 or more sessions)");
         for (int i = 0; i < N_DICT; i++)
             transcript_free(&ganged[i].out);
     }
