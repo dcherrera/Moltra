@@ -7,7 +7,7 @@
  *         table's scratch: exact, half the memory of F32), the text encoder's layers on the same context (a lazy
  *         BF16 view uploaded layer by layer, every row out of the on-die prefill), the 5 Hz LM there too (BF16 as
  *         stored, its tied head on the die: full logits back per token; its layers on warp-per-row matvecs; both CFG
- *         rows' KV resident, dropped after the plan), the Oobleck VAE on the CUDA vocoder table in 256-frame tiles
+ *         rows' KV resident, dropped after the plan), the Oobleck VAE on the CUDA vocoder table in 512-frame tiles
  *         (PN_ACE_VAE_CHUNK=<frames>: another tile, for a measurement).
  *
  * @status None
@@ -40,7 +40,7 @@ int pn_ace_backend_cuda(int die, pn_ace_backend *be, char *err, size_t cap)
 #include "llama_cuda_internal.h"
 #include "vocoder_ops_cuda.h"
 
-#define ACE_DIE_VAE_CHUNK 256  /* latent frames per VAE tile on a die (spec 8b: three 0.38 GB buffers) */
+#define ACE_DIE_VAE_CHUNK 512  /* latent frames per VAE tile on a die: 1.4 GB scratch, 0.64x a 256 tile's time */
 #define ACE_LM_KV_SETS 2       /* the LM's two CFG rows keep their KV on the die: no hand-back per code */
 
 /* The encoder's layers (BF16 as the view holds them, vectors F32) onto the DiT table's context; no head. */
