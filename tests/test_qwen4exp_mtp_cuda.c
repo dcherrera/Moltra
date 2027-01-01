@@ -25,8 +25,8 @@
  *             with the backlog's restart (the CPU block fed from the first kept row, a zero h before
  *             it) and once catching up (PN_Q4_MTP_KEEP=0, the CPU block fed every row);
  *   layouts - one die, and 2 TP2 stages + 2 engram dies (devices from QWEN4EXP_G3_DEVICES); KV fp32,
- *             f16, Q8_0. The wide build (QWEN4EXP_TINY_WIDE) also 1 stage x 6 ranks when six devices
- *             are listed.
+ *             f16, Q8_0. The wide build (QWEN4EXP_TINY_WIDE): 1 stage x 6 ranks with MTP must be refused
+ *             (MTP runs on at most 2 ranks) when six devices are listed.
  * Build (CUDA host): make USE_CUDA=1 tests/test_qwen4exp_mtp_cuda
  */
 #include "lib/test.h"
@@ -650,11 +650,17 @@ static void test_layouts(void) {
             run_layout(m, 1, 1, 0, kv);
             run_layout(m, 2, 2, 2, kv);
 #ifdef QWEN4EXP_TINY_WIDE
-            /* six ranks in one stage over three boards (QWEN4EXP_G3_DEVICES lists each board's dies in pairs) */
-            if (g_n_dev >= 6)
-                run_layout(m, 1, 6, 0, kv);
-            else
+            /* six ranks in one stage (over three boards) do not run MTP: the layout must be refused */
+            if (g_n_dev >= 6) {
+                const pn_qwen4exp_cuda_opts o6 = layout(1, 6, 0, kv);
+                pn_qwen4exp_cuda *g6 = pn_qwen4exp_cuda_new(m, &o6);
+                printf("  layout 1x6+0, %s KV: %s\n", pn_qwen4exp_kv_name(kv),
+                       g6 ? "NOT refused" : "refused (no MTP over 2 ranks)");
+                ASSERT_TRUE(g6 == NULL);
+                pn_qwen4exp_cuda_free(g6);
+            } else {
                 printf("  layout 1x6: skipped (needs 6 devices)\n");
+            }
 #endif
         }
         run_window(m, 1, 1, 0, 0);
