@@ -382,7 +382,7 @@ static int side_issue(pn_q4c *g, int n) {
 
 static int side_read(pn_q4c *g, int n, float *logits) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
-    if (g->topk && pn_q4c_side_topk(g, n, 1, logits) == 0)
+    if (g->topk && pn_q4c_head_topk(g, n, 1, logits) == 0)
         return 0;
     g->tk_n = 0;   /* full rows: nothing to refill */
     for (int i = 0; i < g->n_shard; i++) {
@@ -451,7 +451,10 @@ int pn_q4c_slots_finish(pn_q4c *g, int cur, int n, float *logits, int all) {
             fc_sync_ctx(g->shard[i].ctx);
     }
     pn_q4c_slog_lap(g, PN_Q4L_DRAIN);
-    for (int p = 0; logits && !g->side && p < g->n_rank; p++)
+    const int trunk_full = logits && !g->side && !(g->topk && pn_q4c_head_topk(g, n, 1, logits) == 0);
+    if (trunk_full)
+        g->tk_n = 0;   /* full rows: nothing to refill */
+    for (int p = 0; trunk_full && p < g->n_rank; p++)
         for (int t = 0; t < n; t++) {
             const size_t vl = (size_t)g->loc[p].vocab;
             fc_buffer *row = row_view(g->die[last][p].slot_logits, t, vl);

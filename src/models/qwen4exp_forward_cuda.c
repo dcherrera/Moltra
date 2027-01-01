@@ -799,9 +799,8 @@ void pn_qwen4exp_cuda_free(pn_qwen4exp_cuda *g) {
 }
 
 int pn_qwen4exp_cuda_set_topk(pn_qwen4exp_cuda *g, int k) {
-    if (!g || k < 0 || k > FC_TOPK_MAX || (k > 0 && !g->side)) {
-        fprintf(stderr, "qwen4exp cuda: set_topk %d: want 0..%d, and the head on the engram dies\n",
-                k, FC_TOPK_MAX);
+    if (!g || k < 0 || k > FC_TOPK_MAX) {
+        fprintf(stderr, "qwen4exp cuda: set_topk %d: want 0..%d\n", k, FC_TOPK_MAX);
         return -1;
     }
     free(g->tk_idx);
@@ -811,7 +810,7 @@ int pn_qwen4exp_cuda_set_topk(pn_qwen4exp_cuda *g, int k) {
     g->topk = 0;
     if (k == 0)
         return 0;
-    const size_t pairs = (size_t)g->n_shard * PN_Q4C_MAX_SEQ * (size_t)k;
+    const size_t pairs = (size_t)pn_q4c_head_topk_parts(g) * PN_Q4C_MAX_SEQ * (size_t)k;
     g->tk_idx = malloc(pairs * sizeof(int));
     g->tk_val = malloc(pairs * sizeof(float));
     if (!g->tk_idx || !g->tk_val)
@@ -1303,11 +1302,8 @@ static int pass(pn_q4c *g, const uint32_t *tokens, int n, float *logits, float *
     pn_q4c_slog_lap(g, PN_Q4L_DRAIN);
     if (hm)
         fc_buffer_to_cpu_n(g->die[last][0].sc.X[cur], hm, (size_t)n * hcd * sizeof(float));
-    if (logits && g->side)
-        pn_q4c_side_read_logits(g, logits);
-    for (int p = 0; logits && !g->side && p < g->n_rank; p++)
-        fc_buffer_to_cpu_n(g->die[last][p].sc.logits, logits + (size_t)g->loc[p].vocab0,
-                           (size_t)g->loc[p].vocab * sizeof(float));
+    if (logits)
+        pn_q4c_head_read_logits(g, logits);
     pn_q4c_slog_lap(g, PN_Q4L_READ);
     if (pn_q4c_mk_check(g) != 0)   /* every die drained: a megakernel abort fails the pass */
         goto fail;

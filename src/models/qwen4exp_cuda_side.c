@@ -12,11 +12,12 @@
  * which computes its vocab rows. The kernels and the rows each computes are the trunk
  * placement's, so the logits are the same bits.
  *
- * Top-k read-back (pn_qwen4exp_cuda_set_topk): each shard reduces its rows to their k largest
+ * Top-k read-back (pn_qwen4exp_cuda_set_topk): each lm_head part (a shard, or with the head on the
+ * trunk a last-stage rank) reduces its rows to their k largest
  * logits on the die (fc_topk_logits_*: compare-only, so the values are the bits; ties by lower
  * id) and only those pairs cross the host link (~0.4 GB/s on the bank: a full row is ~1 MB,
- * ~2.5 ms); the host merges the shards' lists into each row's k largest and writes them at their
- * ids, -inf elsewhere. A shard reports failure (a row with fewer than k finite logits), and the
+ * ~2.5 ms); the host merges the parts' lists into each row's k largest and writes them at their
+ * ids, -inf elsewhere. A part reports failure (a row with fewer than k finite logits), and the
  * caller then reads the full rows.
  *
  * @status None
@@ -187,40 +188,65 @@ int pn_q4c_side_logits(pn_q4c *g, int row) {
     return 0;
 }
 
-/* Row t of n: the shards' pair lists (each in descending value, ties by lower id; shard i's ids
- * below shard i + 1's) merged into the row's k largest, written at their ids, -inf elsewhere. */
+/* The lm_head's parts: the shards with side, else the last stage's ranks; part i's vocab rows
+ * [part_v0, part_v0 + part_vn), part i's ids below part i + 1's. */
+static int head_parts(const pn_q4c *g) { return g->side ? g->n_shard : g->n_rank; }
+
+static fc_cuda_ctx *part_ctx(const pn_q4c *g, int i) {
+    return g->side ? g->shard[i].ctx : g->die[g->n_stage - 1][i].ctx;
+}
+
+static int part_v0(const pn_q4c *g, int i) {
+    return g->side ? g->shard[i].vocab_begin : g->loc[i].vocab0;
+}
+
+static int part_vn(const pn_q4c *g, int i) {
+    return g->side ? g->shard[i].vocab_end - g->shard[i].vocab_begin : g->loc[i].vocab;
+}
+
+/* Part i's logits: all rows of a batched step (slots), else the one-token step's row. */
+static fc_buffer *part_logits(const pn_q4c *g, int i, int slots) {
+    const pn_q4c_die *dv = g->side ? NULL : &g->die[g->n_stage - 1][i];
+    return g->side ? (slots ? g->shard[i].slot_logits : g->shard[i].logits)
+                   : (slots ? dv->slot_logits : dv->sc.logits);
+}
+
+int pn_q4c_head_topk_parts(const pn_q4c *g) { return head_parts(g); }
+
+/* Row t of n: the parts' pair lists (each in descending value, ties by lower id) merged into the
+ * row's k largest, written at their ids, -inf elsewhere. */
 static void topk_present(const pn_q4c *g, int n, int t, float *row) {
-    const int k = g->topk, V = g->m->hp.n_vocab;
-    int at[FC_PLE_MAX_SHARDS] = { 0 };
+    const int k = g->topk, V = g->m->hp.n_vocab, parts = head_parts(g);
+    int at[FC_PLE_MAX_SHARDS > PN_Q4C_MAX_RANK ? FC_PLE_MAX_SHARDS : PN_Q4C_MAX_RANK] = { 0 };
     for (int i = 0; i < V; i++)
         row[i] = -INFINITY;
     for (int j = 0; j < k; j++) {
         int b = -1;
-        for (int i = 0; i < g->n_shard; i++) {
+        for (int i = 0; i < parts; i++) {
             if (at[i] >= k)
                 continue;
             const size_t o = ((size_t)i * (size_t)n + (size_t)t) * (size_t)k + (size_t)at[i];
             const size_t ob = b < 0 ? 0
                                     : ((size_t)b * (size_t)n + (size_t)t) * (size_t)k + (size_t)at[b];
-            if (b < 0 || g->tk_val[o] > g->tk_val[ob])   /* equal: the lower shard (lower id) */
+            if (b < 0 || g->tk_val[o] > g->tk_val[ob])   /* equal: the lower part (lower id) */
                 b = i;
         }
         const size_t o = ((size_t)b * (size_t)n + (size_t)t) * (size_t)k + (size_t)at[b]++;
-        row[g->shard[b].vocab_begin + g->tk_idx[o]] = g->tk_val[o];
+        row[part_v0(g, b) + g->tk_idx[o]] = g->tk_val[o];
     }
 }
 
-int pn_q4c_side_topk(pn_q4c *g, int n, int slots, float *logits) {
+int pn_q4c_head_topk(pn_q4c *g, int n, int slots, float *logits) {
     const int k = g->topk;
     if (k <= 0 || n < 1 || n > PN_Q4C_MAX_SEQ)
         return -1;
-    for (int i = 0; i < g->n_shard; i++) {
-        pn_q4c_shard *sh = &g->shard[i];
-        const int vs = sh->vocab_end - sh->vocab_begin;
+    for (int i = 0; i < head_parts(g); i++) {
         int *idx = g->tk_idx + (size_t)i * (size_t)n * (size_t)k;
         float *val = g->tk_val + (size_t)i * (size_t)n * (size_t)k;
-        const int rc = slots ? fc_topk_logits_slots_ctx(sh->ctx, sh->slot_logits, n, vs, k, idx, val)
-                             : fc_topk_logits_ctx(sh->ctx, sh->logits, vs, k, idx, val);
+        const int rc = slots ? fc_topk_logits_slots_ctx(part_ctx(g, i), part_logits(g, i, 1), n,
+                                                        part_vn(g, i), k, idx, val)
+                             : fc_topk_logits_ctx(part_ctx(g, i), part_logits(g, i, 0), part_vn(g, i),
+                                                  k, idx, val);
         if (rc != 0)
             return -1;
     }
@@ -239,30 +265,27 @@ int pn_qwen4exp_cuda_dense_row(pn_q4c *g, int seq, float *out) {
         t = g->tk_seq[u] == seq ? u : t;
     if (t < 0 || !out)
         return -1;
-    for (int i = 0; i < g->n_shard; i++) {
-        pn_q4c_shard *sh = &g->shard[i];
-        const size_t vb = (size_t)(sh->vocab_end - sh->vocab_begin) * sizeof(float);
-        fc_buffer *row = g->tk_slots ? fc_buffer_offset_view(sh->slot_logits, (size_t)t * vb)
-                                     : sh->logits;
+    for (int i = 0; i < head_parts(g); i++) {
+        const size_t vb = (size_t)part_vn(g, i) * sizeof(float);
+        fc_buffer *row = g->tk_slots ? fc_buffer_offset_view(part_logits(g, i, 1), (size_t)t * vb)
+                                     : part_logits(g, i, 0);
         if (!row)
             return -1;
-        fc_sync_ctx(sh->ctx);
-        fc_buffer_to_cpu_n(row, out + sh->vocab_begin, vb);
+        fc_sync_ctx(part_ctx(g, i));
+        fc_buffer_to_cpu_n(row, out + part_v0(g, i), vb);
         if (g->tk_slots)
             fc_buffer_free_view(row);
     }
     return 0;
 }
 
-void pn_q4c_side_read_logits(pn_q4c *g, float *logits) {
-    if (g->topk && pn_q4c_side_topk(g, 1, 0, logits) == 0)
+void pn_q4c_head_read_logits(pn_q4c *g, float *logits) {
+    if (g->topk && pn_q4c_head_topk(g, 1, 0, logits) == 0)
         return;
     g->tk_n = 0;   /* full rows: nothing to refill */
-    for (int i = 0; i < g->n_shard; i++) {
-        const pn_q4c_shard *sh = &g->shard[i];
-        fc_buffer_to_cpu_n(sh->logits, logits + sh->vocab_begin,
-                           (size_t)(sh->vocab_end - sh->vocab_begin) * sizeof(float));
-    }
+    for (int i = 0; i < head_parts(g); i++)
+        fc_buffer_to_cpu_n(part_logits(g, i, 0), logits + part_v0(g, i),
+                           (size_t)part_vn(g, i) * sizeof(float));
 }
 
 #endif /* USE_CUDA */

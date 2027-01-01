@@ -261,7 +261,7 @@ struct pn_qwen4exp_cuda {
     float *taps_host;                       /* [n_layer][hc * n_embd] when taps */
     float *xfer_host;                       /* staging for cross-die copies */
     int topk;                               /* > 0: logits rows read back as their topk largest */
-    int *tk_idx;                            /* [n_shard][rows][topk] each shard's pairs (side) */
+    int *tk_idx;                            /* [parts][rows][topk] each lm_head part's pairs */
     float *tk_val;
     int tk_n, tk_slots;                     /* the last top-k read: its rows, from slot_logits */
     int tk_seq[PN_Q4C_MAX_SEQ];             /* its row t's sequence (dense refills) */
@@ -480,11 +480,15 @@ int pn_q4c_side_embed(struct pn_qwen4exp_cuda *g, const uint32_t *tokens, int n,
 /** The lm_head of row `row` of the last stage's head output (rank 0's m), each shard its
  * vocab rows; logits read back after sync. 0 or -1. */
 int pn_q4c_side_logits(struct pn_qwen4exp_cuda *g, int row);
-/** Copy every shard's logits into logits [n_vocab] (after a sync); top-k rows when g->topk. */
-void pn_q4c_side_read_logits(struct pn_qwen4exp_cuda *g, float *logits);
-/** g->topk > 0: rows [0, n) of each shard's logits (slot_logits when slots, else logits, n = 1)
- * as top-k rows into logits [n][n_vocab]. 0, or -1 (nothing usable written: read full rows). */
-int pn_q4c_side_topk(struct pn_qwen4exp_cuda *g, int n, int slots, float *logits);
+/** Copy the one-token step's logits of every lm_head part (the shards with side, else the last
+ * stage's ranks) into logits [n_vocab] (after a sync); top-k rows when g->topk. */
+void pn_q4c_head_read_logits(struct pn_qwen4exp_cuda *g, float *logits);
+/** g->topk > 0: rows [0, n) of each lm_head part's logits (slot_logits when slots, else the
+ * one-token row, n = 1) as top-k rows into logits [n][n_vocab]. 0, or -1 (nothing usable
+ * written: read full rows). */
+int pn_q4c_head_topk(struct pn_qwen4exp_cuda *g, int n, int slots, float *logits);
+/** The lm_head's parts: n_shard with side, else n_rank. */
+int pn_q4c_head_topk_parts(const struct pn_qwen4exp_cuda *g);
 
 /* Device memory ledger (qwen4exp_cuda_ledger.c). */
 /** Record each die's free memory before the handle allocates anything on it. */
