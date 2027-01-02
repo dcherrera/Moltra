@@ -93,6 +93,9 @@ int pn_tt_dispatch_stream_await(uint16_t x, uint16_t y, uint32_t count);
  *  forgets what it knew of it, so no AWAIT or answered poll uses the old nonce or count before
  *  a captured head teaches the new ones (the grid idle guard, pn_tt_grid_idle.h). */
 void pn_tt_dispatch_stream_queue_rearmed(uint16_t x, uint16_t y);
+/** Every queue the stream knows is forgotten as by pn_tt_dispatch_stream_queue_rearmed(): for a
+ *  caller whose roles may have re-armed outside a stream without saying so (an idle retire). */
+void pn_tt_dispatch_stream_forget_queues(void);
 /** Print the AWAIT census now (totals since the last restart; nothing unless
  *  `PN_TT_PULLER_AWAIT_CENSUS=1`). The prefill report prints the prompt's own census. */
 void pn_tt_dispatch_census_print(void);

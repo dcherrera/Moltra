@@ -21,11 +21,13 @@
 #include <unistd.h>
 
 #include "../accel/tt/pn_tt_device.h"
+#include "../accel/tt/pn_tt_dispatch.h"
 #include "../accel/tt/pn_tt_ikattn.h"
 #include "../accel/tt/pn_tt_ikres.h"
 #include "../accel/tt/pn_tt_issue_census.h"
 #include "../accel/tt/pn_tt_late_mirrors.h"
 #include "../accel/tt/pn_tt_moe.h"
+#include "../accel/tt/pn_tt_residency.h"
 #include "../accel/tt/pn_tt_replica_map.h"
 #include "tt/ft_tt_op_vector.h"
 #include "tt/tests/ft_tt_ikres_steps_model.h"
@@ -159,7 +161,25 @@ struct pn_ik_tt {
     /* PN_TT_ISSUE_CENSUS=1: the host's transport time booked per stream step (the visit's three sub-steps as
      * IK_IC_PROJ..IK_IC_WO), beside the step's wall. */
     int icensus;
+    /* PN_IK_TT_REPLAY=1: each token (the stream's visits through the head's top-N) goes through the on-card dispatch
+     * recorder (pn_tt_dispatch.h): PN_TT_DISPATCH_SHADOW / _DRY / the live puller replay (PN_TT_DISPATCH, default 1).
+     * 2: each token is one STREAMED segment set instead (pn_tt_dispatch_stream_begin_decode): the host's queue writes go
+     * to the puller in chunks, its completion polls become the puller's AWAITs, a real read flushes. The stream runs
+     * through the head's top-N on the card, or ends with the visits when the head is not there. */
+    int replay_on;
+    int streaming; /* this token's stream is open */
+    uint64_t stream_tokens, stream_refused, stream_warm;
+    /* After an idle gap the roles retire and re-arm on their next descriptor, which a stream cannot carry: the first
+     * token after one runs host-issued (stream_warm), and the next forgets the stream's queues before it streams. */
+    double stream_last; /* ik_now() at the last token's end; 0 before the first */
+    int stream_resync;
+    uint64_t forwards;
 };
+
+/* The dispatch puller's core for Inkling's streamed tokens: no role's (MoE 0-47, 64-70, 76-81, 113-119, 136-139; ikattn
+ * 50-57, 120-135; eltwise 48, 49, 112; ikres 63; reduce 72, 88, 89; router 87; render 85, 86; head norm 91; dense
+ * 96-111). */
+#define IK_TT_PULLER_CORE_DEFAULT "92"
 
 /* pn_ik_tt_report's stream families (ms a token). */
 enum { IK_ST_EMBED, IK_ST_MSG, IK_ST_AMIX, IK_ST_VISIT, IK_ST_CONVA, IK_ST_FMIX, IK_ST_FCTL, IK_ST_MOE, IK_ST_CONVF,
@@ -438,9 +458,24 @@ static int ik_tt_head(void *user, const float *x, int n, int *ids, float *vals) 
         pn_tt_matvec_resident(t->device, &t->head_w, &t->head_in, &t->logits) != 0 ||
         pn_tt_topk(t->device, &t->logits, ask, idx, v, &got) != 0 || got != ask) {
         fprintf(stderr, "inkling2_tt: the head's top-%d failed on the card\n", n);
+        if (t->streaming) { /* the token is not trusted; close its stream */
+            t->streaming = 0;
+            (void)pn_tt_dispatch_stream_end();
+        }
         return -1;
     }
     t->head_in_ready = 0;
+    if (t->replay_on == 1)
+        pn_tt_dispatch_token_end(t->device, t->forwards);
+    if (t->streaming) {
+        t->streaming = 0;
+        if (!pn_tt_dispatch_stream_end()) {
+            fprintf(stderr, "inkling2_tt: the token's stream failed on the card\n");
+            return -1;
+        }
+        t->stream_tokens++;
+    }
+    t->stream_last = ik_now();
     for (uint32_t i = 0; i < got && kept < n; i++)
         if (idx[i] < (uint32_t)t->m->hp.vocab) {
             ids[kept] = (int)idx[i];
@@ -1115,10 +1150,28 @@ static int ik_tt_token(void *user, pn_ik_state_t *st, const float *x, float tau,
         memset(t->ring_a, 0, sizeof(t->ring_a));
         memset(t->ring_f, 0, sizeof(t->ring_f));
         t->stream_seq = st;
+        if (t->replay_on)
+            pn_tt_dispatch_sequence_reset();
     }
     if (t->icensus == 0 && pn_tt_issue_census_enabled()) { /* every role is armed by the first token */
         t->icensus = pn_tt_issue_census_arm(t->device) == 0 ? 1 : -1;
         fprintf(stderr, "inkling2_tt: issue census %s\n", t->icensus > 0 ? "armed" : "did not arm");
+    }
+    if (t->replay_on == 1)
+        pn_tt_dispatch_token_begin(t->device, ++t->forwards);
+    if (t->replay_on == 2) {
+        const long limit_ms = pn_tt_residency_idle_retire_limit_ms();
+
+        if (t->stream_last == 0.0 || (limit_ms > 0 && (t0 - t->stream_last) * 2e3 >= (double)limit_ms)) {
+            t->stream_warm++; /* host-issued: every role re-arms here if it must */
+            t->stream_resync = 1;
+        } else {
+            if (t->stream_resync)
+                pn_tt_dispatch_stream_forget_queues();
+            t->stream_resync = 0;
+            t->streaming = pn_tt_dispatch_stream_begin_decode(t->device);
+            t->stream_refused += !t->streaming;
+        }
     }
     cur = next++;
     if (pn_tt_ikres_put(t->ikr, cur, x) != 0)
@@ -1161,9 +1214,23 @@ static int ik_tt_token(void *user, pn_ik_state_t *st, const float *x, float tau,
     ik_st_add(t, IK_ST_HEADMIX, t0);
     if (step) {
         fprintf(stderr, "inkling2_tt: position %d: stream step '%s' failed\\n", st->n_pos, step);
+        if (t->streaming) { /* nothing of the token is trusted; close the stream */
+            t->streaming = 0;
+            (void)pn_tt_dispatch_stream_end();
+        }
         return -1;
     }
     t->head_in_ready = t->head && t->m->head_topn > 0;
+    if (!t->head_in_ready)
+        t->stream_last = ik_now();
+    if (t->streaming && !t->head_in_ready) { /* no top-N on the card follows: the token's stream ends here */
+        t->streaming = 0;
+        if (!pn_tt_dispatch_stream_end()) {
+            fprintf(stderr, "inkling2_tt: the token's stream failed on the card\n");
+            return -1;
+        }
+        t->stream_tokens++;
+    }
     return 0;
 }
 
@@ -1339,6 +1406,7 @@ int pn_ik_tt_stream(pn_ik_tt *t, int mode) {
     t->m->token_fn = ik_tt_token;
     t->m->token_user = t;
     ik_tt_prefetch_embed(t->m);
+    t->replay_on = getenv("PN_IK_TT_REPLAY") ? (int)strtol(getenv("PN_IK_TT_REPLAY"), NULL, 10) : 0;
     t->census = getenv("PN_IK_TT_CENSUS") && strcmp(getenv("PN_IK_TT_CENSUS"), "0") != 0;
     if (t->census)
         ik_tt_census(t, -1);
@@ -1716,6 +1784,12 @@ void pn_ik_tt_env_defaults(void) {
      * split's 48, 49, 112; ikattn 50-57 and 120-135; ikres 63; dense 96-111) and need one TLB window a core;
      * bit-exact, +7.4% (measured 2027-01-01). PN_TT_MOE_CORE_LIST set by the operator wins. */
     setenv("PN_TT_MOE_CORE_LIST", IK_TT_MOE_CORES_DEFAULT, 0);
+    /* Each token one streamed segment set on the puller (PN_IK_TT_REPLAY=2): the host's queue writes go to the card in
+     * chunks and its completion polls become the puller's on-card AWAITs; the same descriptors in the same order.
+     * The puller on core 92 (clear of every role's; the device default 89 is a reduce member). Bit-exact, 6.05 -> 6.68
+     * tok/s (measured 2027-01-02). */
+    setenv("PN_IK_TT_REPLAY", "2", 0);
+    setenv("PN_TT_PULLER_CORE", IK_TT_PULLER_CORE_DEFAULT, 0);
 }
 
 int pn_ik_tt_moe_bridge_on(int card_scale) {
@@ -2015,6 +2089,14 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
         names[IK_IC_WO] = "visit: W_o";
         wall[IK_IC_WO] = t->vis_wo_s;
         pn_tt_issue_census_report("inkling2_tt: issue ", names, IK_IC_N, wall, tokens);
+    }
+    if (t->replay_on == 1)
+        pn_tt_dispatch_report();
+    if (t->replay_on == 2) {
+        fprintf(stderr, "inkling2_tt: streamed tokens %llu, refused %llu, host-issued after an idle gap %llu\n",
+                (unsigned long long)t->stream_tokens, (unsigned long long)t->stream_refused,
+                (unsigned long long)t->stream_warm);
+        pn_tt_dispatch_stream_report(tokens);
     }
     pn_tt_ikattn_report(t->attn, tokens);
     pn_tt_moe_report(t->device, tokens);
