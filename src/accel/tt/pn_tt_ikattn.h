@@ -10,7 +10,9 @@
  * group's K / V pre-ops itself (the same values, so every member writes the same cache row), with its own history
  * ring, and attends for its heads only. PN_IK_TT_ATTN_LIVE / _BATCH / _ONCE (0 or 1, default 0) set every descriptor's
  * fixed-cost flags (foundry ft_tt_op_ikattn.h: only the live blocks run; the pre-ops' reads under one barrier; the
- * zeros and seed constants once a residency), each exact. The cache holds the
+ * zeros and seed constants once a residency), each exact. PN_IK_TT_ATTN_ROLES=1 (the pre arm at a split of 3) splits
+ * a group's pre-ops by role (foundry FT_TT_OP_IKATTN_FLAG_ROLES): its K row on part 0, its V row on part 2, each once
+ * a group, the members synced on the card by a ticket a run. The cache holds the
  * positions in order (no ring yet): a sliding-window visit reads from the window's first position tile, so its
  * cost stays at <= window + 31 positions however long the context.
  * Every input reaches the card as three bf16 pieces whose sum is the fp32 value (ft_tt_op_ikattn.h): the caches hold
@@ -42,10 +44,15 @@ typedef struct {
     float qk_clip, rel_clip, eps;
 } pn_tt_ikattn_layer;
 
-/** Member m's share of a split arm (pn_tt_ikattn_member_plan): its KV group, its Q heads, its history ring. */
+/** Member m's share of a split arm (pn_tt_ikattn_member_plan): its KV group, its Q heads, its history ring, its role
+ *  in the group's pre-ops (pn_tt_ikattn_member_role). */
 typedef struct {
-    uint32_t group, q_first, q_rows, ring;
+    uint32_t group, q_first, q_rows, ring, role;
 } pn_tt_ikattn_member;
+
+/** Part `part`'s role in its group's pre-ops (foundry FT_TT_OP_IKATTN_ROLE_*): with `roles` at a split of 3, part 0
+ *  runs the K row, part 1 its Q only, part 2 the V row (each row once a group); otherwise every member runs all. */
+uint32_t pn_tt_ikattn_member_role(uint32_t split, uint32_t part, int roles);
 
 /** Member m (0 .. kv_heads x split - 1; part m / kv_heads of group m % kv_heads) of `split` members a group of `q_rows`
  *  heads: part p takes heads p x q_rows / split .. (p + 1) x q_rows / split - 1 of its group; ring m.
