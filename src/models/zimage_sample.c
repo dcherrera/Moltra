@@ -3,7 +3,8 @@
 /**
  * @file   zimage_sample.c
  * @brief  Z-Image's use of the shared sampler: the shifted flow table, the DiT's raw output
- *         negated into the velocity, the Euler loop from seeded noise, the decode to RGB.
+ *         negated into the velocity, the Euler loop from seeded noise, the decode to RGB; one step
+ *         from a given latent (G1a's per-step gate).
  *
  * @status None
  * @issues None
@@ -114,10 +115,36 @@ static int observe(int done, int total, void *user) {
     return c->req->on_step ? c->req->on_step(done, total, c->x, c->n, c->req->user) : 0;
 }
 
-int zim_sample(zim_model *m, const zim_sample_req *req, float *latent_out, uint8_t *rgb_out) {
+/* The caption and size a request needs: sizes multiples of 8 * patch. */
+static int req_ok(const zim_model *m, const zim_sample_req *req) {
     const int f = m ? 8 * m->patch : 0;
-    if (!m || !req || !req->cap || req->n_cap < 1 || req->width < f || req->height < f || req->width % f ||
-        req->height % f || (req->mask && !req->init))
+    return m && req && req->cap && req->n_cap >= 1 && req->width >= f && req->height >= f && req->width % f == 0 &&
+           req->height % f == 0;
+}
+
+static int stop_after_one(int done, int total, void *user) {
+    (void)done, (void)total, (void)user;
+    return 1;
+}
+
+int zim_sample_step(zim_model *m, const zim_sample_req *req, int k, const float *x, float *out) {
+    if (!req_ok(m, req) || !x || !out)
+        return -1;
+    sample_ctx c = { .m = m, .req = req, .lh = req->height / 8, .lw = req->width / 8 };
+    c.n = (size_t)m->in_ch * c.lh * c.lw;
+    pn_diff_sigmas sig;
+    float *v = malloc(c.n * sizeof(float));
+    int rc = v && zim_sigmas(m, &sig) == 0 && k >= 0 && k < sig.n ? 0 : -1;
+    if (rc == 0) {   /* the loop from step k, stopped after its first step */
+        memcpy(out, x, c.n * sizeof(float));
+        rc = pn_diff_sample_euler(out, c.n, &sig, k, velocity, &c, v, stop_after_one, NULL) == PN_DIFF_CANCELLED ? 0 : -1;
+    }
+    free(v);
+    return rc;
+}
+
+int zim_sample(zim_model *m, const zim_sample_req *req, float *latent_out, uint8_t *rgb_out) {
+    if (!req_ok(m, req) || (req->mask && !req->init))
         return -1;
     sample_ctx c = { .m = m, .req = req, .lh = req->height / 8, .lw = req->width / 8 };
     c.n = (size_t)m->in_ch * c.lh * c.lw;
