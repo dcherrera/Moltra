@@ -8,7 +8,9 @@
  * One call per visit runs every group's descriptor at once (one core each) and awaits them. PN_IK_TT_ATTN_SPLIT=N
  * (1 .. heads a group) splits each group's Q heads over N members: each reads its group's cache and computes its
  * group's K / V pre-ops itself (the same values, so every member writes the same cache row), with its own history
- * ring, and attends for its heads only. The cache holds the
+ * ring, and attends for its heads only. PN_IK_TT_ATTN_LIVE / _BATCH / _ONCE (0 or 1, default 0) set every descriptor's
+ * fixed-cost flags (foundry ft_tt_op_ikattn.h: only the live blocks run; the pre-ops' reads under one barrier; the
+ * zeros and seed constants once a residency), each exact. The cache holds the
  * positions in order (no ring yet): a sliding-window visit reads from the window's first position tile, so its
  * cost stays at <= window + 31 positions however long the context.
  * Every input reaches the card as three bf16 pieces whose sum is the fp32 value (ft_tt_op_ikattn.h): the caches hold

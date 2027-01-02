@@ -1365,7 +1365,7 @@ int pn_ik_tt_stream(pn_ik_tt *t, int mode) {
     if (!t->ikr || !t->host_e)
         return -1;
     /* ikres writes the MoE's input: its writes fan out to the mirrors (an empty table without them) */
-    if (pn_tt_publish_replica_map_to(t->device, pn_tt_ikres_residency(t->ikr), "the ikres residency") != 0)
+    if (pn_tt_ikres_publish_replicas(t->ikr) != 0)
         return -1;
     for (int il = 0; il < hp->n_layer && rc == 0; il++) {
         const pn_ik_layer *L = &m->layers[il];
@@ -1689,7 +1689,7 @@ static int ik_tt_moe_mirrors(pn_ik_tt *t) {
     }
     if (copies[0] < 0 || copies[1] < 0 ||
         pn_tt_publish_replica_map(t->device, strips, n, down && t->card_scale ? &t->scaled : NULL) != 0 ||
-        (t->ikr && pn_tt_publish_replica_map_to(t->device, pn_tt_ikres_residency(t->ikr), "the ikres residency") != 0)) {
+        (t->ikr && pn_tt_ikres_publish_replicas(t->ikr) != 0)) {
         fprintf(stderr, "inkling2_tt: PN_IK_TT_MOE_MIRRORS=%u: the experts' A was not mirrored\n", wanted);
         return -1;
     }
@@ -1790,6 +1790,19 @@ void pn_ik_tt_env_defaults(void) {
      * tok/s (measured 2027-01-02). */
     setenv("PN_IK_TT_REPLAY", "2", 0);
     setenv("PN_TT_PULLER_CORE", IK_TT_PULLER_CORE_DEFAULT, 0);
+    /* The loop controllers' tanh gates on row 0 of each tile only (pn_tt_eltwise_gate_row0): Inkling's strips are
+     * single-row, row 0 is the whole-tile form's. Bit-exact, 6.50 -> 7.04 tok/s (measured 2027-01-02). */
+    setenv("PN_TT_GATE_ROW0", "1", 0);
+    /* ikres over 4 cores: the attention mix's 3 queries and the message mix's 4 one query a member (63 + 82-84, clear
+     * of every role's), in parallel, the same bytes as one descriptor. Bit-exact, 6.98 -> 7.27 tok/s (measured
+     * 2027-01-02). */
+    setenv("PN_IK_TT_MIX_CORES", "4", 0);
+    /* The attention descriptor's fixed costs (pn_tt_ikattn): only the blocks holding a live position tile run (the
+     * padded window's all-dead blocks skipped), the pre-ops' reads under one barrier, the Q / R / seed zeros and
+     * constants written once a residency. Bit-exact, 7.28 / 7.14 -> 7.57 / 7.56 tok/s (measured 2027-01-02). */
+    setenv("PN_IK_TT_ATTN_LIVE", "1", 0);
+    setenv("PN_IK_TT_ATTN_BATCH", "1", 0);
+    setenv("PN_IK_TT_ATTN_ONCE", "1", 0);
 }
 
 int pn_ik_tt_moe_bridge_on(int card_scale) {
@@ -2047,8 +2060,9 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
         for (int k = 0; k < IK_ST_N; k++)
             sum += t->st_s[k];
         fprintf(stderr, "inkling2_tt: stream on the card (%s): %.1f ms/token over the visits; ikres %llu descriptors, "
-                        "%.2f ms/token\n", t->stream == 2 ? "mode 2" : "mode 1", 1e3 * sum / tokens,
-                (unsigned long long)runs, 1e3 * secs / tokens);
+                        "%.2f ms/token, %llu mixes one query a member\n", t->stream == 2 ? "mode 2" : "mode 1",
+                1e3 * sum / tokens, (unsigned long long)runs, 1e3 * secs / tokens,
+                (unsigned long long)pn_tt_ikres_split_mixes(t->ikr));
         if (t->bridge)
             fprintf(stderr, "inkling2_tt: the bridge: %llu mix hand-offs proven on the card\n",
                     (unsigned long long)pn_tt_ikres_hand_offs(t->ikr));

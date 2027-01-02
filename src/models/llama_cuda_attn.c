@@ -64,7 +64,8 @@ int llama_cuda_on_die_eligible(const pn_model *model, const pn_llama_gpu *g)
      * engine remaps it after). */
     int qwen3 = cfg->arch == PN_ARCH_QWEN3 || cfg->arch == PN_ARCH_QWEN3_ASR ||
                 cfg->arch == PN_ARCH_QWEN3_TTS;
-    if ((host && host[0] == '1') || !qwen3 || hd % 16 != 0 ||
+    /* The on-die kernels rotate NEOX only (fc_rope_neox_partial_nx). */
+    if ((host && host[0] == '1') || !qwen3 || pn_arch_rope_type(cfg->arch) != PN_ROPE_NEOX || hd % 16 != 0 ||
         cfg->n_kv_head <= 0 || cfg->n_head % cfg->n_kv_head != 0 ||
         cfg->n_head / cfg->n_kv_head > LLAMA_CUDA_MAX_GROUPS)
         return 0;
