@@ -132,10 +132,11 @@ int pn_q4c_gdn_core_rows(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
                                       1);
 }
 
-/* Row t of the sparse attention: q/k norm + RoPE at the row's position, KV append, the
- * indexer (raw key; past the budget the scores and the selection) and the decode attention into
- * core_l row t. The step's qsa_step on row views and the sequence's caches. */
-static int qsa_row(pn_q4c *g, pn_q4c_die *dv, int p, int il, int t) {
+/* Row t of the sparse attention up to the attention: q/k norm + RoPE at the row's position, KV
+ * append, the indexer (raw key; past the budget the scores and the selection, into row t of
+ * scores / sel when `own`, else row 0). The step's qsa_step on row views and the sequence's
+ * caches. */
+static int qsa_row_pre(pn_q4c *g, pn_q4c_die *dv, int p, int il, int t, int own) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     const pn_q4c_qsa *d = &g->layers[p][il].qsa;
     const pn_q4c_seq *q = &g->seq[g->row_seq[t]];
@@ -146,12 +147,14 @@ static int qsa_row(pn_q4c *g, pn_q4c_die *dv, int p, int il, int t) {
     const int pos = pn_q4c_row_pos(g, t);
     const int cr = hp->compress_ratio, budget = hp->idx_top_k / cr;
     const size_t nq = (size_t)nh * (size_t)hd, nk = (size_t)nkv * (size_t)hd;
-    enum { Q, K, V, ZQ, KI, QI, CORE, POS, N_VIEWS };
+    const size_t ld = (size_t)g->cap / (size_t)cr + 1, r = own ? (size_t)t : 0;
+    enum { Q, K, V, KI, QI, POS, SC, SEL, N_VIEWS };
     fc_buffer *v[N_VIEWS] = {
-        row_view(s->q, t, nq), row_view(s->k, t, nk), row_view(s->v, t, nk), row_view(s->zq, t, nq),
+        row_view(s->q, t, nq), row_view(s->k, t, nk), row_view(s->v, t, nk),
         row_view(s->ki, t, (size_t)hp->idx_head_dim),
         row_view(s->qi, t, (size_t)hp->idx_n_head * (size_t)hp->idx_head_dim),
-        row_view(s->core_l, t, nq), fc_buffer_offset_view(dv->slot_pos, (size_t)t * sizeof(int)) };
+        fc_buffer_offset_view(dv->slot_pos, (size_t)t * sizeof(int)), row_view(s->scores, (int)r, ld),
+        fc_buffer_offset_view(s->sel, r * (size_t)budget * sizeof(int)) };
     int rc = 0;
     for (int i = 0; i < N_VIEWS; i++)
         rc |= v[i] ? 0 : -1;
@@ -162,12 +165,73 @@ static int qsa_row(pn_q4c *g, pn_q4c_die *dv, int p, int il, int t) {
                                        hp->rope_dim, cr, hp->rms_eps) ? -1 : 0;
     if (rc == 0 && (pos + 1) / cr > budget)
         rc = fc_qsa_idx_score_ctx(c, v[QI], d->idx_q_norm, s->rope_freq, st->pool, g->idx_f16,
-                                  s->scores, v[POS], hp->idx_n_head, hp->idx_head_dim,
-                                  hp->rope_dim, cr, budget, hp->rms_eps, g->score_grid) ||
-             fc_qsa_select_topk_ctx(c, s->scores, s->sel, v[POS], cr, budget) ? -1 : 0;
-    if (rc == 0)
-        rc = pn_q4c_qsa_attend(g, dv, st, v[Q], v[ZQ], v[POS], v[CORE]);
+                                  v[SC], v[POS], hp->idx_n_head, hp->idx_head_dim, hp->rope_dim,
+                                  cr, budget, hp->rms_eps, g->score_grid) ||
+             fc_qsa_select_topk_ctx(c, v[SC], v[SEL], v[POS], cr, budget) ? -1 : 0;
     free_views(v, N_VIEWS);
+    return rc;
+}
+
+/* Row t's attention (selection in row 0 of sel) into core_l row t. */
+static int qsa_row_attend(pn_q4c *g, pn_q4c_die *dv, int p, int il, int t) {
+    const pn_qwen4exp_hparams *hp = &g->m->hp;
+    const pn_q4c_layer_state *st = &g->seq[g->row_seq[t]].st[p][il];
+    pn_q4c_scratch *s = &dv->sc;
+    const size_t nq = (size_t)g->qloc.n_head * (size_t)hp->head_dim_k;
+    fc_buffer *v[4] = { row_view(s->q, t, nq), row_view(s->zq, t, nq), row_view(s->core_l, t, nq),
+                        fc_buffer_offset_view(dv->slot_pos, (size_t)t * sizeof(int)) };
+    int rc = v[0] && v[1] && v[2] && v[3] ? pn_q4c_qsa_attend(g, dv, st, v[0], v[1], v[3], v[2]) : -1;
+    free_views(v, 4);
+    return rc;
+}
+
+/* PN_QWEN4_QSA_ROWS (default on; 0 = one attention launch per row): 2..4 rows' attention (f16 /
+ * Q8_0 KV) in one launch, each row its own selection (row t of sel), same bits per row. */
+static int qsa_rows_env(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PN_QWEN4_QSA_ROWS");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+#define Q4C_QSA_ROWS_MAX 4   /* foundry FC_QSA_ROWS_MAX; the scratch partials hold this many rows */
+
+static int qsa_rows_on(pn_q4c *g, pn_q4c_die *dv, int n) {
+    return n >= 2 && n <= Q4C_QSA_ROWS_MAX && n <= g->score_rows && qsa_rows_env() &&
+           !pn_qwen4exp_kv_shadowed(g->kv_type) && fc_qsa_attn_rows_available_ctx(dv->ctx, g->kv_type);
+}
+
+/* Every row's attention in one launch (rows' selections in rows t of sel). */
+static int qsa_rows_attend(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
+    const pn_qwen4exp_hparams *hp = &g->m->hp;
+    pn_q4c_scratch *s = &dv->sc;
+    const int hd = hp->head_dim_k, nh = g->qloc.n_head, nkv = g->qloc.n_head_kv;
+    const int cr = hp->compress_ratio, budget = hp->idx_top_k / cr;
+    const size_t nq = (size_t)nh * (size_t)hd;
+    fc_buffer *q[Q4C_QSA_ROWS_MAX], *k[Q4C_QSA_ROWS_MAX], *v[Q4C_QSA_ROWS_MAX];
+    fc_buffer *sel[Q4C_QSA_ROWS_MAX], *pos[Q4C_QSA_ROWS_MAX];
+    int rc = 0;
+    for (int t = 0; t < n; t++) {
+        const pn_q4c_layer_state *st = &g->seq[g->row_seq[t]].st[p][il];
+        q[t] = row_view(s->q, t, nq);
+        sel[t] = fc_buffer_offset_view(s->sel, (size_t)t * (size_t)budget * sizeof(int));
+        pos[t] = fc_buffer_offset_view(dv->slot_pos, (size_t)t * sizeof(int));
+        k[t] = st->k_cache;
+        v[t] = st->v_cache;
+        rc |= q[t] && sel[t] && pos[t] ? 0 : -1;
+    }
+    if (rc == 0)
+        rc = fc_qsa_attn_decode_rows_ctx(dv->ctx, n, q, k, v, sel, pos, s->m_scr, s->l_scr,
+                                         s->acc_scr, s->zq, s->core_l, nh, nkv, hd, g->cap, cr,
+                                         budget, g->split_len, 1.0f / sqrtf((float)hd),
+                                         g->kv_type);
+    for (int t = 0; t < n; t++) {
+        fc_buffer_free_view(q[t]);
+        fc_buffer_free_view(sel[t]);
+        fc_buffer_free_view(pos[t]);
+    }
     return rc;
 }
 
@@ -186,8 +250,14 @@ int pn_q4c_qsa_core_rows(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
         (selects && pn_q4c_matvec_n(c, &d->idx_q, s->m, s->qi, n) != 0))
         return -1;
     fc_attn_qz_split_ctx(c, s->qfull, s->q, s->zq, g->qloc.n_head, hp->head_dim_k, n);
+    if (qsa_rows_on(g, dv, n)) {
+        for (int t = 0; t < n; t++)
+            if (qsa_row_pre(g, dv, p, il, t, 1) != 0)
+                return -1;
+        return qsa_rows_attend(g, dv, p, il, n);
+    }
     for (int t = 0; t < n; t++)
-        if (qsa_row(g, dv, p, il, t) != 0)
+        if (qsa_row_pre(g, dv, p, il, t, 0) != 0 || qsa_row_attend(g, dv, p, il, t) != 0)
             return -1;
     return 0;
 }
