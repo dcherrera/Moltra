@@ -2028,6 +2028,7 @@ static struct {
     uint32_t region_done_at[TS_REGIONS]; /* puller issued count that ran the region (0 free) */
     uint32_t launched, completed; /* PULLs launched / known complete (puller counts) */
     uint64_t segments, entries, boundaries, polls_answered, launched_words, async_launches;
+    uint64_t gate_writes; /* hand-off gates streamed as WRITE entries */
     double flush_ms, upload_ms, capture_ms, wait_ms;
     /* S2e census: entries by kind, words by kind, and WRITEs a recent one duplicates
      * (same address, bytes and data, another core): multicast candidates. */
@@ -3144,6 +3145,18 @@ static bool td_stream_write(uint8_t acc, uint16_t x, uint16_t y, uint64_t addr,
         g_ts.n_head++;
         return ts_emit(entry, 4u);
     }
+    case TD_Q_OTHER_W:
+        /* A HAND-OFF GATE (the host's sidecar entry for the descriptor it stages next): a plain
+         * write the puller makes in order, ahead of that descriptor's ring slot and head, as the
+         * host's own write lands ahead of them. Any other queue word stays a boundary. */
+        if (!aligned || addr < FT_TT_OP_QUEUE_BASE + (uint64_t)kPreSidecarOffset ||
+            addr + bytes > FT_TT_OP_QUEUE_BASE + (uint64_t)kPreSidecarOffset + 64u * (uint64_t)kPreEntryBytes ||
+            pn_tt_red("stream_gate_boundary"))
+            break;
+        g_ts.gate_writes++;
+        if (!ts_pre_push_kind(PN_TT_PRE_BARRIER))
+            return false;
+        return ts_write_entry(x, y, addr, src, bytes);
     case TD_B_DRAM_W:
     case TD_B_L1_W:
         if (!aligned)
@@ -3524,6 +3537,10 @@ void pn_tt_dispatch_stream_report(double cycles)
             (double)g_ts.launched_words / cycles, (double)g_ts.async_launches / cycles,
             g_ts.flush_ms / cycles, g_ts.upload_ms / cycles, g_ts.wait_ms / cycles,
             g_ts.capture_ms / cycles);
+    if (g_ts.gate_writes)
+        fprintf(stderr, "pn_tt: STREAM hand-off gates a cycle: %.0f streamed as WRITE entries%s\n",
+                (double)g_ts.gate_writes / cycles,
+                pn_tt_red("stream_gate_boundary") ? " [RED stream_gate_boundary]" : "");
     fprintf(stderr, "pn_tt: STREAM census a cycle: param %.0f (%.0f w), ring %.0f (%.0f w), dram %.0f "
                     "(%.0f w), l1 %.0f (%.0f w), head %.0f, await %.0f, rowcopy %.0f; "
                     "duplicate writes %.0f (%.0f w), %.0f in the same NoC row\n",
