@@ -25,6 +25,10 @@
 #define IKRES_CORE_ENV "PN_IK_TT_STREAM_CORE"
 #define IKRES_CORE_DEFAULT 63u /* beside the MoE (0-47), the eltwise split (48, 49, 58-62, 112), ikattn (50-57) */
 #define IKRES_MIX32_ENV "PN_IK_TT_MIX32" /* 1: every depth mix at three pieces throughout (kIrFlagMix32) */
+/* 1: the constants resident in L1 from a residency's first descriptor (kIrTilesConstResident); 1: the conv gather's
+ * row copies as L1 NoC reads (kIrTilesGatherNoc). Each exact; read at arm (a residency's descriptors agree). */
+#define IKRES_CONST_RESIDENT_ENV "PN_IK_TT_CONST_RESIDENT"
+#define IKRES_GATHER_NOC_ENV "PN_IK_TT_GATHER_NOC"
 #define IKRES_MIX_CORES_ENV "PN_IK_TT_MIX_CORES"    /* members for a multi-query MIX: 1 (off) .. IKR_MAX_MEMBERS */
 #define IKRES_MIX_LIST_ENV "PN_IK_TT_MIX_CORE_LIST" /* the siblings' cores */
 #define IKRES_MIX_LIST_DEFAULT "82,83,84"           /* free beside every Inkling role */
@@ -36,6 +40,7 @@ struct pn_tt_ikres {
     pn_tt_residency member;
     uint32_t core;   /* the member's core (its re-arm) */
     uint32_t mix32;  /* PN_IK_TT_MIX32 at arm */
+    uint32_t const_resident, gather_noc; /* PN_IK_TT_CONST_RESIDENT, PN_IK_TT_GATHER_NOC at arm */
     uint64_t rearms; /* re-arms after an idle retire */
     ft_tt_buffer pool, constants, vbuf; /* vbuf: ADD's uploaded v */
     uint16_t *host;                     /* one vector's (or the largest constant's) tiles */
@@ -86,6 +91,14 @@ static ft_tt_op_ikres_common ikr_common_on(const pn_tt_ikres *r, const pn_tt_res
      * stale rows too (the mask of eight rows whatever the row count) */
     c.red = (pn_tt_red("ikres_lo") ? 1u : 0u) | (pn_tt_red("ikres_mask") ? 4u : 0u);
     c.mix32 = r->mix32;
+    c.const_resident = r->const_resident;
+    c.gather_noc = r->gather_noc;
+    /* RED PROOFS: ikres_stale_mask (the resident constants' mask page never rewritten), ikres_gather_half (the NoC
+     * gather's halves swapped) */
+    if (r->const_resident && pn_tt_red("ikres_stale_mask"))
+        c.red |= 32u;
+    if (r->gather_noc && pn_tt_red("ikres_gather_half"))
+        c.red |= 64u;
     return c;
 }
 
@@ -235,6 +248,8 @@ pn_tt_ikres *pn_tt_ikres_arm(pn_tt_device *device, uint32_t strip_tiles, uint32_
     r->device = device;
     r->strip_tiles = strip_tiles;
     r->mix32 = getenv(IKRES_MIX32_ENV) && strcmp(getenv(IKRES_MIX32_ENV), "0") != 0 ? 1u : 0u;
+    r->const_resident = pn_tt_env_u32(IKRES_CONST_RESIDENT_ENV, 0u) ? 1u : 0u;
+    r->gather_noc = pn_tt_env_u32(IKRES_GATHER_NOC_ENV, 0u) ? 1u : 0u;
     if (r->mix32)
         fprintf(stderr, "pn_tt: ikres: the depth mixes at three pieces (%s)\n", IKRES_MIX32_ENV);
     r->vector_tiles = ft_tt_op_ikres_vector_tiles(strip_tiles);

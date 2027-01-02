@@ -26,7 +26,9 @@ typedef struct {
 } pn_tt_ikres_buffer;
 
 /**
- * PN_IK_TT_MIX32=1 runs every depth mix at three pieces throughout (foundry kIrFlagMix32). PN_IK_TT_MIX_CORES=N
+ * PN_IK_TT_MIX32=1 runs every depth mix at three pieces throughout (foundry kIrFlagMix32). PN_IK_TT_CONST_RESIDENT=1
+ * keeps the constants in L1 from a residency's first descriptor, PN_IK_TT_GATHER_NOC=1 does the conv gather's row
+ * copies as L1 NoC reads (each exact, read at arm). PN_IK_TT_MIX_CORES=N
  * (2..4) arms N - 1 siblings on PN_IK_TT_MIX_CORE_LIST (default 82,83,84) sharing the pool: a MIX of 2..N queries
  * without a norm (and not gated) goes out one query a member, in parallel, the same bytes as one descriptor.
  * Arm the program on one core (PN_IK_TT_STREAM_CORE, default 63), a pool of `vectors` stream vectors of
