@@ -58,11 +58,10 @@ static int load_dict(pn_gguf_file *f, const char *name, g2p_dict *d, char *err, 
     cp = pn_gguf_str_begin(prons);
     for (uint64_t i = 0; i < words->n; i++) {
         const char *s;
-        size_t len;
-        pn_gguf_str_next(&cw, &s, &len);
-        total += len + 1;
-        pn_gguf_str_next(&cp, &s, &len);
-        total += len + 1;
+        size_t lw, lp;
+        if (!pn_gguf_str_next(&cw, &s, &lw) || !pn_gguf_str_next(&cp, &s, &lp))
+            return snprintf(err, cap, "model file's %s lexicon is not two string arrays", name), -1;
+        total += lw + 1 + lp + 1;
     }
     d->blob = malloc(total);
     d->e = malloc(sizeof(g2p_entry) * words->n);
@@ -71,10 +70,10 @@ static int load_dict(pn_gguf_file *f, const char *name, g2p_dict *d, char *err, 
     cw = pn_gguf_str_begin(words);
     cp = pn_gguf_str_begin(prons);
     for (uint64_t i = 0; i < words->n; i++) {
-        const char *s;
-        size_t len;
+        const char *s = NULL;
+        size_t len = 0;
 
-        pn_gguf_str_next(&cw, &s, &len);
+        pn_gguf_str_next(&cw, &s, &len);   /* both arrays were walked above: every call returns one */
         memcpy(d->blob + pos, s, len);
         d->blob[pos + len] = 0;
         d->e[i].word = d->blob + pos;

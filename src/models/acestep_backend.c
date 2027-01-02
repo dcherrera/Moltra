@@ -28,8 +28,9 @@ static int generate(pn_model *model, pn_state *state, const pn_music_gen_opts *o
 {
     (void)state;
     memset(out, 0, sizeof(*out));
-    const pn_music_req q = { o->prompt, o->lyrics, o->language, o->key, o->duration_s, o->bpm, o->time_sig, o->seed,
-                             o->plan, o->steps, o->shift };
+    const pn_music_req q = { .prompt = o->prompt, .lyrics = o->lyrics, .language = o->language, .key = o->key,
+                             .duration_s = o->duration_s, .bpm = o->bpm, .time_sig = o->time_sig, .seed = o->seed,
+                             .plan = o->plan, .steps = o->steps, .shift = o->shift };
     pn_music_result r;
     const int rc = pn_music_generate(model, &q, on_progress, user, &r, err, err_cap);
     if (rc != PN_MUSIC_GEN_OK)

@@ -334,8 +334,10 @@ int main(void)
     memset(&g_p2p, 0, sizeof(g_p2p));
     char cwd[512];
     CHECK(getcwd(cwd, sizeof(cwd)) != NULL, "cwd");
-    snprintf(g_p2p.tswarm, sizeof(g_p2p.tswarm), "%s/tests/local/fake_tswarm.sh", cwd);
-    snprintf(g_p2p.state_dir, sizeof(g_p2p.state_dir), "%s/" DIR "/tswarm_state", cwd);
+    CHECK(snprintf(g_p2p.tswarm, sizeof(g_p2p.tswarm), "%s/tests/local/fake_tswarm.sh", cwd) <
+              (int)sizeof(g_p2p.tswarm), "the fake tswarm path fits");
+    CHECK(snprintf(g_p2p.state_dir, sizeof(g_p2p.state_dir), "%s/" DIR "/tswarm_state", cwd) <
+              (int)sizeof(g_p2p.state_dir), "the state dir fits");
     lt_make_dir(DIR "/tswarm_state");
     setenv("FAKE_TSWARM_ARGS", ARGS, 1);
     snprintf(g_base, sizeof(g_base), "http://127.0.0.1:%d", port);

@@ -10,6 +10,8 @@
  *         [1][rows][cols], named as stable-diffusion.cpp's graph cuts, and stops after the last layer.
  *         --compat sdcpp rounds the DiT as stable-diffusion.cpp does (zim_dit_set_sdcpp_compat), for G1a compares only.
  *         --stop-after te writes DIR/te.npy (with --dump) and stops: the caption features only, no DiT or VAE.
+ *         --step-from REF runs each step K on its own from REF/lat_{K-1}.npy (the reference's latent) to
+ *         DIR/step_K.npy, then stops: G1a's per-step gate, free of the drift a full run builds up.
  *         Step latents are named by schedule index: lat_K is the latent after step K of 8, so image-to-image
  *         from start index S writes lat_{S+1}..lat_8, as the reference does.
  *
@@ -200,19 +202,21 @@ static uint8_t *load_png(const char *path, int *w, int *h, int mask) {
 static void usage(void) {
     fprintf(stderr, "usage: moltra image --model Z.gguf --prompt TEXT [--size WxH] [--seed N] [-o out.png]\n"
                     "                    [--profile oracle|q8] [--te f32|q8] [--threads N] [--dump DIR] [--cap te.npy] [--noise noise.npy]\n"
-                    "                    [--dump-blocks DIR] [--compat exact|sdcpp] [--stop-after te]\n"
+                    "                    [--dump-blocks DIR] [--compat exact|sdcpp] [--stop-after te] [--step-from REF_DIR]\n"
                     "                    [--backend cpu|cuda] [--device N]\n"
                     "                    [--init base.png [--strength S] [--mask repaint.png]]\n"
                     "  --init / --mask are resized to --size (Lanczos); without --size, the init image's size floored to 16\n"
                     "  --backend cuda: the DiT and VAE on one CUDA die (the q8 profile); the text encoder stays on the CPU\n"
                     "  --dump-blocks: the first DiT forward's block outputs as .npy, then stop (per-block compares)\n"
                     "  --compat sdcpp: round as stable-diffusion.cpp does (G1a compares against its references only)\n"
-                    "  --stop-after te: write the --dump DIR te.npy, then stop (no DiT or VAE)\n");
+                    "  --stop-after te: write the --dump DIR te.npy, then stop (no DiT or VAE)\n"
+                    "  --step-from REF_DIR: each step K on its own from REF_DIR/lat_{K-1}.npy, to the --dump DIR\n"
+                    "                       step_K.npy (K = 1..8), then stop (no VAE): G1a's per-step gate\n");
 }
 
 int pn_zimage_cli_main(int argc, char **argv) {
     const char *model = NULL, *prompt = NULL, *out = "out.png", *dump = NULL, *cap_in = NULL, *noise_in = NULL, *blocks = NULL;
-    const char *init_in = NULL, *mask_in = NULL;
+    const char *init_in = NULL, *mask_in = NULL, *step_from = NULL;
     int q8 = 0, cuda = 0, device = 0, sdcpp = 0, te_only = 0;
     double strength = -1.0;
     int w = 512, h = 512, threads = 0, size_set = 0;
@@ -244,6 +248,7 @@ int pn_zimage_cli_main(int argc, char **argv) {
         else if (strcmp(a, "--compat") == 0 && v && (strcmp(v, "exact") == 0 || strcmp(v, "sdcpp") == 0))
             sdcpp = strcmp(v, "sdcpp") == 0;
         else if (strcmp(a, "--stop-after") == 0 && v && strcmp(v, "te") == 0) te_only = 1;
+        else if (strcmp(a, "--step-from") == 0 && v) step_from = v;
         else used = 0;
         if (!used) {
             usage();
@@ -251,7 +256,8 @@ int pn_zimage_cli_main(int argc, char **argv) {
         }
     }
     if (!model || (!prompt && !cap_in) || w < 16 || h < 16 || w % 16 || h % 16 || (mask_in && !init_in) ||
-        (te_only && !dump) || (strength != -1.0 && !(strength > 0.0 && strength <= 1.0))) {
+        (te_only && !dump) || (step_from && (!dump || init_in || blocks)) ||
+        (strength != -1.0 && !(strength > 0.0 && strength <= 1.0))) {
         usage();
         return 2;
     }
@@ -351,6 +357,29 @@ int pn_zimage_cli_main(int argc, char **argv) {
     }
     if (te_only) {
         fprintf(stderr, "zimage: %s  te %.1f s\n", p, te_s);
+        rc = 0;
+        goto done;
+    }
+    if (step_from) {   /* step K+1 from the reference's lat_K, each on its own */
+        zim_sample_req sreq = { .cap = cap, .n_cap = n_cap, .width = w, .height = h };
+        const long sh[4] = { 1, m->in_ch, lh, lw };
+        if (!(lat = malloc(ln * sizeof(float))))
+            goto done;
+        for (int k = 0; k < m->steps; k++) {
+            size_t cnt = 0;
+            snprintf(p, sizeof(p), "%s/lat_%d.npy", step_from, k);
+            float *x = npy_load(p, &cnt);
+            int ok = x && cnt == ln;
+            if (!ok)
+                fprintf(stderr, "zimage: %s is not a %zu-value latent\n", p, ln);
+            t0 = now_s();
+            ok = ok && zim_sample_step(m, &sreq, k, x, lat) == 0;
+            free(x);
+            snprintf(p, sizeof(p), "%s/step_%d.npy", dump, k + 1);
+            if (!ok || npy_save(p, lat, sh, 4) != 0)
+                goto done;
+            fprintf(stderr, "zimage: %s  %.1f s\n", p, now_s() - t0);
+        }
         rc = 0;
         goto done;
     }

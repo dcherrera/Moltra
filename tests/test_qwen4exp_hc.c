@@ -47,7 +47,7 @@ static pn_qwen4exp_hparams hp4(void) {
 }
 
 static pn_qwen4exp_tensor f32(const void *data, uint64_t ne0, uint64_t ne1, pn_gguf_quant type) {
-    pn_qwen4exp_tensor t = { data, type, ne1 > 1 ? 2 : 1, { ne0, ne1, 1, 1 } };
+    pn_qwen4exp_tensor t = { data, type, ne1 > 1 ? 2 : 1, { ne0, ne1, 1, 1 }, NULL };
     return t;
 }
 

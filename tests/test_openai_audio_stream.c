@@ -256,7 +256,11 @@ static void reply_id(const char *r, char *id, size_t cap)
 
 static void path_of(char *out, size_t cap, const char *id, const char *action)
 {
-    snprintf(out, cap, "%s/%s%s%s", PN_AUDIO_SESSION_PATH, id, action ? "/" : "", action ? action : "");
+    if (snprintf(out, cap, "%s/%s%s%s", PN_AUDIO_SESSION_PATH, id, action ? "/" : "", action ? action : "") >=
+        (int)cap) {   /* a cut path would address another session */
+        fprintf(stderr, "path_of: session path too long: %s\n", id);
+        exit(1);
+    }
 }
 
 static void test_open(char *id, size_t cap)

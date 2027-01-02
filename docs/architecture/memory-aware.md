@@ -226,7 +226,7 @@ Rungs are reduce-only and monotonic: a higher pressure level never relaxes a run
 
 ### The logged TIGHT clamp
 
-The line `[ladder] TIGHT -> prefill window clamped 16384 -> 8192 (...)` is emitted by `pn_admit` at engine.c:507 whenever `ladder.prefill_window > 0 && ladder.prefill_window < max_window`. It means the incoming request's allowed context was halved (TIGHT divides by 2, pn_ladder.h:59) before admission checked it. This happens at every request on the mini while the server is at TIGHT.
+The line `[ladder] TIGHT -> prefill window clamped 16384 -> 8192 (...)` is emitted by `pn_admit` at engine.c:1019 whenever the clamp (`pn_apply_window_clamp`, engine.c:772) lowers `max_window`. It means the incoming request's allowed context was halved (TIGHT divides by 2, pn_ladder.h:61) before admission checked it. It applies only to a model that is not GPU-resident: a GPU-resident model is exempt (the clamp frees no host RAM there and would fail a live session's next turn), so on a GPU serve this line does not appear.
 
 ---
 

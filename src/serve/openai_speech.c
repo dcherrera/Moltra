@@ -57,10 +57,9 @@ static void add_rate_headers(int rate)
     const char *had = hs_thread_response_headers();
 
     snprintf(mine, sizeof(mine), "X-Sample-Rate: %d\r\nX-Audio-Channels: 1\r\n", rate);
-    if (strlen(had) + strlen(mine) < sizeof(extra)) {
-        snprintf(extra, sizeof(extra), "%s%s", had, mine);
+    const int w = snprintf(extra, sizeof(extra), "%s%s", had, mine);
+    if (w > 0 && (size_t)w < sizeof(extra))   /* a header block that does not fit is not sent cut */
         hs_set_thread_response_headers(extra);
-    }
 }
 
 static int sp_open(sp_stream *s, int rate)
@@ -190,10 +189,9 @@ static int send_whole(sp_stream *s, const pn_tts_result *r, const pn_sp_summary 
     had = hs_thread_response_headers();
     snprintf(mine, sizeof(mine), "X-Audio-Duration: %.3f\r\nX-Synth-Seconds: %.3f\r\nX-Seed: %llu\r\n",
              sum->duration_s, sum->synth_s, (unsigned long long)sum->seed);
-    if (strlen(had) + strlen(mine) < sizeof(extra)) {
-        snprintf(extra, sizeof(extra), "%s%s", had, mine);
+    const int w = snprintf(extra, sizeof(extra), "%s%s", had, mine);
+    if (w > 0 && (size_t)w < sizeof(extra))   /* a header block that does not fit is not sent cut */
         hs_set_thread_response_headers(extra);
-    }
     hs_send_body(s->fd, 200, pn_audio_fmt_mime(s->format), (const char *)b.data, b.len);
     pn_bytes_free(&b);
     return 0;

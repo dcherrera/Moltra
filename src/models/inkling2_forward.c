@@ -974,6 +974,8 @@ static void shadow_select(const pn_ik_model *m, const pn_ik_layer *L, const floa
         for (int e = 0; e < n; e++)
             if (!taken[e] && (best < 0 || sel[e] > sel[best]))
                 best = e;
+        if (best < 0)   /* k <= n: the loader checks it */
+            abort();
         taken[best] = 1;
         ids[t] = (int16_t)best;
     }

@@ -79,7 +79,8 @@ static int fake_transcribe(pn_model *model, pn_state *state, const void *audio, 
 
 static void fake_result_free(pn_audio_asr_result *r) { free(r->text); r->text = NULL; }
 
-static const pn_audio_backend k_fake = { fake_is_transcriber, fake_transcribe, fake_result_free };
+static const pn_audio_backend k_fake = { .is_transcriber = fake_is_transcriber, .transcribe = fake_transcribe,
+                                         .result_free = fake_result_free };
 
 /* ---- request plumbing ---- */
 

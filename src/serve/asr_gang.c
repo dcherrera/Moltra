@@ -13,8 +13,8 @@
  * every member has posted or left, or when the posted calls have waited PN_ASR_GANG_WAIT_US (default 1 s) with no
  * new one (a bound on a member stuck on the host). Waiting for all is what lets the calls stack: at 3 ms, four
  * talkers' word lag p50 went from 12.8 s to 20.5 s on one die. A step's encoder calls run stacked too
- * (pn_asr_encode_multi) where the op table is row-invariant (the CUDA encoder with PN_ASR_CUDA_GEMM=rows; cuBLAS,
- * the default, was as fast in the 4-talker run), else one at a time. Which calls share a step never changes a
+ * (pn_asr_encode_multi) where the op table is row-invariant (the CUDA encoder by default; PN_ASR_CUDA_GEMM=sgemm
+ * keeps cuBLAS, one at a time), else one at a time. Which calls share a step never changes a
  * result (each call gets its own bits in any stacked call). PN_ASR_GANG=0: no gangs (every pass takes the model's
  * turn alone); =1: a gang also where the model cannot stack (its calls run one at a time on the runner: tests).
  * Red builds (tests): PN_ASR_GANG_RED=1 runs only a step's first call, =2 stacks every clip's encoder on the first

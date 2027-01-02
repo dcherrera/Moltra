@@ -171,6 +171,8 @@ static void fft_stage(pn_cpx *out, const pn_cpx *in, size_t fstride, const int *
 int pn_fft_c2c(const pn_fft_plan *plan, const float *in, float *out, int inverse)
 {
     int n = plan->n;
+    if (n < 1)   /* a plan never has one (pn_fft_plan_new refuses it); gcc cannot see that */
+        return -1;
     pn_cpx *scratch = malloc(sizeof(pn_cpx) * (size_t)(plan->max_radix > 1 ? plan->max_radix : 1));
     pn_cpx *src = (pn_cpx *)in;
     pn_cpx *conj_in = NULL;

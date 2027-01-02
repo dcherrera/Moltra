@@ -271,9 +271,9 @@ static void test_dit_sdcpp_compat(void) {
 /* VAE decoder reference: direct convolutions, GroupNorm in double. */
 static void r_conv(const float *x, int c, int h, int w, const char *base, int out, int k, float *y) {
     char n[128];
-    snprintf(n, sizeof(n), "%s.weight", base);
+    tz_name(n, sizeof(n), base, ".weight");
     const float *wt = G(n);
-    snprintf(n, sizeof(n), "%s.bias", base);
+    tz_name(n, sizeof(n), base, ".bias");
     const float *b = G(n);
     const int pad = k / 2;
     for (int o = 0; o < out; o++)
@@ -293,9 +293,9 @@ static void r_conv(const float *x, int c, int h, int w, const char *base, int ou
 
 static void r_gn(float *y, const float *x, const char *base, int c, int hw, int silu) {
     char n[128];
-    snprintf(n, sizeof(n), "%s.weight", base);
+    tz_name(n, sizeof(n), base, ".weight");
     const float *g = G(n);
-    snprintf(n, sizeof(n), "%s.bias", base);
+    tz_name(n, sizeof(n), base, ".bias");
     const float *b = G(n);
     const int cg = c / TZ_GROUPS;
     for (int gi = 0; gi < TZ_GROUPS; gi++) {
@@ -377,7 +377,7 @@ static void r_vae(const float *lat, int lh, int lw, float *rgb) {
 static void r_mid_attn(const char *A, float *x, int c, int hw) {
     char n[128];
     float *t = malloc((size_t)c * hw * 4), *tt = malloc((size_t)c * hw * 4), *q = malloc((size_t)c * hw * 4),
-          *k = malloc((size_t)c * hw * 4), *v = malloc((size_t)c * hw * 4), *a = malloc((size_t)c * hw * 4);
+          *k = malloc((size_t)c * hw * 4), *v = malloc((size_t)c * hw * 4), *a = calloc((size_t)c * hw, 4);
     snprintf(n, sizeof(n), "%s.group_norm", A), r_gn(t, x, n, c, hw, 0);
     for (int ch = 0; ch < c; ch++)
         for (int p = 0; p < hw; p++)
@@ -398,9 +398,9 @@ static void r_mid_attn(const char *A, float *x, int c, int hw) {
 /* The encoder's downsample: 3x3, stride 2, zero pad right / bottom by 1 (none left / top). */
 static void r_down(const float *x, int c, int h, int w, const char *base, float *y) {
     char n[128];
-    snprintf(n, sizeof(n), "%s.weight", base);
+    tz_name(n, sizeof(n), base, ".weight");
     const float *wt = G(n);
-    snprintf(n, sizeof(n), "%s.bias", base);
+    tz_name(n, sizeof(n), base, ".bias");
     const float *b = G(n);
     for (int o = 0; o < c; o++)
         for (int oy = 0; oy < h / 2; oy++)

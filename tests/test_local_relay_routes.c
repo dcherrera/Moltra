@@ -429,8 +429,7 @@ static int tree_hits(const char *dir, const char *needle, int *files_out)
         struct stat st;
         if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
             continue;
-        snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
-        if (lstat(path, &st) != 0)
+        if (snprintf(path, sizeof(path), "%s/%s", dir, e->d_name) >= (int)sizeof(path) || lstat(path, &st) != 0)
             continue;
         if (S_ISDIR(st.st_mode)) {
             hits += tree_hits(path, needle, files_out);
