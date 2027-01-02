@@ -357,7 +357,7 @@ typedef struct {
  * the card.
  * ============================================================ */
 
-/* Interleaved RoPE (Llama/Qwen2 permuted GGUF layout) — identical math to llama.c
+/* Interleaved RoPE (the permuted Llama-family GGUF layout) — identical math to llama.c
  * apply_rope_raw. MiniCPM5 (PN_ARCH_LLAMA) takes this path, and it is also the reason the
  * on-card RoPE kernel cannot be used (pn_tt_device.h). */
 static void llama_tt_rope_raw(float *data, int n_heads, int head_dim, int rope_dim, int pos,
@@ -419,7 +419,7 @@ static void llama_tt_rope_neox_bf16_table(float *data, int n_heads, int head_dim
     }
 }
 
-/* NEOX RoPE (Qwen3 unpermuted GGUF layout) — identical to llama.c apply_rope_neox. */
+/* NEOX RoPE (the unpermuted Qwen2/Qwen3 GGUF layout) — identical to llama.c apply_rope_neox. */
 static void llama_tt_rope_neox(float *data, int n_heads, int head_dim, int rope_dim, int pos,
                                float theta_base)
 {
@@ -1011,7 +1011,7 @@ static int llama_tt_ensure_attention(pn_llama_tt *g, pn_model *model, int max_se
         g->attn_refused = true;
         return -1;
     }
-    if (cfg->arch != PN_ARCH_QWEN3 && !pn_tt_device_rope_is_split_half(g->device)) {
+    if (pn_arch_rope_type(cfg->arch) != PN_ROPE_NEOX && !pn_tt_device_rope_is_split_half(g->device)) {
         fprintf(stderr, "llama_tt: REFUSED — on-card attention needs a `--rope-pairing "
                         "split-half` artifact; this one is interleaved and the on-card RoPE "
                         "kernel cannot express that pairing\n");
@@ -1433,7 +1433,8 @@ static int llama_tt_attend_one(pn_llama_tt *g, pn_model *model, pn_state *state,
      * its q and k arrive in NeoX order whatever `arch` says — and reading that pairing off
      * the architecture instead would rotate the wrong feature pairs with no symptom but a
      * wrong answer. Q.K is invariant under a permutation applied to both, so the two
-     * artifacts agree to the last digit that block float allows. */
+     * artifacts agree to the last digit that block float allows. A `source` artifact keeps
+     * the GGUF's order, whose pairing is the arch's (pn_arch_rope_type: Qwen2 is NEOX). */
     if (pn_tt_device_rope_pairs_reversed(g->device)) {
         /* The two reflected INSTRUMENTS. The two artifact bits are independent — SPLIT_HALF
          * says where a partner is, PAIRS_REVERSED says which pair a slot holds — so the
@@ -1448,7 +1449,7 @@ static int llama_tt_attend_one(pn_llama_tt *g, pn_model *model, pn_state *state,
             llama_tt_rope_raw_reversed(k, cfg->n_kv_head, head_dim, cfg->rope_dim, pos,
                                        cfg->rope_theta);
         }
-    } else if (cfg->arch == PN_ARCH_QWEN3 || pn_tt_device_rope_is_split_half(g->device)) {
+    } else if (pn_arch_rope_type(cfg->arch) == PN_ROPE_NEOX || pn_tt_device_rope_is_split_half(g->device)) {
         if (g->emulate_bf16_table) {
             llama_tt_rope_neox_bf16_table(q, cfg->n_head, head_dim, cfg->rope_dim, pos,
                                           cfg->rope_theta);
