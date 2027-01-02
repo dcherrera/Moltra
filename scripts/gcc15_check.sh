@@ -52,4 +52,6 @@ if grep -E 'not remade because of errors|\*\*\* ' "$logs/make.log" >"$logs/unche
 	echo "gcc15_check: make failed outside gcc, so these targets went unchecked (log: $logs/make.log)" >&2
 	exit 1
 fi
-echo "gcc15_check: ok ($("$gcc" --version | head -1))"
+calls=$(grep -c 'gcc_shadow_cc.sh' "$logs/make.log" || true)
+[ "${calls:-0}" -gt 0 ] || { echo "gcc15_check: make ran no compiler (log: $logs/make.log)" >&2; exit 1; }
+echo "gcc15_check: ok, $calls compiler calls ($("$gcc" --version | head -1))"
