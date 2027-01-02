@@ -170,6 +170,11 @@ struct pn_ik_tt {
     uint64_t forwards;
 };
 
+/* The dispatch puller's core for Inkling's streamed tokens: no role's (MoE 0-47, 64-70, 76-81, 113-119, 136-139; ikattn
+ * 50-57, 120-135; eltwise 48, 49, 112; ikres 63; reduce 72, 88, 89; router 87; render 85, 86; head norm 91; dense
+ * 96-111). */
+#define IK_TT_PULLER_CORE_DEFAULT "92"
+
 /* pn_ik_tt_report's stream families (ms a token). */
 enum { IK_ST_EMBED, IK_ST_MSG, IK_ST_AMIX, IK_ST_VISIT, IK_ST_CONVA, IK_ST_FMIX, IK_ST_FCTL, IK_ST_MOE, IK_ST_CONVF,
        IK_ST_HEADMIX, IK_ST_N };
@@ -1748,6 +1753,12 @@ void pn_ik_tt_env_defaults(void) {
      * split's 48, 49, 112; ikattn 50-57 and 120-135; ikres 63; dense 96-111) and need one TLB window a core;
      * bit-exact, +7.4% (measured 2027-01-01). PN_TT_MOE_CORE_LIST set by the operator wins. */
     setenv("PN_TT_MOE_CORE_LIST", IK_TT_MOE_CORES_DEFAULT, 0);
+    /* Each token one streamed segment set on the puller (PN_IK_TT_REPLAY=2): the host's queue writes go to the card in
+     * chunks and its completion polls become the puller's on-card AWAITs; the same descriptors in the same order.
+     * The puller on core 92 (clear of every role's; the device default 89 is a reduce member). Bit-exact, 6.05 -> 6.68
+     * tok/s (measured 2027-01-02). */
+    setenv("PN_IK_TT_REPLAY", "2", 0);
+    setenv("PN_TT_PULLER_CORE", IK_TT_PULLER_CORE_DEFAULT, 0);
 }
 
 int pn_ik_tt_moe_bridge_on(int card_scale) {

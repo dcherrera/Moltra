@@ -43,7 +43,8 @@ static bool env_is(const char *name, const char *want)
 static const char *const k_vars[] = { "PN_TT_MOE_PULL", "PN_TT_GROUP_PULL", "FT_TT_STREAM_READS",
                                       "FT_TT_UDRV_REGISTER_WINDOWS", "PN_IK_TT_MOE_BRIDGE",
                                       "PN_TT_MOE_EXPERT_BANKS", "PN_IK_TT_ATTN_SPLIT", "FT_TT_UDRV_ONE_BANK",
-                                      "PN_TT_MOE_A_ROW0", "PN_TT_MOE_CORE_LIST" };
+                                      "PN_TT_MOE_A_ROW0", "PN_TT_MOE_CORE_LIST", "PN_IK_TT_REPLAY",
+                                      "PN_TT_PULLER_CORE" };
 
 /** `list` names 72 distinct cores below 140, none of ikattn's (50-57, 120-135). */
 static bool moe_cores_ok(const char *list)
@@ -63,6 +64,20 @@ static bool moe_cores_ok(const char *list)
     return n == 72u;
 }
 
+static bool core_in_list(const char *list, unsigned long want)
+{
+    char *end;
+
+    for (const char *at = list; at && *at; at = *end == ',' ? end + 1 : end) {
+        const unsigned long core = strtoul(at, &end, 10);
+
+        if (end == at)
+            return false;
+        if (core == want)
+            return true;
+    }
+    return false;
+}
 static void clear_vars(void)
 {
     for (size_t i = 0; i < sizeof(k_vars) / sizeof(k_vars[0]); i++)
@@ -82,6 +97,9 @@ static void test_unset(void)
     check(env_is("FT_TT_UDRV_ONE_BANK", "1"), "unset: one TLB window a core");
     check(env_is("PN_TT_MOE_A_ROW0", "1"), "unset: the experts read A's row 0 only");
     check(moe_cores_ok(getenv("PN_TT_MOE_CORE_LIST")), "unset: 72 expert cores, none of ikattn's");
+    check(env_is("PN_IK_TT_REPLAY", "2"), "unset: each token one streamed segment set");
+    check(env_is("PN_TT_PULLER_CORE", "92") && !core_in_list(getenv("PN_TT_MOE_CORE_LIST"), 92u),
+          "unset: the puller on core 92, none of the experts'");
     check(pn_ik_tt_moe_bridge_on(1) == 1, "unset: the bridge arms with the card scale");
     check(pn_ik_tt_moe_bridge_on(0) == 0, "no card scale: no bridge");
 }
@@ -98,6 +116,8 @@ static void test_operator_wins(void)
     setenv("FT_TT_UDRV_ONE_BANK", "0", 1);
     setenv("PN_TT_MOE_A_ROW0", "0", 1);
     setenv("PN_TT_MOE_CORE_LIST", "0,1", 1);
+    setenv("PN_IK_TT_REPLAY", "0", 1);
+    setenv("PN_TT_PULLER_CORE", "89", 1);
     pn_ik_tt_env_defaults();
     check(env_is("PN_TT_MOE_PULL", "0"), "PN_TT_MOE_PULL=0 kept");
     check(env_is("PN_TT_GROUP_PULL", "0"), "PN_TT_GROUP_PULL=0 kept");
@@ -107,6 +127,8 @@ static void test_operator_wins(void)
     check(env_is("FT_TT_UDRV_ONE_BANK", "0"), "FT_TT_UDRV_ONE_BANK=0 kept");
     check(env_is("PN_TT_MOE_A_ROW0", "0"), "PN_TT_MOE_A_ROW0=0 kept");
     check(env_is("PN_TT_MOE_CORE_LIST", "0,1"), "PN_TT_MOE_CORE_LIST kept");
+    check(env_is("PN_IK_TT_REPLAY", "0"), "PN_IK_TT_REPLAY=0 kept");
+    check(env_is("PN_TT_PULLER_CORE", "89"), "PN_TT_PULLER_CORE kept");
     check(pn_ik_tt_moe_bridge_on(1) == 0, "PN_IK_TT_MOE_BRIDGE=0: no bridge");
     setenv("PN_IK_TT_MOE_BRIDGE", "1", 1);
     check(pn_ik_tt_moe_bridge_on(1) == 1, "PN_IK_TT_MOE_BRIDGE=1: the bridge");
