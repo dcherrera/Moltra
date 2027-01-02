@@ -166,8 +166,12 @@ struct pn_ik_tt {
      * IK_IC_PROJ..IK_IC_WO), beside the step's wall. */
     int icensus;
     /* PN_IK_TT_REPLAY=1: each token (the stream's visits through the head's top-N) goes through the on-card dispatch
-     * recorder (pn_tt_dispatch.h): PN_TT_DISPATCH_SHADOW / _DRY / the live puller replay (PN_TT_DISPATCH, default 1). */
+     * recorder (pn_tt_dispatch.h): PN_TT_DISPATCH_SHADOW / _DRY / the live puller replay (PN_TT_DISPATCH, default 1).
+     * 2: each token is one STREAMED segment set instead (pn_tt_dispatch_stream_begin_decode): the host's queue writes go
+     * to the puller in chunks, its completion polls become the puller's AWAITs, a real read flushes. */
     int replay_on;
+    int streaming; /* this token's stream is open */
+    uint64_t stream_tokens, stream_refused;
     uint64_t forwards;
 };
 
@@ -451,8 +455,16 @@ static int ik_tt_head(void *user, const float *x, int n, int *ids, float *vals) 
         return -1;
     }
     t->head_in_ready = 0;
-    if (t->replay_on)
+    if (t->replay_on == 1)
         pn_tt_dispatch_token_end(t->device, t->forwards);
+    if (t->streaming) {
+        t->streaming = 0;
+        if (!pn_tt_dispatch_stream_end()) {
+            fprintf(stderr, "inkling2_tt: the token's stream failed on the card\n");
+            return -1;
+        }
+        t->stream_tokens++;
+    }
     for (uint32_t i = 0; i < got && kept < n; i++)
         if (idx[i] < (uint32_t)t->m->hp.vocab) {
             ids[kept] = (int)idx[i];
@@ -1138,8 +1150,12 @@ static int ik_tt_token(void *user, pn_ik_state_t *st, const float *x, float tau,
         t->icensus = pn_tt_issue_census_arm(t->device) == 0 ? 1 : -1;
         fprintf(stderr, "inkling2_tt: issue census %s\n", t->icensus > 0 ? "armed" : "did not arm");
     }
-    if (t->replay_on)
+    if (t->replay_on == 1)
         pn_tt_dispatch_token_begin(t->device, ++t->forwards);
+    if (t->replay_on == 2 && t->head && t->m->head_topn > 0) {
+        t->streaming = pn_tt_dispatch_stream_begin_decode(t->device);
+        t->stream_refused += !t->streaming;
+    }
     cur = next++;
     if (pn_tt_ikres_put(t->ikr, cur, x) != 0)
         return -1;
@@ -1181,6 +1197,10 @@ static int ik_tt_token(void *user, pn_ik_state_t *st, const float *x, float tau,
     ik_st_add(t, IK_ST_HEADMIX, t0);
     if (step) {
         fprintf(stderr, "inkling2_tt: position %d: stream step '%s' failed\\n", st->n_pos, step);
+        if (t->streaming) { /* nothing of the token is trusted; close the stream */
+            t->streaming = 0;
+            (void)pn_tt_dispatch_stream_end();
+        }
         return -1;
     }
     t->head_in_ready = t->head && t->m->head_topn > 0;
@@ -1360,7 +1380,7 @@ int pn_ik_tt_stream(pn_ik_tt *t, int mode) {
     t->m->token_user = t;
     ik_tt_prefetch_embed(t->m);
     t->conv_step = getenv("PN_IK_TT_CONV_STEP") ? (int)strtol(getenv("PN_IK_TT_CONV_STEP"), NULL, 10) : 1;
-    t->replay_on = getenv("PN_IK_TT_REPLAY") && strcmp(getenv("PN_IK_TT_REPLAY"), "0") != 0;
+    t->replay_on = getenv("PN_IK_TT_REPLAY") ? (int)strtol(getenv("PN_IK_TT_REPLAY"), NULL, 10) : 0;
     t->census = getenv("PN_IK_TT_CENSUS") && strcmp(getenv("PN_IK_TT_CENSUS"), "0") != 0;
     if (t->census)
         ik_tt_census(t, -1);
@@ -2037,8 +2057,13 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
         wall[IK_IC_WO] = t->vis_wo_s;
         pn_tt_issue_census_report("inkling2_tt: issue ", names, IK_IC_N, wall, tokens);
     }
-    if (t->replay_on)
+    if (t->replay_on == 1)
         pn_tt_dispatch_report();
+    if (t->replay_on == 2) {
+        fprintf(stderr, "inkling2_tt: streamed tokens %llu, refused %llu\n", (unsigned long long)t->stream_tokens,
+                (unsigned long long)t->stream_refused);
+        pn_tt_dispatch_stream_report(tokens);
+    }
     pn_tt_ikattn_report(t->attn, tokens);
     pn_tt_moe_report(t->device, tokens);
 }
