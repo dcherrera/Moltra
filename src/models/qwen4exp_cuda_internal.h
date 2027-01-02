@@ -191,6 +191,7 @@ typedef struct {
     fc_buffer *mol_sh, *mof_sh;                       /* views: the shared expert's row */
     fc_buffer *rope_freq, *zero_e;                    /* initialised, not plain scratch */
     fc_buffer *sgate;                                 /* the shared expert's gate (fused MoE, one float) */
+    fc_buffer *gdn_cnt;                               /* the fused GDN chain's counters (zero) */
     fc_buffer *ecount, *ereq, *wlist;                 /* Q8_0 expert dedup lists, or NULL */
 } pn_q4c_scratch;
 
@@ -611,6 +612,14 @@ int pn_q4c_xchg_zero(struct pn_qwen4exp_cuda *g);
 /** The GDN input projections of n rows (qkv, z, beta, alpha) as one independent group. */
 int pn_q4c_gdn_proj(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *c, const pn_q4c_gdn *d,
                     pn_q4c_scratch *s, int n);
+
+/** The fused one-token GDN chain (PN_QWEN4_GDN_FUSE): is it on for this die, and the chain of
+ * n (1..PN_Q4C_GDN_FUSE_ROWS) rows of the scratch (qkv, alpha, beta, z -> ys, core_l), row r on
+ * sequence state st[r] (0, or -1 with nothing launched). */
+#define PN_Q4C_GDN_FUSE_ROWS 4   /* foundry FC_SSM_GDN_ROWS_MAX */
+int pn_q4c_gdn_fused_on(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv);
+int pn_q4c_gdn_fused(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, const pn_q4c_gdn *d,
+                     const pn_q4c_layer_state *const *st, int n);
 
 /** One token's GDN recurrence on state: the one-position scan (warp kernels, the same bits as
  * fc_ssm_recurrence), or fc_ssm_recurrence itself with megakernels on or PN_QWEN4_GDN_WARP=0. */

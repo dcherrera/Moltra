@@ -87,6 +87,15 @@ int pn_q4c_gdn_core_rows(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     const int S = hp->ssm_state, nk = g->loc[dv->rank].nk, nv = g->loc[dv->rank].nv;
     if (pn_q4c_gdn_proj(g, c, d, s, n) != 0)
         return -1;
+    if (!g->v_snap && n <= PN_Q4C_GDN_FUSE_ROWS && pn_q4c_gdn_fused_on(g, dv)) {
+        /* every row on its own sequence's state in one launch (a verify keeps each row's
+         * states: not then) */
+        const pn_q4c_layer_state *st[PN_Q4C_GDN_FUSE_ROWS];
+        for (int t = 0; t < n; t++)
+            st[t] = &g->seq[g->row_seq[t]].st[p][il];
+        if (pn_q4c_gdn_fused(g, dv, d, st, n) == 0)
+            return 0;
+    }
     /* beta, alpha and each row's qkv feed one of these; rows are different sequences (a verify
      * snapshot reads a row's conv state back, so not then) */
     const int wide = !g->v_snap;
