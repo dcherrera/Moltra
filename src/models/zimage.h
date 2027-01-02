@@ -290,6 +290,13 @@ typedef struct {
  */
 int zim_sample(zim_model *m, const zim_sample_req *req, float *latent_out, uint8_t *rgb_out);
 
+/**
+ * One text-to-image step from a given latent (G1a's per-step gate): x, the latent before schedule step k (e.g. the
+ * reference's lat_k), to out, the latent after it, through zim_sample's own loop. req->cap / n_cap / width / height
+ * are used; noise, seed, init, mask and on_step are not. 0 or -1.
+ */
+int zim_sample_step(zim_model *m, const zim_sample_req *req, int k, const float *x, float *out);
+
 /** Encode planar RGB [3][h][w] in [-1, 1] to the latent [latent_ch][h / 8][w / 8] (the mean, scaled). 0 or -1. */
 int zim_vae_encode(zim_model *m, const float *rgb, int h, int w, float *latent);
 
