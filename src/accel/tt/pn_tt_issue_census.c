@@ -3,6 +3,9 @@
 /**
  * @file pn_tt_issue_census.c
  * @brief ISSUE CENSUS — see pn_tt_issue_census.h.
+ * @status measurement only (pn_tt_issue_census.h).
+ * @issues None
+ * @todo None
  */
 #include "pn_tt_issue_census.h"
 
