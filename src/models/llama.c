@@ -24,7 +24,7 @@
 
 #ifdef USE_BLAS
   #if defined(__APPLE__)
-    #include <Accelerate/Accelerate.h>
+    #include <vecLib/cblas_new.h>   /* the BLAS header only: Accelerate.h's vector helpers do not build with gcc */
   #else
     #include <cblas.h>
   #endif
@@ -206,7 +206,7 @@ pn_llama_qweights* pn_llama_load_gguf_quantized(pn_gguf_file *gguf, pn_config *c
     pn_gguf_tensor_info *test_info = pn_gguf_find_tensor(gguf, "blk.0.attn_q.weight");
     if (!test_info || !is_supported_quant(test_info->type)) {
         pn_logf("llama: quant type %d not supported for quantized path\n",
-                test_info ? test_info->type : -1);
+                test_info ? (int)test_info->type : -1);
         return NULL;
     }
 
@@ -545,9 +545,8 @@ static char* read_file_text(const char *path) {
     fseek(f, 0, SEEK_END);
     long len = ftell(f);
     fseek(f, 0, SEEK_SET);
-    char *buf = malloc(len + 1);
-    if (!buf) { fclose(f); return NULL; }
-    fread(buf, 1, len, f);
+    char *buf = len >= 0 ? malloc((size_t)len + 1) : NULL;
+    if (!buf || fread(buf, 1, (size_t)len, f) != (size_t)len) { free(buf); fclose(f); return NULL; }
     buf[len] = '\0';
     fclose(f);
     return buf;
@@ -748,6 +747,11 @@ static int sf_load_weight_ternary(fs_file *sf, const char *base_name,
     qw->scales = scales;
     qw->group_size = group_size;
     return 0;
+}
+
+/* 1 when the arch's q/k rotate NEOX (pn_arch_rope_type, llama.cpp's table), else interleaved. */
+static int rope_is_neox(pn_arch arch) {
+    return pn_arch_rope_type(arch) == PN_ROPE_NEOX;
 }
 
 /* Permute Q/K weight rows from HF natural order to GGUF interleaved order.
@@ -984,9 +988,12 @@ pn_llama_qweights* pn_llama_load_safetensors(const char *model_path,
 
             if (!ok) goto layer_fail;
 
-            /* Permute Q/K weights from HF to GGUF interleaved layout for RoPE */
-            permute_qk_for_rope(&l->wq, n_head);
-            permute_qk_for_rope(&l->wk, n_kv);
+            /* HF q/k rows are NEOX-ordered: permute them into the interleaved GGUF
+             * order only for an arch that ropes interleaved (pn_arch_rope_type) */
+            if (!rope_is_neox(config->arch)) {
+                permute_qk_for_rope(&l->wq, n_head);
+                permute_qk_for_rope(&l->wk, n_kv);
+            }
 
             /* Optional biases (Qwen2) */
             snprintf(name, sizeof(name), "model.layers.%d.self_attn.q_proj.bias", i);
@@ -997,8 +1004,10 @@ pn_llama_qweights* pn_llama_load_safetensors(const char *model_path,
             if (fs_has_tensor(sf, name)) l->bv = sf_load_bf16(sf, name, n_kv * head_dim);
 
             /* Permute Q/K biases to match permuted weights */
-            if (l->bq) permute_qk_bias(l->bq, n_head, head_dim);
-            if (l->bk) permute_qk_bias(l->bk, n_kv, head_dim);
+            if (!rope_is_neox(config->arch)) {
+                if (l->bq) permute_qk_bias(l->bq, n_head, head_dim);
+                if (l->bk) permute_qk_bias(l->bk, n_kv, head_dim);
+            }
 
         } else {
             /* Ternarized format */
@@ -1029,20 +1038,22 @@ pn_llama_qweights* pn_llama_load_safetensors(const char *model_path,
 
             if (!ok) goto layer_fail;
 
-            /* Permute ternary Q/K weights for interleaved RoPE */
-            permute_qk_ternary(&l->wq, n_head);
-            permute_qk_ternary(&l->wk, n_kv);
+            /* Permute ternary Q/K weights for interleaved RoPE (as above) */
+            if (!rope_is_neox(config->arch)) {
+                permute_qk_ternary(&l->wq, n_head);
+                permute_qk_ternary(&l->wk, n_kv);
+            }
 
             /* Load biases from original model if available */
             snprintf(name, sizeof(name), "layers.%d.self_attn.q_proj.bias", i);
             if (fs_has_tensor(sf, name)) {
                 l->bq = sf_load_bf16(sf, name, n_head * head_dim);
-                if (l->bq) permute_qk_bias(l->bq, n_head, head_dim);
+                if (l->bq && !rope_is_neox(config->arch)) permute_qk_bias(l->bq, n_head, head_dim);
             }
             snprintf(name, sizeof(name), "layers.%d.self_attn.k_proj.bias", i);
             if (fs_has_tensor(sf, name)) {
                 l->bk = sf_load_bf16(sf, name, n_kv * head_dim);
-                if (l->bk) permute_qk_bias(l->bk, n_kv, head_dim);
+                if (l->bk && !rope_is_neox(config->arch)) permute_qk_bias(l->bk, n_kv, head_dim);
             }
             snprintf(name, sizeof(name), "layers.%d.self_attn.v_proj.bias", i);
             if (fs_has_tensor(sf, name)) l->bv = sf_load_bf16(sf, name, n_kv * head_dim);
@@ -1461,9 +1472,10 @@ void pn_llama_qkv_finish(const pn_llama_qlayer *l, const pn_config *cfg,
                              k + (size_t)h * head_dim, head_dim, cfg->rms_norm_eps);
 }
 
-/* NEOX-style RoPE: pairs dim i with i+half (half = rot/2). Qwen3 GGUF weights
- * are stored unpermuted, so the rotation is NEOX (matching HF), unlike the
- * interleaved layout the permuted Llama/Qwen2 GGUFs above expect. */
+/* NEOX-style RoPE: pairs dim i with i+half (half = rot/2). llama.cpp's converter
+ * leaves Qwen2/Qwen3 q/k rows in HF order, so those GGUFs rotate NEOX (as HF
+ * does); it permutes only Llama-family q/k into the interleaved order
+ * apply_rope_raw expects. pn_arch_rope_type() says which an arch is. */
 static void apply_rope_neox(float *data, int n_heads, int head_dim,
                             int rope_dim, int pos, float theta_base) {
     int rot = (rope_dim > 0 && rope_dim <= head_dim) ? rope_dim : head_dim;
@@ -1717,8 +1729,8 @@ tm_tensor* pn_llama_forward(pn_model *model, uint32_t token, pn_state *state) {
         /* Optional biases (Qwen2) + per-head Q/K RMSNorm (Qwen3), before RoPE */
         pn_llama_qkv_finish(l, cfg, q, k, v);
 
-        /* Apply RoPE to Q and K (NEOX for Qwen3's unpermuted GGUF weights) */
-        if (cfg->arch == PN_ARCH_QWEN3) {
+        /* Apply RoPE to Q and K (the arch's pairing: pn_arch_rope_type) */
+        if (rope_is_neox(cfg->arch)) {
             apply_rope_neox(q, cfg->n_head, head_dim, cfg->rope_dim, pos, cfg->rope_theta);
             apply_rope_neox(k, cfg->n_kv_head, head_dim, cfg->rope_dim, pos, cfg->rope_theta);
         } else {
@@ -2071,7 +2083,7 @@ static void prefill_attn_pre_range(int start, int end, void *arg) {
                                  k + (size_t)h * a->head_dim, a->head_dim, a->rms_eps);
         }
 
-        if (a->arch == PN_ARCH_QWEN3) {
+        if (rope_is_neox(a->arch)) {
             const float *cos_row = a->cos_tab + (size_t)p * a->half;
             const float *sin_row = a->sin_tab + (size_t)p * a->half;
             apply_rope_neox_tab(q, a->n_head, a->head_dim, a->rot, cos_row, sin_row);
@@ -2231,7 +2243,7 @@ static int llama_batch_forward_seq(pn_model *model, const uint32_t *tokens,
     int rope_rot  = (cfg->rope_dim > 0 && cfg->rope_dim <= head_dim) ? cfg->rope_dim : head_dim;
     int rope_half = rope_rot / 2;
     float *rope_cos = NULL, *rope_sin = NULL;
-    if (cfg->arch == PN_ARCH_QWEN3) {
+    if (rope_is_neox(cfg->arch)) {
         rope_cos = malloc((size_t)P * rope_half * sizeof(float));
         rope_sin = malloc((size_t)P * rope_half * sizeof(float));
         float *rope_freq = malloc((size_t)rope_half * sizeof(float));
@@ -2494,6 +2506,58 @@ int pn_llama_verify(pn_model *model, const uint32_t *tokens,
                                    NULL, out_logits, NULL, /*commit_pos=*/0, 0, NULL);
 }
 
+int pn_llama_rows_multi_ready(const pn_model *model) {
+#ifdef USE_CUDA
+    return model && model->forward == pn_llama_forward_cuda && pn_llama_rows_multi_ready_cuda(model);
+#else
+    (void)model;
+    return 0;
+#endif
+}
+
+/* pn_llama_rows_multi (see header contract): stacked on the die, else one call each. */
+int pn_llama_rows_multi(pn_model *model, pn_llama_seq *seqs, int n) {
+    if (!model || !seqs || n <= 0 || n > PN_LLAMA_MULTI_MAX) return -1;
+#ifdef USE_CUDA
+    if (model->forward == pn_llama_forward_cuda && n > 1)
+        return pn_llama_rows_multi_cuda(model, seqs, n);
+#endif
+    int all = 0;
+    for (int i = 0; i < n; i++) {
+        pn_llama_seq *q = &seqs[i];
+        if (q->from >= 0) {
+            q->rc = pn_llama_prefill_argmax_until(model, q->tokens, q->embd_rows, q->n, q->from, q->expect,
+                                                  q->n_expect, q->state, q->argmax);
+        } else {
+            tm_tensor *t = q->n == 1 && !(q->embd_rows && q->embd_rows[0])
+                               ? model->forward(model, q->tokens[0], q->state)
+                               : pn_llama_prefill(model, q->tokens, q->embd_rows, q->n, q->state);
+            q->rc = t && t->shape[0] == model->config.n_vocab ? 0 : -1;
+            if (q->rc == 0 && q->logits)
+                memcpy(q->logits, t->data, (size_t)model->config.n_vocab * sizeof(float));
+            if (t) tm_free(t);
+        }
+        all |= q->rc;
+    }
+    return all ? -1 : 0;
+}
+
+/* pn_llama_prefill_argmax with the expected leading tokens (see header contract): only the die stops early. */
+int pn_llama_prefill_argmax_until(pn_model *model, const uint32_t *tokens, const float *const *embd_rows,
+                                  int n_tokens, int from, const int *expect, int n_expect, pn_state *state,
+                                  int *argmax) {
+#ifdef USE_CUDA
+    if (model && model->forward == pn_llama_forward_cuda && expect && n_expect > 0 && state && tokens && argmax &&
+        n_tokens > 0 && from >= 0 && from < n_tokens)
+        return pn_llama_prefill_argmax_until_cuda(model, tokens, embd_rows, n_tokens, from, expect, n_expect, state,
+                                                  argmax);
+#else
+    (void)expect;
+    (void)n_expect;
+#endif
+    return pn_llama_prefill_argmax(model, tokens, embd_rows, n_tokens, from, state, argmax);
+}
+
 /* Greedy rows (see header contract): the GPU forwards' own pass, else the CPU verify pass in blocks with pos
  * committed per block. */
 int pn_llama_prefill_argmax(pn_model *model, const uint32_t *tokens, const float *const *embd_rows, int n_tokens,
@@ -2700,7 +2764,7 @@ int pn_llama_forward_batch(pn_model *model, const uint32_t *tokens,
                                      k + (size_t)h * head_dim, head_dim, cfg->rms_norm_eps);
             }
 
-            if (cfg->arch == PN_ARCH_QWEN3) {
+            if (rope_is_neox(cfg->arch)) {
                 apply_rope_neox(q, n_head, head_dim, cfg->rope_dim, pos, cfg->rope_theta);
                 apply_rope_neox(k, n_kv_head, head_dim, cfg->rope_dim, pos, cfg->rope_theta);
             } else {
@@ -2964,7 +3028,7 @@ int pn_llama_verify_batch(pn_model *model, const uint32_t *tokens,
                                      k + (size_t)h * head_dim, head_dim, cfg->rms_norm_eps);
             }
 
-            if (cfg->arch == PN_ARCH_QWEN3) {
+            if (rope_is_neox(cfg->arch)) {
                 apply_rope_neox(q, n_head, head_dim, cfg->rope_dim, pos, cfg->rope_theta);
                 apply_rope_neox(k, n_kv_head, head_dim, cfg->rope_dim, pos, cfg->rope_theta);
             } else {
@@ -3124,8 +3188,13 @@ tm_tensor* pn_llama_forward_f32(pn_model *model, uint32_t token, pn_state *state
         tm_tensor *v_heads = tm_reshape(v, kv_shape, 2);
         tm_free(q); tm_free(k); tm_free(v);
 
-        apply_rope(q_heads, pos, head_dim, cfg->rope_dim, cfg->rope_theta);
-        apply_rope(k_heads, pos, head_dim, cfg->rope_dim, cfg->rope_theta);
+        if (rope_is_neox(cfg->arch)) {
+            apply_rope_neox(q_heads->data, cfg->n_head, head_dim, cfg->rope_dim, pos, cfg->rope_theta);
+            apply_rope_neox(k_heads->data, cfg->n_kv_head, head_dim, cfg->rope_dim, pos, cfg->rope_theta);
+        } else {
+            apply_rope(q_heads, pos, head_dim, cfg->rope_dim, cfg->rope_theta);
+            apply_rope(k_heads, pos, head_dim, cfg->rope_dim, cfg->rope_theta);
+        }
 
         float *k_cache_data = (float *)kv->k_cache[layer]->data;
         float *v_cache_data = (float *)kv->v_cache[layer]->data;

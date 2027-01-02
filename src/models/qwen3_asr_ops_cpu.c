@@ -359,6 +359,7 @@ static int cpu_sinusoid_pe_add(void *ctx, pn_asr_buf *x, int n_tok, int d, const
 static const pn_asr_ops CPU_OPS = {
     "cpu", NULL, cpu_alloc, cpu_release, cpu_upload, cpu_download, cpu_upload_weight, cpu_gemm_bias,
     cpu_layer_norm_bias, cpu_gelu_erf, cpu_add, cpu_stem, cpu_attn_window_bidir, cpu_sinusoid_pe_add,
+    0,
 };
 
 const pn_asr_ops *pn_asr_ops_cpu(void)

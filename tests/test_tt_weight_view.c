@@ -79,7 +79,7 @@ static void source_of(pn_tt_weight *w, uint32_t members)
 }
 
 /** Where `source` keeps column `c`: address, door, bank. */
-static void source_column(const pn_tt_weight *w, uint32_t c, uint32_t *address, uint16_t *x,
+static bool source_column(const pn_tt_weight *w, uint32_t c, uint32_t *address, uint16_t *x,
                           uint16_t *y, uint32_t *bank)
 {
     for (uint32_t m = 0; m < w->shard_count; m++)
@@ -89,9 +89,9 @@ static void source_column(const pn_tt_weight *w, uint32_t c, uint32_t *address, 
             *x = w->shard_x[m];
             *y = w->shard_y[m];
             *bank = w->shard_bank[m];
-            return;
+            return true;
         }
-    *address = 0u;
+    return false;
 }
 
 /** Does every view column read its source column? Pieces positive, running sums, total. */
@@ -115,7 +115,8 @@ static bool view_exact(const pn_tt_weight *src, const pn_tt_weight *v,
             uint32_t want_address, want_bank, p = 0u;
             uint16_t want_x, want_y;
 
-            source_column(src, c, &want_address, &want_x, &want_y, &want_bank);
+            if (!source_column(src, c, &want_address, &want_x, &want_y, &want_bank))
+                return false;   /* the view names a column the source does not have */
             while (p < v->shard_count &&
                    view_column >= v->shard_column_first[p] + v->shard_tile_cols[p])
                 p++;

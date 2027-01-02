@@ -27,6 +27,7 @@
  * handed back to its host ring, as the one-set path does on every switch.
  */
 #include "llama_cuda_internal.h"
+#include "llama_cuda_prof.h"
 
 #ifdef USE_CUDA
 
@@ -63,7 +64,8 @@ int llama_cuda_on_die_eligible(const pn_model *model, const pn_llama_gpu *g)
      * engine remaps it after). */
     int qwen3 = cfg->arch == PN_ARCH_QWEN3 || cfg->arch == PN_ARCH_QWEN3_ASR ||
                 cfg->arch == PN_ARCH_QWEN3_TTS;
-    if ((host && host[0] == '1') || !qwen3 || hd % 16 != 0 ||
+    /* The on-die kernels rotate NEOX only (fc_rope_neox_partial_nx). */
+    if ((host && host[0] == '1') || !qwen3 || pn_arch_rope_type(cfg->arch) != PN_ROPE_NEOX || hd % 16 != 0 ||
         cfg->n_kv_head <= 0 || cfg->n_head % cfg->n_kv_head != 0 ||
         cfg->n_head / cfg->n_kv_head > LLAMA_CUDA_MAX_GROUPS)
         return 0;
@@ -126,6 +128,7 @@ void llama_cuda_on_die_free(pn_llama_gpu *g)
         fc_graph_free(g->graph);
     g->graph = NULL;
     fc_buffer_free(g->d_pos);
+    fc_buffer_free(g->d_pos_multi);
     fc_buffer_free(g->m_scr);
     fc_buffer_free(g->l_scr);
     fc_buffer_free(g->acc_scr);
@@ -499,8 +502,6 @@ int llama_cuda_kv_drop(pn_llama_gpu *g)
     return n > 1 ? llama_cuda_kv_sets(g, n) : 0;
 }
 
-float llama_cuda_decode_scale(const pn_llama_gpu *g) { return LLAMA_CUDA_DECODE_SCALE(g->head_dim); }
-
 llama_gpu_kvset *llama_cuda_parked_of(pn_llama_gpu *g, const pn_llama_kv_cache *kv)
 {
     for (int i = 0; kv && i + 1 < g->kv_sets; i++)
@@ -563,6 +564,31 @@ int llama_cuda_kv_bind(pn_model *model, pn_llama_gpu *g, pn_state *state, int ne
     return kv_ensure_cap(g, need);
 }
 
+void llama_cuda_kv_mark_valid(pn_llama_gpu *g, pn_llama_kv_cache *kv, int valid)
+{
+    if (g->kv_bound == kv) {
+        g->kv_valid = valid;
+        return;
+    }
+    for (int i = 0; i + 1 < g->kv_sets; i++)
+        if (g->parked[i].kv == kv)
+            g->parked[i].valid = valid;
+}
+
+int llama_cuda_multi_pos(pn_llama_gpu *g, int n)
+{
+    if (n > PN_LLAMA_MULTI_MAX)
+        return -1;
+    if (!g->d_pos_multi)
+        g->d_pos_multi = fc_buffer_alloc_ctx(g->ctx, PN_LLAMA_MULTI_MAX * sizeof(int32_t));
+    return g->d_pos_multi ? 0 : -1;
+}
+
+float llama_cuda_decode_scale(int head_dim)
+{
+    return LLAMA_CUDA_DECODE_SCALE(head_dim);
+}
+
 void pn_llama_cuda_kv_stats(const pn_model *model, int *resident, long *handbacks, uint64_t *bytes)
 {
     const pn_llama_gpu *g = model ? model->gpu : NULL;
@@ -595,9 +621,11 @@ static void decode_layer(pn_model *model, pn_llama_gpu *g, int layer)
     float eps = cfg->rms_norm_eps;
 
     fc_rms_norm_ctx(ctx, g->d_hidden, d->attn_norm, g->d_normed, g->n_embd, eps);
+    pn_cuda_prof_mark(ctx, PF_STEP_OTHER);
     llama_gpu_matvec(ctx, &d->wq, g->d_normed, g->d_q, g->h_q, g->h_q);
     llama_gpu_matvec(ctx, &d->wk, g->d_normed, g->d_k, g->h_k, g->h_k);
     llama_gpu_matvec(ctx, &d->wv, g->d_normed, g->d_v, g->h_v, g->h_v);
+    pn_cuda_prof_mark(ctx, PF_STEP_MV);
     fc_attn_qknorm_rope_dpos_ctx(ctx, g->d_q, g->d_k, d->q_norm, d->k_norm, g->n_head,
                                  g->n_kv_head, g->head_dim, eps, cfg->rope_dim, g->d_pos,
                                  cfg->rope_theta);
@@ -607,30 +635,39 @@ static void decode_layer(pn_model *model, pn_llama_gpu *g, int layer)
                                  g->acc_scr, g->d_attn, g->n_head, g->n_kv_head, g->head_dim,
                                  g->kv_cap, g->d_pos, g->kps, g->splits_cap, 0, 0,
                                  LLAMA_CUDA_DECODE_SCALE(g->head_dim));
+    pn_cuda_prof_mark(ctx, PF_STEP_ATTN);
     llama_gpu_matvec(ctx, &d->wo, g->d_attn, g->d_attn_proj, g->h_attn, g->h_attn);
+    pn_cuda_prof_mark(ctx, PF_STEP_MV);
     fc_add_ctx(ctx, g->d_hidden, g->d_attn_proj, g->d_hidden, g->n_embd);
 
     fc_rms_norm_ctx(ctx, g->d_hidden, d->ffn_norm, g->d_normed, g->n_embd, eps);
+    pn_cuda_prof_mark(ctx, PF_STEP_OTHER);
     llama_gpu_matvec(ctx, &d->w_gate, g->d_normed, g->d_gate, g->h_q, g->h_q);
     llama_gpu_matvec(ctx, &d->w_up, g->d_normed, g->d_up, g->h_q, g->h_q);
+    pn_cuda_prof_mark(ctx, PF_STEP_MV);
     fc_moe_silu_mul_ctx(ctx, g->d_gate, g->d_up, g->d_gate, g->n_ff);
+    pn_cuda_prof_mark(ctx, PF_STEP_OTHER);
     llama_gpu_matvec(ctx, &d->w_down, g->d_gate, g->d_ffn_out, g->h_q, g->h_q);
+    pn_cuda_prof_mark(ctx, PF_STEP_MV);
     fc_add_ctx(ctx, g->d_hidden, g->d_ffn_out, g->d_hidden, g->n_embd);
+    pn_cuda_prof_mark(ctx, PF_STEP_OTHER);
 }
 
 void llama_cuda_decode_step(pn_model *model, pn_llama_gpu *g)
 {
+    pn_cuda_prof_begin(g->ctx);
     for (int layer = 0; layer < g->n_layers; layer++)
         decode_layer(model, g, layer);
     fc_rms_norm_ctx(g->ctx, g->d_hidden, g->output_norm, g->d_normed, g->n_embd,
                     model->config.rms_norm_eps);
     llama_gpu_matvec(g->ctx, llama_cuda_head(g), g->d_normed, g->d_logits, g->h_q, g->h_q);
+    pn_cuda_prof_mark(g->ctx, PF_STEP_HEAD);
 }
 
 /* Every weight has a device kernel: nothing in the step syncs, so it can be captured. */
 static int step_capturable(const pn_llama_gpu *g)
 {
-    if (!g->output.bytes)
+    if (!g->output.bytes || pn_cuda_prof_on())   /* the op profile syncs between ops: no capture */
         return 0;
     for (int i = 0; i < g->n_layers; i++) {
         const llama_gpu_layer *d = &g->layers[i];

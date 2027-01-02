@@ -190,6 +190,10 @@ static bb valid_pickle(void)
     return p;
 }
 
+/* The reader points into a zip's buffer: the zips stay alive (reachable) to the end of the run. */
+static uint8_t *g_kept_zips[64];
+static int g_kept_n = 0;
+
 static pn_tz_file *open_with(const bb *pkl, int storage0_bytes, char *err)
 {
     zentry e[4] = {
@@ -199,10 +203,8 @@ static pn_tz_file *open_with(const bb *pkl, int storage0_bytes, char *err)
         { "model/data/2", STORE2, sizeof(STORE2) },
     };
     bb z = make_zip(e, 4);
-    static uint8_t *keep[64];
-    static int kept = 0;
 
-    keep[kept++ % 64] = z.d; /* the reader points into the buffer: keep it alive */
+    g_kept_zips[g_kept_n++ % 64] = z.d;
     return pn_tz_open_mem(z.d, z.n, err, 256);
 }
 

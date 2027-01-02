@@ -159,7 +159,7 @@ static int rows_differing(const pn_qweight *w, const char *name) {
  * (round to nearest: each weight is off by at most half a step d = amax / 127). */
 static double qmv_over_bound(const pn_qweight *w, const char *name, int corrupt) {
     int s = spec_index(name), rows = (int)SPECS[s].rows, cols = (int)SPECS[s].cols;
-    float *vec = malloc((size_t)cols * sizeof(float)), *out = malloc((size_t)rows * sizeof(float));
+    float *vec = calloc((size_t)cols, sizeof(float)), *out = malloc((size_t)rows * sizeof(float));
     float *row = malloc((size_t)cols * sizeof(float));
     for (int i = 0; i < cols; i++)
         vec[i] = value(99, (size_t)i);

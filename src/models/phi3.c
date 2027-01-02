@@ -107,7 +107,7 @@ pn_phi3_qweights* pn_phi3_load_gguf_quantized(pn_gguf_file *gguf, pn_config *con
     pn_gguf_tensor_info *test_info = pn_gguf_find_tensor(gguf, "blk.0.attn_qkv.weight");
     if (!test_info || !phi3_is_supported_quant(test_info->type)) {
         fprintf(stderr, "phi3: quant type %d not supported for quantized path\n",
-                test_info ? test_info->type : -1);
+                test_info ? (int)test_info->type : -1);
         return NULL;
     }
 

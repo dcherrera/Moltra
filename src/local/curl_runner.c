@@ -44,9 +44,10 @@ static void find_curl(void)
             struct stat sb;
             memcpy(dir, path, n);
             dir[n] = '\0';
-            snprintf(g_curl_path, sizeof(g_curl_path), "%s/curl", dir);
-            if (stat(g_curl_path, &sb) == 0 && S_ISREG(sb.st_mode) && access(g_curl_path, X_OK) == 0)
-                return;
+            const int w = snprintf(g_curl_path, sizeof(g_curl_path), "%s/curl", dir);
+            if (w > 0 && (size_t)w < sizeof(g_curl_path) && stat(g_curl_path, &sb) == 0 &&
+                S_ISREG(sb.st_mode) && access(g_curl_path, X_OK) == 0)
+                return;   /* a PATH entry too long for the path buffer is skipped, never cut */
         }
         path += n + (path[n] == ':');
     }

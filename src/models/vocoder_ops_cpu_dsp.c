@@ -30,7 +30,7 @@
 
 #ifdef USE_BLAS
 #if defined(__APPLE__)
-#include <Accelerate/Accelerate.h>
+#include <vecLib/cblas_new.h>   /* the BLAS header only: Accelerate.h's vector helpers do not build with gcc */
 #else
 #include <cblas.h>
 #endif

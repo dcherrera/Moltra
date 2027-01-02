@@ -26,7 +26,9 @@ typedef struct {
 } pn_tt_ikres_buffer;
 
 /**
- * PN_IK_TT_MIX32=1 runs every depth mix at three pieces throughout (foundry kIrFlagMix32).
+ * PN_IK_TT_MIX32=1 runs every depth mix at three pieces throughout (foundry kIrFlagMix32). PN_IK_TT_MIX_CORES=N
+ * (2..4) arms N - 1 siblings on PN_IK_TT_MIX_CORE_LIST (default 82,83,84) sharing the pool: a MIX of 2..N queries
+ * without a norm (and not gated) goes out one query a member, in parallel, the same bytes as one descriptor.
  * Arm the program on one core (PN_IK_TT_STREAM_CORE, default 63), a pool of `vectors` stream vectors of
  * 32 * strip_tiles values, the constants (eps_mix 1e-6, `eps_norm`, `conv_scale`).
  * @return the handle, or NULL with the reason on stderr
@@ -36,6 +38,8 @@ pn_tt_ikres *pn_tt_ikres_arm(pn_tt_device *device, uint32_t strip_tiles, uint32_
 void pn_tt_ikres_release(pn_tt_ikres *r);
 /* The ikres core's residency (for its replica table, pn_tt_publish_replica_map_to). */
 const pn_tt_residency *pn_tt_ikres_residency(const pn_tt_ikres *r);
+/** The replica table to the ikres core and every sibling (PN_IK_TT_MIX_CORES). 0 or -1. */
+int pn_tt_ikres_publish_replicas(pn_tt_ikres *r);
 
 /** Pool vector `v` from / to host fp32 (E values). */
 int pn_tt_ikres_put(pn_tt_ikres *r, uint32_t v, const float *x);
@@ -75,6 +79,8 @@ int pn_tt_ikres_ctl(pn_tt_ikres *r, uint32_t x, uint32_t msg, const pn_tt_activa
 /** The depth mixes from the next descriptor on at three pieces (on) or hi / lo (off): PN_IK_TT_MIX32 changed after arm. */
 void pn_tt_ikres_set_mix32(pn_tt_ikres *r, int on);
 
+/** MIXes run one query a member (PN_IK_TT_MIX_CORES). */
+uint64_t pn_tt_ikres_split_mixes(const pn_tt_ikres *r);
 /** Descriptors run and their host wall (issue + await). */
 void pn_tt_ikres_stats(const pn_tt_ikres *r, uint64_t *runs, double *seconds);
 /** The census: the core's busy clock, control words 12-15 (resident_busy_clock.h). 0, or the read's error. */

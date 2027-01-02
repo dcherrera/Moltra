@@ -65,6 +65,7 @@ static fc_buffer *zeros(fc_cuda_ctx *ctx, size_t bytes) {
 static size_t max_sz(size_t a, size_t b) { return a > b ? a : b; }
 
 #define Q4C_N_SCRATCH 46
+#define Q4C_PART_ROWS 4   /* attention split partials for this many decode rows (one QSA launch) */
 
 /* The plain scratch buffers of s in a fixed order (scratch_alloc sizes them in it). */
 static void scratch_list(pn_q4c_scratch *s, fc_buffer ***out) {
@@ -133,7 +134,8 @@ static int scratch_alloc(pn_q4c *g, pn_q4c_die *dv) {
         n * (size_t)L->conv * F, n * vh * F, n * vh * F, n * vh * F, n * vh * F, n * 2 * nq * F,
         n * nq * F, n * nq * F, n * nkv * F, n * nkv * F, n * (size_t)hp->idx_head_dim * F,
         n * (size_t)hp->idx_n_head * (size_t)hp->idx_head_dim * F, sr * ld * F,
-        sr * budget * sizeof(int), sizeof(int), sp * F, sp * F, sp * hd * F,
+        sr * budget * sizeof(int), sizeof(int), Q4C_PART_ROWS * sp * F, Q4C_PART_ROWS * sp * F,
+        Q4C_PART_ROWS * sp * hd * F,
         n * (size_t)hp->n_expert * F, n * ku * sizeof(int), n * ku * F,
         n * max_sz(ffl, (size_t)L->sff) * F, n * max_sz(ffl, (size_t)L->sff) * F,
         (size_t)L->out * F, n * e * F, sizeof(int),
@@ -150,6 +152,8 @@ static int scratch_alloc(pn_q4c *g, pn_q4c_die *dv) {
         freq[i] = powf(hp->rope_theta, -2.0f * (float)i / (float)hp->rope_dim);
     s->rope_freq = fc_buffer_from_ptr_ctx(dv->ctx, freq, sizeof(freq));
     s->zero_e = zeros(dv->ctx, e * F);
+    s->sgate = zeros(dv->ctx, 4 * F);
+    s->gdn_cnt = zeros(dv->ctx, PN_Q4C_GDN_FUSE_ROWS * (size_t)(L->nk + L->nv) * sizeof(unsigned));
     if (g->dedup_wmax > 0) {   /* expert request lists of a pass (fc_moe_dedup_build) */
         s->ecount = fc_buffer_alloc_ctx(dv->ctx, (size_t)hp->n_expert * sizeof(int32_t));
         s->ereq = fc_buffer_alloc_ctx(dv->ctx, (size_t)hp->n_expert * n * sizeof(int32_t));
@@ -157,7 +161,7 @@ static int scratch_alloc(pn_q4c *g, pn_q4c_die *dv) {
         if (!s->ecount || !s->ereq || !s->wlist)
             return -1;
     }
-    return s->rope_freq && s->zero_e ? scratch_views(g, dv) : -1;
+    return s->rope_freq && s->zero_e && s->sgate && s->gdn_cnt ? scratch_views(g, dv) : -1;
 }
 
 static void scratch_free(pn_q4c_scratch *s, int n_rank) {
@@ -183,6 +187,8 @@ static void scratch_free(pn_q4c_scratch *s, int n_rank) {
     fc_buffer_free(s->wlist);
     fc_buffer_free(s->rope_freq);
     fc_buffer_free(s->zero_e);
+    fc_buffer_free(s->sgate);
+    fc_buffer_free(s->gdn_cnt);
     memset(s, 0, sizeof(*s));
 }
 
@@ -794,6 +800,7 @@ void pn_qwen4exp_cuda_free(pn_qwen4exp_cuda *g) {
     free(g->xfer_host);
     free(g->tk_idx);
     free(g->tk_val);
+    free(g->tk_ids);
     free(g->v_h);
     free(g);
 }
@@ -805,15 +812,19 @@ int pn_qwen4exp_cuda_set_topk(pn_qwen4exp_cuda *g, int k) {
     }
     free(g->tk_idx);
     free(g->tk_val);
+    free(g->tk_ids);
     g->tk_idx = NULL;
     g->tk_val = NULL;
+    g->tk_ids = NULL;
+    g->tk_n = 0;
     g->topk = 0;
     if (k == 0)
         return 0;
     const size_t pairs = (size_t)pn_q4c_head_topk_parts(g) * PN_Q4C_MAX_SEQ * (size_t)k;
     g->tk_idx = malloc(pairs * sizeof(int));
     g->tk_val = malloc(pairs * sizeof(float));
-    if (!g->tk_idx || !g->tk_val)
+    g->tk_ids = malloc((size_t)PN_Q4C_MAX_SEQ * (size_t)k * sizeof(uint32_t));
+    if (!g->tk_idx || !g->tk_val || !g->tk_ids)
         return -1;
     g->topk = k;
     return 0;

@@ -107,8 +107,12 @@ static const double *V(const char *fmt, int a, int b)
 static void add_snake(const char *prefix, int c)
 {
     char n[96];
-    snprintf(n, sizeof(n), "%s.alpha", prefix), add(n, 1, c, 1, 1, 0, 0.5f);
-    snprintf(n, sizeof(n), "%s.beta", prefix), add(n, 1, c, 1, 1, 0, 0.5f);
+    if (snprintf(n, sizeof(n), "%s.alpha", prefix) >= (int)sizeof(n)) {   /* cut, it names another tensor */
+        fprintf(stderr, "tensor name too long: %s.alpha\n", prefix);
+        exit(1);
+    }
+    add(n, 1, c, 1, 1, 0, 0.5f);
+    snprintf(n, sizeof(n), "%s.beta", prefix), add(n, 1, c, 1, 1, 0, 0.5f);   /* shorter: fits */
 }
 
 static void build_model(void)

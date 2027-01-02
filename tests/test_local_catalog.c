@@ -687,9 +687,11 @@ static void test_speech_measured(void)
               "catalog.json: kokoro-82m k80-f32 serves 4 talk-back users at once, no memory per extra user");
         const pn_cat_model *asr = pn_cat_find_model(m, "qwen3-asr-1.7b");
         const pn_cat_profile *ap = asr ? pn_cat_find_profile(asr, "k80-bf16") : NULL;
-        CHECK(ap && ap->max_sessions == 2 && ap->options.sessions_max == 2 &&
-                  pn_load_option_need(&ap->options, ap->options.ctx_max, 2) <= ap->hardware.min_mem_per_unit,
-              "catalog.json: qwen3-asr-1.7b k80-bf16 takes 2 dictations, its die bound covers both at the full context");
+        CHECK(ap && ap->max_sessions == 2 && ap->options.sessions_max == 4 &&
+                  pn_load_option_need(&ap->options, ap->options.ctx_max, 2) <= ap->hardware.min_mem_per_unit &&
+                  pn_load_option_need(&ap->options, ap->options.ctx_max, 4) > ap->hardware.min_mem_per_unit,
+              "catalog.json: qwen3-asr-1.7b k80-bf16 takes 2 dictations by default (its die bound covers both at the "
+              "full context), up to 4 (needing more)");
         CHECK(vp && vp->n_members == 2 && strcmp(vp->members[0].model, "qwen3-asr-1.7b") == 0 &&
                   strcmp(vp->members[1].model, "kokoro-82m") == 0 && pn_cat_model_has_capability(vp, "transcription") &&
                   pn_cat_model_has_capability(vp, "speech"), "catalog.json: voice-pair = Qwen3-ASR then Kokoro on one die");

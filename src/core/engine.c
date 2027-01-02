@@ -2463,6 +2463,16 @@ void pn_sampler_row_hint(const tm_tensor *t)
     t_row_hint_row = (const float *)t->data;
 }
 
+void pn_sampler_row_hint_ids(const float *row, const uint32_t *ids, int n)
+{
+    t_row_hint_row = NULL;
+    if (!row || !ids || n <= 0 || n > PN_SURV_MAX)
+        return;
+    t_row_hint_ids = ids;
+    t_row_hint_n = n;
+    t_row_hint_row = row;
+}
+
 /* The hinted survivors of `row` (ascending, finite), or -1 when `row` has no hint. */
 static int row_hint_gather(const float *row, int n_vocab, int *ids, float *vals, int cap)
 {

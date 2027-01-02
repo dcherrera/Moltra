@@ -62,7 +62,12 @@ static void sr_register_model(const char *name)
 
     rc_identity id = {0};
     snprintf(id.model_id,    sizeof id.model_id,    "%s", name);
-    snprintf(id.instance_id, sizeof id.instance_id, "%s:%d:%s", g_host, g_port, name);
+    if (snprintf(id.instance_id, sizeof id.instance_id, "%s:%d:%s", g_host, g_port, name) >=
+        (int)sizeof id.instance_id) {   /* a cut id could dedupe against another model's */
+        fprintf(stderr, "serve: WARNING %s:%d:%s is too long for an instance id: not registered\n", g_host, g_port,
+                name);
+        return;
+    }
     snprintf(id.node_id,     sizeof id.node_id,     "%s", env_or("NODE_ID", "node0"));
     snprintf(id.endpoint,    sizeof id.endpoint,    "http://%s:%d", g_host, g_port);
     snprintf(id.transport,   sizeof id.transport,   "%s",

@@ -103,6 +103,8 @@ static void tiny_build(void)
 static int tiny_write(const char *path, const char *arch, int with_model)
 {
     ft_gguf_kv_buffer kv = { 0 };
+    if (with_model && TM.n == 0)
+        tiny_build();   /* the weights, once (a tokenizer-only file needs none) */
     ft_gguf_kv_add_string(&kv, "general.architecture", arch);
     ft_gguf_kv_add_u32(&kv, "qwen3.block_count", 1);
     ft_gguf_kv_add_u32(&kv, "qwen3.embedding_length", TINY_H);

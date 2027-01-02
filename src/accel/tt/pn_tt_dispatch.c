@@ -667,6 +667,7 @@ typedef struct {
 } td_program;
 
 static td_program g_prog;
+static const char *g_prog_refused; /* why td_build_program() refused (a literal), NULL when it built */
 static uint64_t g_ring_patch_word[8]; /* which descriptor words move token to token */
 
 static void td_emit(uint32_t word)
@@ -1507,6 +1508,7 @@ static bool td_build_program(void)
     g_prog.count = 0u;
     g_prog.segments = 0u;
     g_prog.ok = true;
+    g_prog_refused = NULL;
     for (i = 0; i < 16u; i++)
         td_emit(0u);
     queue_table = g_prog.count;
@@ -1519,8 +1521,10 @@ static bool td_build_program(void)
     segment_table = g_prog.count;
     for (i = 0; i < 256u; i++)
         td_emit(0u);
-    if (!td_plan_merges())
+    if (!td_plan_merges()) {
+        g_prog_refused = "the merge plan";
         return false;
+    }
     group_table = g_prog.count;
     for (q = 0; q < g_group_count; q++) {
         td_emit(g_groups[q].queues[0]);
@@ -1548,13 +1552,17 @@ static bool td_build_program(void)
             in_segment = false;
             continue;
         }
-        if (ea->cls == TD_Q_GROUP_R || ea->cls == TD_Q_OTHER_R)
+        if (ea->cls == TD_Q_GROUP_R || ea->cls == TD_Q_OTHER_R) {
+            g_prog_refused = "a group or other queue read";
             return false; /* a read the model has no meaning for */
+        }
         if (g_merge[i] == -2)
             continue; /* written by its group's multicast */
         if (!in_segment) {
-            if (g_prog.segments == 256u)
+            if (g_prog.segments == 256u) {
+                g_prog_refused = "more than 256 segments";
                 return false;
+            }
             g_prog.segment_offset[g_prog.segments++] = (uint32_t)(g_prog.count * 4u);
             in_segment = true;
         }
@@ -1598,8 +1606,10 @@ static bool td_build_program(void)
             const uint32_t n = ea->bytes / 4u;
             const uint32_t patches = td_count_patches(wa, wb, n, 0);
 
-            if (ea->bytes % 4u != 0u || n > 0xFFFu)
+            if (ea->bytes % 4u != 0u || n > 0xFFFu) {
+                g_prog_refused = "a queue write past 16 KB or not whole words";
                 return false;
+            }
             td_emit(1u | (n << 8) | (patches << 20));
             td_emit((uint32_t)ea->x | ((uint32_t)ea->y << 16));
             td_emit(ea->addr);
@@ -1617,8 +1627,10 @@ static bool td_build_program(void)
         td_emit(5u);
         td_hoist_note(a->count, entry_at, PN_TT_HOIST_SEGMENT, &segment_end);
     }
-    if (g_prog.ok && !td_hoist_program(entries_from))
+    if (g_prog.ok && !td_hoist_program(entries_from)) {
+        g_prog_refused = "the hoist / on-card plan";
         return false;
+    }
     td_emit(6u);
     if (!g_prog.ok)
         return false;
@@ -1634,8 +1646,10 @@ static bool td_build_program(void)
     g_prog.words[15] = (uint32_t)(group_table * 4u);
     /* The log after the program, 16-byte aligned, up to the scratch. */
     g_prog.words[6] = (uint32_t)((TD_PROGRAM_BASE + g_prog.count * 4u + 15u) & ~15u);
-    if (g_prog.words[6] >= TD_PROGRAM_LIMIT)
+    if (g_prog.words[6] >= TD_PROGRAM_LIMIT) {
+        g_prog_refused = "the program does not fit the puller's L1";
         return false;
+    }
     g_prog.words[7] = TD_PROGRAM_LIMIT - g_prog.words[6];
     while (g_prog.count % 4u)
         td_emit(0u);
@@ -2014,6 +2028,7 @@ static struct {
     uint32_t region_done_at[TS_REGIONS]; /* puller issued count that ran the region (0 free) */
     uint32_t launched, completed; /* PULLs launched / known complete (puller counts) */
     uint64_t segments, entries, boundaries, polls_answered, launched_words, async_launches;
+    uint64_t gate_writes; /* hand-off gates streamed as WRITE entries */
     double flush_ms, upload_ms, capture_ms, wait_ms;
     /* S2e census: entries by kind, words by kind, and WRITEs a recent one duplicates
      * (same address, bytes and data, another core): multicast candidates. */
@@ -3130,6 +3145,18 @@ static bool td_stream_write(uint8_t acc, uint16_t x, uint16_t y, uint64_t addr,
         g_ts.n_head++;
         return ts_emit(entry, 4u);
     }
+    case TD_Q_OTHER_W:
+        /* A HAND-OFF GATE (the host's sidecar entry for the descriptor it stages next): a plain
+         * write the puller makes in order, ahead of that descriptor's ring slot and head, as the
+         * host's own write lands ahead of them. Any other queue word stays a boundary. */
+        if (!aligned || addr < FT_TT_OP_QUEUE_BASE + (uint64_t)kPreSidecarOffset ||
+            addr + bytes > FT_TT_OP_QUEUE_BASE + (uint64_t)kPreSidecarOffset + 64u * (uint64_t)kPreEntryBytes ||
+            pn_tt_red("stream_gate_boundary"))
+            break;
+        g_ts.gate_writes++;
+        if (!ts_pre_push_kind(PN_TT_PRE_BARRIER))
+            return false;
+        return ts_write_entry(x, y, addr, src, bytes);
     case TD_B_DRAM_W:
     case TD_B_L1_W:
         if (!aligned)
@@ -3385,8 +3412,13 @@ bool pn_tt_dispatch_stream_begin(pn_tt_device *device)
 {
     const char *env = getenv("PN_TT_SPEC_STREAM");
 
-    if (!device || (env && atoi(env) == 0) || !td_puller_arm(device) || g_td.replaying ||
-        g_td.recording)
+    if (!device || (env && atoi(env) == 0) || g_td.replaying || g_td.recording)
+        return false;
+    /* A PULLER IDLE PAST THE RETIRE LIMIT would refuse the stream's first launch (its enqueue
+     * retires it): retire it by asking now, and arm a fresh one below. */
+    if (device->puller.running && pn_tt_residency_retire_due(&device->puller))
+        pn_tt_residency_stop(&device->puller);
+    if (!td_puller_arm(device))
         return false;
     if (!g_ts.words) {
         g_ts.words = calloc(TS_MAX_WORDS, sizeof(uint32_t));
@@ -3477,6 +3509,13 @@ int pn_tt_dispatch_stream_await(uint16_t x, uint16_t y, uint32_t count)
     return ts_emit_await(q, count) ? 1 : -1;
 }
 
+void pn_tt_dispatch_stream_forget_queues(void)
+{
+    for (uint32_t q = 0; q < g_ts.queue_count; q++)
+        pn_tt_dispatch_stream_queue_rearmed(g_ts.queues[q].x, g_ts.queues[q].y);
+    ts_table_forget();
+}
+
 void pn_tt_dispatch_stream_queue_rearmed(uint16_t x, uint16_t y)
 {
     for (uint32_t q = 0; q < g_ts.queue_count; q++)
@@ -3510,6 +3549,10 @@ void pn_tt_dispatch_stream_report(double cycles)
             (double)g_ts.launched_words / cycles, (double)g_ts.async_launches / cycles,
             g_ts.flush_ms / cycles, g_ts.upload_ms / cycles, g_ts.wait_ms / cycles,
             g_ts.capture_ms / cycles);
+    if (g_ts.gate_writes)
+        fprintf(stderr, "pn_tt: STREAM hand-off gates a cycle: %.0f streamed as WRITE entries%s\n",
+                (double)g_ts.gate_writes / cycles,
+                pn_tt_red("stream_gate_boundary") ? " [RED stream_gate_boundary]" : "");
     fprintf(stderr, "pn_tt: STREAM census a cycle: param %.0f (%.0f w), ring %.0f (%.0f w), dram %.0f "
                     "(%.0f w), l1 %.0f (%.0f w), head %.0f, await %.0f, rowcopy %.0f; "
                     "duplicate writes %.0f (%.0f w), %.0f in the same NoC row\n",
@@ -4210,7 +4253,11 @@ void pn_tt_dispatch_token_end(pn_tt_device *device, uint64_t forward)
             g_td.puller_ready = td_build_program() && td_puller_arm(device) &&
                                 td_upload_program(device);
             if (!g_td.puller_ready)
-                fprintf(stderr, "pn_tt: DISPATCH DRY — no program or no puller\n");
+                fprintf(stderr, "pn_tt: DISPATCH DRY — no program or no puller (%s; program %zu B of %u, "
+                                "%u segments, %llu rings merged)\n",
+                        g_prog_refused ? g_prog_refused : !g_prog.ok ? "out of memory" : "the puller",
+                        g_prog.count * 4u, TD_PROGRAM_LIMIT - TD_PROGRAM_BASE, g_prog.segments,
+                        (unsigned long long)g_merged_rings);
             else
                 td_index_segments();
             if (!g_event_segment_ready)

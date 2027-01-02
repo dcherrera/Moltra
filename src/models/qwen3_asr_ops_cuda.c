@@ -41,6 +41,7 @@
 #include "../formats/gguf_ingot.h"
 #include "llama.h"
 #include "qwen3_asr_load.h"
+#include "llama_cuda_prof.h"
 
 #define ASR_STEM_CONVS 3
 #define ASR_WEIGHTS_MAX 512
@@ -68,10 +69,21 @@ typedef struct {
     fc_buffer *vecs[ASR_WEIGHTS_MAX];             /* a loaded model's vectors on the die (attach) */
     int n_vecs;
     int own_fc;                                  /* fc is this table's own context */
-    int sgemm;                                   /* f32 weights, cuBLAS (default); 0: PN_ASR_CUDA_GEMM=nx */
+    int sgemm;                                   /* f32 weights, cuBLAS; 0: PN_ASR_CUDA_GEMM=nx */
+    int rows_gemm;                               /* the f32 GEMMs row-invariant (fc_gemm_nt, the default where the die
+                                                  * has it; PN_ASR_CUDA_GEMM=sgemm: cuBLAS), so a round's encoders
+                                                  * stack (4 talkers 8.4 -> 7.6 s word lag p50) */
 } asr_cuda;
 
 static fc_buffer *B(const pn_asr_buf *b) { return (fc_buffer *)b->p; }
+
+/* C[M][N] = A[M][K] . W[N][K]^T, f32: fc_gemm_nt (rows_gemm, a shape it takes) or cuBLAS. */
+static int gemm_f32(asr_cuda *c, fc_buffer *A, fc_buffer *W, fc_buffer *C, int M, int N, int K)
+{
+    if (c->rows_gemm && fc_gemm_nt_ctx(c->fc, A, W, C, M, N, K, K * (int)sizeof(float), 0) == 0)
+        return 0;
+    return fc_sgemm_nt_ctx(c->fc, A, W, C, M, N, K);
+}
 
 /* ---- buffers ---- */
 
@@ -91,7 +103,7 @@ static void cu_release(void *ctx, pn_asr_buf *b)
     b->n = 0;
 }
 
-static int cu_upload(void *ctx, pn_asr_buf *dst, const float *src, size_t n)
+static int cu_upload_op(void *ctx, pn_asr_buf *dst, const float *src, size_t n)
 {
     (void)ctx;
     if (!dst->p || n > dst->n)
@@ -100,7 +112,7 @@ static int cu_upload(void *ctx, pn_asr_buf *dst, const float *src, size_t n)
     return 0;
 }
 
-static int cu_download(void *ctx, float *dst, const pn_asr_buf *src, size_t n)
+static int cu_download_op(void *ctx, float *dst, const pn_asr_buf *src, size_t n)
 {
     (void)ctx;
     if (!src->p || n > src->n)
@@ -225,7 +237,7 @@ static int matvec_rows(asr_cuda *c, fc_buffer *y, fc_buffer *x, const pn_asr_wei
     }
 }
 
-static int cu_gemm_bias(void *ctx, pn_asr_buf *y, const pn_asr_buf *x, const pn_asr_weight *w,
+static int cu_gemm_bias_op(void *ctx, pn_asr_buf *y, const pn_asr_buf *x, const pn_asr_weight *w,
                         const pn_asr_buf *b, int rows)
 {
     asr_cuda *c = ctx;
@@ -234,7 +246,7 @@ static int cu_gemm_bias(void *ctx, pn_asr_buf *y, const pn_asr_buf *x, const pn_
         return -1;
     const asr_dev_weight *d = w->dev;
     if (c->sgemm && d->gguf_type == GGUF_QUANT_F32) {
-        if (fc_sgemm_nt_ctx(c->fc, B(x), d->buf, B(y), rows, w->rows, w->cols) != 0)
+        if (gemm_f32(c, B(x), d->buf, B(y), rows, w->rows, w->cols) != 0)
             return -1;
     } else if (matvec_rows(c, B(y), B(x), w, rows) != 0) {
         return -1;
@@ -244,20 +256,20 @@ static int cu_gemm_bias(void *ctx, pn_asr_buf *y, const pn_asr_buf *x, const pn_
 
 /* ---- elementwise, norm ---- */
 
-static int cu_layer_norm_bias(void *ctx, pn_asr_buf *y, const pn_asr_buf *x, const pn_asr_buf *g,
+static int cu_layer_norm_bias_op(void *ctx, pn_asr_buf *y, const pn_asr_buf *x, const pn_asr_buf *g,
                               const pn_asr_buf *b, int rows, int d, float eps)
 {
     asr_cuda *c = ctx;
     return fc_layer_norm_bias_nx_ctx(c->fc, B(x), B(g), B(b), B(y), d, rows, eps);
 }
 
-static int cu_gelu_erf(void *ctx, pn_asr_buf *x, size_t n)
+static int cu_gelu_erf_op(void *ctx, pn_asr_buf *x, size_t n)
 {
     asr_cuda *c = ctx;
     return fc_gelu_erf_ctx(c->fc, B(x), B(x), (int)n);
 }
 
-static int cu_add(void *ctx, pn_asr_buf *y, const pn_asr_buf *a, size_t n)
+static int cu_add_op(void *ctx, pn_asr_buf *y, const pn_asr_buf *a, size_t n)
 {
     asr_cuda *c = ctx;
     fc_add_ctx(c->fc, B(y), B(a), B(y), (int)n);
@@ -302,7 +314,7 @@ static int stem_conv(asr_cuda *c, fc_buffer *in, fc_buffer *out, const fc_im2col
     int pos = s->B * ho * wo, k = s->C * 9;
     if (scratch(c, &c->col, &c->col_n, (size_t)pos * k) != 0 ||
         fc_im2col_3x3s2_ctx(c->fc, in, c->col, s) != 0 ||
-        fc_sgemm_nt_ctx(c->fc, c->col, wf, out, pos, c_out, k) != 0)
+        gemm_f32(c, c->col, wf, out, pos, c_out, k) != 0)
         return -1;
     return fc_bias_gelu_erf_nx_ctx(c->fc, out, B(bias), pos, c_out, 1);
 }
@@ -322,7 +334,7 @@ static int stem_weights(asr_cuda *c, const struct pn_asr_encoder_weights *w, int
     return wf[0] && wf[1] && wf[2] && wf[3] ? 0 : -1;
 }
 
-static int cu_stem(void *ctx, pn_asr_buf *y, const pn_asr_buf *mel,
+static int cu_stem_op(void *ctx, pn_asr_buf *y, const pn_asr_buf *mel,
                    const struct pn_asr_encoder_weights *w, int n, int n_mels, int chunk_frames)
 {
     asr_cuda *c = ctx;
@@ -347,12 +359,12 @@ static int cu_stem(void *ctx, pn_asr_buf *y, const pn_asr_buf *mel,
         stem_conv(c, c->sb, c->sa, &s3, wf[2], &w->conv_b[2], ch) != 0)
         return -1;
     /* conv_out: [n * 13][h3 * ch] x permuted W^T, no bias */
-    return fc_sgemm_nt_ctx(c->fc, c->sa, wf[3], B(y), n * w3, w->conv_out.rows, h3 * ch);
+    return gemm_f32(c, c->sa, wf[3], B(y), n * w3, w->conv_out.rows, h3 * ch);
 }
 
 /* ---- attention, position embedding ---- */
 
-static int cu_attn_window_bidir(void *ctx, pn_asr_buf *out, const pn_asr_buf *q,
+static int cu_attn_window_bidir_op(void *ctx, pn_asr_buf *out, const pn_asr_buf *q,
                                 const pn_asr_buf *k, const pn_asr_buf *v, int n_tok, int n_head,
                                 int head_dim, const int *win, int n_win)
 {
@@ -414,7 +426,7 @@ static int pe_table(asr_cuda *c, int n_tok, int d, const int *chunk_start, int n
     return c->pe ? 0 : -1;
 }
 
-static int cu_sinusoid_pe_add(void *ctx, pn_asr_buf *x, int n_tok, int d, const int *chunk_start,
+static int cu_sinusoid_pe_add_op(void *ctx, pn_asr_buf *x, int n_tok, int d, const int *chunk_start,
                               int n_chunks)
 {
     asr_cuda *c = ctx;
@@ -425,6 +437,41 @@ static int cu_sinusoid_pe_add(void *ctx, pn_asr_buf *x, int n_tok, int d, const 
         return -1;
     return fc_bias_add_nx_ctx(c->fc, B(x), c->pe, n_tok, d, c->pe_rows);
 }
+
+/* ---- the op profile (llama_cuda_prof.h): each op timed alone, the host between ops left out ---- */
+
+#define PROF_OP(name, cat, params, args)                             \
+    static int name params                                          \
+    {                                                               \
+        asr_cuda *pc = ctx;                                         \
+        pn_cuda_prof_begin(pc->fc);                                 \
+        int rc = name##_op args;                                    \
+        pn_cuda_prof_mark(pc->fc, cat);                             \
+        return rc;                                                  \
+    }
+PROF_OP(cu_upload, PF_ENC_OTHER, (void *ctx, pn_asr_buf *dst, const float *src, size_t n), (ctx, dst, src, n))
+PROF_OP(cu_download, PF_ENC_OTHER, (void *ctx, float *dst, const pn_asr_buf *src, size_t n), (ctx, dst, src, n))
+PROF_OP(cu_gemm_bias, PF_ENC_GEMM,
+        (void *ctx, pn_asr_buf *y, const pn_asr_buf *x, const pn_asr_weight *w, const pn_asr_buf *b, int rows),
+        (ctx, y, x, w, b, rows))
+PROF_OP(cu_layer_norm_bias, PF_ENC_OTHER,
+        (void *ctx, pn_asr_buf *y, const pn_asr_buf *x, const pn_asr_buf *g, const pn_asr_buf *b, int rows, int d,
+         float eps),
+        (ctx, y, x, g, b, rows, d, eps))
+PROF_OP(cu_gelu_erf, PF_ENC_OTHER, (void *ctx, pn_asr_buf *x, size_t n), (ctx, x, n))
+PROF_OP(cu_add, PF_ENC_OTHER, (void *ctx, pn_asr_buf *y, const pn_asr_buf *a, size_t n), (ctx, y, a, n))
+PROF_OP(cu_stem, PF_ENC_STEM,
+        (void *ctx, pn_asr_buf *y, const pn_asr_buf *mel, const struct pn_asr_encoder_weights *w, int n, int n_mels,
+         int chunk_frames),
+        (ctx, y, mel, w, n, n_mels, chunk_frames))
+PROF_OP(cu_attn_window_bidir, PF_ENC_ATTN,
+        (void *ctx, pn_asr_buf *out, const pn_asr_buf *q, const pn_asr_buf *k, const pn_asr_buf *v, int n_tok,
+         int n_head, int head_dim, const int *win, int n_win),
+        (ctx, out, q, k, v, n_tok, n_head, head_dim, win, n_win))
+PROF_OP(cu_sinusoid_pe_add, PF_ENC_OTHER,
+        (void *ctx, pn_asr_buf *x, int n_tok, int d, const int *chunk_start, int n_chunks),
+        (ctx, x, n_tok, d, chunk_start, n_chunks))
+#undef PROF_OP
 
 /* ---- the table ---- */
 
@@ -448,9 +495,12 @@ static pn_asr_ops *ops_new(fc_cuda_ctx *fc, int own_fc, char *err, size_t err_ca
     c->own_fc = own_fc;
     const char *gemm = getenv("PN_ASR_CUDA_GEMM");
     c->sgemm = !(gemm && strcmp(gemm, "nx") == 0);   /* G1c: SGEMM keeps token parity and is faster */
+    c->rows_gemm = !(gemm && (strcmp(gemm, "sgemm") == 0 || strcmp(gemm, "nx") == 0)) &&
+                   fc_gemm_rows_available_ctx(fc);   /* row-invariant unless PN_ASR_CUDA_GEMM=sgemm / nx */
     pn_asr_ops o = { "cuda", c, cu_alloc, cu_release, cu_upload, cu_download, cu_upload_weight,
                      cu_gemm_bias, cu_layer_norm_bias, cu_gelu_erf, cu_add, cu_stem,
-                     cu_attn_window_bidir, cu_sinusoid_pe_add };
+                     cu_attn_window_bidir, cu_sinusoid_pe_add, 0 };
+    o.rows_invariant = c->rows_gemm;   /* fc_gemm_nt, per-row norms and bias, per-window attention */
     c->ops = o;
     return &c->ops;
 }

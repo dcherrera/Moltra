@@ -27,8 +27,18 @@
 #define IKATTN_PRE_PROGRAM "ikattn_pre"
 #define IKATTN_CORES_ENV "PN_IK_TT_ATTN_CORES"
 #define IKATTN_CORES_DEFAULT "50-57" /* free beside the MoE (0-47), the eltwise split (48, 49, 58-62, 112), the dense members (71, 96-110) */
+/* a split arm's parts 1.. (part p of group g on entry p x kv_heads + g): clear of every role's core (the ikres 63,
+ * eltwise 58-62 / 73, reduce 72 / 88-89, router 87, render 85-86, head norm 91, dense 96-111); a collision is refused
+ * by name (pn_tt_prepare_family_on_core) */
+#define IKATTN_CORES_SPLIT_DEFAULT "50-57,120-135"
 #define IKATTN_BLOCK_ENV "PN_IK_TT_ATTN_BLOCK"
-#define IKATTN_MAX_GROUPS 32u
+#define IKATTN_SPLIT_ENV "PN_IK_TT_ATTN_SPLIT"
+/* The descriptor's fixed costs (foundry resident_ikattn_protocol.h): only the live blocks run; the pre-ops' reads under
+ * one barrier; CB_Q / CB_R / CB_SEED's zeros and constants once a residency. Each 0 or 1, default 0. */
+#define IKATTN_LIVE_ENV "PN_IK_TT_ATTN_LIVE"
+#define IKATTN_BATCH_ENV "PN_IK_TT_ATTN_BATCH"
+#define IKATTN_ONCE_ENV "PN_IK_TT_ATTN_ONCE"
+#define IKATTN_MAX_GROUPS 32u /* members (kv_heads x split) */
 #define IKATTN_MAX_LAYERS 64u
 
 typedef struct {
@@ -39,16 +49,19 @@ typedef struct {
 } ikattn_layer;
 
 typedef struct {
-    ft_tt_buffer k, v, hist; /* hist (pre): kv_heads rings of 6 rows x head_dim fp32 */
+    ft_tt_buffer k, v, hist; /* hist (pre): a ring of 6 rows x head_dim fp32 a member (kv_heads x split) */
 } ikattn_slot;
 
 struct pn_tt_ikattn {
     pn_tt_device *device;
     uint32_t q_heads, kv_heads, head_dim, q_rows, dim_tiles, block_tiles, slots, layers;
+    uint32_t split, members;          /* members per KV group (PN_IK_TT_ATTN_SPLIT), kv_heads x split */
+    uint32_t flags, reds;             /* every descriptor's FT_TT_OP_IKATTN_FLAG_LIVE / _BATCH / _ONCE, test reds */
     int pre;
     ft_tt_kv_cache_layout layout;
     pn_tt_residency member[IKATTN_MAX_GROUPS];
-    uint32_t core[IKATTN_MAX_GROUPS]; /* member g's core, for its re-arm */
+    uint32_t core[IKATTN_MAX_GROUPS]; /* member m's core, for its re-arm */
+    pn_tt_ikattn_member plan[IKATTN_MAX_GROUPS];
     uint64_t rearms;                  /* members re-armed after an idle retire (a serve between requests) */
     ikattn_layer layer[IKATTN_MAX_LAYERS];
     ikattn_slot *slot;
@@ -106,13 +119,30 @@ static int ikattn_place_layer(pn_tt_ikattn *a, uint32_t il, const pn_tt_ikattn_l
     return rc;
 }
 
+/* Every descriptor's flags from the environment, and their reds. RED PROOF `ikattn_live_late`: with the live blocks,
+ * the window read one block late (the live block's place taken by an all-dead one); `ikattn_once_sink`: with once,
+ * the sinks written once with the constants. */
+static void ikattn_flags(pn_tt_ikattn *a) {
+    a->flags = a->reds = 0u;
+    if (pn_tt_env_u32(IKATTN_LIVE_ENV, 0u)) {
+        a->flags |= FT_TT_OP_IKATTN_FLAG_LIVE;
+        a->reds |= pn_tt_red("ikattn_live_late") ? FT_TT_OP_IKATTN_RED_LIVE : 0u;
+    }
+    if (pn_tt_env_u32(IKATTN_BATCH_ENV, 0u))
+        a->flags |= FT_TT_OP_IKATTN_FLAG_BATCH;
+    if (pn_tt_env_u32(IKATTN_ONCE_ENV, 0u)) {
+        a->flags |= FT_TT_OP_IKATTN_FLAG_ONCE;
+        a->reds |= pn_tt_red("ikattn_once_sink") ? FT_TT_OP_IKATTN_RED_ONCE : 0u;
+    }
+}
+
 /* Member g on its core: the program, the circular buffers, started. */
 static int ikattn_arm_member(pn_tt_ikattn *a, uint32_t g) {
     ft_tt_op_ikattn_residency residency;
     ft_tt_launch_cb_entry placed[FT_TT_OP_IKATTN_CB_COUNT];
     pn_tt_residency *m = &a->member[g];
 
-    residency.q_rows = a->q_rows;
+    residency.q_rows = a->plan[g].q_rows;
     residency.dim_tiles = a->dim_tiles;
     residency.block_tiles = a->block_tiles;
     residency.tile_bytes = PN_TT_TILE_BF16;
@@ -138,16 +168,36 @@ static int ikattn_arm_member(pn_tt_ikattn *a, uint32_t g) {
     return pn_tt_start_family(m) ? 0 : -1;
 }
 
+int pn_tt_ikattn_member_plan(uint32_t q_rows, uint32_t kv_heads, uint32_t split, uint32_t m, pn_tt_ikattn_member *out) {
+    uint32_t g, part, lo, hi;
+
+    if (!out || !q_rows || !kv_heads || !split || split > q_rows || m >= kv_heads * split)
+        return -1;
+    g = m % kv_heads, part = m / kv_heads;
+    lo = part * q_rows / split, hi = (part + 1u) * q_rows / split;
+    /* RED PROOF `ikattn_split_heads`: every part takes its group's first heads (the group's last head unserved) */
+    if (pn_tt_red("ikattn_split_heads"))
+        lo = 0u, hi = q_rows / split;
+    out->group = g;
+    out->q_first = g * q_rows + lo;
+    out->q_rows = hi - lo;
+    /* RED PROOF `ikattn_ring_shared`: a group's members share one history ring (a member's write of this position's
+     * row can land before another member has read the row it replaces) */
+    out->ring = pn_tt_red("ikattn_ring_shared") ? g : m;
+    return 0;
+}
+
 static int ikattn_arm_members(pn_tt_ikattn *a) {
     const char *env = getenv(IKATTN_CORES_ENV);
-    int n = pn_tt_core_list_parse(env && *env ? env : IKATTN_CORES_DEFAULT, a->core, IKATTN_MAX_GROUPS, 139u);
+    int n = pn_tt_core_list_parse(env && *env ? env : a->split > 1u ? IKATTN_CORES_SPLIT_DEFAULT : IKATTN_CORES_DEFAULT,
+                                  a->core, IKATTN_MAX_GROUPS, 139u);
 
-    if (n < (int)a->kv_heads) {
-        fprintf(stderr, "pn_tt: ikattn needs %u cores, %s names %d\n", a->kv_heads, IKATTN_CORES_ENV, n);
+    if (n < (int)a->members) {
+        fprintf(stderr, "pn_tt: ikattn needs %u cores, %s names %d\n", a->members, IKATTN_CORES_ENV, n);
         return -1;
     }
-    for (uint32_t g = 0; g < a->kv_heads; g++)
-        if (ikattn_arm_member(a, g) != 0)
+    for (uint32_t m = 0; m < a->members; m++)
+        if (ikattn_arm_member(a, m) != 0)
             return -1;
     return 0;
 }
@@ -188,7 +238,16 @@ pn_tt_ikattn *pn_tt_ikattn_arm(pn_tt_device *device, uint32_t q_heads, uint32_t 
     a->device = device;
     a->q_heads = q_heads, a->kv_heads = kv_heads, a->head_dim = head_dim;
     a->q_rows = q_heads / kv_heads, a->dim_tiles = head_dim / PN_TT_TILE_DIM;
+    a->split = pn_tt_env_u32(IKATTN_SPLIT_ENV, 1u), a->members = kv_heads * a->split;
+    if (!a->split || a->split > a->q_rows || a->members > IKATTN_MAX_GROUPS) {
+        fprintf(stderr, "pn_tt: ikattn: %s=%u refused (1..%u, at most %u members)\n", IKATTN_SPLIT_ENV, a->split,
+                a->q_rows, IKATTN_MAX_GROUPS);
+        goto fail;
+    }
+    for (uint32_t m = 0; m < a->members; m++)
+        (void)pn_tt_ikattn_member_plan(a->q_rows, kv_heads, a->split, m, &a->plan[m]);
     a->block_tiles = pn_tt_env_u32(IKATTN_BLOCK_ENV, 4u); /* the three-piece CBs fit 7 at Inkling's shape */
+    ikattn_flags(a);
     a->slots = slots, a->layers = layer_count, a->pre = pre;
     /* room for the padded read window past the live end, from any window start */
     window = 2u * a->block_tiles * PN_TT_TILE_DIM;
@@ -203,7 +262,7 @@ pn_tt_ikattn *pn_tt_ikattn_arm(pn_tt_device *device, uint32_t q_heads, uint32_t 
     for (uint32_t s = 0; s < slots; s++)
         if (pn_tt_dram_alloc_any(device, (size_t)a->layout.region_bytes, &a->slot[s].k) != 0 ||
             pn_tt_dram_alloc_any(device, (size_t)a->layout.region_bytes, &a->slot[s].v) != 0 ||
-            (pre && pn_tt_dram_alloc_any(device, (size_t)kv_heads * 6u * head_dim * 4u, &a->slot[s].hist) != 0) ||
+            (pre && pn_tt_dram_alloc_any(device, (size_t)a->members * 6u * head_dim * 4u, &a->slot[s].hist) != 0) ||
             /* ZEROED: the padded read window covers tiles past the live end, and a NaN pattern there survives the
              * mask (NaN + -1e30, 0 x NaN). A previous sequence's rows are finite; never-written DRAM need not be. */
             pn_tt_zero_dram(device, a->slot[s].k.logical_bank, (uint32_t)a->slot[s].k.address,
@@ -221,11 +280,11 @@ pn_tt_ikattn *pn_tt_ikattn_arm(pn_tt_device *device, uint32_t q_heads, uint32_t 
         }
     if (ikattn_arm_members(a) != 0)
         goto fail;
-    fprintf(stderr, "pn_tt: ikattn on the card — %u groups of %u, head_dim %u, block_tiles %u, %u caches of %u "
-                    "positions (%.1f MiB), %u bias tables%s\n",
-            kv_heads, a->q_rows, head_dim, a->block_tiles, slots, a->layout.capacity_positions,
+    fprintf(stderr, "pn_tt: ikattn on the card — %u groups of %u on %u members, head_dim %u, block_tiles %u, %u caches "
+                    "of %u positions (%.1f MiB), %u bias tables%s, flags 0x%x\n",
+            kv_heads, a->q_rows, a->members, head_dim, a->block_tiles, slots, a->layout.capacity_positions,
             2.0 * (double)slots * (double)a->layout.region_bytes / (1024.0 * 1024.0), layer_count,
-            pre ? ", the pre-ops in the reader (ikattn_pre)" : "");
+            pre ? ", the pre-ops in the reader (ikattn_pre)" : "", a->flags);
     return a;
 fail:
     pn_tt_ikattn_release(a);
@@ -312,12 +371,14 @@ int pn_tt_ikattn_run(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t po
     L = &a->layer[layer];
     if (L->window && pos + 1u > L->window)
         first_tile = (pos + 1u - L->window) / PN_TT_TILE_DIM;
-    for (uint32_t g = 0; g < a->kv_heads; g++) {
+    for (uint32_t m = 0; m < a->members; m++) {
+        const pn_tt_ikattn_member *P = &a->plan[m];
+        const uint32_t g = P->group;
         ft_tt_op_ikattn_request r;
 
         memset(&r, 0, sizeof(r));
-        r.q_rows = a->q_rows;
-        r.q_first = g * a->q_rows;
+        r.q_rows = P->q_rows;
+        r.q_first = P->q_first;
         r.dim_tiles = a->dim_tiles;
         r.block_tiles = a->block_tiles;
         r.kv_positions = pos + 1u - first_tile * PN_TT_TILE_DIM;
@@ -325,7 +386,7 @@ int pn_tt_ikattn_run(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t po
         r.query_row = 0u;
         r.bias_row0 = ft_tt_op_ikattn_bias_row0(L->d_at_row0, pos, first_tile * PN_TT_TILE_DIM);
         r.query = pn_tt_operand(a->device, query);
-        r.query.address += g * FT_TT_OP_IKATTN_PIECES * group_tiles * PN_TT_TILE_BF16; /* a head's pieces 0, 1, 2 */
+        r.query.address += P->q_first * FT_TT_OP_IKATTN_PIECES * a->dim_tiles * PN_TT_TILE_BF16; /* pieces 0, 1, 2 */
         r.aux_address = aux->address;
         for (int which = 0; which < 2; which++) {
             const ft_tt_buffer *region = which ? &a->slot[slot].v : &a->slot[slot].k;
@@ -345,18 +406,19 @@ int pn_tt_ikattn_run(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t po
         r.constants.address = L->address;
         r.constants.tile_bytes = PN_TT_TILE_BF16;
         r.output = pn_tt_operand(a->device, output);
-        r.output.address += g * group_tiles * PN_TT_TILE_BF16;
+        r.output.address += P->q_first * a->dim_tiles * PN_TT_TILE_BF16;
+        r.flags = a->flags, r.reds = a->reds;
         memset(ext, 0, sizeof(ext));
-        if (ikattn_member_ready(a, g) != 0 || ikattn_gate(a, &a->member[g], gate, &r, ext, 1) != 0 ||
+        if (ikattn_member_ready(a, m) != 0 || ikattn_gate(a, &a->member[m], gate, &r, ext, 1) != 0 ||
             ft_tt_op_ikattn_parameters(&r, words) != FT_TT_OK ||
-            pn_tt_residency_enqueue(&a->member[g], FT_TT_QUEUE_OP_ATTENTION, words, 1u) != 0) {
-            fprintf(stderr, "pn_tt: ikattn: group %u at position %u did not issue\n", g, pos);
+            pn_tt_residency_enqueue(&a->member[m], FT_TT_QUEUE_OP_ATTENTION, words, 1u) != 0) {
+            fprintf(stderr, "pn_tt: ikattn: member %u (group %u) at position %u did not issue\n", m, g, pos);
             return -1;
         }
     }
-    for (uint32_t g = 0; g < a->kv_heads; g++)
-        if (pn_tt_residency_await(&a->member[g], PN_TT_OP_TIMEOUT_MS) != 0) {
-            fprintf(stderr, "pn_tt: ikattn: group %u at position %u did not complete\n", g, pos);
+    for (uint32_t m = 0; m < a->members; m++)
+        if (pn_tt_residency_await(&a->member[m], PN_TT_OP_TIMEOUT_MS) != 0) {
+            fprintf(stderr, "pn_tt: ikattn: member %u at position %u did not complete\n", m, pos);
             return -1;
         }
     a->runs++;
@@ -385,14 +447,16 @@ static int ikattn_pre_issue(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint
     L = &a->layer[layer];
     if (L->window && pos + 1u > L->window)
         first_tile = (pos + 1u - L->window) / PN_TT_TILE_DIM;
-    for (uint32_t g = 0; g < a->kv_heads; g++) {
+    for (uint32_t m = 0; m < a->members; m++) {
+        const pn_tt_ikattn_member *P = &a->plan[m];
+        const uint32_t g = P->group;
         ft_tt_op_ikattn_request r;
         ft_tt_op_ikattn_pre p;
         const ft_tt_buffer *hist = &a->slot[slot].hist;
 
         memset(&r, 0, sizeof(r));
-        r.q_rows = a->q_rows;
-        r.q_first = g * a->q_rows;
+        r.q_rows = P->q_rows;
+        r.q_first = P->q_first;
         r.dim_tiles = a->dim_tiles;
         r.block_tiles = a->block_tiles;
         r.kv_positions = pos + 1u - first_tile * PN_TT_TILE_DIM;
@@ -417,13 +481,14 @@ static int ikattn_pre_issue(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint
         r.constants.address = L->address;
         r.constants.tile_bytes = PN_TT_TILE_BF16;
         r.output = pn_tt_operand(a->device, output);
-        r.output.address += g * group_tiles * PN_TT_TILE_BF16;
+        r.output.address += P->q_first * a->dim_tiles * PN_TT_TILE_BF16;
+        r.flags = a->flags, r.reds = a->reds;
         memset(&p, 0, sizeof(p));
         p.k_tile = layout->k, p.v_tile = layout->v, p.r_tile = layout->r, p.sink_tile = layout->sink;
         p.tk_tile = layout->tk, p.tv_tile = layout->tv, p.group = g;
         p.history.x = (uint16_t)a->device->dram[hist->logical_bank].x;
         p.history.y = (uint16_t)a->device->dram[hist->logical_bank].y;
-        p.history.address = (uint32_t)hist->address + g * 6u * a->head_dim * 4u;
+        p.history.address = (uint32_t)hist->address + P->ring * 6u * a->head_dim * 4u; /* the member's own ring */
         p.history.tile_bytes = PN_TT_TILE_BF16;
         p.pre_offset = L->pre_offset;
         p.kd = a->kv_heads * a->head_dim;
@@ -431,20 +496,20 @@ static int ikattn_pre_issue(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint
         p.tau = tau;
         p.position = pos;
         p.global = (uint32_t)(global != 0);
-        if (ikattn_member_ready(a, g) != 0 || (producer && pn_tt_residency_gate_queue(&a->member[g], producer) != 0) ||
+        if (ikattn_member_ready(a, m) != 0 || (producer && pn_tt_residency_gate_queue(&a->member[m], producer) != 0) ||
             ft_tt_op_ikattn_pre_extension(&p, ext) != FT_TT_OK ||
-            ikattn_gate(a, &a->member[g], gate, &r, ext, 0) != 0 ||
+            ikattn_gate(a, &a->member[m], gate, &r, ext, 0) != 0 ||
             ft_tt_op_ikattn_parameters(&r, words) != FT_TT_OK ||
-            pn_tt_residency_write_param_extension(&a->member[g], 1u, ext) != 0 ||
-            pn_tt_residency_enqueue(&a->member[g], FT_TT_QUEUE_OP_ATTENTION, words, 1u) != 0) {
-            fprintf(stderr, "pn_tt: ikattn_pre: group %u at position %u did not issue\n", g, pos);
+            pn_tt_residency_write_param_extension(&a->member[m], 1u, ext) != 0 ||
+            pn_tt_residency_enqueue(&a->member[m], FT_TT_QUEUE_OP_ATTENTION, words, 1u) != 0) {
+            fprintf(stderr, "pn_tt: ikattn_pre: member %u (group %u) at position %u did not issue\n", m, g, pos);
             return -1;
         }
     }
     if (producer) {
         /* THE JOIN: member 0 runs a NOP gated on each other member, so its count proves all of them. Cached (no
          * parameter write): member 0's attention parameters must stay intact while it waits at its own gate. */
-        for (uint32_t g = 1; g < a->kv_heads; g++)
+        for (uint32_t g = 1; g < a->members; g++)
             if (pn_tt_residency_gate_queue(&a->member[0], &a->member[g].queue) != 0 ||
                 pn_tt_residency_enqueue_cached(&a->member[0], FT_TT_QUEUE_OP_NOP,
                                                a->member[0].queue.control_address, 0u, 0u, 0u, 0u, 0u) != 0) {
@@ -456,9 +521,9 @@ static int ikattn_pre_issue(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint
         a->run_s += ik_now() - t0;
         return 0;
     }
-    for (uint32_t g = 0; g < a->kv_heads; g++)
-        if (pn_tt_residency_await(&a->member[g], PN_TT_OP_TIMEOUT_MS) != 0) {
-            fprintf(stderr, "pn_tt: ikattn_pre: group %u at position %u did not complete\n", g, pos);
+    for (uint32_t m = 0; m < a->members; m++)
+        if (pn_tt_residency_await(&a->member[m], PN_TT_OP_TIMEOUT_MS) != 0) {
+            fprintf(stderr, "pn_tt: ikattn_pre: member %u at position %u did not complete\n", m, pos);
             return -1;
         }
     a->runs++;
@@ -488,14 +553,14 @@ int pn_tt_ikattn_settle(pn_tt_ikattn *a, int consumer_ok) {
         return 0;
     a->pending = 0;
     if (consumer_ok) {
-        for (uint32_t g = 0; g < a->kv_heads; g++)
+        for (uint32_t g = 0; g < a->members; g++)
             pn_tt_residency_mark_settled(&a->member[g]);
         a->hand_offs++;
         return 0;
     }
-    for (uint32_t g = 0; g < a->kv_heads; g++)
+    for (uint32_t g = 0; g < a->members; g++)
         if (pn_tt_residency_await(&a->member[g], PN_TT_OP_TIMEOUT_MS) != 0) {
-            fprintf(stderr, "pn_tt: ikattn_pre: a gated run's group %u did not complete\n", g);
+            fprintf(stderr, "pn_tt: ikattn_pre: a gated run's member %u did not complete\n", g);
             return -1;
         }
     return 0;
@@ -529,7 +594,7 @@ void pn_tt_ikattn_release(pn_tt_ikattn *a) {
 uint32_t pn_tt_ikattn_busy(const pn_tt_ikattn *a, uint32_t (*w)[4], uint32_t max) {
     uint32_t n = 0;
 
-    for (uint32_t g = 0; a && g < a->kv_heads && n < max; g++)
+    for (uint32_t g = 0; a && g < a->members && n < max; g++)
         if (pn_tt_queue_busy(a->device, &a->member[g].queue, w[n]) == FT_TT_OK)
             n++;
     return n;

@@ -13,7 +13,9 @@
 
 #include "../src/models/inkling2_sumorder.h"
 
+#if !defined(__GNUC__) || defined(__clang__)   /* gcc ignores it: the Makefile builds this with -ffp-contract=off */
 #pragma STDC FP_CONTRACT OFF
+#endif
 
 #define HD 32
 #define N 48

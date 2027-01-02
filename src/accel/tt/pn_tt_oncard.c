@@ -2086,6 +2086,13 @@ static int pn_tt_eltwise(pn_tt_device *device, ft_tt_op_vector_function function
     request.prefetch_tiles = device->eltwise_depth;
     /* ONE rule for every silu row-0 pass (the fused SwiGLU descriptor asks the same one). */
     request.row0 = pn_tt_eltwise_silu_row0(device) ? 1u : 0u;
+    /* PN_TT_GATE_ROW0=1: the tanh gates (Inkling's loop controllers, single-row strips) on row 0 only; row 0 is the
+     * whole-tile form's. RED `gate_row0_face1`: that form on face 0 alone (must DIFFER). */
+    if ((function == FT_TT_OP_VECTOR_FN_TANH_MUL || function == FT_TT_OP_VECTOR_FN_ONE_MINUS_TANH_MUL) &&
+        pn_tt_eltwise_gate_row0()) {
+        request.row0 = 1u;
+        request.red_row0_face1 = pn_tt_red("gate_row0_face1") ? 1u : 0u;
+    }
     request.input_a = pn_tt_operand(device, a);
     if (b)
         request.input_b = pn_tt_operand(device, b);
@@ -2129,6 +2136,15 @@ uint32_t pn_tt_fuse_probe_bits(void)
     if (bits < 0)
         bits = (int)pn_tt_env_u32("PN_TT_FUSE_PROBE", 0u);
     return (uint32_t)bits;
+}
+
+bool pn_tt_eltwise_gate_row0(void)
+{
+    static int on = -1;
+
+    if (on < 0)
+        on = pn_tt_env_u32("PN_TT_GATE_ROW0", 0u) != 0u;
+    return on != 0;
 }
 
 int pn_tt_add(pn_tt_device *device, const pn_tt_activation *a, const pn_tt_activation *b,

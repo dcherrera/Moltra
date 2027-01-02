@@ -119,7 +119,8 @@ int pn_ace_lm_load_ex(pn_ace_lm *lm, pn_gguf_file *f, int max_seq, pn_llama_view
         pn_ace_lm_free(lm);
         return -1;
     }
-    const pn_llama_view_opts o = { "qwen3.", "qwen3", NULL, NULL, fmt, max_seq, NULL, NULL, NULL, attach != NULL };
+    const pn_llama_view_opts o = { .key_prefix = "qwen3.", .arch = "qwen3", .format = fmt, .context_length = max_seq,
+                                   .lazy = attach != NULL };
     lm->model = pn_llama_view_model(pn_llama_view(f, &o), PN_ARCH_QWEN3);
     if (!lm->model || lm->model->config.n_embd != lm->hidden || lm->model->config.n_vocab != lm->vocab) {
         pn_logf("acestep lm: the LM does not load as Qwen3\n");

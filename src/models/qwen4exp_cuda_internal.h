@@ -60,6 +60,8 @@ typedef struct {
     int exp_type, gate_up_stride, down_stride;
     pn_q4c_weight *gate_exp, *up_exp, *down_exp;   /* [n_expert] dense (fallback) */
     uint8_t *keep[3];                       /* probe (PN_QWEN4_WKEEP): gate_all, up_all, down_all read back at upload */
+    fc_buffer *fu_desc;                     /* one token: router, shared gate / up, gate dot */
+    int fu, fu_blocks, fu_shared;           /* fu: 0 not built yet, 1 built, -1 this layer unfused */
 } pn_q4c_moe;
 
 /** A rank's GDN layer weights (its k-heads, v-heads and output rows). */
@@ -188,6 +190,8 @@ typedef struct {
     fc_buffer *hidl_row[PN_Q4C_MAX_TOPK + 1], *hidf_row[PN_Q4C_MAX_TOPK + 1];  /* views */
     fc_buffer *mol_sh, *mof_sh;                       /* views: the shared expert's row */
     fc_buffer *rope_freq, *zero_e;                    /* initialised, not plain scratch */
+    fc_buffer *sgate;                                 /* the shared expert's gate (fused MoE, one float) */
+    fc_buffer *gdn_cnt;                               /* the fused GDN chain's counters (zero) */
     fc_buffer *ecount, *ereq, *wlist;                 /* Q8_0 expert dedup lists, or NULL */
 } pn_q4c_scratch;
 
@@ -264,8 +268,11 @@ struct pn_qwen4exp_cuda {
     int topk;                               /* > 0: logits rows read back as their topk largest */
     int *tk_idx;                            /* [parts][rows][topk] each lm_head part's pairs */
     float *tk_val;
+    uint32_t *tk_ids;                       /* [rows][topk] the ids row t was written at, ascending */
     int tk_n, tk_slots;                     /* the last top-k read: its rows, from slot_logits */
     int tk_seq[PN_Q4C_MAX_SEQ];             /* its row t's sequence (dense refills) */
+    float *tk_rows;                         /* set: top-k row t goes to its sequence's row here */
+    int tk_rows_used;                       /* a top-k read wrote by sequence since tk_rows was set */
     struct pn_q4c_steplog *slog;            /* PN_QWEN4_STEP_LEDGER, or NULL */
     /* the pipelined step's group in flight (pn_qwen4exp_cuda_step_pipe): its rows' sequences and
      * its place in the trunk (the last stage next); pipe_n = 0: none */
@@ -605,6 +612,14 @@ int pn_q4c_xchg_zero(struct pn_qwen4exp_cuda *g);
 /** The GDN input projections of n rows (qkv, z, beta, alpha) as one independent group. */
 int pn_q4c_gdn_proj(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *c, const pn_q4c_gdn *d,
                     pn_q4c_scratch *s, int n);
+
+/** The fused one-token GDN chain (PN_QWEN4_GDN_FUSE): is it on for this die, and the chain of
+ * n (1..PN_Q4C_GDN_FUSE_ROWS) rows of the scratch (qkv, alpha, beta, z -> ys, core_l), row r on
+ * sequence state st[r] (0, or -1 with nothing launched). */
+#define PN_Q4C_GDN_FUSE_ROWS 4   /* foundry FC_SSM_GDN_ROWS_MAX */
+int pn_q4c_gdn_fused_on(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv);
+int pn_q4c_gdn_fused(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, const pn_q4c_gdn *d,
+                     const pn_q4c_layer_state *const *st, int n);
 
 /** One token's GDN recurrence on state: the one-position scan (warp kernels, the same bits as
  * fc_ssm_recurrence), or fc_ssm_recurrence itself with megakernels on or PN_QWEN4_GDN_WARP=0. */

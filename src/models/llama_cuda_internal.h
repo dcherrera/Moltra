@@ -46,6 +46,7 @@ typedef struct {
     llama_gpu_weight w_gate, w_up, w_down;
     fc_buffer *q_norm;      /* [head_dim] (on-die arm) */
     fc_buffer *k_norm;      /* [head_dim] (on-die arm) */
+    fc_buffer *bq, *bk, *bv;/* Qwen2 attention biases [q_rows] / [k_rows] (pn_llama_prefill_logits_cuda only) */
     fc_buffer *k_cache;     /* [n_kv_head][kv_cap][head_dim] fp32 (on-die arm) */
     fc_buffer *v_cache;
 } llama_gpu_layer;
@@ -57,6 +58,8 @@ typedef struct {
     fc_buffer *wf32;        /* one projection widened to f32 for the GEMM (largest weight) */
     fc_buffer *head_x, *head_y;   /* pn_llama_prefill_argmax_cuda: HEAD_ROWS normed rows, their logits */
     float *h_head;          /* those logits on the host */
+    fc_buffer *eval_x, *eval_y;   /* pn_llama_prefill_logits_cuda: eval_rows normed rows, their logits */
+    int eval_rows;
 } llama_gpu_batch;
 
 #define LLAMA_CUDA_KV_SETS_MAX 16   /* pn_llama_kv_sets' limit */
@@ -115,6 +118,7 @@ typedef struct {
     unsigned long kv_clock; /* counts switches (llama_gpu_kvset.used) */
     long kv_handbacks;      /* a sequence's rows copied back to its host ring for another's */
     fc_buffer *d_pos;       /* int32 [1]: the decode position (graph input) */
+    fc_buffer *d_pos_multi; /* int32 [PN_LLAMA_MULTI_MAX]: each stacked step's position (llama_cuda_multi.c) */
     fc_buffer *m_scr, *l_scr, *acc_scr;   /* flash-decode split scratch */
     int kps, splits_cap;    /* decode split plan (fixed grid: graph-stable) */
     llama_gpu_batch batch;  /* prefill scratch (grown on demand) */
@@ -151,6 +155,8 @@ int  llama_gpu_matvec_nx(fc_cuda_ctx *ctx, const llama_gpu_weight *w, fc_buffer 
 int  llama_gpu_weight_has_nx(const llama_gpu_weight *w);
 /* Whether w's device rows are its dense values as stored (F32, F16, BF16): a row read back is exact. */
 int  llama_gpu_weight_row_exact(const llama_gpu_weight *w);
+/* Host row r of a dense (F32, F16, BF16) weight as f32 into out (cols floats). 0, or -1. */
+int  llama_gpu_host_row_f32(const pn_qweight *w, int r, float *out);
 /* Device row r of such a weight as f32 into out (cols floats); raw: cols * 2 bytes of scratch. 0, or -1. */
 int  llama_gpu_weight_row_f32(const llama_gpu_weight *w, int r, unsigned char *raw, float *out);
 pn_llama_gpu_format llama_gpu_format_from_env(void);
@@ -169,10 +175,14 @@ int  llama_cuda_kv_sets(pn_llama_gpu *g, int n);
 int  llama_cuda_kv_drop(pn_llama_gpu *g);
 /* Every decode graph freed, the active one's and each parked set's (the next step captures again). */
 void llama_cuda_graphs_drop(pn_llama_gpu *g);
-/* The attention scale of a decode step. */
-float llama_cuda_decode_scale(const pn_llama_gpu *g);
 /* The parked set holding kv's rows, or NULL. */
 llama_gpu_kvset *llama_cuda_parked_of(pn_llama_gpu *g, const pn_llama_kv_cache *kv);
+/* The set holding kv (active or parked) now has positions [0, valid) on the die. */
+void llama_cuda_kv_mark_valid(pn_llama_gpu *g, pn_llama_kv_cache *kv, int valid);
+/* d_pos_multi allocated (n <= PN_LLAMA_MULTI_MAX). 0, or -1. */
+int  llama_cuda_multi_pos(pn_llama_gpu *g, int n);
+/* The decode attention scale (the red build's wrong one included). */
+float llama_cuda_decode_scale(int head_dim);
 
 /* llama_cuda_pair.c */
 typedef struct llama_gpu_pair llama_gpu_pair;
@@ -185,6 +195,22 @@ void llama_cuda_decode_step_graph(pn_model *model, pn_llama_gpu *g, int pos);
 
 /* llama_cuda_prefill.c (pn_llama_prefill_cuda is declared in llama.h) */
 void llama_cuda_batch_free(llama_gpu_batch *b);
+/* Prefill scratch (and h_rows) for `rows` rows. 0, or -1. */
+int  llama_cuda_batch_reserve(pn_llama_gpu *g, int rows);
+/* The row-invariant prefill is on (gemm_rows loaded, PN_LLAMA_CUDA_PREFILL_ROWS not 0). */
+int  llama_cuda_rows_mode(const pn_llama_gpu *g);
+/* Rows per prefill chunk (PN_LLAMA_CUDA_PREFILL_CHUNK, default 256). */
+int  llama_cuda_prefill_chunk(void);
+/* Prompt rows [i0, i0 + n) (token embeddings, or the override rows) into host h_rows from row `at`. */
+void llama_cuda_stage_rows(pn_model *model, pn_llama_gpu *g, const uint32_t *tokens, const float *const *embd_rows,
+                           int i0, int n, int at);
+/* Rows rows[0, n) of batch.normed through the LM head: am[k] gets row k's argmax, or lg[k] (when set) its logits
+ * (row-invariant mode: the argmax rows by the row-invariant GEMM). 0, or -1. */
+int  llama_cuda_head_rows(pn_llama_gpu *g, const int *rows, int n, int **am, float **lg);
+int  llama_cuda_head_rows_until(pn_llama_gpu *g, const int *rows, int n, int **am, float **lg, const int *seq,
+                                const int *idx, const int *const *expect, const int *n_expect, int *missed);
+/* Layers a stacked call holds KV pointers for (llama_cuda_multi.c). */
+#define LLAMA_CUDA_MULTI_LAYERS 64
 
 /* llama_forward_cuda.c */
 tm_tensor *llama_cuda_logits_out(pn_llama_gpu *g);

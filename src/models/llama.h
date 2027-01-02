@@ -295,6 +295,29 @@ int pn_llama_hidden_rows_cuda(pn_model *model, const uint32_t *tokens, int n_tok
  */
 int pn_llama_prefill_argmax_cuda(pn_model *model, const uint32_t *tokens, const float *const *embd_rows,
                                  int n_tokens, int from, pn_state *state, int *argmax);
+/* pn_llama_prefill_argmax_until on the die. */
+int pn_llama_prefill_argmax_until_cuda(pn_model *model, const uint32_t *tokens, const float *const *embd_rows,
+                                       int n_tokens, int from, const int *expect, int n_expect, pn_state *state,
+                                       int *argmax);
+/**
+ * The KL tool's prefill (tools/kld): one sequence of n_tokens from position 0 (state->pos must be 0) through the
+ * batched prefill on the die, and the logits of rows [from, n_tokens) into out ((n_tokens - from) * n_vocab floats,
+ * row-major). Qwen2 and Qwen3 dense: attention biases added, q/k RMSNorm when the model has it, NEOX RoPE (llama.cpp's
+ * rope type for both). The head is the row-invariant GEMM in rows mode, else the batched matvec. Attention need not
+ * run on the die for decode (Qwen2 keeps the host arm there). 0, or -1 (no such forward for this model).
+ *
+ * Thread-safe: no  Reentrant: no  Signal-safe: no
+ */
+int pn_llama_prefill_logits_cuda(pn_model *model, const uint32_t *tokens, int n_tokens, int from, pn_state *state,
+                                 float *out);
+/**
+ * Every layer weight and the LM head on the die read back and compared bit for bit with the model file's values (a
+ * weak die bit shows as a differing row): the number of rows that differ, or -1 when a weight is not held as exact
+ * dense rows (F32 / F16 / BF16 on both sides).
+ *
+ * Thread-safe: no  Reentrant: no  Signal-safe: no
+ */
+long pn_llama_cuda_verify_weights(pn_model *model);
 #endif /* USE_CUDA */
 
 /**
@@ -547,6 +570,42 @@ int pn_llama_verify(pn_model *model, const uint32_t *tokens,
  * Returns 0, or -1 when the forward has no such pass (state->pos may have moved: the caller sets it back). */
 int pn_llama_prefill_argmax(pn_model *model, const uint32_t *tokens, const float *const *embd_rows, int n_tokens,
                             int from, pn_state *state, int *argmax);
+
+/* pn_llama_prefill_argmax where only the leading run of argmax[0, n_expect) equal to expect[] is wanted: the CUDA
+ * dense forward stops computing those rows' head at the first that differs (the ones after it in [0, n_expect) may
+ * be -1); every argmax from n_expect on, and every one up to and including the first difference, is
+ * pn_llama_prefill_argmax's. expect NULL or n_expect 0: pn_llama_prefill_argmax. */
+int pn_llama_prefill_argmax_until(pn_model *model, const uint32_t *tokens, const float *const *embd_rows,
+                                  int n_tokens, int from, const int *expect, int n_expect, pn_state *state,
+                                  int *argmax);
+
+/* One sequence's part of pn_llama_rows_multi. */
+#define PN_LLAMA_MULTI_MAX 16
+typedef struct pn_llama_seq {
+    pn_state *state;
+    const uint32_t *tokens;          /* n rows at state->pos (row i = embd_rows[i] when that is non-NULL) */
+    const float *const *embd_rows;
+    int n;
+    int from;                        /* >= 0: pn_llama_prefill_argmax's rows from `from` into argmax; -1: as
+                                      * pn_llama_prefill (n == 1: one decode step), the last row's logits */
+    int *argmax;
+    const int *expect;               /* with from >= 0: as pn_llama_prefill_argmax_until (NULL: every row) */
+    int n_expect;
+    float *logits;                   /* n_vocab floats, when from < 0 */
+    int rc;                          /* out: 0, or -1 */
+} pn_llama_seq;
+
+/* Several sequences' calls at once: each seqs[i] as its own pn_llama_prefill / pn_llama_prefill_argmax, with the
+ * same bits and the same state->pos after it. On the die (the CUDA dense forward, row-invariant prefill, a KV set
+ * each) the rows run stacked in one forward and the one-row steps in one batched step; elsewhere, one at a time.
+ * Returns 0 when every seqs[i].rc is 0. At most PN_LLAMA_MULTI_MAX, no state twice. */
+int pn_llama_rows_multi(pn_model *model, pn_llama_seq *seqs, int n);
+/* 1 when pn_llama_rows_multi stacks this model's sequences (on the die, row-invariant prefill), else 0. */
+int pn_llama_rows_multi_ready(const pn_model *model);
+#ifdef USE_CUDA
+int pn_llama_rows_multi_cuda(pn_model *model, pn_llama_seq *seqs, int n);
+int pn_llama_rows_multi_ready_cuda(const pn_model *model);
+#endif
 
 /* ============================================================
  * Weight loading

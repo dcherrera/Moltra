@@ -45,6 +45,19 @@ typedef enum {
     PN_ARCH_UNKNOWN,
 } pn_arch;
 
+/* How an architecture's q and k are rotated, as llama.cpp's llama_model_rope_type() says for the
+ * GGUF layout (rope_type.c). NORM pairs consecutive values (2i, 2i+1): llama.cpp's converter
+ * permutes Llama-family q/k rows into that order. NEOX pairs i with i + n_rot/2: the HF order,
+ * which Qwen2, Qwen3, Phi and Gemma GGUFs keep. */
+typedef enum {
+    PN_ROPE_NONE,
+    PN_ROPE_NORM,
+    PN_ROPE_NEOX,
+} pn_rope_type;
+
+/* The one rope-type table: every forward path of every arch reads its pairing here. */
+pn_rope_type pn_arch_rope_type(pn_arch arch);
+
 /* Model modality — what kind of input/output the model handles */
 typedef enum {
     PN_MODALITY_TEXT,
@@ -451,6 +464,11 @@ void pn_sampler_thread_release(void);
  *
  * Thread-safe: per thread    Reentrant: no */
 void pn_sampler_row_hint(const tm_tensor *t);
+/* The same hint for a plain row (the Qwen4 K80 top-k rows): `ids` = the `n` ascending ids of
+ * every entry of `row` that is not -INFINITY, valid until the draw. No-op for n outside 1..256.
+ *
+ * Thread-safe: per thread    Reentrant: no */
+void pn_sampler_row_hint_ids(const float *row, const uint32_t *ids, int n);
 /* How many survivor scans a hint replaced (the gate asserts it advances). */
 unsigned long pn_sampler_row_hint_uses(void);
 

@@ -290,6 +290,7 @@ CFLAGS += -DPN_HAVE_ASR_CUDA
 
 PN_SRC = \
 	src/core/engine.c \
+	src/core/rope_type.c \
 	$(QWEN3_ASR_SRC) \
 	$(QWEN3_ASR_CUDA_SRC) \
 	$(QWEN3_ASR_METAL_SRC) \
@@ -414,6 +415,7 @@ PN_SRC = \
 	src/accel/tt/pn_tt_precondition_verify.c \
 	src/accel/tt/pn_tt_precondition_dump.c \
 	src/accel/tt/pn_tt_host_gap.c \
+	src/accel/tt/pn_tt_issue_census.c \
 	src/accel/tt/pn_tt_idle_window.c \
 	src/accel/tt/pn_tt_timeline.c \
 	src/accel/tt/pn_tt_timeline_join.c \
@@ -440,6 +442,8 @@ PN_SRC = \
 	src/models/llama_cuda_attn.c \
 	src/models/llama_cuda_prefill.c \
 	src/models/llama_cuda_pair.c \
+	src/models/llama_cuda_multi.c \
+	src/models/llama_cuda_prof.c \
 	src/models/llama_forward_tt.c \
 	src/models/pixtral_vision.c \
 	src/models/phi3.c \
@@ -701,7 +705,7 @@ LOCAL_SRC = $(wildcard src/local/*.c)
 MONOCYPHER_SRC = lib/monocypher/monocypher.c lib/monocypher/monocypher-ed25519.c
 # POST /v1/audio/transcriptions: multipart parser, request / response bodies, the route.
 QWEN3_ASR_SERVE_SRC = src/serve/multipart.c src/serve/transcription_request.c src/serve/openai_audio.c \
-                      src/serve/openai_audio_stream.c src/serve/asr_backend.c
+                      src/serve/openai_audio_stream.c src/serve/asr_backend.c src/serve/asr_gang.c
 SERVE_SRC += $(QWEN3_ASR_SERVE_SRC)
 # POST /v1/audio/generations (songs): request / response bodies, the route.
 ACESTEP_SERVE_SRC = src/serve/music_backend.c src/serve/music_request.c src/serve/openai_music.c
@@ -1163,11 +1167,14 @@ TESTS_NOT_IN_SUITE = \
 	test_tt_family_guard \
 	test_tt_gdn_verify_slots \
 	test_tt_group_pull \
+	test_tt_ikattn_split \
 	test_tt_inkling_defaults \
+	test_tt_issue_census \
 	test_tt_inkling_moe \
 	test_tt_kv_append_split \
 	test_tt_kv_rotate \
 	test_tt_mixw_arm \
+	test_tt_moe_split \
 	test_tt_oncard_dispatch \
 	test_tt_prefill_parity \
 	test_tt_q38_conv_share \
@@ -1217,6 +1224,7 @@ TEST_RUNS_test_spec_grammar_draw_short = ./tests/test_spec_grammar_draw_short &&
 TEST_RUNS_test_bs_prefill_rr = QWEN35_BS_TURN_SHORTEST=0 ./tests/test_bs_prefill_rr && QWEN35_BS_TURN_SHORTEST=0 QWEN35_BS_PREFILL_RR_MS=50 ./tests/test_bs_prefill_rr && ./tests/test_bs_prefill_rr && QWEN35_BS_PREFILL_RR_MS=50 ./tests/test_bs_prefill_rr
 TEST_RUNS_test_think_flip_backlog = ./tests/test_think_flip_backlog && ./tests/test_think_flip_backlog --red
 TEST_RUNS_test_tt_timeline_e2e = ./tests/test_tt_timeline_e2e off && ./tests/test_tt_timeline_e2e on && ./tests/test_tt_timeline_e2e red && ./tests/test_tt_timeline_e2e full
+TEST_RUNS_test_kld_math = ./tests/test_kld_math && ! ./tests/test_kld_math.red > /dev/null
 TEST_RUNS_test_graph_capture_retry = ./tests/test_graph_capture_retry && ./tests/test_graph_capture_retry --latch
 TEST_RUNS_test_attn_ring_retry = ./tests/test_attn_ring_retry && ./tests/test_attn_ring_retry --latch
 TEST_RUNS_test_mtp_ring_clear = ./tests/test_mtp_ring_clear && ./tests/test_mtp_ring_clear --no-clear
@@ -1251,6 +1259,10 @@ tests/test_pn_image: tests/test_pn_image.c $(DIFFUSION_LIB) $(ALL_HDR)
 # Strict FP (no contraction): the test re-runs the sampler's Euler loop by hand and compares bytes.
 tests/test_zimage_model: tests/test_zimage_model.c tests/zimage_tiny.h $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tests/test_zimage_model.c $(PN_SRC) $(FOUNDRY_SRC) $(FOUNDRY)/tt/convert/ft_gguf_write.c \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+tests/test_zimage_sample: tests/test_zimage_sample.c tests/zimage_tiny.h $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tests/test_zimage_sample.c $(PN_SRC) $(FOUNDRY_SRC) $(FOUNDRY)/tt/convert/ft_gguf_write.c \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 tests/test_llama_view_lazy: tests/test_llama_view_lazy.c tests/zimage_tiny.h $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
@@ -1740,10 +1752,26 @@ tests/test_tt_eltwise_join: tests/test_tt_eltwise_join.c $(PN_OBJ) $(FOUNDRY_OBJ
 	$(CC) $(CFLAGS) -o $@ tests/test_tt_eltwise_join.c $(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# The MoE expert stacks split over DRAM banks (PN_TT_MOE_EXPERT_BANKS): every tile where the readers look, on a
+# host device. Needs USE_TT=1, not a card.
+tests/test_tt_moe_split: tests/test_tt_moe_split.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_tt_moe_split.c $(PN_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Inkling 2's split attention member plan (PN_IK_TT_ATTN_SPLIT). Needs USE_TT=1, not a card.
+tests/test_tt_ikattn_split: tests/test_tt_ikattn_split.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_tt_ikattn_split.c $(PN_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # Inkling 2's card defaults (the MoE pull, the pull on every split, the MoE bridge) and the operator's
 # override. Needs USE_TT=1, not a card.
 tests/test_tt_inkling_defaults: tests/test_tt_inkling_defaults.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_tt_inkling_defaults.c $(PN_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# The issue census (PN_TT_ISSUE_CENSUS) over fake accessors. Needs USE_TT=1, not a card.
+tests/test_tt_issue_census: tests/test_tt_issue_census.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_tt_issue_census.c $(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # The qwen35 TT accessors against a NON-qwen35 model: none may read its weights as a
@@ -2089,6 +2117,14 @@ tests/test_cuda_spec_step: tests/test_cuda_spec_step.c $(PN_OBJ) $(FOUNDRY_OBJ) 
 # A BF16 dense Qwen3 GGUF on the quantized llama path (tiny synthetic model, CPU).
 tests/test_llama_bf16_load: tests/test_llama_bf16_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_llama_bf16_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# RoPE pairing per arch (pn_arch_rope_type): a qwen2 twin (NEOX) = its permuted llama twin on every llama path.
+# Red: make ROPE_RED=1 tests/test_llama_rope_pairing (qwen2 interleaved again) must fail.
+tests/test_llama_rope_pairing: tests/test_llama_rope_pairing.c src/core/rope_type.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) $(if $(ROPE_RED),-DPN_ROPE_TYPE_RED) -o $@ tests/test_llama_rope_pairing.c \
+		$(if $(ROPE_RED),src/core/rope_type.c,) $(FOUNDRY)/tt/convert/ft_gguf_write.c \
+		$(if $(ROPE_RED),$(filter-out %/rope_type.c.o,$(PN_OBJ)),$(PN_OBJ)) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 # Q8_0 at load (llama_q8_load.c) on a synthetic Qwen3: every row the reference quantizer, qmv within the bound.
@@ -2791,6 +2827,11 @@ tests/test_openai_audio: tests/test_openai_audio.c $(PN_OBJ) $(SERVE_OBJ) $(FOUN
 	$(CC) $(CFLAGS) -o $@ tests/test_openai_audio.c $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# Live sessions across two copies of a speech model: opens spread, requests follow the session's copy (tiny, CPU).
+tests/test_asr_replica_route: tests/test_asr_replica_route.c $(QWEN3_ASR_TINY_SRC) $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_asr_replica_route.c $(QWEN3_ASR_TINY_SRC) $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # /v1/audio/transcriptions/sessions through the real handler with a fake stream backend (no model).
 tests/test_openai_audio_stream: tests/test_openai_audio_stream.c $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_openai_audio_stream.c $(PN_OBJ) $(SERVE_OBJ) $(FOUNDRY_OBJ) \
@@ -2932,6 +2973,25 @@ tools/oracle/qwen36_oracle_dump: tools/oracle/qwen36_oracle_dump.c $(PN_OBJ) $(F
 
 tools/oracle/qwen36_oracle_compare: tools/oracle/qwen36_oracle_compare.c
 	$(CC) $(CFLAGS) -o $@ tools/oracle/qwen36_oracle_compare.c -lm
+
+# llama-perplexity's PPL through the serving path (pn_infer token by token: the CPU forward, or the CUDA dense forward
+# on a die); the log-softmax without -ffast-math.
+tools/ppl/moltra-ppl: tools/ppl/moltra_ppl.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tools/ppl/moltra_ppl.c \
+		$(PN_OBJ) $(FOUNDRY_OBJ) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# llama-perplexity --kl-divergence on one CUDA die (tools/kld): the KL arithmetic with the oracle's strict FP flags
+# (llama.cpp's CPU rounding), linked without -ffast-math; a USE_CUDA=1 build (without CUDA it only says so).
+tools/kld/moltra-kld: tools/kld/moltra_kld.c tools/kld/kld_math.c tools/kld/kld_math.h $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(ORACLE_CFLAGS) -c -o tools/kld/kld_math.o tools/kld/kld_math.c
+	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tools/kld/moltra_kld.c tools/kld/kld_math.o \
+		$(PN_OBJ) $(FOUNDRY_OBJ) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+	rm -f tools/kld/kld_math.o
+
+# The KL arithmetic against independent formulas; the red build (the KL term's sign flipped) must fail.
+tests/test_kld_math: tests/test_kld_math.c tools/kld/kld_math.c tools/kld/kld_math.h
+	$(CC) $(ORACLE_CFLAGS) -o $@ tests/test_kld_math.c tools/kld/kld_math.c -lm
+	$(CC) $(ORACLE_CFLAGS) -DKLD_RED=1 -o $@.red tests/test_kld_math.c tools/kld/kld_math.c -lm
 
 test-fttw-oracle: tests/test_fttw_oracle
 	mkdir -p build && ./tests/test_fttw_oracle
@@ -3352,6 +3412,11 @@ QWEN3ASR_CONVERT_SRC = $(wildcard src/convert/qwen3asr_*.c) src/convert/hf_bpe_t
 	$(HOST_ADMIT_SRC) src/serve/json_reader.c src/serve/json_writer.c \
 	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
 ACESTEP_CONVERT_SRC = $(wildcard src/convert/acestep_convert*.c)
+# NemotronLabs VoiceChat HF checkpoint -> the `ref` GGUF (moltra-convert voicechat; src/convert/voicechat_convert*.c)
+VOICECHAT_CONVERT_SRC = $(wildcard src/convert/voicechat_convert*.c) src/formats/gguf_stream_write.c \
+	src/formats/gguf_kv_write.c src/formats/gguf.c src/formats/gguf_dequant.c src/core/pn_log.c $(TILED_SRC) \
+	$(HOST_ADMIT_SRC) src/serve/json_reader.c src/serve/json_writer.c \
+	$(FOUNDRY)/safetensors/safetensors.c $(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
 # Qwen3-TTS HF -> GGUF converter (src/convert/qwen3tts_*.c): reuses the ASR converter's name map, sha256 and BPE writer.
 QWEN3TTS_CONVERT_SRC = $(wildcard src/convert/qwen3tts_*.c) $(QWEN3ASR_CONVERT_SRC)
 # Z-Image HF checkpoint -> BF16 GGUF (moltra-convert z-image)
@@ -3360,7 +3425,7 @@ ZIMAGE_CONVERT_SRC = $(wildcard src/convert/zimage_convert*.c) src/formats/gguf_
 	$(TILED_SRC) $(HOST_ADMIT_SRC) src/serve/json_reader.c src/serve/json_writer.c \
 	$(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
 CONVERT_CLI_SRC = $(sort $(FOUNDRY)/pth/pth.c $(FOUNDRY)/safetensors/safetensors.c $(TTS_CONVERT_SRC) $(QWEN3ASR_CONVERT_SRC) $(wildcard src/convert/qwen3tts_*.c) \
-	$(RIFE_CONVERT_OWN) $(ACESTEP_CONVERT_SRC) \
+	$(RIFE_CONVERT_OWN) $(ACESTEP_CONVERT_SRC) $(wildcard src/convert/voicechat_convert*.c) \
 	$(ZIMAGE_CONVERT_SRC))
 moltra-convert: cli/convert.c $(CONVERT_CLI_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -o $@ cli/convert.c $(CONVERT_CLI_SRC) -lm
@@ -3378,6 +3443,11 @@ tests/test_qwen3_asr_parse: tests/test_qwen3_asr_parse.c src/models/qwen3_asr_pa
 # The Qwen3-TTS converter on a tiny synthetic checkpoint the test writes under build/
 tests/test_qwen3tts_convert: tests/test_qwen3tts_convert.c $(QWEN3TTS_CONVERT_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3tts_convert.c $(QWEN3TTS_CONVERT_SRC) -lm
+
+# The VoiceChat converter on a synthetic 2-layer checkpoint the test writes under build/
+# (red proof: tests/voicechat_convert_mutants.sh)
+tests/test_voicechat_convert: tests/test_voicechat_convert.c tests/voicechat_convert_fixture.inc $(VOICECHAT_CONVERT_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_voicechat_convert.c $(VOICECHAT_CONVERT_SRC) -lm
 
 # The Qwen3-ASR converter on a tiny synthetic checkpoint the test writes under build/
 tests/test_qwen3asr_convert: tests/test_qwen3asr_convert.c $(QWEN3ASR_CONVERT_SRC) $(ALL_HDR)
@@ -3695,8 +3765,8 @@ tests/asr_g1c: tests/asr_g1c.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/asr_g1c.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # What a live dictation costs on a real model (pn_asr_stream_*; not in the suite).
-tests/asr_stream_bench: tests/asr_stream_bench.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
-	$(CC) $(CFLAGS) -o $@ tests/asr_stream_bench.c $(PN_SRC) $(FOUNDRY_SRC) \
+tests/asr_stream_bench: tests/asr_stream_bench.c src/serve/asr_gang.c src/serve/asr_gang.h $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/asr_stream_bench.c src/serve/asr_gang.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # A .ingot Qwen3-ASR model vs its plain GGUF (tiny model; CPU, or ONE die a layer at a time).
 QWEN3_ASR_TINY_SRC = tests/qwen3_asr_tiny.c tests/qwen4exp_tiny_meta.c $(FOUNDRY)/tt/convert/ft_gguf_write.c
@@ -3707,6 +3777,22 @@ tests/test_qwen3_asr_ingot: tests/test_qwen3_asr_ingot.c $(QWEN3_ASR_TINY_SRC) $
 tests/test_qwen3_asr_stream: tests/test_qwen3_asr_stream.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_stream.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# A dictation in segments: passes read only the audio since the last pause; the finish stays the offline text (tiny model, CPU).
+tests/test_qwen3_asr_segments: tests/test_qwen3_asr_segments.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_segments.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# Pass rounds: three dictations on threads, their decoder rows stacked on the die (forced one at a time elsewhere),
+# each = alone byte for byte (tiny model).
+tests/test_asr_gang: tests/test_asr_gang.c src/serve/asr_gang.c src/serve/asr_gang.h $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_asr_gang.c src/serve/asr_gang.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# Greedy rows with an expected leading run (pn_llama_prefill_argmax_until, pn_llama_seq.expect) = the full ones where
+# they are wanted, alone and stacked; on the die the head stops after the first miss (tiny model).
+tests/test_llama_argmax_until: tests/test_llama_argmax_until.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_llama_argmax_until.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # Two live dictations on one model in turns = each alone (tiny model; CPU, Metal, or one die with two KV sets).
 tests/test_asr_multi_session: tests/test_asr_multi_session.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_asr_multi_session.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \

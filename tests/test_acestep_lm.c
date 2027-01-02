@@ -134,7 +134,7 @@ static int stop_at_3(void *u) { return ++*(int *)u > 3; }
 
 static void test_plan_fills(void)
 {
-    const pn_ace_prompt_in in = { "a song", "la", "en", NULL, "3", 90, 2.0, 0 };  /* no key: the plan phase runs */
+    const pn_ace_prompt_in in = { "a song", "la", "en", NULL, "3", 90, 2.0, 0, NULL };  /* no key: the plan phase runs */
     pn_ace_lm_meta m;
     pn_ace_lm_meta_from(&m, &in);
     pn_ace_lm_opts o;
@@ -269,7 +269,6 @@ int main(void)
     mkdir("build", 0755);
     mkdir(dir, 0755);
     tiny_vocab();
-    tiny_build();
     char path[256];
     snprintf(path, sizeof(path), "%s/lm.gguf", dir);
     pn_gguf_file *f = tiny_write(path, "qwen3", 1) == 0 ? pn_gguf_open(path) : NULL;
@@ -277,7 +276,7 @@ int main(void)
         printf("test_acestep_lm: the tiny LM does not load\n");
         return 1;
     }
-    const pn_ace_prompt_in in = { "calm", "la la", "en", "C major", "4", 80, 2.6, 0 };
+    const pn_ace_prompt_in in = { "calm", "la la", "en", "C major", "4", 80, 2.6, 0, NULL };
     pn_ace_lm_meta m;
     pn_ace_lm_meta_from(&m, &in);
     test_head(&m);

@@ -153,10 +153,9 @@ const char *oai_voice_encode_answer(int client_fd, const oai_speech_target *targ
     }
     had = hs_thread_response_headers();
     snprintf(mine, sizeof(mine), "X-Voice-Similarity: %.4f\r\n", similarity);
-    if (strlen(had) + strlen(mine) < sizeof(extra)) {
-        snprintf(extra, sizeof(extra), "%s%s", had, mine);
+    const int w = snprintf(extra, sizeof(extra), "%s%s", had, mine);
+    if (w > 0 && (size_t)w < sizeof(extra))   /* a header block that does not fit is not sent cut */
         hs_set_thread_response_headers(extra);
-    }
     hs_send_body(client_fd, 200, "application/octet-stream", (const char *)voice.data, voice.len);
     pn_bytes_free(&voice);
     return "stop";

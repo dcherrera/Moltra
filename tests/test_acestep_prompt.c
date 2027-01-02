@@ -39,7 +39,7 @@ static void expect_str(char *got, const char *want, const char *what)
 static void test_request0(void)
 {
     pn_ace_prompt_in in = {"An upbeat and anthemic pop-rock track driven by bright, slightly overdriven",
-                           "# Lyric\n[Intro - Guitar Riff]\n[Verse 1]", "fr", "G major", "4", 83, 88.0, 1};
+                           "# Lyric\n[Intro - Guitar Riff]\n[Verse 1]", "fr", "G major", "4", 83, 88.0, 1, NULL};
     expect_str(pn_ace_caption_prompt(&in),
                "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n# Caption\n"
                "An upbeat and anthemic pop-rock track driven by bright, slightly overdriven\n\n# Metas\n"
@@ -52,7 +52,7 @@ static void test_request0(void)
 
 static void test_ditonly_and_instrumental(void)
 {
-    pn_ace_prompt_in in = {"Calm ambient", NULL, "en", NULL, "", 0, 10.9, 0};
+    pn_ace_prompt_in in = {"Calm ambient", NULL, "en", NULL, "", 0, 10.9, 0, NULL};
     expect_str(pn_ace_caption_prompt(&in),
                "# Instruction\nFill the audio semantic mask based on the given conditions:\n\n# Caption\n"
                "Calm ambient\n\n# Metas\n- bpm: N/A\n- timesignature: N/A\n- keyscale: N/A\n"

@@ -5,7 +5,12 @@
  * @brief  Inkling 2's attention on the card: the biased, sinked flash decode (foundry ft_tt_op_ikattn.h) on one
  *         residency per KV group, every visit's K / V cache in card DRAM, and each stored layer's bias table
  *         (relative bias by distance, the sliding window as the table's mask column) in its constants operand.
- * One call per visit runs every group's descriptor at once (one core each) and awaits them. The cache holds the
+ * One call per visit runs every group's descriptor at once (one core each) and awaits them. PN_IK_TT_ATTN_SPLIT=N
+ * (1 .. heads a group) splits each group's Q heads over N members: each reads its group's cache and computes its
+ * group's K / V pre-ops itself (the same values, so every member writes the same cache row), with its own history
+ * ring, and attends for its heads only. PN_IK_TT_ATTN_LIVE / _BATCH / _ONCE (0 or 1, default 0) set every descriptor's
+ * fixed-cost flags (foundry ft_tt_op_ikattn.h: only the live blocks run; the pre-ops' reads under one barrier; the
+ * zeros and seed constants once a residency), each exact. The cache holds the
  * positions in order (no ring yet): a sliding-window visit reads from the window's first position tile, so its
  * cost stays at <= window + 31 positions however long the context.
  * Every input reaches the card as three bf16 pieces whose sum is the fp32 value (ft_tt_op_ikattn.h): the caches hold
@@ -37,9 +42,20 @@ typedef struct {
     float qk_clip, rel_clip, eps;
 } pn_tt_ikattn_layer;
 
+/** Member m's share of a split arm (pn_tt_ikattn_member_plan): its KV group, its Q heads, its history ring. */
+typedef struct {
+    uint32_t group, q_first, q_rows, ring;
+} pn_tt_ikattn_member;
+
+/** Member m (0 .. kv_heads x split - 1; part m / kv_heads of group m % kv_heads) of `split` members a group of `q_rows`
+ *  heads: part p takes heads p x q_rows / split .. (p + 1) x q_rows / split - 1 of its group; ring m.
+ *  @return 0, or -1 (split 0 or > q_rows, m out of range) */
+int pn_tt_ikattn_member_plan(uint32_t q_rows, uint32_t kv_heads, uint32_t split, uint32_t m, pn_tt_ikattn_member *out);
+
 /**
- * Arm `kv_heads` residencies of the `ikattn` program (cores from PN_IK_TT_ATTN_CORES, a list or range, default
- * 50-57), allocate `slots` caches of `ctx` positions, and build + upload `layers` bias tables.
+ * Arm `kv_heads` x PN_IK_TT_ATTN_SPLIT residencies of the `ikattn` program (cores from PN_IK_TT_ATTN_CORES, a list or
+ * range, default 50-57; split: 50-57,120-135), allocate `slots` caches of `ctx` positions, and build + upload `layers`
+ * bias tables.
  * @return the handle, or NULL with the reason on stderr (nothing left armed)
  */
 pn_tt_ikattn *pn_tt_ikattn_arm(pn_tt_device *device, uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim,

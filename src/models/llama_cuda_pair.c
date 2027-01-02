@@ -122,7 +122,7 @@ static void pair_layers(pn_model *model, pn_llama_gpu *g, llama_gpu_pair *p, con
 {
     const pn_config *cfg = &model->config;
     fc_cuda_ctx *ctx = g->ctx;
-    const float eps = cfg->rms_norm_eps, scale = llama_cuda_decode_scale(g);
+    const float eps = cfg->rms_norm_eps, scale = llama_cuda_decode_scale(g->head_dim);
     fc_buffer *pos[2] = { p->pos.all, p->pos.row1 };
 #if defined(PN_LLAMA_CUDA_RED) && PN_LLAMA_CUDA_RED == 13   /* red: row 1 ropes at row 0's position */
     fc_buffer *rope_pos[2] = { p->pos.all, p->pos.all };

@@ -168,7 +168,7 @@ static int same_ids(const int *ids, int n, const char *spec)
 
 static void test_prompts(void)
 {
-    const pn_ace_prompt_in in = { "calm", "la la", "en", "C major", "4/4", 80, 12.7, 0 };
+    const pn_ace_prompt_in in = { "calm", "la la", "en", "C major", "4/4", 80, 12.7, 0, NULL };
     pn_ace_lm_meta m;
     CHECK(pn_ace_lm_meta_from(&m, &in) == 0, "meta");
     char *y = pn_ace_lm_cot_yaml(&m);
@@ -198,7 +198,7 @@ static void test_prompts(void)
     pn_ace_lm_meta_free(&m);
     /* instrumental; a long caption wraps after column 80 */
     const pn_ace_prompt_in inst = { "word word word word word word word word word word word word word word word word "
-                                    "word word", NULL, "en", NULL, NULL, 0, 0, 0 };
+                                    "word word", NULL, "en", NULL, NULL, 0, 0, 0, NULL };
     pn_ace_lm_meta_from(&m, &inst);
     y = pn_ace_lm_cot_yaml(&m);
     CHECK(strcmp(m.lyrics, "[Instrumental]") == 0 && strcmp(m.language, "unknown") == 0, "instrumental");
@@ -213,7 +213,7 @@ static void test_prompts(void)
 
 static void test_parse(void)
 {
-    const pn_ace_prompt_in in = { "mine", "x", "unknown", "D minor", NULL, 0, 0, 0 };
+    const pn_ace_prompt_in in = { "mine", "x", "unknown", "D minor", NULL, 0, 0, 0, NULL };
     pn_ace_lm_meta m;
     pn_ace_lm_meta_from(&m, &in);
     const char *cot = "<think>\nbpm: 128\ncaption: an upbeat\n  pop song\nduration: 45\nkeyscale: E major\n"
