@@ -613,12 +613,13 @@ int pn_q4c_xchg_zero(struct pn_qwen4exp_cuda *g);
 int pn_q4c_gdn_proj(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *c, const pn_q4c_gdn *d,
                     pn_q4c_scratch *s, int n);
 
-/** The fused one-token GDN chain (PN_QWEN4_GDN_FUSE): is it on for this die, and one token's
- * chain on its buffers and sequence state (0, or -1 with nothing launched). */
+/** The fused one-token GDN chain (PN_QWEN4_GDN_FUSE): is it on for this die, and the chain of
+ * n (1..PN_Q4C_GDN_FUSE_ROWS) rows of the scratch (qkv, alpha, beta, z -> ys, core_l), row r on
+ * sequence state st[r] (0, or -1 with nothing launched). */
+#define PN_Q4C_GDN_FUSE_ROWS 4   /* foundry FC_SSM_GDN_ROWS_MAX */
 int pn_q4c_gdn_fused_on(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv);
-int pn_q4c_gdn_fused_row(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, const pn_q4c_gdn *d,
-                         const pn_q4c_layer_state *st, fc_buffer *qkv, fc_buffer *alpha,
-                         fc_buffer *beta, fc_buffer *z, fc_buffer *ys, fc_buffer *core);
+int pn_q4c_gdn_fused(struct pn_qwen4exp_cuda *g, pn_q4c_die *dv, const pn_q4c_gdn *d,
+                     const pn_q4c_layer_state *const *st, int n);
 
 /** One token's GDN recurrence on state: the one-position scan (warp kernels, the same bits as
  * fc_ssm_recurrence), or fc_ssm_recurrence itself with megakernels on or PN_QWEN4_GDN_WARP=0. */

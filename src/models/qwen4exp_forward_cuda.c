@@ -151,7 +151,7 @@ static int scratch_alloc(pn_q4c *g, pn_q4c_die *dv) {
     s->rope_freq = fc_buffer_from_ptr_ctx(dv->ctx, freq, sizeof(freq));
     s->zero_e = zeros(dv->ctx, e * F);
     s->sgate = zeros(dv->ctx, 4 * F);
-    s->gdn_cnt = zeros(dv->ctx, (size_t)(L->nk + L->nv) * sizeof(unsigned));
+    s->gdn_cnt = zeros(dv->ctx, PN_Q4C_GDN_FUSE_ROWS * (size_t)(L->nk + L->nv) * sizeof(unsigned));
     if (g->dedup_wmax > 0) {   /* expert request lists of a pass (fc_moe_dedup_build) */
         s->ecount = fc_buffer_alloc_ctx(dv->ctx, (size_t)hp->n_expert * sizeof(int32_t));
         s->ereq = fc_buffer_alloc_ctx(dv->ctx, (size_t)hp->n_expert * n * sizeof(int32_t));

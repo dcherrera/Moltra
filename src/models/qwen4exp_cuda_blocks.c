@@ -64,9 +64,10 @@ void pn_q4c_gdn_recurrence(pn_q4c *g, fc_cuda_ctx *c, fc_buffer *state, fc_buffe
         fc_ssm_recurrence_ctx(c, state, q, k, v, gdec, beta, y, nv, S, scale);
 }
 
-/* PN_QWEN4_GDN_FUSE (default on; 0 = the separate launches): a token's chain (beta sigmoid,
- * decay, conv, q / k norm, recurrence, gated norm) as fc_ssm_gdn_fused_ctx, same bits. Taken with
- * the warp recurrence and no megakernel; a refused launch falls back to the separate ones. */
+/* PN_QWEN4_GDN_FUSE (default on; 0 = the separate launches): the one-token chain (beta sigmoid,
+ * decay, conv, q / k norm, recurrence, gated norm) of 1-4 rows as one fc_ssm_gdn_fused_ctx, same
+ * bits. Taken with the warp recurrence and no megakernel; a refused launch falls back to the
+ * separate ones. */
 static int gdn_fuse_env(void) {
     static int on = -1;
     if (on < 0) {
@@ -87,20 +88,25 @@ int pn_q4c_gdn_fused_on(pn_q4c *g, pn_q4c_die *dv) {
            fc_ssm_gdn_fused_available_ctx(dv->ctx);
 }
 
-int pn_q4c_gdn_fused_row(pn_q4c *g, pn_q4c_die *dv, const pn_q4c_gdn *d,
-                         const pn_q4c_layer_state *st, fc_buffer *qkv, fc_buffer *alpha,
-                         fc_buffer *beta, fc_buffer *z, fc_buffer *ys, fc_buffer *core) {
+int pn_q4c_gdn_fused(pn_q4c *g, pn_q4c_die *dv, const pn_q4c_gdn *d,
+                     const pn_q4c_layer_state *const *st, int n) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
+    pn_q4c_scratch *s = &dv->sc;
+    if (n < 1 || n > PN_Q4C_GDN_FUSE_ROWS)
+        return -1;
     float scale = 1.0f / sqrtf((float)hp->ssm_state);
     if (PN_Q4_GDN_RED == 1)
         scale = nextafterf(scale, 1.0f);
-    const fc_ssm_gdn_fused_args a = {
-        .state = st->ssm_state, .conv_state = st->conv_state, .qkv = qkv, .conv_w = d->conv1d,
-        .alpha = alpha, .ssm_dt = d->dt, .ssm_a = d->a, .beta_raw = beta, .z = z,
-        .norm_w = d->norm, .y = ys, .gated = core, .cnt = dv->sc.gdn_cnt,
-        .n_k_heads = g->loc[dv->rank].nk, .n_v_heads = g->loc[dv->rank].nv,
-        .state_size = hp->ssm_state, .conv_kernel = hp->ssm_conv, .gate_sigmoid = 1,
-        .scale = scale, .eps = hp->rms_eps };
+    fc_ssm_gdn_fused_args a = {
+        .qkv = s->qkv, .conv_w = d->conv1d, .alpha = s->alpha, .ssm_dt = d->dt, .ssm_a = d->a,
+        .beta_raw = s->beta, .z = s->z, .norm_w = d->norm, .y = s->ys, .gated = s->core_l,
+        .cnt = s->gdn_cnt, .n = n, .n_k_heads = g->loc[dv->rank].nk,
+        .n_v_heads = g->loc[dv->rank].nv, .state_size = hp->ssm_state,
+        .conv_kernel = hp->ssm_conv, .gate_sigmoid = 1, .scale = scale, .eps = hp->rms_eps };
+    for (int r = 0; r < n; r++) {
+        a.state[r] = st[r]->ssm_state;
+        a.conv_state[r] = st[r]->conv_state;
+    }
     return fc_ssm_gdn_fused_ctx(dv->ctx, &a);
 }
 
@@ -117,8 +123,7 @@ int pn_q4c_gdn_core(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
         return pn_q4c_gdn_core_rows(g, dv, p, il, n);
     if (pn_q4c_gdn_proj(g, c, d, s, n) != 0)
         return -1;
-    if (n == 1 && pn_q4c_gdn_fused_on(g, dv) &&
-        pn_q4c_gdn_fused_row(g, dv, d, st, s->qkv, s->alpha, s->beta, s->z, s->ys, s->core_l) == 0)
+    if (n == 1 && pn_q4c_gdn_fused_on(g, dv) && pn_q4c_gdn_fused(g, dv, d, &st, 1) == 0)
         return 0;
     if (n == 1) {
         pn_q4c_mk_group_begin(g, c, 2);   /* beta, alpha and qkv each feed one of these */
