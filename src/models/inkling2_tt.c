@@ -163,7 +163,8 @@ struct pn_ik_tt {
     /* PN_IK_TT_REPLAY=1: each token (the stream's visits through the head's top-N) goes through the on-card dispatch
      * recorder (pn_tt_dispatch.h): PN_TT_DISPATCH_SHADOW / _DRY / the live puller replay (PN_TT_DISPATCH, default 1).
      * 2: each token is one STREAMED segment set instead (pn_tt_dispatch_stream_begin_decode): the host's queue writes go
-     * to the puller in chunks, its completion polls become the puller's AWAITs, a real read flushes. */
+     * to the puller in chunks, its completion polls become the puller's AWAITs, a real read flushes. The stream runs
+     * through the head's top-N on the card, or ends with the visits when the head is not there. */
     int replay_on;
     int streaming; /* this token's stream is open */
     uint64_t stream_tokens, stream_refused;
@@ -1152,7 +1153,7 @@ static int ik_tt_token(void *user, pn_ik_state_t *st, const float *x, float tau,
     }
     if (t->replay_on == 1)
         pn_tt_dispatch_token_begin(t->device, ++t->forwards);
-    if (t->replay_on == 2 && t->head && t->m->head_topn > 0) {
+    if (t->replay_on == 2) {
         t->streaming = pn_tt_dispatch_stream_begin_decode(t->device);
         t->stream_refused += !t->streaming;
     }
@@ -1204,6 +1205,14 @@ static int ik_tt_token(void *user, pn_ik_state_t *st, const float *x, float tau,
         return -1;
     }
     t->head_in_ready = t->head && t->m->head_topn > 0;
+    if (t->streaming && !t->head_in_ready) { /* no top-N on the card follows: the token's stream ends here */
+        t->streaming = 0;
+        if (!pn_tt_dispatch_stream_end()) {
+            fprintf(stderr, "inkling2_tt: the token's stream failed on the card\n");
+            return -1;
+        }
+        t->stream_tokens++;
+    }
     return 0;
 }
 
