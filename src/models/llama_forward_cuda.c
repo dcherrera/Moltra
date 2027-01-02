@@ -450,7 +450,7 @@ void pn_llama_gpu_free(pn_model *model)
  * Host RoPE + GQA-softmax attention (bit-parity with the CPU oracle)
  * ============================================================ */
 
-/* Interleaved RoPE (Llama/Qwen2 permuted GGUF layout) — identical math to
+/* Interleaved RoPE (the permuted Llama-family GGUF layout) — identical math to
  * llama.c apply_rope_raw. MiniCPM5 (PN_ARCH_LLAMA) takes this path. */
 static void llama_rope_raw(float *data, int n_heads, int head_dim,
                            int rope_dim, int pos, float theta_base)
@@ -469,7 +469,7 @@ static void llama_rope_raw(float *data, int n_heads, int head_dim,
     }
 }
 
-/* NEOX RoPE (Qwen3 unpermuted GGUF layout) — identical to llama.c
+/* NEOX RoPE (the unpermuted Qwen2/Qwen3 GGUF layout) — identical to llama.c
  * apply_rope_neox. */
 static void llama_rope_neox(float *data, int n_heads, int head_dim,
                             int rope_dim, int pos, float theta_base)
@@ -637,7 +637,7 @@ tm_tensor *pn_llama_forward_cuda(pn_model *model, uint32_t token, pn_state *stat
          * Skipping it ran Qwen3 attention on un-normed q/k: garbage text. */
         pn_llama_qkv_finish(&qw->layers[layer], cfg, g->h_q, g->h_k, g->h_v);
 
-        if (cfg->arch == PN_ARCH_QWEN3) {
+        if (pn_arch_rope_type(cfg->arch) == PN_ROPE_NEOX) {   /* llama.cpp's pairing for the arch */
             llama_rope_neox(g->h_q, cfg->n_head, head_dim, cfg->rope_dim, pos, cfg->rope_theta);
             llama_rope_neox(g->h_k, cfg->n_kv_head, head_dim, cfg->rope_dim, pos, cfg->rope_theta);
         } else {

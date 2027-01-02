@@ -290,6 +290,7 @@ CFLAGS += -DPN_HAVE_ASR_CUDA
 
 PN_SRC = \
 	src/core/engine.c \
+	src/core/rope_type.c \
 	$(QWEN3_ASR_SRC) \
 	$(QWEN3_ASR_CUDA_SRC) \
 	$(QWEN3_ASR_METAL_SRC) \
@@ -2114,6 +2115,14 @@ tests/test_llama_bf16_load: tests/test_llama_bf16_load.c $(FOUNDRY)/tt/convert/f
 	$(CC) $(CFLAGS) -o $@ tests/test_llama_bf16_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# RoPE pairing per arch (pn_arch_rope_type): a qwen2 twin (NEOX) = its permuted llama twin on every llama path.
+# Red: make ROPE_RED=1 tests/test_llama_rope_pairing (qwen2 interleaved again) must fail.
+tests/test_llama_rope_pairing: tests/test_llama_rope_pairing.c src/core/rope_type.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) $(if $(ROPE_RED),-DPN_ROPE_TYPE_RED) -o $@ tests/test_llama_rope_pairing.c \
+		$(if $(ROPE_RED),src/core/rope_type.c,) $(FOUNDRY)/tt/convert/ft_gguf_write.c \
+		$(if $(ROPE_RED),$(filter-out %/rope_type.c.o,$(PN_OBJ)),$(PN_OBJ)) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # Q8_0 at load (llama_q8_load.c) on a synthetic Qwen3: every row the reference quantizer, qmv within the bound.
 tests/test_llama_q8_load: tests/test_llama_q8_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_llama_q8_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_OBJ) $(FOUNDRY_OBJ) \
@@ -2960,6 +2969,12 @@ tools/oracle/qwen36_oracle_dump: tools/oracle/qwen36_oracle_dump.c $(PN_OBJ) $(F
 
 tools/oracle/qwen36_oracle_compare: tools/oracle/qwen36_oracle_compare.c
 	$(CC) $(CFLAGS) -o $@ tools/oracle/qwen36_oracle_compare.c -lm
+
+# llama-perplexity's PPL through the serving path (pn_infer token by token: the CPU forward, or the CUDA dense forward
+# on a die); the log-softmax without -ffast-math.
+tools/ppl/moltra-ppl: tools/ppl/moltra_ppl.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tools/ppl/moltra_ppl.c \
+		$(PN_OBJ) $(FOUNDRY_OBJ) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
 test-fttw-oracle: tests/test_fttw_oracle
 	mkdir -p build && ./tests/test_fttw_oracle
