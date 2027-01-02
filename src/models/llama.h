@@ -272,6 +272,17 @@ int pn_llama_prefill_argmax_cuda(pn_model *model, const uint32_t *tokens, const 
 int pn_llama_prefill_argmax_until_cuda(pn_model *model, const uint32_t *tokens, const float *const *embd_rows,
                                        int n_tokens, int from, const int *expect, int n_expect, pn_state *state,
                                        int *argmax);
+/**
+ * The KL tool's prefill (tools/kld): one sequence of n_tokens from position 0 (state->pos must be 0) through the
+ * batched prefill on the die, and the logits of rows [from, n_tokens) into out ((n_tokens - from) * n_vocab floats,
+ * row-major). Qwen2 and Qwen3 dense: attention biases added, q/k RMSNorm when the model has it, NEOX RoPE (llama.cpp's
+ * rope type for both). The head is the row-invariant GEMM in rows mode, else the batched matvec. Attention need not
+ * run on the die for decode (Qwen2 keeps the host arm there). 0, or -1 (no such forward for this model).
+ *
+ * Thread-safe: no  Reentrant: no  Signal-safe: no
+ */
+int pn_llama_prefill_logits_cuda(pn_model *model, const uint32_t *tokens, int n_tokens, int from, pn_state *state,
+                                 float *out);
 #endif /* USE_CUDA */
 
 /**

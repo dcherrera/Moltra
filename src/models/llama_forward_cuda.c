@@ -411,6 +411,9 @@ void pn_llama_gpu_free(pn_model *model)
             llama_gpu_layer *d = &g->layers[i];
             fc_buffer_free(d->attn_norm);
             fc_buffer_free(d->ffn_norm);
+            fc_buffer_free(d->bq);
+            fc_buffer_free(d->bk);
+            fc_buffer_free(d->bv);
             fc_buffer_free(d->wq.bytes);
             fc_buffer_free(d->wk.bytes);
             fc_buffer_free(d->wv.bytes);

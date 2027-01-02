@@ -121,7 +121,7 @@ static int gemm_ready(pn_llama_gpu *g)
 void llama_cuda_batch_free(llama_gpu_batch *b)
 {
     fc_buffer *all[] = { b->x, b->normed, b->q, b->k, b->v, b->attn, b->proj, b->gate, b->up, b->wf32, b->head_x,
-                         b->head_y };
+                         b->head_y, b->eval_x, b->eval_y };
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++)
         fc_buffer_free(all[i]);
     free(b->h_head);
@@ -195,9 +195,17 @@ static int prefill_layer(pn_model *model, pn_llama_gpu *g, int layer, int pos0, 
     proj(g, gemm, &d->wq, b->normed, b->q, n);
     proj(g, gemm, &d->wk, b->normed, b->k, n);
     proj(g, gemm, &d->wv, b->normed, b->v, n);
+    if (d->bq)   /* Qwen2's attention biases (only the logits prefill uploads them) */
+        fc_bias_add_nx_ctx(ctx, b->q, d->bq, n, g->q_rows, 1);
+    if (d->bk)
+        fc_bias_add_nx_ctx(ctx, b->k, d->bk, n, g->k_rows, 1);
+    if (d->bv)
+        fc_bias_add_nx_ctx(ctx, b->v, d->bv, n, g->v_rows, 1);
     pn_cuda_prof_mark(ctx, PF_QKV);
-    fc_qk_rms_norm_ctx(ctx, b->q, d->q_norm, n * g->n_head, g->head_dim, eps);
-    fc_qk_rms_norm_ctx(ctx, b->k, d->k_norm, n * g->n_kv_head, g->head_dim, eps);
+    if (d->q_norm)
+        fc_qk_rms_norm_ctx(ctx, b->q, d->q_norm, n * g->n_head, g->head_dim, eps);
+    if (d->k_norm)
+        fc_qk_rms_norm_ctx(ctx, b->k, d->k_norm, n * g->n_kv_head, g->head_dim, eps);
     int rope_pos0 = LLAMA_CUDA_ROPE_POS0(pos0);
     fc_rope_neox_partial_nx_ctx(ctx, b->q, g->n_head, g->head_dim, cfg->rope_dim, rope_pos0,
                                 cfg->rope_theta, n);
@@ -542,6 +550,108 @@ int pn_llama_prefill_argmax_until_cuda(pn_model *model, const uint32_t *tokens, 
         if (head_argmax(g, lo, n - lo, argmax + i0 + lo - from, i0 + lo - from, expect, n_expect, &missed) != 0)
             return -1;
         pn_cuda_prof_mark(g->ctx, PF_HEAD);
+    }
+    return 0;
+}
+
+/* The logits prefill's per-layer extras, once: Qwen2's q/k/v biases, and the q/k norms when the on-die arm did not
+ * upload them. 0, or -1 (a shape it does not run: an output bias, or interleaved RoPE). */
+static int logits_setup(pn_model *model, pn_llama_gpu *g)
+{
+    const pn_config *cfg = &model->config;
+    const pn_llama_qweights *qw = (const pn_llama_qweights *)model->weights;
+    if (cfg->arch != PN_ARCH_QWEN2 && cfg->arch != PN_ARCH_QWEN3)
+        return -1;   /* NEOX RoPE only: llama.cpp's rope type for both (interleaved models keep the host arm) */
+    for (int i = 0; i < g->n_layers; i++) {
+        const pn_llama_qlayer *l = &qw->layers[i];
+        llama_gpu_layer *d = &g->layers[i];
+        if (l->bo)
+            return -1;
+        struct { fc_buffer **dev; const float *host; int n; } up[] = {
+            { &d->bq, l->bq, g->q_rows }, { &d->bk, l->bk, g->k_rows }, { &d->bv, l->bv, g->v_rows },
+            { &d->q_norm, l->attn_q_norm, g->head_dim }, { &d->k_norm, l->attn_k_norm, g->head_dim },
+        };
+        for (size_t j = 0; j < sizeof up / sizeof up[0]; j++)
+            if (up[j].host && !*up[j].dev && !(*up[j].dev = llama_gpu_vec_upload(g->ctx, up[j].host, up[j].n)))
+                return -1;
+    }
+    return 0;
+}
+
+/* Head scratch for `rows` normed rows and their logits. 0, or -1. */
+static int eval_scratch(pn_llama_gpu *g, int rows)
+{
+    llama_gpu_batch *b = &g->batch;
+    if (b->eval_rows >= rows)
+        return 0;
+    fc_buffer_free(b->eval_x);
+    fc_buffer_free(b->eval_y);
+    b->eval_x = fc_buffer_alloc_ctx(g->ctx, (size_t)rows * g->n_embd * sizeof(float));
+    b->eval_y = fc_buffer_alloc_ctx(g->ctx, (size_t)rows * g->n_vocab * sizeof(float));
+    b->eval_rows = b->eval_x && b->eval_y ? rows : 0;
+    return b->eval_rows ? 0 : -1;
+}
+
+/* Rows [lo, lo + k) of b->normed (final-normed) through the LM head into out (k rows of n_vocab): the row-invariant
+ * GEMM in rows mode, else llama_cuda_head_rows (the batched matvec). 0, or -1. */
+static int head_logits(pn_llama_gpu *g, int lo, int k, float *out)
+{
+    llama_gpu_batch *b = &g->batch;
+    const llama_gpu_weight *w = &g->output;
+    size_t row = (size_t)g->n_embd * sizeof(float), vrow = (size_t)g->n_vocab * sizeof(float);
+    if (llama_cuda_rows_mode(g) && gemm_takes(w) && eval_scratch(g, k) == 0) {
+        fc_buffer_copy_d2d_ctx(g->ctx, b->eval_x, 0, b->normed, (size_t)lo * row, (size_t)k * row);
+        if (fc_gemm_nt_ctx(g->ctx, b->eval_x, w->bytes, b->eval_y, k, w->rows, w->cols, w->row_stride,
+                           w->type == GGUF_QUANT_BF16) == 0) {
+            fc_sync_ctx(g->ctx);
+            fc_buffer_to_cpu_n(b->eval_y, out, (size_t)k * vrow);
+            return 0;
+        }
+    }
+    int *rows = malloc((size_t)k * sizeof(int));
+    int **am = calloc((size_t)k, sizeof(int *));
+    float **lg = malloc((size_t)k * sizeof(float *));
+    int rc = rows && am && lg ? 0 : -1;
+    for (int r = 0; rc == 0 && r < k; r++) {
+        rows[r] = lo + r;
+        lg[r] = out + (size_t)r * g->n_vocab;
+    }
+    if (rc == 0)
+        rc = llama_cuda_head_rows(g, rows, k, am, lg);
+    free(rows);
+    free(am);
+    free(lg);
+    return rc;
+}
+
+int pn_llama_prefill_logits_cuda(pn_model *model, const uint32_t *tokens, int n_tokens, int from, pn_state *state,
+                                 float *out)
+{
+    pn_llama_gpu *g = model ? (pn_llama_gpu *)model->gpu : NULL;
+    if (!g || !g->loaded || g->rows_only || !state || !tokens || !out || n_tokens <= 0 || from < 0 ||
+        from >= n_tokens || state->pos != 0 || !all_have_nx(g) || !g->output.bytes || logits_setup(model, g) != 0)
+        return -1;
+    int chunk = llama_cuda_prefill_chunk(), gemm_rows = prefill_gemm_rows();
+    if (chunk > n_tokens)
+        chunk = n_tokens;
+    if (llama_cuda_batch_reserve(g, chunk) != 0 || llama_cuda_kv_bind(model, g, state, n_tokens) != 0)
+        return -1;
+    for (int i0 = 0; i0 < n_tokens; i0 += chunk) {
+        int n = n_tokens - i0 < chunk ? n_tokens - i0 : chunk;
+        stage_rows(model, g, tokens, NULL, i0, n);
+        int gemm = chunk_mode(g, n, gemm_rows);
+        for (int layer = 0; layer < g->n_layers; layer++)
+            if (prefill_layer(model, g, layer, i0, n, gemm) != 0)
+                return -1;
+        g->kv_valid = i0 + n;
+        state->pos = i0 + n;
+        int lo = from > i0 ? from - i0 : 0;   /* the chunk's first row whose logits are wanted */
+        if (lo >= n)
+            continue;
+        fc_rms_norm_nx_ctx(g->ctx, g->batch.x, g->output_norm, g->batch.normed, g->n_embd,
+                           model->config.rms_norm_eps, n);
+        if (head_logits(g, lo, n - lo, out + (size_t)(i0 + lo - from) * g->n_vocab) != 0)
+            return -1;
     }
     return 0;
 }
