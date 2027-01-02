@@ -1790,6 +1790,9 @@ void pn_ik_tt_env_defaults(void) {
      * tok/s (measured 2027-01-02). */
     setenv("PN_IK_TT_REPLAY", "2", 0);
     setenv("PN_TT_PULLER_CORE", IK_TT_PULLER_CORE_DEFAULT, 0);
+    /* The loop controllers' tanh gates on row 0 of each tile only (pn_tt_eltwise_gate_row0): Inkling's strips are
+     * single-row, row 0 is the whole-tile form's. Bit-exact, 6.50 -> 7.04 tok/s (measured 2027-01-02). */
+    setenv("PN_TT_GATE_ROW0", "1", 0);
 }
 
 int pn_ik_tt_moe_bridge_on(int card_scale) {
