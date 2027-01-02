@@ -4,6 +4,10 @@
  * @file pn_tt_issue_census.h
  * @brief ISSUE CENSUS (`PN_TT_ISSUE_CENSUS=1`, timing only): where the host's wall goes between
  *        device steps, measured at the transport.
+ * @status measurement only; no effect unless armed. Adds two clock reads an access.
+ * @issues an accessor a role copied by value before the census armed is not seen: compare the
+ *         census's ring descriptors with the roles' own counts.
+ * @todo None
  *
  * Every host access to the card goes through one of the runtime's three accessors (`noc`,
  * `bulk_l1`, `bulk_dram`). The census wraps them and books each call's count, bytes and host
@@ -14,11 +18,7 @@
  *
  * What it answers: the host-issue share of a token (writes + compute) against the time the
  * host only waits for the card (polls). A step whose polls are ~0 is paced by the host.
- *
- * @status measurement only; no effect unless armed. Adds two clock reads an access.
- * @issues an accessor a role copied by value before the census armed is not seen: compare the
- *         census's ring descriptors with the roles' own counts.
- * @todo None
+
  */
 #ifndef PN_TT_ISSUE_CENSUS_H
 #define PN_TT_ISSUE_CENSUS_H
