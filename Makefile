@@ -1220,6 +1220,7 @@ TEST_RUNS_test_spec_grammar_draw_short = ./tests/test_spec_grammar_draw_short &&
 TEST_RUNS_test_bs_prefill_rr = QWEN35_BS_TURN_SHORTEST=0 ./tests/test_bs_prefill_rr && QWEN35_BS_TURN_SHORTEST=0 QWEN35_BS_PREFILL_RR_MS=50 ./tests/test_bs_prefill_rr && ./tests/test_bs_prefill_rr && QWEN35_BS_PREFILL_RR_MS=50 ./tests/test_bs_prefill_rr
 TEST_RUNS_test_think_flip_backlog = ./tests/test_think_flip_backlog && ./tests/test_think_flip_backlog --red
 TEST_RUNS_test_tt_timeline_e2e = ./tests/test_tt_timeline_e2e off && ./tests/test_tt_timeline_e2e on && ./tests/test_tt_timeline_e2e red && ./tests/test_tt_timeline_e2e full
+TEST_RUNS_test_kld_math = ./tests/test_kld_math && ! ./tests/test_kld_math.red > /dev/null
 TEST_RUNS_test_graph_capture_retry = ./tests/test_graph_capture_retry && ./tests/test_graph_capture_retry --latch
 TEST_RUNS_test_attn_ring_retry = ./tests/test_attn_ring_retry && ./tests/test_attn_ring_retry --latch
 TEST_RUNS_test_mtp_ring_clear = ./tests/test_mtp_ring_clear && ./tests/test_mtp_ring_clear --no-clear
@@ -2960,6 +2961,19 @@ tools/oracle/qwen36_oracle_dump: tools/oracle/qwen36_oracle_dump.c $(PN_OBJ) $(F
 
 tools/oracle/qwen36_oracle_compare: tools/oracle/qwen36_oracle_compare.c
 	$(CC) $(CFLAGS) -o $@ tools/oracle/qwen36_oracle_compare.c -lm
+
+# llama-perplexity --kl-divergence on one CUDA die (tools/kld): the KL arithmetic with the oracle's strict FP flags
+# (llama.cpp's CPU rounding), linked without -ffast-math; a USE_CUDA=1 build (without CUDA it only says so).
+tools/kld/moltra-kld: tools/kld/moltra_kld.c tools/kld/kld_math.c tools/kld/kld_math.h $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(ORACLE_CFLAGS) -c -o tools/kld/kld_math.o tools/kld/kld_math.c
+	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tools/kld/moltra_kld.c tools/kld/kld_math.o \
+		$(PN_OBJ) $(FOUNDRY_OBJ) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+	rm -f tools/kld/kld_math.o
+
+# The KL arithmetic against independent formulas; the red build (the KL term's sign flipped) must fail.
+tests/test_kld_math: tests/test_kld_math.c tools/kld/kld_math.c tools/kld/kld_math.h
+	$(CC) $(ORACLE_CFLAGS) -o $@ tests/test_kld_math.c tools/kld/kld_math.c -lm
+	$(CC) $(ORACLE_CFLAGS) -DKLD_RED=1 -o $@.red tests/test_kld_math.c tools/kld/kld_math.c -lm
 
 test-fttw-oracle: tests/test_fttw_oracle
 	mkdir -p build && ./tests/test_fttw_oracle
