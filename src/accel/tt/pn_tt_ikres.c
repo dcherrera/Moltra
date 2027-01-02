@@ -25,6 +25,10 @@
 #define IKRES_CORE_ENV "PN_IK_TT_STREAM_CORE"
 #define IKRES_CORE_DEFAULT 63u /* beside the MoE (0-47), the eltwise split (48, 49, 58-62, 112), ikattn (50-57) */
 #define IKRES_MIX32_ENV "PN_IK_TT_MIX32" /* 1: every depth mix at three pieces throughout (kIrFlagMix32) */
+#define IKRES_MIX_CORES_ENV "PN_IK_TT_MIX_CORES"    /* members for a multi-query MIX: 1 (off) .. IKR_MAX_MEMBERS */
+#define IKRES_MIX_LIST_ENV "PN_IK_TT_MIX_CORE_LIST" /* the siblings' cores */
+#define IKRES_MIX_LIST_DEFAULT "82,83,84"           /* free beside every Inkling role */
+#define IKR_MAX_MEMBERS 4u                          /* FT_TT_OP_IKRES_MAX_QUERIES */
 
 struct pn_tt_ikres {
     pn_tt_device *device;
@@ -44,6 +48,11 @@ struct pn_tt_ikres {
     uint64_t hand_offs; /* hand-offs proven by the reduce */
     int gated;            /* the next descriptor carries a producer's gate (pn_tt_ikres_gate_next) */
     uint64_t gate_rearms; /* `rearms` when it was armed: a re-arm drops the gate */
+    /* PN_IK_TT_MIX_CORES: sibling residencies on the same pool and constants; a multi-query MIX without a norm goes
+     * out one query a member (the main member query 0), in parallel */
+    pn_tt_residency sib[IKR_MAX_MEMBERS - 1u];
+    uint32_t sib_core[IKR_MAX_MEMBERS - 1u], nsib;
+    uint64_t split_mixes;
 };
 
 static double ikr_now(void) {
@@ -63,20 +72,25 @@ static ft_tt_op_operand ikr_operand(const pn_tt_ikres *r, uint32_t bank, uint32_
     return o;
 }
 
-static ft_tt_op_ikres_common ikr_common(const pn_tt_ikres *r) {
+/* The descriptor's common operands for member `m` (its own NoC coordinate: MIX copies L1 to L1 over it). */
+static ft_tt_op_ikres_common ikr_common_on(const pn_tt_ikres *r, const pn_tt_residency *m) {
     ft_tt_op_ikres_common c;
 
     memset(&c, 0, sizeof(c));
     c.strip_tiles = r->strip_tiles;
     c.constants = ikr_operand(r, r->constants.logical_bank, (uint32_t)r->constants.address);
     c.pool = ikr_operand(r, r->pool.logical_bank, (uint32_t)r->pool.address);
-    c.self_x = r->member.core_x;
-    c.self_y = r->member.core_y;
+    c.self_x = m->core_x;
+    c.self_y = m->core_y;
     /* RED PROOFS: ikres_lo the mix's rows at bf16 (their lo pieces zeroed); ikres_mask every mix over the pool's
      * stale rows too (the mask of eight rows whatever the row count) */
     c.red = (pn_tt_red("ikres_lo") ? 1u : 0u) | (pn_tt_red("ikres_mask") ? 4u : 0u);
     c.mix32 = r->mix32;
     return c;
+}
+
+static ft_tt_op_ikres_common ikr_common(const pn_tt_ikres *r) {
+    return ikr_common_on(r, &r->member);
 }
 
 /* `tiles` tiles of host bf16 into a new DRAM buffer. */
@@ -92,22 +106,74 @@ static int ikr_place(pn_tt_ikres *r, const uint16_t *tiles, uint32_t count, pn_t
     return 0;
 }
 
-/* The program on its core, the circular buffers, started (the arm's, and an idle retire's re-arm). */
-static int ikr_arm_member(pn_tt_ikres *r) {
+/* The program on `core` in residency `m`, the circular buffers, started (the arm's, and an idle retire's re-arm). */
+static int ikr_arm_on(pn_tt_ikres *r, pn_tt_residency *m, uint32_t core, const char *core_env) {
     ft_tt_op_ikres_residency residency;
     ft_tt_launch_cb_entry placed[FT_TT_OP_IKRES_CB_COUNT];
 
     residency.strip_tiles = r->strip_tiles;
-    if (!pn_tt_prepare_family_on_core(r->device, &r->member, IKRES_PROGRAM, "ikres", IKRES_CORE_ENV, r->core,
-                                      PN_TT_ONCARD_TRIAD_MASK))
+    if (!pn_tt_prepare_family_on_core(r->device, m, IKRES_PROGRAM, "ikres", core_env, core, PN_TT_ONCARD_TRIAD_MASK))
         return -1;
-    if (ft_tt_op_ikres_place_cbs(&residency, placed, r->member.cb_buffer, sizeof(r->member.cb_buffer),
-                                 &r->member.cb_mask) != FT_TT_OK) {
+    if (ft_tt_op_ikres_place_cbs(&residency, placed, m->cb_buffer, sizeof(m->cb_buffer), &m->cb_mask) != FT_TT_OK) {
         fprintf(stderr, "pn_tt: the ikres circular buffers do not fit (%zu B)\n", ft_tt_op_ikres_l1_bytes(&residency));
-        pn_tt_residency_release(&r->member);
+        pn_tt_residency_release(m);
         return -1;
     }
-    return pn_tt_start_family(&r->member) ? 0 : -1;
+    return pn_tt_start_family(m) ? 0 : -1;
+}
+
+static int ikr_arm_member(pn_tt_ikres *r) {
+    return ikr_arm_on(r, &r->member, r->core, IKRES_CORE_ENV);
+}
+
+/* Sibling k ready for a descriptor: idle-retired (a serve between requests), armed again with its replica table. */
+static int ikr_sib_ready(pn_tt_ikres *r, uint32_t k) {
+    pn_tt_residency *m = &r->sib[k];
+
+    if (pn_tt_residency_enqueue_ready(m))
+        return 0;
+    pn_tt_residency_release(m);
+    if (ikr_arm_on(r, m, r->sib_core[k], IKRES_MIX_LIST_ENV) != 0 ||
+        pn_tt_publish_replica_map_to(r->device, m, "an ikres sibling") != 0) {
+        fprintf(stderr, "pn_tt: an ikres sibling did not re-arm on core %u\n", r->sib_core[k]);
+        return -1;
+    }
+    m->last_alive_seconds = 0.0;
+    r->rearms++;
+    return 0;
+}
+
+/* PN_IK_TT_MIX_CORES=N: N - 1 siblings on PN_IK_TT_MIX_CORE_LIST's cores. 0, or -1 (the reason on stderr). */
+static int ikr_arm_siblings(pn_tt_ikres *r) {
+    const char *env = getenv(IKRES_MIX_CORES_ENV), *list = getenv(IKRES_MIX_LIST_ENV);
+    const uint32_t n = env && *env ? (uint32_t)strtoul(env, NULL, 0) : 1u;
+    const char *p = list && *list ? list : IKRES_MIX_LIST_DEFAULT;
+
+    if (n <= 1u)
+        return 0;
+    if (n > IKR_MAX_MEMBERS) {
+        fprintf(stderr, "pn_tt: %s=%u: at most %u\n", IKRES_MIX_CORES_ENV, n, IKR_MAX_MEMBERS);
+        return -1;
+    }
+    for (uint32_t k = 0; k + 1u < n; k++) {
+        char *end;
+        const unsigned long core = strtoul(p, &end, 0);
+
+        if (end == p || core >= 140u || core == r->core) {
+            fprintf(stderr, "pn_tt: %s '%s': %u distinct cores wanted\n", IKRES_MIX_LIST_ENV, p, n - 1u);
+            return -1;
+        }
+        r->sib_core[k] = (uint32_t)core;
+        if (ikr_arm_on(r, &r->sib[k], (uint32_t)core, IKRES_MIX_LIST_ENV) != 0)
+            return -1;
+        r->nsib = k + 1u;
+        p = *end == ',' ? end + 1 : end;
+    }
+    fprintf(stderr, "pn_tt: ikres: a multi-query mix over %u members (cores %u", n, r->core);
+    for (uint32_t k = 0; k < r->nsib; k++)
+        fprintf(stderr, ", %u", r->sib_core[k]);
+    fprintf(stderr, "), one query each\n");
+    return 0;
 }
 
 static int ikr_run(pn_tt_ikres *r, const uint32_t words[FT_TT_OP_IKRES_WORDS]) {
@@ -189,7 +255,7 @@ pn_tt_ikres *pn_tt_ikres_arm(pn_tt_device *device, uint32_t strip_tiles, uint32_
                          (size_t)ft_tt_op_ikres_const_tiles() * PN_TT_TILE_BF16) != 0)
         goto fail;
     r->core = core;
-    if (ikr_arm_member(r) != 0)
+    if (ikr_arm_member(r) != 0 || ikr_arm_siblings(r) != 0)
         goto fail;
     fprintf(stderr, "pn_tt: ikres on the card — core %u, E %u, a pool of %u stream vectors (%.1f MiB)\n", core,
             32u * strip_tiles, vectors,
@@ -205,11 +271,22 @@ const pn_tt_residency *pn_tt_ikres_residency(const pn_tt_ikres *r) {
     return r ? &r->member : NULL;
 }
 
+int pn_tt_ikres_publish_replicas(pn_tt_ikres *r) {
+    if (!r || pn_tt_publish_replica_map_to(r->device, &r->member, "the ikres residency") != 0)
+        return -1;
+    for (uint32_t k = 0; k < r->nsib; k++)
+        if (pn_tt_publish_replica_map_to(r->device, &r->sib[k], "an ikres sibling") != 0)
+            return -1;
+    return 0;
+}
+
 void pn_tt_ikres_release(pn_tt_ikres *r) {
     if (!r)
         return;
     if (r->member.core_x || r->member.core_y)
         pn_tt_residency_release(&r->member);
+    for (uint32_t k = 0; k < r->nsib; k++)
+        pn_tt_residency_release(&r->sib[k]);
     free(r->host);
     free(r);
 }
@@ -301,6 +378,52 @@ int pn_tt_ikres_add(pn_tt_ikres *r, uint32_t cur, uint32_t out, const float *v) 
     return ikr_run(r, words);
 }
 
+/* The MIX one query a member: queries 1.. on the siblings (issued first, so the members run together), query 0 on
+ * the main member as pn_tt_ikres_mix's (its defer / hand-off kept), then the siblings awaited. Query j's descriptor
+ * is the one-query MIX of query j's pieces into output j's strip: every step of a query's row depends on its own D row
+ * alone (G, its softmax, c, O), so the outputs are the multi-query descriptor's bytes. */
+static int ikr_mix_split(pn_tt_ikres *r, const uint32_t *rows, uint32_t nr, uint32_t nq, const ft_tt_op_operand *qo,
+                         const ft_tt_op_operand *oo) {
+    const uint32_t q_bytes = 3u * ft_tt_op_ikres_dense_tiles(r->strip_tiles) * PN_TT_TILE_BF16,
+                   o_bytes = r->strip_tiles * PN_TT_TILE_BF16;
+    uint32_t words[FT_TT_OP_IKRES_WORDS];
+    int rc = 0;
+
+    /* RED PROOF ikres_split_query: every sibling mixes query 0's pieces (outputs 1.. wrong) */
+    const int red = pn_tt_red("ikres_split_query");
+
+    if (r->pending && pn_tt_ikres_hand_off_done(r, 0) != 0) /* its writes land before the siblings read the pool */
+        return -1;
+    for (uint32_t j = 1; j < nq; j++) {
+        const ft_tt_op_ikres_common c = ikr_common_on(r, &r->sib[j - 1u]);
+        ft_tt_op_operand q = *qo, o = *oo;
+
+        q.address += red ? 0u : j * q_bytes;
+        o.address += j * o_bytes;
+        if (ikr_sib_ready(r, j - 1u) != 0 ||
+            ft_tt_op_ikres_mix_words(&c, rows, nr, 1u, &q, NULL, &o, o_bytes, words) != FT_TT_OK ||
+            pn_tt_residency_enqueue(&r->sib[j - 1u], FT_TT_QUEUE_OP_ATTENTION, words, 1u) != 0) {
+            fprintf(stderr, "pn_tt: ikres: query %u's mix did not issue on core %u\n", j, r->sib_core[j - 1u]);
+            nq = j; /* await the ones issued */
+            rc = -1;
+            break;
+        }
+    }
+    if (rc == 0) {
+        const ft_tt_op_ikres_common c = ikr_common(r);
+
+        rc = ft_tt_op_ikres_mix_words(&c, rows, nr, 1u, qo, NULL, oo, o_bytes, words) != FT_TT_OK ? -1 : ikr_run(r, words);
+    }
+    for (uint32_t j = 1; j < nq; j++)
+        if (pn_tt_residency_await(&r->sib[j - 1u], PN_TT_OP_TIMEOUT_MS) != 0) {
+            fprintf(stderr, "pn_tt: ikres: query %u's mix did not complete on core %u\n", j, r->sib_core[j - 1u]);
+            rc = -1;
+        }
+    r->runs += nq - 1u;
+    r->split_mixes += rc == 0;
+    return rc;
+}
+
 int pn_tt_ikres_mix(pn_tt_ikres *r, const uint32_t *rows, uint32_t nr, uint32_t nq, const pn_tt_ikres_buffer *queries,
                     const pn_tt_ikres_buffer *gamma, const pn_tt_activation *outputs) {
     const ft_tt_op_ikres_common c = ikr_common(r);
@@ -312,8 +435,12 @@ int pn_tt_ikres_mix(pn_tt_ikres *r, const uint32_t *rows, uint32_t nr, uint32_t 
     for (uint32_t i = 0; i < nr; i++)
         if (rows[i] >= r->vectors)
             return -1;
-    if (outputs->tile_count < nq * r->strip_tiles ||
-        ft_tt_op_ikres_mix_words(&c, rows, nr, nq, &qo, gamma ? &go : NULL, &oo, r->strip_tiles * PN_TT_TILE_BF16,
+    if (outputs->tile_count < nq * r->strip_tiles)
+        return -1;
+    /* a gated descriptor stays whole: the siblings would not wait for its producer */
+    if (nq > 1u && !gamma && nq <= r->nsib + 1u && !r->gated)
+        return ikr_mix_split(r, rows, nr, nq, &qo, &oo);
+    if (ft_tt_op_ikres_mix_words(&c, rows, nr, nq, &qo, gamma ? &go : NULL, &oo, r->strip_tiles * PN_TT_TILE_BF16,
                                  words) != FT_TT_OK)
         return -1;
     return ikr_run(r, words);
@@ -359,6 +486,10 @@ void pn_tt_ikres_set_mix32(pn_tt_ikres *r, int on) {
 void pn_tt_ikres_stats(const pn_tt_ikres *r, uint64_t *runs, double *seconds) {
     *runs = r ? r->runs : 0u;
     *seconds = r ? r->run_s : 0.0;
+}
+
+uint64_t pn_tt_ikres_split_mixes(const pn_tt_ikres *r) {
+    return r ? r->split_mixes : 0u;
 }
 
 int pn_tt_ikres_busy(const pn_tt_ikres *r, uint32_t w[4]) {

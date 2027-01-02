@@ -33,6 +33,11 @@
 #define IKATTN_CORES_SPLIT_DEFAULT "50-57,120-135"
 #define IKATTN_BLOCK_ENV "PN_IK_TT_ATTN_BLOCK"
 #define IKATTN_SPLIT_ENV "PN_IK_TT_ATTN_SPLIT"
+/* The descriptor's fixed costs (foundry resident_ikattn_protocol.h): only the live blocks run; the pre-ops' reads under
+ * one barrier; CB_Q / CB_R / CB_SEED's zeros and constants once a residency. Each 0 or 1, default 0. */
+#define IKATTN_LIVE_ENV "PN_IK_TT_ATTN_LIVE"
+#define IKATTN_BATCH_ENV "PN_IK_TT_ATTN_BATCH"
+#define IKATTN_ONCE_ENV "PN_IK_TT_ATTN_ONCE"
 #define IKATTN_MAX_GROUPS 32u /* members (kv_heads x split) */
 #define IKATTN_MAX_LAYERS 64u
 
@@ -51,6 +56,7 @@ struct pn_tt_ikattn {
     pn_tt_device *device;
     uint32_t q_heads, kv_heads, head_dim, q_rows, dim_tiles, block_tiles, slots, layers;
     uint32_t split, members;          /* members per KV group (PN_IK_TT_ATTN_SPLIT), kv_heads x split */
+    uint32_t flags, reds;             /* every descriptor's FT_TT_OP_IKATTN_FLAG_LIVE / _BATCH / _ONCE, test reds */
     int pre;
     ft_tt_kv_cache_layout layout;
     pn_tt_residency member[IKATTN_MAX_GROUPS];
@@ -111,6 +117,23 @@ static int ikattn_place_layer(pn_tt_ikattn *a, uint32_t il, const pn_tt_ikattn_l
     }
     free(host);
     return rc;
+}
+
+/* Every descriptor's flags from the environment, and their reds. RED PROOF `ikattn_live_late`: with the live blocks,
+ * the window read one block late (the live block's place taken by an all-dead one); `ikattn_once_sink`: with once,
+ * the sinks written once with the constants. */
+static void ikattn_flags(pn_tt_ikattn *a) {
+    a->flags = a->reds = 0u;
+    if (pn_tt_env_u32(IKATTN_LIVE_ENV, 0u)) {
+        a->flags |= FT_TT_OP_IKATTN_FLAG_LIVE;
+        a->reds |= pn_tt_red("ikattn_live_late") ? FT_TT_OP_IKATTN_RED_LIVE : 0u;
+    }
+    if (pn_tt_env_u32(IKATTN_BATCH_ENV, 0u))
+        a->flags |= FT_TT_OP_IKATTN_FLAG_BATCH;
+    if (pn_tt_env_u32(IKATTN_ONCE_ENV, 0u)) {
+        a->flags |= FT_TT_OP_IKATTN_FLAG_ONCE;
+        a->reds |= pn_tt_red("ikattn_once_sink") ? FT_TT_OP_IKATTN_RED_ONCE : 0u;
+    }
 }
 
 /* Member g on its core: the program, the circular buffers, started. */
@@ -224,6 +247,7 @@ pn_tt_ikattn *pn_tt_ikattn_arm(pn_tt_device *device, uint32_t q_heads, uint32_t 
     for (uint32_t m = 0; m < a->members; m++)
         (void)pn_tt_ikattn_member_plan(a->q_rows, kv_heads, a->split, m, &a->plan[m]);
     a->block_tiles = pn_tt_env_u32(IKATTN_BLOCK_ENV, 4u); /* the three-piece CBs fit 7 at Inkling's shape */
+    ikattn_flags(a);
     a->slots = slots, a->layers = layer_count, a->pre = pre;
     /* room for the padded read window past the live end, from any window start */
     window = 2u * a->block_tiles * PN_TT_TILE_DIM;
@@ -257,10 +281,10 @@ pn_tt_ikattn *pn_tt_ikattn_arm(pn_tt_device *device, uint32_t q_heads, uint32_t 
     if (ikattn_arm_members(a) != 0)
         goto fail;
     fprintf(stderr, "pn_tt: ikattn on the card — %u groups of %u on %u members, head_dim %u, block_tiles %u, %u caches "
-                    "of %u positions (%.1f MiB), %u bias tables%s\n",
+                    "of %u positions (%.1f MiB), %u bias tables%s, flags 0x%x\n",
             kv_heads, a->q_rows, a->members, head_dim, a->block_tiles, slots, a->layout.capacity_positions,
             2.0 * (double)slots * (double)a->layout.region_bytes / (1024.0 * 1024.0), layer_count,
-            pre ? ", the pre-ops in the reader (ikattn_pre)" : "");
+            pre ? ", the pre-ops in the reader (ikattn_pre)" : "", a->flags);
     return a;
 fail:
     pn_tt_ikattn_release(a);
@@ -383,6 +407,7 @@ int pn_tt_ikattn_run(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t po
         r.constants.tile_bytes = PN_TT_TILE_BF16;
         r.output = pn_tt_operand(a->device, output);
         r.output.address += P->q_first * a->dim_tiles * PN_TT_TILE_BF16;
+        r.flags = a->flags, r.reds = a->reds;
         memset(ext, 0, sizeof(ext));
         if (ikattn_member_ready(a, m) != 0 || ikattn_gate(a, &a->member[m], gate, &r, ext, 1) != 0 ||
             ft_tt_op_ikattn_parameters(&r, words) != FT_TT_OK ||
@@ -457,6 +482,7 @@ static int ikattn_pre_issue(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint
         r.constants.tile_bytes = PN_TT_TILE_BF16;
         r.output = pn_tt_operand(a->device, output);
         r.output.address += P->q_first * a->dim_tiles * PN_TT_TILE_BF16;
+        r.flags = a->flags, r.reds = a->reds;
         memset(&p, 0, sizeof(p));
         p.k_tile = layout->k, p.v_tile = layout->v, p.r_tile = layout->r, p.sink_tile = layout->sink;
         p.tk_tile = layout->tk, p.tv_tile = layout->tv, p.group = g;
