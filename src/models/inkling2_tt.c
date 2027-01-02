@@ -452,6 +452,10 @@ static int ik_tt_head(void *user, const float *x, int n, int *ids, float *vals) 
         pn_tt_matvec_resident(t->device, &t->head_w, &t->head_in, &t->logits) != 0 ||
         pn_tt_topk(t->device, &t->logits, ask, idx, v, &got) != 0 || got != ask) {
         fprintf(stderr, "inkling2_tt: the head's top-%d failed on the card\n", n);
+        if (t->streaming) { /* the token is not trusted; close its stream */
+            t->streaming = 0;
+            (void)pn_tt_dispatch_stream_end();
+        }
         return -1;
     }
     t->head_in_ready = 0;
