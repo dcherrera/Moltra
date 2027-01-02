@@ -27,6 +27,7 @@
 #include "../accel/tt/pn_tt_issue_census.h"
 #include "../accel/tt/pn_tt_late_mirrors.h"
 #include "../accel/tt/pn_tt_moe.h"
+#include "../accel/tt/pn_tt_residency.h"
 #include "../accel/tt/pn_tt_replica_map.h"
 #include "tt/ft_tt_op_vector.h"
 #include "tt/tests/ft_tt_ikres_steps_model.h"
@@ -167,7 +168,11 @@ struct pn_ik_tt {
      * through the head's top-N on the card, or ends with the visits when the head is not there. */
     int replay_on;
     int streaming; /* this token's stream is open */
-    uint64_t stream_tokens, stream_refused;
+    uint64_t stream_tokens, stream_refused, stream_warm;
+    /* After an idle gap the roles retire and re-arm on their next descriptor, which a stream cannot carry: the first
+     * token after one runs host-issued (stream_warm), and the next forgets the stream's queues before it streams. */
+    double stream_last; /* ik_now() at the last token's end; 0 before the first */
+    int stream_resync;
     uint64_t forwards;
 };
 
@@ -470,6 +475,7 @@ static int ik_tt_head(void *user, const float *x, int n, int *ids, float *vals) 
         }
         t->stream_tokens++;
     }
+    t->stream_last = ik_now();
     for (uint32_t i = 0; i < got && kept < n; i++)
         if (idx[i] < (uint32_t)t->m->hp.vocab) {
             ids[kept] = (int)idx[i];
@@ -1154,8 +1160,18 @@ static int ik_tt_token(void *user, pn_ik_state_t *st, const float *x, float tau,
     if (t->replay_on == 1)
         pn_tt_dispatch_token_begin(t->device, ++t->forwards);
     if (t->replay_on == 2) {
-        t->streaming = pn_tt_dispatch_stream_begin_decode(t->device);
-        t->stream_refused += !t->streaming;
+        const long limit_ms = pn_tt_residency_idle_retire_limit_ms();
+
+        if (t->stream_last == 0.0 || (limit_ms > 0 && (t0 - t->stream_last) * 2e3 >= (double)limit_ms)) {
+            t->stream_warm++; /* host-issued: every role re-arms here if it must */
+            t->stream_resync = 1;
+        } else {
+            if (t->stream_resync)
+                pn_tt_dispatch_stream_forget_queues();
+            t->stream_resync = 0;
+            t->streaming = pn_tt_dispatch_stream_begin_decode(t->device);
+            t->stream_refused += !t->streaming;
+        }
     }
     cur = next++;
     if (pn_tt_ikres_put(t->ikr, cur, x) != 0)
@@ -1205,6 +1221,8 @@ static int ik_tt_token(void *user, pn_ik_state_t *st, const float *x, float tau,
         return -1;
     }
     t->head_in_ready = t->head && t->m->head_topn > 0;
+    if (!t->head_in_ready)
+        t->stream_last = ik_now();
     if (t->streaming && !t->head_in_ready) { /* no top-N on the card follows: the token's stream ends here */
         t->streaming = 0;
         if (!pn_tt_dispatch_stream_end()) {
@@ -2075,8 +2093,9 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
     if (t->replay_on == 1)
         pn_tt_dispatch_report();
     if (t->replay_on == 2) {
-        fprintf(stderr, "inkling2_tt: streamed tokens %llu, refused %llu\n", (unsigned long long)t->stream_tokens,
-                (unsigned long long)t->stream_refused);
+        fprintf(stderr, "inkling2_tt: streamed tokens %llu, refused %llu, host-issued after an idle gap %llu\n",
+                (unsigned long long)t->stream_tokens, (unsigned long long)t->stream_refused,
+                (unsigned long long)t->stream_warm);
         pn_tt_dispatch_stream_report(tokens);
     }
     pn_tt_ikattn_report(t->attn, tokens);

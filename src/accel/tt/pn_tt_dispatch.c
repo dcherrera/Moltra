@@ -3412,8 +3412,13 @@ bool pn_tt_dispatch_stream_begin(pn_tt_device *device)
 {
     const char *env = getenv("PN_TT_SPEC_STREAM");
 
-    if (!device || (env && atoi(env) == 0) || !td_puller_arm(device) || g_td.replaying ||
-        g_td.recording)
+    if (!device || (env && atoi(env) == 0) || g_td.replaying || g_td.recording)
+        return false;
+    /* A PULLER IDLE PAST THE RETIRE LIMIT would refuse the stream's first launch (its enqueue
+     * retires it): retire it by asking now, and arm a fresh one below. */
+    if (device->puller.running && pn_tt_residency_retire_due(&device->puller))
+        pn_tt_residency_stop(&device->puller);
+    if (!td_puller_arm(device))
         return false;
     if (!g_ts.words) {
         g_ts.words = calloc(TS_MAX_WORDS, sizeof(uint32_t));
@@ -3502,6 +3507,13 @@ int pn_tt_dispatch_stream_await(uint16_t x, uint16_t y, uint32_t count)
     if (count == 0u)
         return 1;
     return ts_emit_await(q, count) ? 1 : -1;
+}
+
+void pn_tt_dispatch_stream_forget_queues(void)
+{
+    for (uint32_t q = 0; q < g_ts.queue_count; q++)
+        pn_tt_dispatch_stream_queue_rearmed(g_ts.queues[q].x, g_ts.queues[q].y);
+    ts_table_forget();
 }
 
 void pn_tt_dispatch_stream_queue_rearmed(uint16_t x, uint16_t y)
