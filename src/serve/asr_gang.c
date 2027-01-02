@@ -19,6 +19,9 @@
  * turn alone); =1: a gang also where the model cannot stack (its calls run one at a time on the runner: tests).
  * Red builds (tests): PN_ASR_GANG_RED=1 runs only a step's first call, =2 stacks every clip's encoder on the first
  * clip's mel.
+ * A thread that comes while a round is under GANG_JOIN_S old joins it between two steps, so one member's longer
+ * chain of calls (an exact finish, a primed window) does not hold the others' next passes until it ends; an older
+ * round lets no one in, so it ends and the model's turn goes round. Red build: PN_ASR_GANG_RED=3 lets no one in.
  */
 #include "asr_gang.h"
 
@@ -30,7 +33,8 @@
 #include "../models/llama.h"
 #include "../models/qwen3_asr.h"
 
-#define GANG_MAX 16   /* models with a gang at once */
+#define GANG_MAX 16     /* models with a gang at once */
+#define GANG_JOIN_S 2.0 /* a round this young lets a thread that comes during it in (older: it waits for the next) */
 
 enum { CALL_ROWS, CALL_EXCLUSIVE, CALL_ENCODE };
 
@@ -55,6 +59,7 @@ struct asr_gang {
     unsigned long rounds;
     int most;
     long wait_us;             /* how long posted calls wait for busy members (PN_ASR_GANG_WAIT_US, default 1 s) */
+    double round_t0;          /* when the running round started (monotonic s) */
 };
 
 static asr_gang g_gangs[GANG_MAX];
@@ -160,12 +165,44 @@ static void run_calls(asr_gang *g, gang_call **calls, int n)
     g->most = most > g->most ? most : g->most;
 }
 
+static double mono_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
+/* Let up to the free places of waiting threads into the round (g->mu held). */
+static void admit(asr_gang *g)
+{
+    int k = PN_LLAMA_MULTI_MAX - g->members;
+    k = g->waiting < k ? g->waiting : k;
+    if (k <= 0)
+        return;
+    g->members += k;
+    g->waiting -= k;
+    g->admitted += (unsigned long)k;
+    pthread_cond_broadcast(&g->cv_wait);
+}
+
+/* A thread waits and the running round is young enough to let it in (g->mu held). */
+static int joinable(const asr_gang *g)
+{
+#if defined(PN_ASR_GANG_RED) && PN_ASR_GANG_RED == 3   /* red: a thread that comes during a round waits for the next */
+    return 0;
+#endif
+    return g->waiting > 0 && g->members > 0 && g->members < PN_LLAMA_MULTI_MAX &&
+           mono_s() - g->round_t0 < GANG_JOIN_S;
+}
+
 /* Until every member has a call posted, or calls have waited GANG_WAIT_US with no new one (the rest are busy on
- * the host: the posted ones run without them), or nobody is left (g->mu held). */
+ * the host: the posted ones run without them), or nobody is left, or a thread can join (g->mu held). */
 static void wait_step(asr_gang *g)
 {
     int seen = -1;
     while (g->members > 0 && g->n_posted < g->members) {
+        if (joinable(g))
+            return;   /* the runner lets one that came in first */
         if (g->n_posted == 0 || g->n_posted != seen) {
             seen = g->n_posted;
             if (seen == 0) {
@@ -191,14 +228,16 @@ static void *runner(void *arg)
         pthread_mutex_unlock(&g->mu);
         g->take(g->lock);
         pthread_mutex_lock(&g->mu);
-        int k = g->waiting < PN_LLAMA_MULTI_MAX ? g->waiting : PN_LLAMA_MULTI_MAX;
-        g->members = k;   /* the first k waiting now; later ones wait for the next round */
-        g->waiting -= k;
-        g->admitted += (unsigned long)k;
+        g->members = 0;
+        g->round_t0 = mono_s();
+        admit(g);   /* the first of those waiting now; later ones join while the round is young (joinable) */
         g->rounds++;
-        pthread_cond_broadcast(&g->cv_wait);
         while (g->members > 0) {
+            if (joinable(g))
+                admit(g);
             wait_step(g);
+            if (joinable(g))
+                continue;   /* one came: let it in, then wait for its call too */
             int n = g->n_posted;
             if (n == 0)
                 continue;
@@ -270,6 +309,7 @@ void asr_gang_enter(asr_gang *g)
     pthread_mutex_lock(&g->mu);
     unsigned long me = g->tickets++;
     g->waiting++;
+    pthread_cond_signal(&g->cv_post);   /* a runner waiting for calls lets it into a young round */
     if (!g->running) {
         pthread_t t;
         pthread_attr_t at;
