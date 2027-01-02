@@ -109,7 +109,8 @@ int main(void)
         return 1;
     }
     if (child == 0) {
-        freopen(DIR "/serve.log", "w", stderr);
+        if (!freopen(DIR "/serve.log", "w", stderr))
+            _exit(4);
         char err[256];
         pn_local_desktop_opts o = { SOCK, DIR "/store", "", "mac-cpu", 2000000000ull, 2 };   /* a 2 GB budget */
         _exit(pn_local_desktop_run(&o, err, sizeof(err)) == 0 ? 0 : 3);

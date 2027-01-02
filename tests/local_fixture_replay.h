@@ -94,7 +94,10 @@ static inline int fx_same_shape(const jr_value *want, const jr_value *got, char 
         for (int i = 0; i < jr_object_member_count(want); i++) {
             char sub[256];
             const char *k = jr_object_key_at(want, i);
-            snprintf(sub, sizeof(sub), "%s.%s", at, k);
+            if (snprintf(sub, sizeof(sub), "%s.%s", at, k) >= (int)sizeof(sub)) {
+                snprintf(where, cap, "%.200s: too deep to name", at);
+                return 0;
+            }
             if (!fx_same_shape(jr_object_value_at(want, i), jr_object_get(got, k), where, cap,
                                sub))
                 return 0;
@@ -103,7 +106,10 @@ static inline int fx_same_shape(const jr_value *want, const jr_value *got, char 
     if (jr_kind(want) == JR_ARRAY && jr_array_len(want) > 0) {
         for (int i = 0; i < jr_array_len(got); i++) {
             char sub[256];
-            snprintf(sub, sizeof(sub), "%s[%d]", at, i);
+            if (snprintf(sub, sizeof(sub), "%s[%d]", at, i) >= (int)sizeof(sub)) {
+                snprintf(where, cap, "%.200s: too deep to name", at);
+                return 0;
+            }
             if (!fx_same_shape(jr_array_get(want, 0), jr_array_get(got, i), where, cap, sub))
                 return 0;
         }

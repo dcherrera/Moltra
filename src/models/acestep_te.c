@@ -46,8 +46,8 @@ int pn_ace_te_load(pn_ace_te *te, pn_gguf_file *f, int max_tokens, pn_llama_view
     }
     for (int i = 0; i < te->hidden; i++)
         te->out_norm[i] = pn_ace_w_elem(ti, g, (size_t)i);
-    const pn_llama_view_opts o = { "qwen3.", "qwen3", NULL, NULL, fmt, max_tokens + TE_CTX_SLACK,
-                                   NULL, NULL, NULL };
+    const pn_llama_view_opts o = { .key_prefix = "qwen3.", .arch = "qwen3", .format = fmt,
+                                   .context_length = max_tokens + TE_CTX_SLACK };
     te->model = pn_llama_view_model(pn_llama_view(f, &o), PN_ARCH_QWEN3);
     if (!te->model || te->model->config.n_embd != te->hidden) {
         pn_logf("acestep te: the text encoder does not load as Qwen3\n");

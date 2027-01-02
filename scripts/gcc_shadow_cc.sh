@@ -13,7 +13,8 @@
 #      SHADOW_CACHE (default build/gcc-shadow): a source passes once per flag set until it or a
 #      header it includes changes. SHADOW_EXTRA: flags for the gcc pass only (e.g. -Werror).
 #      SHADOW_LOG: a file each refusal is appended to. SHADOW_ONLY=1: the gcc pass only, no build
-#      (make -B -k in a scratch tree: every source once, judged by SHADOW_LOG, not make's exit).
+#      (make -B -k in a scratch tree: every source once, judged by SHADOW_LOG, not make's exit);
+#      a compile's -o object is written empty, so archive and link steps after it still run.
 # `--version` answers as gcc, so Makefile compiler checks see what a Linux build sees.
 set -u
 
@@ -84,5 +85,18 @@ if [ ${#srcs[@]} -gt 0 ]; then
     [ $bad = 0 ] || exit 1
 fi
 
-[ "${SHADOW_ONLY:-}" = 1 ] && exit 0
+if [ "${SHADOW_ONLY:-}" = 1 ]; then
+    obj='' compile=0 i=0
+    while [ $i -lt $n ]; do
+        case ${args[$i]} in
+            -c) compile=1 ;;
+            -o) obj=${args[$((i + 1))]:-} ;;
+        esac
+        i=$((i + 1))
+    done
+    if [ $compile = 1 ] && [ -n "$obj" ] && [ "$obj" != /dev/null ]; then
+        mkdir -p "$(dirname "$obj")" && : > "$obj"
+    fi
+    exit 0
+fi
 exec "$real" "$@"

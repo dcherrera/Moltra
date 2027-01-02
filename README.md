@@ -12,8 +12,9 @@ enough VRAM, host RAM, cores, context, or budget for current-generation GPUs.
   decodes **33.5-38 tok/s for one user at 6-26k tokens of context**, and **24.5 tok/s
   aggregate for four agents** working at once (live server, 2026-11-25;
   [details](#qwen36-35b-a3b-q8_0-on-two-k80s)).
-- **Degrades instead of failing:** a ranked memory ladder, admission checked against live
-  host RAM and VRAM, and a context-over-budget error that tells the client the real numbers.
+- **Stops before the box runs out of memory:** a model that does not fit is freed and its
+  load refused (never moved onto the host CPU), requests are admitted against live host RAM
+  and VRAM, and a prompt past the context cap gets an error with the real numbers.
 - **Quick start:** `git clone --recursive https://github.com/dcherrera/Moltra.git && cd Moltra && make USE_BLAS=1 moltra`
   ([steps](#quick-start)).
 
@@ -28,20 +29,35 @@ to a single binary.
 
 ## What "memory-aware" actually means
 
-A common behavior when an engine runs out of memory is that the request fails. Moltra
-treats running out as the *normal operating condition* and degrades on a ranked ladder,
-least-harmful first (`src/core/mem/pn_ladder.h`):
+Moltra does not keep running on less memory. It refuses or drops work before the machine
+runs out, and says why.
 
-| Pressure | What gives |
+**A model that does not fit is dropped** (`pn_load_on` in `src/core/engine.c`,
+`src/core/load_guard.h`). In a CUDA or Tenstorrent build a model loads on its card or not
+at all: when the upload does not fit, the model is freed and the load refused with the
+reason. It never falls back to the host CPU, which on an 8 GB host would put the weights
+in RAM. A CPU load (`--cpu`, or a CPU/Metal build) is refused before it starts when the
+weights it reads every token do not fit host RAM, and a loaded model whose sessions do not
+fit host RAM is freed too. Once the weights are on the card, their host pages are released.
+
+**Requests are admitted against live memory** (`src/core/mem/pn_memwatch.h`,
+`pn_admission.c`). `moltra serve` reads host RAM (`MemAvailable`, PSI) and per-die VRAM
+every 250 ms and checks each request before its prefill. A request is refused with a 503
+`server_memory_constrained` when the host is stalled on memory (PSI full at or above 15%)
+or already inside its reserve. At CRITICAL the batched scheduler holds new requests in its
+queue and answers 503 once the queue is full. Requests already running are not stopped.
+Without a serve (a CLI run) only host-RAM admission and the configured window apply.
+
+**A few settings tighten under pressure** (`src/core/mem/pn_ladder.h`, Qwen3.5/3.6 family
+only). These are narrow, not a fallback that keeps everything running:
+
+| Level | What the code does |
 |---|---|
-| **WATCH** | force Q4 KV cache — near-zero quality cost, 4–7× VRAM win |
-| **TIGHT** | halve concurrency · clamp the prefill window · evict cold KV |
-| **CRITICAL** | floor concurrency to one slot — a single request always still completes |
+| **WATCH** | a new session's KV cache is allocated Q4 instead of fp32 (at allocation only; a load that explicitly asked for fp32 is refused instead) |
+| **TIGHT** | CPU-path prompts are capped to half the window (GPU-resident models are exempt); a batched scheduler created now gets half the slots, and one created earlier refuses new sessions above that ceiling |
+| **CRITICAL** | CPU-path window cut to a quarter; a scheduler created now gets one slot |
 
-Admission is checked before every load *and* every turn, against live host-RAM and VRAM
-pressure, so the engine refuses work it cannot finish instead of accepting it and
-falling over halfway. That layer (`src/core/mem/`) is about 2,100 lines of the codebase,
-which is a fair measure of how central it is.
+The ladder also sets a KV-eviction flag at TIGHT; nothing reads it yet.
 
 **Host RAM is admitted, not hoped for** (`src/core/mem/pn_host_admission.h`). Every large
 host allocation — session KV rings, scheduler slots, snapshots, anonymous weight copies —

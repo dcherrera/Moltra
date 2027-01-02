@@ -175,8 +175,8 @@ static void test_projection_case(pn_model *model, const jr_value *tools,
     printf("case: %s\n", rc->name);
 
     sg_message turn1[2] = {
-        { "system", SYS_PROMPT, NULL },
-        { "user",   USER_TURN_1, NULL },
+        { "system", SYS_PROMPT, NULL, NULL },
+        { "user",   USER_TURN_1, NULL, NULL },
     };
     int n1 = 0, sys_len = 0, think_prefill = 0;
     uint32_t *p1 = sg_build_prompt_tokens(model, turn1, 2, SG_THINKING_DEFAULT, &n1, &sys_len,
@@ -204,10 +204,10 @@ static void test_projection_case(pn_model *model, const jr_value *tools,
     char *assistant_content = client_assistant_content(rc, tools);
     ASSERT_TRUE(assistant_content != NULL);
     sg_message turn2[4] = {
-        { "system",    SYS_PROMPT,        NULL },
-        { "user",      USER_TURN_1,       NULL },
-        { "assistant", assistant_content, NULL },
-        { "user",      USER_TURN_2,       NULL },
+        { "system",    SYS_PROMPT,        NULL, NULL },
+        { "user",      USER_TURN_1,       NULL, NULL },
+        { "assistant", assistant_content, NULL, NULL },
+        { "user",      USER_TURN_2,       NULL, NULL },
     };
     int n2 = 0;
     uint32_t *p2 = sg_build_prompt_tokens(model, turn2, 4, SG_THINKING_DEFAULT, &n2, NULL, NULL);
@@ -342,8 +342,8 @@ static void assert_reasoning_projection(pn_model *model, const jr_value *tools,
     printf("case: %s\n", rc->name);
 
     sg_message turn1[2] = {
-        { "system", SYS_PROMPT, NULL },
-        { "user",   USER_TURN_1, NULL },
+        { "system", SYS_PROMPT, NULL, NULL },
+        { "user",   USER_TURN_1, NULL, NULL },
     };
     int n1 = 0, sys_len = 0, think_prefill = 0;
     uint32_t *p1 = sg_build_prompt_tokens(model, turn1, 2, SG_THINKING_DEFAULT,
@@ -382,16 +382,16 @@ static void assert_reasoning_projection(pn_model *model, const jr_value *tools,
     char *assistant_content = client_assistant_content(rc, tools);
     ASSERT_NOT_NULL(assistant_content);
     sg_message with_reasoning[4] = {
-        { "system",    SYS_PROMPT,        NULL },
-        { "user",      USER_TURN_1,       NULL },
-        { "assistant", assistant_content, TURN_1_REASONING },
-        { "user",      USER_TURN_2,       NULL },
+        { "system",    SYS_PROMPT,        NULL, NULL },
+        { "user",      USER_TURN_1,       NULL, NULL },
+        { "assistant", assistant_content, TURN_1_REASONING, NULL },
+        { "user",      USER_TURN_2,       NULL, NULL },
     };
     sg_message without_reasoning[4] = {
-        { "system",    SYS_PROMPT,        NULL },
-        { "user",      USER_TURN_1,       NULL },
-        { "assistant", assistant_content, NULL },
-        { "user",      USER_TURN_2,       NULL },
+        { "system",    SYS_PROMPT,        NULL, NULL },
+        { "user",      USER_TURN_1,       NULL, NULL },
+        { "assistant", assistant_content, NULL, NULL },
+        { "user",      USER_TURN_2,       NULL, NULL },
     };
     int n_with = 0, n_without = 0;
     uint32_t *p_with = sg_build_prompt_tokens(model, with_reasoning, 4,
@@ -565,9 +565,9 @@ static void test_history_think_block_matches_template(void)
     /* Prompt-level check: build a prompt with a reasoning assistant turn and
      * verify the expected ids occur as a contiguous run. */
     sg_message msgs[3] = {
-        { "user",     "What's the weather in Paris?", NULL },
-        { "assistant", "Done.",                        reasonings[0] },
-        { "user",     "Thanks",                       NULL },
+        { "user",     "What's the weather in Paris?", NULL, NULL },
+        { "assistant", "Done.",                        reasonings[0], NULL },
+        { "user",     "Thanks",                       NULL, NULL },
     };
     int prompt_n = 0;
     uint32_t *prompt = sg_build_prompt_tokens(&model, msgs, 3,
@@ -630,8 +630,8 @@ static void test_summarised_reasoning_is_a_third_rendering(void)
     model.chat_style = PN_CHAT_CHATML_THINK;
 
     sg_message turn1[2] = {
-        { "system", SYS_PROMPT, NULL },
-        { "user",   USER_TURN_1, NULL },
+        { "system", SYS_PROMPT, NULL, NULL },
+        { "user",   USER_TURN_1, NULL, NULL },
     };
     int n1 = 0, sys_len = 0, think_prefill = 0;
     uint32_t *p1 = sg_build_prompt_tokens(&model, turn1, 2, SG_THINKING_DEFAULT,
@@ -665,10 +665,10 @@ static void test_summarised_reasoning_is_a_third_rendering(void)
     /* What a SUMMARY client posts next turn: the same conversation, the same
      * reply, a shorter think block. */
     sg_message summarised[4] = {
-        { "system",    SYS_PROMPT,       NULL },
-        { "user",      USER_TURN_1,      NULL },
-        { "assistant", reply,            TURN_1_SUMMARY },
-        { "user",      USER_TURN_2,      NULL },
+        { "system",    SYS_PROMPT,       NULL, NULL },
+        { "user",      USER_TURN_1,      NULL, NULL },
+        { "assistant", reply,            TURN_1_SUMMARY, NULL },
+        { "user",      USER_TURN_2,      NULL, NULL },
     };
     int n_summ = 0;
     uint32_t *p_summ = sg_build_prompt_tokens(&model, summarised, 4,
@@ -705,10 +705,10 @@ static void test_summarised_reasoning_is_a_third_rendering(void)
      * all: the builder renders no block, so it IS the elided candidate and
      * costs nothing.  "Summarise to nothing" and OFF are the same request. */
     sg_message empty_summary[4] = {
-        { "system",    SYS_PROMPT,  NULL },
-        { "user",      USER_TURN_1, NULL },
-        { "assistant", reply,       "" },
-        { "user",      USER_TURN_2, NULL },
+        { "system",    SYS_PROMPT,  NULL, NULL },
+        { "user",      USER_TURN_1, NULL, NULL },
+        { "assistant", reply,       "", NULL },
+        { "user",      USER_TURN_2, NULL, NULL },
     };
     int n_empty = 0;
     uint32_t *p_empty = sg_build_prompt_tokens(&model, empty_summary, 4,
@@ -763,7 +763,7 @@ static void test_one_encoder_for_both_sides(void)
     uint32_t *direct = sg_encode_assistant_content(&model, content, &direct_n);
     ASSERT_TRUE(direct != NULL);
 
-    sg_message msgs[1] = { { "assistant", content, NULL } };
+    sg_message msgs[1] = { { "assistant", content, NULL, NULL } };
     int n = 0;
     uint32_t *prompt = sg_build_prompt_tokens(&model, msgs, 1, SG_THINKING_DEFAULT, &n, NULL, NULL);
     ASSERT_TRUE(prompt != NULL);
@@ -807,7 +807,7 @@ static void test_system_turn_tool_markers_are_special(void)
     const char *text = "reply as <tool_call>\nx\n</tool_call>";
     const char *roles[2] = { "system", "user" };
     for (int r = 0; r < 2; r++) {
-        sg_message msgs[1] = { { roles[r], text, NULL } };
+        sg_message msgs[1] = { { roles[r], text, NULL, NULL } };
         int n = 0;
         uint32_t *prompt = sg_build_prompt_tokens(&model, msgs, 1, SG_THINKING_DEFAULT, &n, NULL, NULL);
         ASSERT_TRUE(prompt != NULL);
@@ -846,7 +846,7 @@ static void assert_prefill_for_style(int chat_style, const char *label)
     int close_id = ft_token_to_id(tok, "</think>");
     int open_id  = ft_token_to_id(tok, "<think>");
 
-    sg_message msgs[1] = { { "user", "hi", NULL } };
+    sg_message msgs[1] = { { "user", "hi", NULL, NULL } };
 
     int n_def = 0, prefill_def = 0;
     uint32_t *def = sg_build_prompt_tokens(&model, msgs, 1, SG_THINKING_DEFAULT,
@@ -918,7 +918,7 @@ static void test_enable_thinking_is_inert_on_a_plain_model(void)
     model.tokenizer = tok;
     model.chat_style = PN_CHAT_CHATML;
 
-    sg_message msgs[1] = { { "user", "hi", NULL } };
+    sg_message msgs[1] = { { "user", "hi", NULL, NULL } };
     int n_def = 0, n_off = 0;
     uint32_t *def = sg_build_prompt_tokens(&model, msgs, 1, SG_THINKING_DEFAULT,
                                            &n_def, NULL, NULL);
@@ -953,8 +953,8 @@ static void test_turn_start_survives_a_dropped_reply(void)
     model.chat_style = PN_CHAT_CHATML_THINK_NL;   /* Qwen3.6: "<think>\n" */
 
     sg_message turn1[2] = {
-        { "system", SYS_PROMPT,  NULL },
-        { "user",   USER_TURN_1, NULL },
+        { "system", SYS_PROMPT,  NULL, NULL },
+        { "user",   USER_TURN_1, NULL, NULL },
     };
     int n1 = 0;
     sg_prompt_bounds b;
@@ -976,22 +976,22 @@ static void test_turn_start_survives_a_dropped_reply(void)
 
     /* Dropped reply: the rescue note follows the user turn directly. */
     sg_message dropped[3] = {
-        { "system", SYS_PROMPT,  NULL },
-        { "user",   USER_TURN_1, NULL },
-        { "user",   USER_TURN_2, NULL },
+        { "system", SYS_PROMPT,  NULL, NULL },
+        { "user",   USER_TURN_1, NULL, NULL },
+        { "user",   USER_TURN_2, NULL, NULL },
     };
     /* Empty reply kept, and a partial reply kept. */
     sg_message empty[4] = {
-        { "system",    SYS_PROMPT,  NULL },
-        { "user",      USER_TURN_1, NULL },
-        { "assistant", "",          NULL },
-        { "user",      USER_TURN_2, NULL },
+        { "system",    SYS_PROMPT,  NULL, NULL },
+        { "user",      USER_TURN_1, NULL, NULL },
+        { "assistant", "",          NULL, NULL },
+        { "user",      USER_TURN_2, NULL, NULL },
     };
     sg_message partial[4] = {
-        { "system",    SYS_PROMPT,  NULL },
-        { "user",      USER_TURN_1, NULL },
-        { "assistant", "Item 1 is",  NULL },
-        { "user",      USER_TURN_2, NULL },
+        { "system",    SYS_PROMPT,  NULL, NULL },
+        { "user",      USER_TURN_1, NULL, NULL },
+        { "assistant", "Item 1 is",  NULL, NULL },
+        { "user",      USER_TURN_2, NULL, NULL },
     };
     const sg_message *nexts[3] = { dropped, empty, partial };
     const int n_msgs[3] = { 3, 4, 4 };
@@ -1009,9 +1009,9 @@ static void test_turn_start_survives_a_dropped_reply(void)
 
     /* A rewritten earlier message breaks it, as it must. */
     sg_message rewritten[3] = {
-        { "system", SYS_PROMPT,         NULL },
-        { "user",   "What is item 9?",  NULL },
-        { "user",   USER_TURN_2,        NULL },
+        { "system", SYS_PROMPT,         NULL, NULL },
+        { "user",   "What is item 9?",  NULL, NULL },
+        { "user",   USER_TURN_2,        NULL, NULL },
     };
     int n3 = 0;
     uint32_t *p3 = sg_build_prompt_tokens(&model, rewritten, 3,
@@ -1089,7 +1089,7 @@ static void test_tool_loop_prefixes_hold_with_merged_results(void)
     ft_tokenizer *tok = model.tokenizer;
     jr_value *tools = jr_parse(TOOLS_JSON);
 
-    sg_message turn1[2] = { { "system", SYS_PROMPT, NULL }, { "user", USER_TURN_1, NULL } };
+    sg_message turn1[2] = { { "system", SYS_PROMPT, NULL, NULL }, { "user", USER_TURN_1, NULL, NULL } };
     int n1 = 0;
     sg_prompt_bounds b1;
     uint32_t *p1 = sg_build_prompt_tokens_bounded(&model, turn1, 2, SG_THINKING_DEFAULT, &n1, &b1);
@@ -1109,9 +1109,9 @@ static void test_tool_loop_prefixes_hold_with_merged_results(void)
     char *assistant_content = client_assistant_content(&rc, tools);
     ASSERT_TRUE(assistant_content != NULL);
     sg_message turn2[5] = {
-        { "system", SYS_PROMPT, NULL }, { "user", USER_TURN_1, NULL },
-        { "assistant", assistant_content, NULL },
-        { "tool", "  first done.\n", NULL }, { "tool", "{\"second\": 2}", NULL },
+        { "system", SYS_PROMPT, NULL, NULL }, { "user", USER_TURN_1, NULL, NULL },
+        { "assistant", assistant_content, NULL, NULL },
+        { "tool", "  first done.\n", NULL, NULL }, { "tool", "{\"second\": 2}", NULL, NULL },
     };
     int n2 = 0;
     sg_prompt_bounds b2;
@@ -1132,7 +1132,7 @@ static void test_tool_loop_prefixes_hold_with_merged_results(void)
     /* The turn-start checkpoint of turn 2 is a prefix of turn 3. */
     sg_message turn3[7] = {
         turn2[0], turn2[1], turn2[2], turn2[3], turn2[4],
-        { "assistant", "Both done.", NULL }, { "user", USER_TURN_2, NULL },
+        { "assistant", "Both done.", NULL, NULL }, { "user", USER_TURN_2, NULL, NULL },
     };
     int n3 = 0;
     uint32_t *p3 = sg_build_prompt_tokens(&model, turn3, 7, SG_THINKING_DEFAULT, &n3, NULL, NULL);
@@ -1156,8 +1156,8 @@ static void test_tool_response_ids_only_when_the_vocab_has_them(void)
 {
     printf("case: <tool_response> is one id with the added tokens, the same text without\n");
     sg_message msgs[4] = {
-        { "system", SYS_PROMPT, NULL }, { "user", USER_TURN_1, NULL },
-        { "assistant", "", NULL }, { "tool", "ok", NULL },
+        { "system", SYS_PROMPT, NULL, NULL }, { "user", USER_TURN_1, NULL, NULL },
+        { "assistant", "", NULL, NULL }, { "tool", "ok", NULL, NULL },
     };
     char *texts[2];
     for (int with_ids = 0; with_ids < 2; with_ids++) {

@@ -305,7 +305,7 @@ static pn_cat_model *add_model(pn_catalog_manifest *cat, const char *id, const c
     f->size = whole->size;
     if (ingot) {
         f->ingot.present = true;
-        snprintf(f->ingot.hf_repo, sizeof(f->ingot.hf_repo), "%s", f->hf_repo);
+        snprintf(f->ingot.hf_repo, sizeof(f->ingot.hf_repo), "teamide/test-fixtures");   /* f->hf_repo's */
         snprintf(f->ingot.revision, sizeof(f->ingot.revision), REV);
         snprintf(f->ingot.filename, sizeof(f->ingot.filename), "%s", ingot);
         f->ingot.size = ingot_size;

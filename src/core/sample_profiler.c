@@ -9,7 +9,9 @@
  * @todo None
  */
 
+#ifndef _GNU_SOURCE   /* the Linux build may pass it */
 #define _GNU_SOURCE
+#endif
 #include "sample_profiler.h"
 
 #if defined(__linux__) && defined(__x86_64__)

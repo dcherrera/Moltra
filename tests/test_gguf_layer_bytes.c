@@ -25,6 +25,7 @@
 #include "../src/formats/gguf_dequant.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int g_failed = 0;
@@ -60,7 +61,10 @@ static void fg_add(fake_gguf *f, const char *name, pn_gguf_quant type,
 {
     uint64_t i = f->file.n_tensors;
     if (i >= MAX_T) return;
-    snprintf(f->names[i], sizeof(f->names[i]), "%s", name);
+    if (snprintf(f->names[i], sizeof(f->names[i]), "%s", name) >= (int)sizeof(f->names[i])) {
+        fprintf(stderr, "fg_add: tensor name too long: %s\n", name);   /* cut, it names another tensor */
+        exit(1);
+    }
     f->t[i].name.data = f->names[i];
     f->t[i].name.len  = strlen(f->names[i]);
     f->t[i].type = type;

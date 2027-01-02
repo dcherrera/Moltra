@@ -118,7 +118,7 @@ static int flip_dump(const char *in, const char *out) {
 
 static void test_replay_on_tiny_model(void) {
     char base[64], dumped[64], replayed[64], flipped[64], cmd[1024];
-    system("mkdir -p " DIR);
+    ASSERT_TRUE(system("mkdir -p " DIR) == 0);
     run_child("env", base);
     ASSERT_TRUE(strlen(base) == 16);
     run_child("QWEN4EXP_IDX_DUMP=" DIR "/i.dump QWEN4EXP_ROUTER_DUMP=" DIR "/r.dump", dumped);
@@ -182,7 +182,7 @@ static int tool_exit(const char *tool, const int *a_chosen, const float *noise, 
 }
 
 static void test_compare_tools_rule(void) {
-    system("mkdir -p " DIR);
+    ASSERT_TRUE(system("mkdir -p " DIR) == 0);
     float noise[SYN_N];
     memset(noise, 0, sizeof(noise));
     noise[6] = 0.02f;   /* the score error: 0.02, the near swap is 0.25x of it, the far swap 30x */

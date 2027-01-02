@@ -60,7 +60,8 @@ static void collect_platform(pn_host_info *h)
     char buf[256];
 
     if (proc_field("/proc/cpuinfo", "model name", buf, sizeof(buf)) == 0)
-        snprintf(h->cpu_model, sizeof(h->cpu_model), "%s", buf);
+        snprintf(h->cpu_model, sizeof(h->cpu_model), "%.*s", (int)sizeof(h->cpu_model) - 1,
+                 buf);   /* display: cut to the field */
     if (proc_field("/proc/meminfo", "MemTotal", buf, sizeof(buf)) == 0)
         h->ram_total = strtoull(buf, NULL, 10) * 1024ull;
     if (proc_field("/proc/meminfo", "MemAvailable", buf, sizeof(buf)) == 0)
@@ -116,8 +117,9 @@ int pn_host_info_collect(const char *store_dir, time_t started, pn_host_info *ou
     collect_platform(out);
     collect_isa(out);
     if (uname(&u) == 0) {
-        snprintf(out->arch, sizeof(out->arch), "%s", u.machine);
-        snprintf(out->os, sizeof(out->os), "%s %s", u.sysname, u.release);
+        /* display fields: a longer uname string is shown cut to the field */
+        snprintf(out->arch, sizeof(out->arch), "%.*s", (int)sizeof(out->arch) - 1, u.machine);
+        snprintf(out->os, sizeof(out->os), "%.*s %.*s", 31, u.sysname, (int)sizeof(out->os) - 33, u.release);
     }
     if (store_dir && statvfs(store_dir, &vfs) == 0)
         out->disk_free = (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize;

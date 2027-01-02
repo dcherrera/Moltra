@@ -68,10 +68,12 @@ static int load(const pn_ace_vae *v, pn_gguf_file *f, const char *name, uint64_t
 static int snake_params(const pn_ace_vae *v, pn_gguf_file *f, const char *prefix, int c, pn_vbuf *a, pn_vbuf *b)
 {
     char n[128];
-    snprintf(n, sizeof(n), "%s.alpha", prefix);
+    if (snprintf(n, sizeof(n), "%s.alpha", prefix) >= (int)sizeof(n))
+        return -1;   /* a cut name would load another tensor */
     if (load(v, f, n, 1, (uint64_t)c, 1, a))
         return -1;
-    snprintf(n, sizeof(n), "%s.beta", prefix);
+    if (snprintf(n, sizeof(n), "%s.beta", prefix) >= (int)sizeof(n))
+        return -1;
     return load(v, f, n, 1, (uint64_t)c, 1, b);
 }
 
@@ -80,12 +82,14 @@ static int conv(const pn_ace_vae *v, pn_gguf_file *f, const char *prefix, int c_
                 pn_vbuf *bias)
 {
     char n[128];
-    snprintf(n, sizeof(n), "%s.weight", prefix);
+    if (snprintf(n, sizeof(n), "%s.weight", prefix) >= (int)sizeof(n))
+        return -1;   /* a cut name would load another tensor */
     if (load(v, f, n, (uint64_t)k, (uint64_t)c_in, (uint64_t)c_out, w))
         return -1;
     if (!bias)
         return 0;
-    snprintf(n, sizeof(n), "%s.bias", prefix);
+    if (snprintf(n, sizeof(n), "%s.bias", prefix) >= (int)sizeof(n))
+        return -1;
     return load(v, f, n, (uint64_t)c_out, 0, 0, bias);
 }
 

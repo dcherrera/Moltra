@@ -85,20 +85,21 @@ static void test_generate_refusals(void)
     fake.weights = &fake;  /* any non-NULL: still refused on the fields, before it is read */
     pn_music_result out;
     char err[128];
-    const pn_music_req ok = { "a song", NULL, NULL, NULL, 30, 120, 4, 1, 1, 8, 3.0 };
+    const pn_music_req ok = { .prompt = "a song", .duration_s = 30, .bpm = 120, .time_sig = 4, .seed = 1, .plan = 1,
+                              .steps = 8, .shift = 3.0 };
     struct {
         pn_music_req q;
         const char *why;
     } bad[] = {
-        { { NULL, NULL, NULL, NULL, 30, 0, 0, 0, 1, 0, 0 }, "prompt" },
-        { { "", NULL, NULL, NULL, 30, 0, 0, 0, 1, 0, 0 }, "prompt" },
-        { { "x", NULL, NULL, NULL, 9.9, 0, 0, 0, 1, 0, 0 }, "duration" },
-        { { "x", NULL, NULL, NULL, 600.5, 0, 0, 0, 1, 0, 0 }, "duration" },
-        { { "x", NULL, NULL, NULL, 0, 29, 0, 0, 1, 0, 0 }, "bpm" },
-        { { "x", NULL, NULL, NULL, 0, 301, 0, 0, 1, 0, 0 }, "bpm" },
-        { { "x", NULL, NULL, NULL, 0, 0, 5, 0, 1, 0, 0 }, "time_sig" },
-        { { "x", NULL, NULL, NULL, 0, 0, 0, 0, 1, 21, 0 }, "steps" },
-        { { "x", NULL, NULL, NULL, 0, 0, 0, 0, 1, 0, -1 }, "steps" },
+        { { .duration_s = 30, .plan = 1 }, "prompt" },
+        { { .prompt = "", .duration_s = 30, .plan = 1 }, "prompt" },
+        { { .prompt = "x", .duration_s = 9.9, .plan = 1 }, "duration" },
+        { { .prompt = "x", .duration_s = 600.5, .plan = 1 }, "duration" },
+        { { .prompt = "x", .bpm = 29, .plan = 1 }, "bpm" },
+        { { .prompt = "x", .bpm = 301, .plan = 1 }, "bpm" },
+        { { .prompt = "x", .time_sig = 5, .plan = 1 }, "time_sig" },
+        { { .prompt = "x", .plan = 1, .steps = 21 }, "steps" },
+        { { .prompt = "x", .plan = 1, .shift = -1 }, "steps" },
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         const int rc = pn_music_generate(&fake, &bad[i].q, count, NULL, &out, err, sizeof(err));

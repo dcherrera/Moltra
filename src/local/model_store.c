@@ -179,8 +179,9 @@ static const char *shard_suffix(const char *weights, const char *file, char *buf
         snprintf(buf, cap, ".shard%05d.gguf", fk);
         return buf;
     }
-    snprintf(fbase, sizeof(fbase), "%s-mtp.gguf", wbase);
-    return strcmp(file, fbase) == 0 ? ".mtp.gguf" : NULL;
+    char mtp[sizeof(wbase) + sizeof("-mtp.gguf")];   /* never cut: a cut name could match another file */
+    snprintf(mtp, sizeof(mtp), "%s-mtp.gguf", wbase);
+    return strcmp(file, mtp) == 0 ? ".mtp.gguf" : NULL;
 }
 
 int pn_model_store_engram_path(const char *weights_path, char *out, size_t cap)
