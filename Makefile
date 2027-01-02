@@ -415,6 +415,7 @@ PN_SRC = \
 	src/accel/tt/pn_tt_precondition_dump.c \
 	src/accel/tt/pn_tt_host_gap.c \
 	src/accel/tt/pn_tt_issue_census.c \
+	src/accel/tt/pn_tt_slot_ring.c \
 	src/accel/tt/pn_tt_idle_window.c \
 	src/accel/tt/pn_tt_timeline.c \
 	src/accel/tt/pn_tt_timeline_join.c \

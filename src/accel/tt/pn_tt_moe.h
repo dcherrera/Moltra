@@ -380,6 +380,14 @@ void pn_tt_moe_bridge_counts(const pn_tt_device *device, uint64_t *bridged, uint
  */
 int pn_tt_moe_read_slot(pn_tt_device *device, uint32_t *out_index, float *out_weight);
 
+/**
+ * The slot ring's source (pn_tt_slot_ring.h): the routing slot as a one-tile strip view (its row 0 is the k expert
+ * indices, FT_TT_MOE_SLOT_WEIGHT0 = 8 of them at most) and the router's queue, whose completion proves the slot
+ * written. -1 with no MoE block.
+ */
+int pn_tt_moe_slot_source(pn_tt_device *device, pn_tt_activation *out_slot, const ft_tt_queue **out_router,
+                          uint32_t *out_k);
+
 /** Read the router's fp32 logits row back (experts + 32 values; gates only). */
 int pn_tt_moe_read_logits(pn_tt_device *device, float *out, uint32_t count);
 

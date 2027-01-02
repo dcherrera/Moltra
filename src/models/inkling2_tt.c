@@ -28,6 +28,7 @@
 #include "../accel/tt/pn_tt_late_mirrors.h"
 #include "../accel/tt/pn_tt_moe.h"
 #include "../accel/tt/pn_tt_residency.h"
+#include "../accel/tt/pn_tt_slot_ring.h"
 #include "../accel/tt/pn_tt_replica_map.h"
 #include "tt/ft_tt_op_vector.h"
 #include "tt/tests/ft_tt_ikres_steps_model.h"
@@ -174,6 +175,15 @@ struct pn_ik_tt {
     double stream_last; /* ik_now() at the last token's end; 0 before the first */
     int stream_resync;
     uint64_t forwards;
+    /* PN_IK_TT_SLOT_RING=1: inside a streamed token each visit's routing slot is kept on the card (pn_tt_slot_ring.h:
+     * an AWAIT on the router, then the puller's ROWCOPY) instead of read by the host (a drain each visit); the indices
+     * come back in one read after the token, checked and traced in visit order. */
+    int slot_ring_on;
+    pn_tt_slot_ring slot_ring;
+    int moe_deferred;                        /* this visit's slot was kept, not read */
+    int ring_order[PN_TT_SLOT_RING_MAX_VISITS]; /* the token's kept visits (slots), in visit order */
+    int ring_n;
+    uint64_t ring_tokens, ring_visits;
 };
 
 /* The dispatch puller's core for Inkling's streamed tokens: no role's (MoE 0-47, 64-70, 76-81, 113-119, 136-139; ikattn
@@ -289,7 +299,7 @@ static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int
     const char *step;
     int bridged = 0;
 
-    (void)slot;
+    t->moe_deferred = 0;
     if ((step = "upload", t->normed_ready ? 0 : pn_tt_activation_upload(t->device, &t->normed, x, (uint32_t)E)) != 0 ||
         (t->mirror_check && t->normed.replica_count > 1u && (step = ik_tt_mirror_check(t, &t->normed)) != NULL) ||
         (step = "route", pn_tt_moe_route(t->device, &t->router[il], &t->normed)) != 0 ||
@@ -315,8 +325,23 @@ static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int
         if ((step = "scale", (t->card_scale == 2 ? pn_tt_mul : pn_tt_mul_rne)(t->device, &t->act,
                                                                              pn_tt_moe_scale_strip(t->device),
                                                                              &t->scaled)) != 0 ||
-            (step = "down", pn_tt_moe_down(t->device, &t->down[il], &t->scaled, &t->out)) != 0 ||
-            (step = "read slot", pn_tt_moe_read_slot(t->device, index, weight)) != 0)
+            (step = "down", pn_tt_moe_down(t->device, &t->down[il], &t->scaled, &t->out)) != 0)
+            goto fail;
+        if (t->slot_ring_on && t->streaming && t->ring_n < (int)PN_TT_SLOT_RING_MAX_VISITS) {
+            const int kept = pn_tt_slot_ring_save(t->device, &t->slot_ring, (uint32_t)slot);
+
+            if (kept == 1) {
+                t->ring_order[t->ring_n++] = slot;
+                t->moe_deferred = 1;
+                t2 = ik_now();
+                goto down_await;
+            }
+            if (kept < 0 && t->ring_n > 0) { /* the token's earlier visits are kept: it cannot mix the two */
+                step = "slot ring";
+                goto fail;
+            }
+        }
+        if ((step = "read slot", pn_tt_moe_read_slot(t->device, index, weight)) != 0)
             goto fail;
         for (int r = 0; r < k; r++) {
             if (index[r] >= (uint32_t)hp->n_expert) {
@@ -442,6 +467,40 @@ static void ik_tt_head_check(pn_ik_tt *t, int n, const int *ids, const float *va
     free(in);
 }
 
+/* The token's kept routing slots (PN_IK_TT_SLOT_RING), after its stream ended: one read, each visit's indices checked
+ * and traced in visit order, as the per-visit read did. `ok` 0 (the token failed) drops them. 0, or -1 (the read failed
+ * or an index is out of range: the token is not trusted). */
+static int ik_tt_ring_flush(pn_ik_tt *t, int ok) {
+    const pn_ik_hparams *hp = &t->m->hp;
+    const int k = hp->n_expert_used;
+    uint32_t index[PN_TT_SLOT_RING_MAX_VISITS * 8];
+    float ids[8];
+    const int n = t->ring_n;
+
+    t->ring_n = 0;
+    if (n == 0 || !ok)
+        return 0;
+    if (pn_tt_slot_ring_read(t->device, &t->slot_ring, t->slot_ring.visits, (uint32_t)k, index) != 0) {
+        fprintf(stderr, "inkling2_tt: the slot ring read failed\n");
+        return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        const int v = t->ring_order[i];
+
+        for (int r = 0; r < k; r++) {
+            if (index[v * k + r] >= (uint32_t)hp->n_expert) {
+                fprintf(stderr, "inkling2_tt: slot %d: kept expert index %u out of range\n", v, index[v * k + r]);
+                return -1;
+            }
+            ids[r] = (float)index[v * k + r];
+        }
+        pn_ik_trace_emit("ffn_route", v, ids, k);
+    }
+    t->ring_tokens++;
+    t->ring_visits += (uint64_t)n;
+    return 0;
+}
+
 /* PN_IK_TT_HEAD: logits = W_out x on the card, its exact top-n there; only the pairs come back. The top-N runs
  * over the real vocabulary's tiles (the padding rows past them never compete) and asks for the last tile's padding
  * ids more, which are dropped here. */
@@ -462,6 +521,7 @@ static int ik_tt_head(void *user, const float *x, int n, int *ids, float *vals) 
             t->streaming = 0;
             (void)pn_tt_dispatch_stream_end();
         }
+        (void)ik_tt_ring_flush(t, 0);
         return -1;
     }
     t->head_in_ready = 0;
@@ -471,10 +531,13 @@ static int ik_tt_head(void *user, const float *x, int n, int *ids, float *vals) 
         t->streaming = 0;
         if (!pn_tt_dispatch_stream_end()) {
             fprintf(stderr, "inkling2_tt: the token's stream failed on the card\n");
+            (void)ik_tt_ring_flush(t, 0);
             return -1;
         }
         t->stream_tokens++;
     }
+    if (ik_tt_ring_flush(t, 1) != 0)
+        return -1;
     t->stream_last = ik_now();
     for (uint32_t i = 0; i < got && kept < n; i++)
         if (idx[i] < (uint32_t)t->m->hp.vocab) {
@@ -1098,9 +1161,11 @@ static const char *ik_tt_stream_visit(pn_ik_tt *t, pn_ik_state *st, int il, int 
         return "MoE";
     }
     t->keep_out = 0;
-    for (int k = 0; k < hp->n_expert_used; k++)
-        ids[k] = (float)sel[k];
-    pn_ik_trace_emit("ffn_route", slot, ids, hp->n_expert_used);
+    if (!t->moe_deferred) { /* a kept slot is checked and traced after the token (ik_tt_ring_flush) */
+        for (int k = 0; k < hp->n_expert_used; k++)
+            ids[k] = (float)sel[k];
+        pn_ik_trace_emit("ffn_route", slot, ids, hp->n_expert_used);
+    }
     ik_st_add(t, IK_ST_MOE, t0);
     t0 = ik_now();
     if (t->stream == 2) {
@@ -1218,6 +1283,7 @@ static int ik_tt_token(void *user, pn_ik_state_t *st, const float *x, float tau,
             t->streaming = 0;
             (void)pn_tt_dispatch_stream_end();
         }
+        (void)ik_tt_ring_flush(t, 0);
         return -1;
     }
     t->head_in_ready = t->head && t->m->head_topn > 0;
@@ -1227,9 +1293,12 @@ static int ik_tt_token(void *user, pn_ik_state_t *st, const float *x, float tau,
         t->streaming = 0;
         if (!pn_tt_dispatch_stream_end()) {
             fprintf(stderr, "inkling2_tt: the token's stream failed on the card\n");
+            (void)ik_tt_ring_flush(t, 0);
             return -1;
         }
         t->stream_tokens++;
+        if (ik_tt_ring_flush(t, 1) != 0)
+            return -1;
     }
     return 0;
 }
@@ -1449,6 +1518,19 @@ int pn_ik_tt_stream(pn_ik_tt *t, int mode) {
                 t->actl, t->ikctl == 3 ? "three pieces" : "h + m",
                 t->actl >= 2 ? "; off the loop visits each role's norm in its mix" : "",
                 t->actl_check ? "; every CTL checked against its model" : "");
+    {
+        const char *ring = getenv("PN_IK_TT_SLOT_RING");
+
+        if (t->replay_on == 2 && t->moe_bridge && ring && strcmp(ring, "0") != 0) {
+            if (pn_tt_slot_ring_alloc(t->device, (uint32_t)hp->n_slot, &t->slot_ring) != 0) {
+                fprintf(stderr, "inkling2_tt: the slot ring did not place\n");
+                return -1;
+            }
+            t->slot_ring_on = 1;
+            fprintf(stderr, "inkling2_tt: the slot ring armed (%d visits: each streamed visit's routing slot kept on the "
+                            "card, read once after the token)\n", hp->n_slot);
+        }
+    }
     pn_tt_device_report_dram(t->device, mode == 2 ? "inkling2 stream on the card armed (mode 2: the MoE's conv there too)"
                                                   : "inkling2 stream on the card armed (mode 1)");
     return 0;
@@ -2097,6 +2179,10 @@ void pn_ik_tt_report(const pn_ik_tt *t, double tokens) {
                 (unsigned long long)t->stream_tokens, (unsigned long long)t->stream_refused,
                 (unsigned long long)t->stream_warm);
         pn_tt_dispatch_stream_report(tokens);
+        if (t->slot_ring_on)
+            fprintf(stderr, "inkling2_tt: slot ring: %llu tokens, %.1f visits a token kept on the card\n",
+                    (unsigned long long)t->ring_tokens,
+                    t->ring_tokens ? (double)t->ring_visits / (double)t->ring_tokens : 0.0);
     }
     pn_tt_ikattn_report(t->attn, tokens);
     pn_tt_moe_report(t->device, tokens);

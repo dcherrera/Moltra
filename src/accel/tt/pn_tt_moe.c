@@ -2420,6 +2420,25 @@ int pn_tt_moe_read_slot(pn_tt_device *device, uint32_t *out_index, float *out_we
     return 0;
 }
 
+int pn_tt_moe_slot_source(pn_tt_device *device, pn_tt_activation *out_slot, const ft_tt_queue **out_router,
+                          uint32_t *out_k)
+{
+    struct pn_tt_moe *moe = device ? device->moe : NULL;
+
+    if (!moe || !out_slot || !out_router || !out_k || moe->shape.k > FT_TT_MOE_SLOT_WEIGHT0)
+        return -1;
+    memset(out_slot, 0, sizeof(*out_slot));
+    out_slot->bank = moe->slot_bank;
+    out_slot->address = moe->slot_address;
+    out_slot->tile_count = 1u;
+    out_slot->replica_count = 1u;
+    out_slot->replica_bank[0] = moe->slot_bank;
+    out_slot->replica_address[0] = moe->slot_address;
+    *out_router = &moe->router.queue;
+    *out_k = moe->shape.k;
+    return 0;
+}
+
 int pn_tt_moe_read_logits(pn_tt_device *device, float *out, uint32_t count)
 {
     struct pn_tt_moe *moe = device ? device->moe : NULL;
