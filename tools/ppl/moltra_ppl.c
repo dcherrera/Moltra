@@ -9,13 +9,15 @@
  * @issues None
  * @todo None
  *
- *   usage: moltra-ppl <model.gguf> --tokens FILE [--chunks N] [--cpu]
+ *   usage: moltra-ppl <model.gguf> --tokens FILE [--chunks N] [--cpu] [--hash]
  *
  * --tokens is a llama.cpp logits file or its head (the 8-byte magic, n_ctx, n_vocab, n_chunk, then n_ctx * n_chunk
  * int32 tokens): the text as llama-perplexity tokenized it. Per chunk: a fresh sequence, token 0 replaced by BOS
  * when the GGUF's tokenizer.ggml.add_bos_token says so, rows n_ctx/2 .. n_ctx - 2 scored against the next token
  * (log-softmax in double). Prints llama-perplexity's "Final estimate: PPL = X +/- E". --cpu loads cpu_only; a CUDA
- * build otherwise places the model on a die, with f32 weights unless PN_LLAMA_GPU_WEIGHTS says otherwise.
+ * build otherwise places the model on a die, with f32 weights unless PN_LLAMA_GPU_WEIGHTS says otherwise. --hash
+ * also prints LOGITHASH, FNV-1a 64 over every position's logits bytes: two builds with the same hash gave the same
+ * logits bit for bit.
  */
 #include <math.h>
 #include <stdint.h>
@@ -73,6 +75,14 @@ static int gguf_add_bos(const char *path, uint32_t *bos)
     return add;
 }
 
+static uint64_t fnv1a(uint64_t h, const void *p, size_t n)
+{
+    const unsigned char *b = p;
+    for (size_t i = 0; i < n; i++)
+        h = (h ^ b[i]) * 0x100000001b3ull;
+    return h;
+}
+
 /* -log softmax(logits)[target], in double. */
 static double nll_of(const float *logits, int n, int target)
 {
@@ -88,12 +98,13 @@ static double nll_of(const float *logits, int n, int target)
 int main(int argc, char **argv)
 {
     const char *model_path = NULL, *tokens_path = NULL;
-    int chunks = -1, cpu = 0;
+    int chunks = -1, cpu = 0, hash = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--tokens") && v) tokens_path = argv[++i];
         else if (!strcmp(a, "--chunks") && v) chunks = atoi(argv[++i]);
         else if (!strcmp(a, "--cpu")) cpu = 1;
+        else if (!strcmp(a, "--hash")) hash = 1;
         else if (a[0] != '-' && !model_path) model_path = a;
         else {
             fprintf(stderr, "moltra-ppl: unknown argument %s\n", a);
@@ -101,7 +112,7 @@ int main(int argc, char **argv)
         }
     }
     if (!model_path || !tokens_path) {
-        fprintf(stderr, "usage: moltra-ppl <model.gguf> --tokens FILE [--chunks N] [--cpu]\n");
+        fprintf(stderr, "usage: moltra-ppl <model.gguf> --tokens FILE [--chunks N] [--cpu] [--hash]\n");
         return 2;
     }
     int n_ctx = 0, n_chunk = 0;
@@ -133,6 +144,7 @@ int main(int argc, char **argv)
     printf("moltra-ppl: %s, n_ctx %d, %d chunks, n_vocab %d, add_bos %d, forward %s, load %.1f s\n", model_path, n_ctx,
            n_chunk, model->config.n_vocab, add_bos, where, now_s() - t0);
 
+    uint64_t h = 0xcbf29ce484222325ull;
     double nll = 0, nll2 = 0, t1 = now_s();
     size_t count = 0;
     for (int c = 0; c < n_chunk; c++) {
@@ -145,6 +157,8 @@ int main(int argc, char **argv)
                 fprintf(stderr, "moltra-ppl: pn_infer failed at chunk %d position %d\n", c, p);
                 return 1;
             }
+            if (hash)
+                h = fnv1a(h, o->data, (size_t)o->n * sizeof(float));
             if (p >= first) {
                 double v = nll_of(o->data, o->n, ct[p + 1]);
                 nll += v;
@@ -161,6 +175,8 @@ int main(int argc, char **argv)
     double err = m2 > 0 && count > 1 ? sqrt(m2 / (double)(count - 1)) * ppl : 0;
     printf("Final estimate: PPL = %.4f +/- %.5f\n", ppl, err);
     printf("moltra-ppl: %zu tokens scored, %.1f s forward\n", count, now_s() - t1);
+    if (hash)
+        printf("LOGITHASH %016llx (%d chunks)\n", (unsigned long long)h, n_chunk);
     pn_state_free(state);
     pn_model_free(model);
     free(tokens);
