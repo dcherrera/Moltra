@@ -369,6 +369,60 @@ fail:
     return -1;
 }
 
+/* Rows of g that differ from w's host rows, bit for bit (or -1 when either side is not exact dense rows). */
+static long verify_weight(const llama_gpu_weight *g, const pn_qweight *w, float *dev, float *host, unsigned char *raw)
+{
+    if (!llama_gpu_weight_row_exact(g) || !w || w->rows != g->rows || w->cols != g->cols)
+        return -1;
+    long bad = 0;
+    for (int r = 0; r < g->rows; r++) {
+        if (llama_gpu_weight_row_f32(g, r, raw, dev) != 0 || llama_gpu_host_row_f32(w, r, host) != 0)
+            return -1;
+        bad += memcmp(dev, host, (size_t)g->cols * sizeof(float)) != 0;
+    }
+    return bad;
+}
+
+long pn_llama_cuda_verify_weights(pn_model *model)
+{
+    pn_llama_gpu *g = model ? (pn_llama_gpu *)model->gpu : NULL;
+    pn_llama_qweights *qw = model ? (pn_llama_qweights *)model->weights : NULL;
+    if (!g || !g->loaded || !qw || g->rows_only)
+        return -1;
+    int cols = g->n_embd > g->n_ff ? g->n_embd : g->n_ff;
+    if (g->q_rows > cols)
+        cols = g->q_rows;
+    float *dev = malloc((size_t)cols * sizeof(float)), *host = malloc((size_t)cols * sizeof(float));
+    unsigned char *raw = malloc((size_t)cols * sizeof(uint16_t));
+    long bad = dev && host && raw ? 0 : -1;
+    for (int i = 0; bad >= 0 && i < g->n_layers; i++) {
+        const llama_gpu_layer *d = &g->layers[i];
+        const pn_llama_qlayer *l = &qw->layers[i];
+        const llama_gpu_weight *gw[] = { &d->wq, &d->wk, &d->wv, &d->wo, &d->w_gate, &d->w_up, &d->w_down };
+        const pn_qweight *hw[] = { &l->wq, &l->wk, &l->wv, &l->wo, &l->w_gate, &l->w_up, &l->w_down };
+        if (pn_gguf_acquire(qw->gguf, pick_layer, &i, 0) != 0) {
+            bad = -1;
+            break;
+        }
+        for (int j = 0; bad >= 0 && j < 7; j++) {
+            long b = verify_weight(gw[j], hw[j], dev, host, raw);
+            bad = b < 0 ? -1 : bad + b;
+        }
+        pn_gguf_release(qw->gguf, pick_layer, &i);
+    }
+    if (bad >= 0 && pn_gguf_acquire(qw->gguf, pick_head, NULL, 0) == 0) {
+        long b = verify_weight(&g->output, &qw->output, dev, host, raw);
+        bad = b < 0 ? -1 : bad + b;
+        pn_gguf_release(qw->gguf, pick_head_done, qw);
+    } else {
+        bad = -1;
+    }
+    free(dev);
+    free(host);
+    free(raw);
+    return bad;
+}
+
 int pn_llama_model_gpu_loaded(const pn_model *model)
 {
     if (!model || !model->gpu)

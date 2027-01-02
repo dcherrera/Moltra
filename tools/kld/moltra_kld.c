@@ -8,7 +8,9 @@
  *   usage: moltra-kld <model.gguf> --tokens FILE [--chunks N] --base-out BASE      (the reference model)
  *          moltra-kld <model.gguf> --base BASE [--chunks N]                          (a quantized arm)
  *          options: --check-host N (chunk 0's positions n_ctx/2 .. N-1 also through pn_infer, the serving path:
- *                   the largest logit difference and the argmax agreement are printed)
+ *                   the largest logit difference and the argmax agreement are printed);
+ *                   --verify-weights (after the last chunk, every device weight row read back and compared bit for
+ *                   bit with the file: a weak die bit fails the run, exit 3)
  *
  * --tokens is a llama.cpp base file or its head (header + tokens: `head -c $((20 + 4*n_ctx*n_chunk))`): the text as
  * llama-perplexity tokenized it, so both runs score the same tokens. The chunking is llama-perplexity's: n_ctx tokens a
@@ -122,7 +124,7 @@ static void check_host(pn_model *model, const uint32_t *tok, int first, int upto
 int main(int argc, char **argv)
 {
     const char *model_path = NULL, *tokens_path = NULL, *base_out = NULL, *base_in = NULL;
-    int chunks = -1, check = 0;
+    int chunks = -1, check = 0, verify = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--tokens") && v) tokens_path = argv[++i];
@@ -130,6 +132,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--base") && v) base_in = argv[++i];
         else if (!strcmp(a, "--chunks") && v) chunks = atoi(argv[++i]);
         else if (!strcmp(a, "--check-host") && v) check = atoi(argv[++i]);
+        else if (!strcmp(a, "--verify-weights")) verify = 1;
         else if (a[0] != '-' && !model_path) model_path = a;
         else {
             fprintf(stderr, "moltra-kld: unknown or incomplete argument %s\n", a);
@@ -138,7 +141,7 @@ int main(int argc, char **argv)
     }
     if (!model_path || !!base_out == !!base_in || (base_out && !tokens_path)) {
         fprintf(stderr, "usage: moltra-kld <model.gguf> --tokens FILE [--chunks N] --base-out BASE\n"
-                        "       moltra-kld <model.gguf> --base BASE [--chunks N]   [--check-host N]\n");
+                        "       moltra-kld <model.gguf> --base BASE [--chunks N]   [--check-host N] [--verify-weights]\n");
         return 2;
     }
     double t0 = now_s();
@@ -251,6 +254,11 @@ int main(int argc, char **argv)
         if (kld_summarize(&acc, kld_v, pd_v, acc.count, &s) == 0)
             kld_print(stdout, &s, pd_v, acc.count);
     }
+    double t_ver = now_s();
+    long bad = verify ? pn_llama_cuda_verify_weights(model) : 0;
+    t_ver = now_s() - t_ver;
+    if (verify)
+        printf("\nverify-weights: %ld rows differ from the file (%.1f s)\n", bad, t_ver);
     printf("\nmoltra-kld seconds: load %.1f forward %.1f math+io %.1f total %.1f (%.1f ms/chunk forward)\n", t_load,
            t_fwd, t_math, now_s() - t0, 1e3 * t_fwd / n_chunk);
     pn_state_free(state);
@@ -261,6 +269,6 @@ int main(int argc, char **argv)
     free(kld_v);
     free(pd_v);
     free(t.tokens);
-    return 0;
+    return bad != 0 ? 3 : 0;
 }
 #endif /* USE_CUDA */

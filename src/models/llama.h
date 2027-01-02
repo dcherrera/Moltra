@@ -283,6 +283,14 @@ int pn_llama_prefill_argmax_until_cuda(pn_model *model, const uint32_t *tokens, 
  */
 int pn_llama_prefill_logits_cuda(pn_model *model, const uint32_t *tokens, int n_tokens, int from, pn_state *state,
                                  float *out);
+/**
+ * Every layer weight and the LM head on the die read back and compared bit for bit with the model file's values (a
+ * weak die bit shows as a differing row): the number of rows that differ, or -1 when a weight is not held as exact
+ * dense rows (F32 / F16 / BF16 on both sides).
+ *
+ * Thread-safe: no  Reentrant: no  Signal-safe: no
+ */
+long pn_llama_cuda_verify_weights(pn_model *model);
 #endif /* USE_CUDA */
 
 /**

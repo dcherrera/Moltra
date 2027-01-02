@@ -144,6 +144,8 @@ int  llama_gpu_matvec_nx(fc_cuda_ctx *ctx, const llama_gpu_weight *w, fc_buffer 
 int  llama_gpu_weight_has_nx(const llama_gpu_weight *w);
 /* Whether w's device rows are its dense values as stored (F32, F16, BF16): a row read back is exact. */
 int  llama_gpu_weight_row_exact(const llama_gpu_weight *w);
+/* Host row r of a dense (F32, F16, BF16) weight as f32 into out (cols floats). 0, or -1. */
+int  llama_gpu_host_row_f32(const pn_qweight *w, int r, float *out);
 /* Device row r of such a weight as f32 into out (cols floats); raw: cols * 2 bytes of scratch. 0, or -1. */
 int  llama_gpu_weight_row_f32(const llama_gpu_weight *w, int r, unsigned char *raw, float *out);
 pn_llama_gpu_format llama_gpu_format_from_env(void);
