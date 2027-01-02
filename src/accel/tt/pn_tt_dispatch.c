@@ -667,6 +667,7 @@ typedef struct {
 } td_program;
 
 static td_program g_prog;
+static const char *g_prog_refused; /* why td_build_program() refused (a literal), NULL when it built */
 static uint64_t g_ring_patch_word[8]; /* which descriptor words move token to token */
 
 static void td_emit(uint32_t word)
@@ -1507,6 +1508,7 @@ static bool td_build_program(void)
     g_prog.count = 0u;
     g_prog.segments = 0u;
     g_prog.ok = true;
+    g_prog_refused = NULL;
     for (i = 0; i < 16u; i++)
         td_emit(0u);
     queue_table = g_prog.count;
@@ -1519,8 +1521,10 @@ static bool td_build_program(void)
     segment_table = g_prog.count;
     for (i = 0; i < 256u; i++)
         td_emit(0u);
-    if (!td_plan_merges())
+    if (!td_plan_merges()) {
+        g_prog_refused = "the merge plan";
         return false;
+    }
     group_table = g_prog.count;
     for (q = 0; q < g_group_count; q++) {
         td_emit(g_groups[q].queues[0]);
@@ -1548,13 +1552,17 @@ static bool td_build_program(void)
             in_segment = false;
             continue;
         }
-        if (ea->cls == TD_Q_GROUP_R || ea->cls == TD_Q_OTHER_R)
+        if (ea->cls == TD_Q_GROUP_R || ea->cls == TD_Q_OTHER_R) {
+            g_prog_refused = "a group or other queue read";
             return false; /* a read the model has no meaning for */
+        }
         if (g_merge[i] == -2)
             continue; /* written by its group's multicast */
         if (!in_segment) {
-            if (g_prog.segments == 256u)
+            if (g_prog.segments == 256u) {
+                g_prog_refused = "more than 256 segments";
                 return false;
+            }
             g_prog.segment_offset[g_prog.segments++] = (uint32_t)(g_prog.count * 4u);
             in_segment = true;
         }
@@ -1598,8 +1606,10 @@ static bool td_build_program(void)
             const uint32_t n = ea->bytes / 4u;
             const uint32_t patches = td_count_patches(wa, wb, n, 0);
 
-            if (ea->bytes % 4u != 0u || n > 0xFFFu)
+            if (ea->bytes % 4u != 0u || n > 0xFFFu) {
+                g_prog_refused = "a queue write past 16 KB or not whole words";
                 return false;
+            }
             td_emit(1u | (n << 8) | (patches << 20));
             td_emit((uint32_t)ea->x | ((uint32_t)ea->y << 16));
             td_emit(ea->addr);
@@ -1617,8 +1627,10 @@ static bool td_build_program(void)
         td_emit(5u);
         td_hoist_note(a->count, entry_at, PN_TT_HOIST_SEGMENT, &segment_end);
     }
-    if (g_prog.ok && !td_hoist_program(entries_from))
+    if (g_prog.ok && !td_hoist_program(entries_from)) {
+        g_prog_refused = "the hoist / on-card plan";
         return false;
+    }
     td_emit(6u);
     if (!g_prog.ok)
         return false;
@@ -1634,8 +1646,10 @@ static bool td_build_program(void)
     g_prog.words[15] = (uint32_t)(group_table * 4u);
     /* The log after the program, 16-byte aligned, up to the scratch. */
     g_prog.words[6] = (uint32_t)((TD_PROGRAM_BASE + g_prog.count * 4u + 15u) & ~15u);
-    if (g_prog.words[6] >= TD_PROGRAM_LIMIT)
+    if (g_prog.words[6] >= TD_PROGRAM_LIMIT) {
+        g_prog_refused = "the program does not fit the puller's L1";
         return false;
+    }
     g_prog.words[7] = TD_PROGRAM_LIMIT - g_prog.words[6];
     while (g_prog.count % 4u)
         td_emit(0u);
@@ -4210,7 +4224,11 @@ void pn_tt_dispatch_token_end(pn_tt_device *device, uint64_t forward)
             g_td.puller_ready = td_build_program() && td_puller_arm(device) &&
                                 td_upload_program(device);
             if (!g_td.puller_ready)
-                fprintf(stderr, "pn_tt: DISPATCH DRY — no program or no puller\n");
+                fprintf(stderr, "pn_tt: DISPATCH DRY — no program or no puller (%s; program %zu B of %u, "
+                                "%u segments, %llu rings merged)\n",
+                        g_prog_refused ? g_prog_refused : !g_prog.ok ? "out of memory" : "the puller",
+                        g_prog.count * 4u, TD_PROGRAM_LIMIT - TD_PROGRAM_BASE, g_prog.segments,
+                        (unsigned long long)g_merged_rings);
             else
                 td_index_segments();
             if (!g_event_segment_ready)
