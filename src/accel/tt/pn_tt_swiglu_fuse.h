@@ -81,6 +81,10 @@ const char *pn_tt_resident_program_name(void);
  */
 bool pn_tt_eltwise_silu_row0(const pn_tt_device *device);
 
+/** `PN_TT_GATE_ROW0=1`: the tanh gates (FT_TT_OP_VECTOR_FN_TANH_MUL / _ONE_MINUS_TANH_MUL) on row 0 of each tile only
+ *  (pn_tt_eltwise); for callers whose strips are single-row (Inkling's loop controllers). Default 0. */
+bool pn_tt_eltwise_gate_row0(void);
+
 /**
  * True when `gate` and `up` are both split over the same members with the same shard map
  * (member m owns the same columns of both), so one descriptor per member can carry both.
