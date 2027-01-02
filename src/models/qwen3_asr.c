@@ -650,7 +650,8 @@ static int transcribe_piece(pn_model *model, pn_state *state, const pn_qwen3_asr
                 (double)m / hp->sample_rate, n_audio, stable, t.n, t.n - keep, 1e3 * out->prefill_s,
                 1e3 * out->encode_s, 1e3 * enc_dev_s, agreed, n_check, out->n_tokens, drafted, nd, g_vpasses,
                 1e3 * out->decode_s, out->n_tokens > 0 ? 1e3 * out->decode_s / out->n_tokens : 0.0);
-    if (getenv("PN_ASR_TRACE") && pn_cuda_prof_on()) {   /* the pass's die time op by op (llama_cuda_prof.h) */
+    /* the pass's die time op by op (llama_cuda_prof.h); in a round the round's trace line has it (asr_gang.c) */
+    if (getenv("PN_ASR_TRACE") && pn_cuda_prof_on() && !pn_asr_device_hook_get()) {
         double pms[PF_N];
         long pn[PF_N];
         char line[768];

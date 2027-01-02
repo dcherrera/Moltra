@@ -22,6 +22,8 @@
  * A thread that comes while a round is under GANG_JOIN_S old joins it between two steps, so one member's longer
  * chain of calls (an exact finish, a primed window) does not hold the others' next passes until it ends; an older
  * round lets no one in, so it ends and the model's turn goes round. Red build: PN_ASR_GANG_RED=3 lets no one in.
+ * PN_ASR_GANG_TRACE=1 logs a line a round: where its wall time went (prefill / step / encoder / exclusive calls, the
+ * runner waiting on members busy on the host), with the round's op profile when PN_CUDA_OP_PROF is on. Diagnostics only.
  */
 #include "asr_gang.h"
 
@@ -30,7 +32,9 @@
 #include <string.h>
 #include <time.h>
 
+#include "../core/pn_log.h"
 #include "../models/llama.h"
+#include "../models/llama_cuda_prof.h"
 #include "../models/qwen3_asr.h"
 
 #define GANG_MAX 16     /* models with a gang at once */
@@ -46,6 +50,13 @@ typedef struct gang_call {
     pn_asr_encode_call *enc;  /* CALL_ENCODE */
 } gang_call;
 
+/* Where a round's wall time went (PN_ASR_GANG_TRACE), s: stacked rows calls with prompt rows, step-only ones, the
+ * encoder calls, the exclusive ones, and the runner waiting for calls (members on the host). */
+typedef struct gang_trace {
+    double prefill_s, step_s, enc_s, excl_s, wait_s;
+    int prefill, prefill_rows, step, enc, enc_most, excl, timeouts, joined;
+} gang_trace;
+
 struct asr_gang {
     pthread_mutex_t *lock;    /* the model's turn (the key) */
     pn_model *model;
@@ -60,6 +71,8 @@ struct asr_gang {
     int most;
     long wait_us;             /* how long posted calls wait for busy members (PN_ASR_GANG_WAIT_US, default 1 s) */
     double round_t0;          /* when the running round started (monotonic s) */
+    int trace;                /* PN_ASR_GANG_TRACE: one line a round (where its time went) */
+    gang_trace tr;            /* the running round's times (trace) */
 };
 
 static asr_gang g_gangs[GANG_MAX];
@@ -125,6 +138,13 @@ static void run_encodes(gang_call **e, int n)
     }
 }
 
+static double mono_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
 /* One step of a round: the posted calls, rows stacked, the rest one at a time (g->mu not held). */
 static void run_calls(asr_gang *g, gang_call **calls, int n)
 {
@@ -136,7 +156,12 @@ static void run_calls(asr_gang *g, gang_call **calls, int n)
 #endif
     for (int i = 0; i < n; i++) {
         if (calls[i]->kind == CALL_EXCLUSIVE) {
+            double t = g->trace ? mono_s() : 0;
             calls[i]->rc = calls[i]->fn(calls[i]->arg);
+            if (g->trace) {
+                g->tr.excl_s += mono_s() - t;
+                g->tr.excl++;
+            }
             continue;
         }
         if (calls[i]->kind == CALL_ENCODE) {
@@ -146,8 +171,15 @@ static void run_calls(asr_gang *g, gang_call **calls, int n)
         rows[k] = calls[i];
         seqs[k++] = *calls[i]->seq;
     }
-    if (ne > 0)
+    if (ne > 0) {
+        double t = g->trace ? mono_s() : 0;
         run_encodes(enc, ne);
+        if (g->trace) {
+            g->tr.enc_s += mono_s() - t;
+            g->tr.enc++;
+            g->tr.enc_most = ne > g->tr.enc_most ? ne : g->tr.enc_most;
+        }
+    }
     if (k == 0) {
         g->most = ne > g->most ? ne : g->most;
         return;
@@ -155,7 +187,20 @@ static void run_calls(asr_gang *g, gang_call **calls, int n)
     int steps = 0;
     for (int i = 0; i < k; i++)
         steps += seqs[i].n == 1 && seqs[i].from < 0;
+    double t = g->trace ? mono_s() : 0;
     pn_llama_rows_multi(g->model, seqs, k);
+    if (g->trace) {   /* a call with prompt rows counts as prefill, one of steps only as a step */
+        double d = mono_s() - t;
+        if (steps == k) {
+            g->tr.step_s += d;
+            g->tr.step++;
+        } else {
+            g->tr.prefill_s += d;
+            g->tr.prefill++;
+            for (int i = 0; i < k; i++)
+                g->tr.prefill_rows += seqs[i].n;
+        }
+    }
     for (int i = 0; i < k; i++) {
         *rows[i]->seq = seqs[i];
         rows[i]->rc = seqs[i].rc;
@@ -163,13 +208,6 @@ static void run_calls(asr_gang *g, gang_call **calls, int n)
     int most = steps > k - steps ? steps : k - steps;   /* the larger stacked call: steps, or prompt rows */
     most = ne > most ? ne : most;
     g->most = most > g->most ? most : g->most;
-}
-
-static double mono_s(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
 }
 
 /* Let up to the free places of waiting threads into the round (g->mu held). */
@@ -215,9 +253,39 @@ static void wait_step(asr_gang *g)
         at.tv_nsec += g->wait_us * 1000L;
         at.tv_sec += at.tv_nsec / 1000000000L;
         at.tv_nsec %= 1000000000L;
-        if (pthread_cond_timedwait(&g->cv_post, &g->mu, &at) != 0 && g->n_posted == seen)
+        if (pthread_cond_timedwait(&g->cv_post, &g->mu, &at) != 0 && g->n_posted == seen) {
+            g->tr.timeouts++;
             return;   /* timed out with no new call */
+        }
     }
+}
+
+/* The op profile's totals since the last take (llama_cuda_prof.h), formatted into buf[768] (NULL: dropped). */
+static void trace_prof(char *buf)
+{
+    double ms[PF_N];
+    long n[PF_N];
+    pn_cuda_prof_take(ms, n);
+    if (buf)
+        pn_cuda_prof_format(ms, n, buf, 768);
+}
+
+/* The trace's line for the round that just ended: its first members and those that joined, its wall time and where it
+ * went; "other" is the runner's own time between calls (g->mu held). */
+static void trace_round(asr_gang *g, int first)
+{
+    const gang_trace *t = &g->tr;
+    double wall = mono_s() - g->round_t0;
+    double other = wall - t->prefill_s - t->step_s - t->enc_s - t->excl_s - t->wait_s;
+    char prof[768] = "";
+    if (pn_cuda_prof_on())
+        trace_prof(prof);
+    pn_logf("asr gang round: %d members (+%d joined), %.0f ms: prefill %d calls %d rows %.0f ms, steps %d calls %.0f ms, "
+            "encode %d calls (at most %d stacked) %.0f ms, exclusive %d calls %.0f ms, waiting %.0f ms (%d timed out), "
+            "other %.0f ms%s%s\n",
+            first, t->joined, 1e3 * wall, t->prefill, t->prefill_rows, 1e3 * t->prefill_s, t->step, 1e3 * t->step_s,
+            t->enc, t->enc_most, 1e3 * t->enc_s, t->excl, 1e3 * t->excl_s, 1e3 * t->wait_s, t->timeouts, 1e3 * other,
+            prof[0] ? "; prof " : "", prof);
 }
 
 static void *runner(void *arg)
@@ -232,10 +300,18 @@ static void *runner(void *arg)
         g->round_t0 = mono_s();
         admit(g);   /* the first of those waiting now; later ones join while the round is young (joinable) */
         g->rounds++;
+        int first = g->members;
+        unsigned long a0 = g->admitted;
+        memset(&g->tr, 0, sizeof g->tr);
+        if (g->trace && pn_cuda_prof_on())
+            trace_prof(NULL);   /* the op totals from here are this round's */
         while (g->members > 0) {
             if (joinable(g))
                 admit(g);
+            double tw = g->trace ? mono_s() : 0;
             wait_step(g);
+            if (g->trace)
+                g->tr.wait_s += mono_s() - tw;
             if (joinable(g))
                 continue;   /* one came: let it in, then wait for its call too */
             int n = g->n_posted;
@@ -251,6 +327,9 @@ static void *runner(void *arg)
                 calls[i]->done = 1;
             pthread_cond_broadcast(&g->cv_done);
         }
+        g->tr.joined = (int)(g->admitted - a0);
+        if (g->trace)
+            trace_round(g, first);
         pthread_mutex_unlock(&g->mu);
         g->give(g->lock);
         pthread_mutex_lock(&g->mu);
@@ -299,6 +378,8 @@ asr_gang *asr_gang_for(pn_model *model, pthread_mutex_t *lock, asr_gang_lock_fn 
         const char *w = getenv("PN_ASR_GANG_WAIT_US");
         g->wait_us = w && atol(w) >= 0 ? atol(w) : 1000000;
         g->wait_us = g->wait_us < 1000000 ? g->wait_us : 1000000;
+        const char *tr = getenv("PN_ASR_GANG_TRACE");
+        g->trace = tr && tr[0] && tr[0] != '0';
     }
     pthread_mutex_unlock(&g_table);
     return g;
