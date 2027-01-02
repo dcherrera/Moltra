@@ -265,6 +265,7 @@ int pn_q4c_moe_upload(const pn_q4c *g, fc_cuda_ctx *ctx, int p, int il, pn_q4c_m
 void pn_q4c_moe_free(pn_q4c_moe *d, int ne) {
     pn_q4c_weight_free(&d->router);
     fc_buffer_free(d->fu_desc);
+    fc_buffer_free(d->fu_ticket);
     pn_q4c_weight_free(&d->gate_shexp);
     pn_q4c_weight_free(&d->up_shexp);
     pn_q4c_weight_free(&d->down_shexp);

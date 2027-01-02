@@ -62,6 +62,8 @@ typedef struct {
     uint8_t *keep[3];                       /* probe (PN_QWEN4_WKEEP): gate_all, up_all, down_all read back at upload */
     fc_buffer *fu_desc;                     /* one token: router, shared gate / up, gate dot */
     int fu, fu_blocks, fu_shared;           /* fu: 0 not built yet, 1 built, -1 this layer unfused */
+    fc_buffer *fu_ticket;                   /* fu_topk: the router top-k's ticket word */
+    int fu_topk;                            /* 1: the fused launch selects the experts (ep 5) */
 } pn_q4c_moe;
 
 /** A rank's GDN layer weights (its k-heads, v-heads and output rows). */
