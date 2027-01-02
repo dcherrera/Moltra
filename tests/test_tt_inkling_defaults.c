@@ -10,7 +10,8 @@
  *     (PN_TT_MOE_CORE_LIST, 72 distinct cores clear of ikattn's), the row-0 tanh gates (PN_TT_GATE_ROW0=1) and the
  *     mixes over 4 ikres cores (PN_IK_TT_MIX_CORES=4, the siblings' 82-84 none of the experts') and the
  *     attention descriptor's fixed-cost flags (PN_IK_TT_ATTN_LIVE / _BATCH / _ONCE=1) and its pre-ops by role
- *     (PN_IK_TT_ATTN_ROLES=1) are set; the bridge arms with
+ *     (PN_IK_TT_ATTN_ROLES=1), ikres's constants resident and NoC gather (PN_IK_TT_CONST_RESIDENT / _GATHER_NOC=1)
+ *     are set; the bridge arms with
  *     the card scale;
  *   - an operator's own value wins (=0 stays 0);
  *   - PN_IK_TT_MOE_BRIDGE=0, or no card scale: no bridge.
@@ -49,7 +50,7 @@ static const char *const k_vars[] = { "PN_TT_MOE_PULL", "PN_TT_GROUP_PULL", "FT_
                                       "PN_TT_MOE_A_ROW0", "PN_TT_MOE_CORE_LIST", "PN_IK_TT_REPLAY",
                                       "PN_TT_PULLER_CORE", "PN_TT_GATE_ROW0", "PN_IK_TT_MIX_CORES",
                                       "PN_IK_TT_ATTN_LIVE", "PN_IK_TT_ATTN_BATCH", "PN_IK_TT_ATTN_ONCE",
-                                      "PN_IK_TT_ATTN_ROLES" };
+                                      "PN_IK_TT_ATTN_ROLES", "PN_IK_TT_CONST_RESIDENT", "PN_IK_TT_GATHER_NOC" };
 
 /** `list` names 72 distinct cores below 140, none of ikattn's (50-57, 120-135). */
 static bool moe_cores_ok(const char *list)
@@ -113,6 +114,8 @@ static void test_unset(void)
           "unset: the attention's live blocks, batched reads and once-a-residency seed");
     check(env_is("PN_IK_TT_ATTN_ROLES", "1") && env_is("PN_IK_TT_ATTN_SPLIT", "3"),
           "unset: the attention's pre-ops by role, at its split of 3");
+    check(env_is("PN_IK_TT_CONST_RESIDENT", "1") && env_is("PN_IK_TT_GATHER_NOC", "1"),
+          "unset: ikres's constants resident and its NoC gather");
     check(pn_ik_tt_moe_bridge_on(1) == 1, "unset: the bridge arms with the card scale");
     check(pn_ik_tt_moe_bridge_on(0) == 0, "no card scale: no bridge");
 }
@@ -137,6 +140,8 @@ static void test_operator_wins(void)
     setenv("PN_IK_TT_ATTN_BATCH", "0", 1);
     setenv("PN_IK_TT_ATTN_ONCE", "0", 1);
     setenv("PN_IK_TT_ATTN_ROLES", "0", 1);
+    setenv("PN_IK_TT_CONST_RESIDENT", "0", 1);
+    setenv("PN_IK_TT_GATHER_NOC", "0", 1);
     pn_ik_tt_env_defaults();
     check(env_is("PN_TT_MOE_PULL", "0"), "PN_TT_MOE_PULL=0 kept");
     check(env_is("PN_TT_GROUP_PULL", "0"), "PN_TT_GROUP_PULL=0 kept");
@@ -153,6 +158,8 @@ static void test_operator_wins(void)
     check(env_is("PN_IK_TT_ATTN_LIVE", "0") && env_is("PN_IK_TT_ATTN_BATCH", "0") && env_is("PN_IK_TT_ATTN_ONCE", "0"),
           "PN_IK_TT_ATTN_LIVE / _BATCH / _ONCE=0 kept");
     check(env_is("PN_IK_TT_ATTN_ROLES", "0"), "PN_IK_TT_ATTN_ROLES=0 kept");
+    check(env_is("PN_IK_TT_CONST_RESIDENT", "0") && env_is("PN_IK_TT_GATHER_NOC", "0"),
+          "PN_IK_TT_CONST_RESIDENT / _GATHER_NOC=0 kept");
     check(pn_ik_tt_moe_bridge_on(1) == 0, "PN_IK_TT_MOE_BRIDGE=0: no bridge");
     setenv("PN_IK_TT_MOE_BRIDGE", "1", 1);
     check(pn_ik_tt_moe_bridge_on(1) == 1, "PN_IK_TT_MOE_BRIDGE=1: the bridge");

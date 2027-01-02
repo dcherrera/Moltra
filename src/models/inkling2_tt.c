@@ -1806,6 +1806,10 @@ void pn_ik_tt_env_defaults(void) {
     /* A group's pre-ops by role (pn_tt_ikattn, the split of 3): its K row on one member, its V row on another, each once
      * a group, the members synced on the card. Bit-exact, 7.50 / 7.42 -> 7.71 / 7.72 tok/s (measured 2027-01-02). */
     setenv("PN_IK_TT_ATTN_ROLES", "1", 0);
+    /* ikres's fixed costs (pn_tt_ikres): the constants resident in L1, the conv gather's copies as NoC reads.
+     * Bit-exact, 7.89 / 7.85 -> 7.94 / 7.92 tok/s (measured 2027-01-02). */
+    setenv("PN_IK_TT_CONST_RESIDENT", "1", 0);
+    setenv("PN_IK_TT_GATHER_NOC", "1", 0);
 }
 
 int pn_ik_tt_moe_bridge_on(int card_scale) {
