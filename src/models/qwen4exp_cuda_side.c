@@ -265,13 +265,23 @@ int pn_q4c_head_topk(pn_q4c *g, int n, int slots, float *logits) {
         if (rc != 0)
             return -1;
     }
+    const size_t nv = (size_t)g->m->hp.n_vocab;
     for (int t = 0; t < n; t++) {
-        topk_present(g, n, t, logits + (size_t)t * (size_t)g->m->hp.n_vocab);
         g->tk_seq[t] = g->row_seq ? g->row_seq[t] : (int)(g->sq - g->seq);
+        float *row = g->tk_rows ? g->tk_rows + (size_t)g->tk_seq[t] * nv : logits + (size_t)t * nv;
+        topk_present(g, n, t, row);
     }
+    g->tk_rows_used |= g->tk_rows != NULL;
     g->tk_n = n;
     g->tk_slots = slots;
     return 0;
+}
+
+int pn_qwen4exp_cuda_rows_by_seq(pn_q4c *g, float *rows) {
+    const int used = g->tk_rows_used;
+    g->tk_rows = rows;
+    g->tk_rows_used = 0;
+    return used;
 }
 
 int pn_qwen4exp_cuda_row_ids(const pn_q4c *g, int seq, const uint32_t **ids) {

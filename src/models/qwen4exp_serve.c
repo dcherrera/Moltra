@@ -816,6 +816,19 @@ bool pn_qwen4exp_pipe_busy(const pn_model *model) {
 #endif
 }
 
+#ifdef USE_CUDA
+/* PN_QWEN4_PIPE_ROWS=0: the pipelined call's top-k rows land in pipe_rows and are copied to their
+ * sequences' rows after (the A/B arm). */
+static int pipe_rows_env(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("PN_QWEN4_PIPE_ROWS");
+        on = !(v && v[0] == '0');
+    }
+    return on;
+}
+#endif
+
 int pn_qwen4exp_decode_pipe(pn_model *model, const uint32_t *tokens, pn_state **states, int n,
                             pn_state **done, int *n_done, float **logits_out) {
     pn_qwen4exp_engine *e = pn_qwen4exp_owns_state(model) ? model->weights : NULL;
@@ -840,11 +853,16 @@ int pn_qwen4exp_decode_pipe(pn_model *model, const uint32_t *tokens, pn_state **
             !(e->pipe_rows = malloc((size_t)PN_QWEN4EXP_MAX_SEQ * nv * sizeof(float))))
             return -1;
         memset(e->hint_fresh, 0, sizeof(e->hint_fresh));
-        if (pn_qwen4exp_cuda_step_pipe(e->cuda, seqs, tokens, n, fin, &nf, e->pipe_rows) != 0)
+        /* top-k rows straight into their sequences' rows (no 1 MB copy a finished row) */
+        pn_qwen4exp_cuda_rows_by_seq(e->cuda, e->topk > 0 && pipe_rows_env() ? e->logits : NULL);
+        const int rc = pn_qwen4exp_cuda_step_pipe(e->cuda, seqs, tokens, n, fin, &nf, e->pipe_rows);
+        const int in_place = pn_qwen4exp_cuda_rows_by_seq(e->cuda, NULL);
+        if (rc != 0)
             return -1;
         for (int k = 0; k < nf; k++) {
-            memcpy(e->logits + (size_t)fin[k] * nv, e->pipe_rows + (size_t)k * nv,
-                   nv * sizeof(float));
+            if (!in_place)
+                memcpy(e->logits + (size_t)fin[k] * nv, e->pipe_rows + (size_t)k * nv,
+                       nv * sizeof(float));
             e->hint_fresh[fin[k]] = e->topk > 0;
         }
     } else

@@ -270,6 +270,8 @@ struct pn_qwen4exp_cuda {
     uint32_t *tk_ids;                       /* [rows][topk] the ids row t was written at, ascending */
     int tk_n, tk_slots;                     /* the last top-k read: its rows, from slot_logits */
     int tk_seq[PN_Q4C_MAX_SEQ];             /* its row t's sequence (dense refills) */
+    float *tk_rows;                         /* set: top-k row t goes to its sequence's row here */
+    int tk_rows_used;                       /* a top-k read wrote by sequence since tk_rows was set */
     struct pn_q4c_steplog *slog;            /* PN_QWEN4_STEP_LEDGER, or NULL */
     /* the pipelined step's group in flight (pn_qwen4exp_cuda_step_pipe): its rows' sequences and
      * its place in the trunk (the last stage next); pipe_n = 0: none */
