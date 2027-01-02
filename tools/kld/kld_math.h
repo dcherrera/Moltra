@@ -4,6 +4,9 @@
  * @file kld_math.h
  * @brief llama-perplexity's KL-divergence arithmetic (tools/perplexity/perplexity.cpp, llama.cpp b10240 =
  *        0b14b87d7), in C with the same float / double types, so a K80 run's numbers read like a CPU run's.
+ * @status complete
+ * @issues None
+ * @todo None
  *
  * A base row is llama.cpp's compressed log-probs: 2 floats (scale, min log-prob: the first 4 uint16), then n_vocab
  * uint16 (KLD_NV uint16 a row, n_vocab rounded up to even). A base file is "_logits_", u32 n_ctx, i32 n_vocab,
@@ -11,10 +14,6 @@
  * n_ctx/2 .. n_ctx - 2, each scoring the next token. llama-perplexity --kl-divergence reads it as written here.
  *
  * Built without -ffast-math and without FP contraction (the Makefile rule), like llama.cpp's CPU build.
- *
- * @status complete
- * @issues None
- * @todo None
  */
 #ifndef PN_KLD_MATH_H
 #define PN_KLD_MATH_H

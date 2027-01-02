@@ -4,6 +4,9 @@
  * @file moltra_kld.c
  * @brief llama-perplexity --kl-divergence on one CUDA die: a dense Qwen2 / Qwen3 GGUF through the batched on-die
  *        prefill (pn_llama_prefill_logits_cuda), the KL arithmetic of kld_math.c, llama.cpp's own base-file format.
+ * @status complete
+ * @issues None
+ * @todo None
  *
  *   usage: moltra-kld <model.gguf> --tokens FILE [--chunks N] --base-out BASE      (the reference model)
  *          moltra-kld <model.gguf> --base BASE [--chunks N]                          (a quantized arm)
@@ -19,10 +22,6 @@
  * (llama-perplexity --kl-divergence reads it too); --base reads one (from this tool or llama-perplexity
  * --kl-divergence-base) and prints llama-perplexity's statistics block. Weights are uploaded as f32
  * (PN_LLAMA_GPU_WEIGHTS=f32 unless set): an F16 / BF16 GGUF's values exactly.
- *
- * @status complete
- * @issues None
- * @todo None
  */
 #include <math.h>
 #include <stdint.h>
