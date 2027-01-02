@@ -27,7 +27,7 @@
 #define IKRES_MIX32_ENV "PN_IK_TT_MIX32" /* 1: every depth mix at three pieces throughout (kIrFlagMix32) */
 #define IKRES_MIX_CORES_ENV "PN_IK_TT_MIX_CORES"    /* members for a multi-query MIX: 1 (off) .. IKR_MAX_MEMBERS */
 #define IKRES_MIX_LIST_ENV "PN_IK_TT_MIX_CORE_LIST" /* the siblings' cores */
-#define IKRES_MIX_LIST_DEFAULT "82,83,84"           /* free beside every Inkling role (the dense 24 probe's) */
+#define IKRES_MIX_LIST_DEFAULT "82,83,84"           /* free beside every Inkling role */
 #define IKR_MAX_MEMBERS 4u                          /* FT_TT_OP_IKRES_MAX_QUERIES */
 
 struct pn_tt_ikres {

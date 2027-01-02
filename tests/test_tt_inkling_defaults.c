@@ -7,7 +7,8 @@
  *     (PN_TT_GROUP_PULL=2), streaming reads, 84 register windows and the experts over 3 DRAM banks
  *     (PN_TT_MOE_EXPERT_BANKS=3), the attention over 24 members (PN_IK_TT_ATTN_SPLIT=3), one TLB window a
  *     core (FT_TT_UDRV_ONE_BANK=1), the experts' row-0 A reads (PN_TT_MOE_A_ROW0=1) and 72 expert members
- *     (PN_TT_MOE_CORE_LIST, 72 distinct cores clear of ikattn's) and the row-0 tanh gates (PN_TT_GATE_ROW0=1) are
+ *     (PN_TT_MOE_CORE_LIST, 72 distinct cores clear of ikattn's), the row-0 tanh gates (PN_TT_GATE_ROW0=1) and the
+ *     mixes over 4 ikres cores (PN_IK_TT_MIX_CORES=4, the siblings' 82-84 none of the experts') are
  *     set; the bridge arms with
  *     the card scale;
  *   - an operator's own value wins (=0 stays 0);
@@ -45,7 +46,7 @@ static const char *const k_vars[] = { "PN_TT_MOE_PULL", "PN_TT_GROUP_PULL", "FT_
                                       "FT_TT_UDRV_REGISTER_WINDOWS", "PN_IK_TT_MOE_BRIDGE",
                                       "PN_TT_MOE_EXPERT_BANKS", "PN_IK_TT_ATTN_SPLIT", "FT_TT_UDRV_ONE_BANK",
                                       "PN_TT_MOE_A_ROW0", "PN_TT_MOE_CORE_LIST", "PN_IK_TT_REPLAY",
-                                      "PN_TT_PULLER_CORE", "PN_TT_GATE_ROW0" };
+                                      "PN_TT_PULLER_CORE", "PN_TT_GATE_ROW0", "PN_IK_TT_MIX_CORES" };
 
 /** `list` names 72 distinct cores below 140, none of ikattn's (50-57, 120-135). */
 static bool moe_cores_ok(const char *list)
@@ -102,6 +103,9 @@ static void test_unset(void)
     check(env_is("PN_TT_PULLER_CORE", "92") && !core_in_list(getenv("PN_TT_MOE_CORE_LIST"), 92u),
           "unset: the puller on core 92, none of the experts'");
     check(env_is("PN_TT_GATE_ROW0", "1"), "unset: the tanh gates on row 0 only");
+    check(env_is("PN_IK_TT_MIX_CORES", "4") && !core_in_list(getenv("PN_TT_MOE_CORE_LIST"), 82u) &&
+              !core_in_list(getenv("PN_TT_MOE_CORE_LIST"), 83u) && !core_in_list(getenv("PN_TT_MOE_CORE_LIST"), 84u),
+          "unset: the mixes over 4 ikres cores, the siblings none of the experts'");
     check(pn_ik_tt_moe_bridge_on(1) == 1, "unset: the bridge arms with the card scale");
     check(pn_ik_tt_moe_bridge_on(0) == 0, "no card scale: no bridge");
 }
@@ -121,6 +125,7 @@ static void test_operator_wins(void)
     setenv("PN_IK_TT_REPLAY", "0", 1);
     setenv("PN_TT_PULLER_CORE", "89", 1);
     setenv("PN_TT_GATE_ROW0", "0", 1);
+    setenv("PN_IK_TT_MIX_CORES", "1", 1);
     pn_ik_tt_env_defaults();
     check(env_is("PN_TT_MOE_PULL", "0"), "PN_TT_MOE_PULL=0 kept");
     check(env_is("PN_TT_GROUP_PULL", "0"), "PN_TT_GROUP_PULL=0 kept");
@@ -133,6 +138,7 @@ static void test_operator_wins(void)
     check(env_is("PN_IK_TT_REPLAY", "0"), "PN_IK_TT_REPLAY=0 kept");
     check(env_is("PN_TT_PULLER_CORE", "89"), "PN_TT_PULLER_CORE kept");
     check(env_is("PN_TT_GATE_ROW0", "0"), "PN_TT_GATE_ROW0=0 kept");
+    check(env_is("PN_IK_TT_MIX_CORES", "1"), "PN_IK_TT_MIX_CORES=1 kept");
     check(pn_ik_tt_moe_bridge_on(1) == 0, "PN_IK_TT_MOE_BRIDGE=0: no bridge");
     setenv("PN_IK_TT_MOE_BRIDGE", "1", 1);
     check(pn_ik_tt_moe_bridge_on(1) == 1, "PN_IK_TT_MOE_BRIDGE=1: the bridge");
