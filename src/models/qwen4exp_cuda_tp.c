@@ -10,6 +10,12 @@
  * per exchange: it copies its own rows and pulls the partner's once the partner's launch for the
  * slot has started, so the partner has finished writing them. A source is next rewritten only
  * after the rank has passed a later exchange, which the partner reaches only after its pull.
+ * Decode-sized exchanges (at most FC_XCHG_POST_MAX_ROWS rows) take fc_xchg_post_2d instead: the
+ * partner posts into this die's sync word, so the wait is a local read; by default each rank
+ * pushes its rows into the partner's dst. That is safe because a rank reads an exchange's dst
+ * (core_f, y, hidf, mof) only between that exchange and its next one, and a rank pushes only
+ * after the partner has started its previous exchange; the stage hand-off reads y on its own
+ * die's stream.
  * A stage of more than two ranks (several boards) runs foundry's fc_xb_gather: peer writes inside
  * a board, mapped host memory between boards (one kernel per rank, counter-ordered as the pair's).
  * Otherwise (two contexts on one device, dies on two boards, uneven runs) the exchange goes
@@ -67,6 +73,17 @@ static int gather_xb(pn_q4c *g, int s, int slot, fc_buffer *const *src, fc_buffe
     return 0;
 }
 
+/* PN_QWEN4_XCHG_POST: 0 = fc_xchg_2d (the partner's flag polled over the link, its rows pulled),
+ * 1 = fc_xchg_post_2d pull, 2 = fc_xchg_post_2d push (default). */
+static int xchg_post_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("PN_QWEN4_XCHG_POST");
+        mode = e && e[0] >= '0' && e[0] <= '2' ? e[0] - '0' : 2;
+    }
+    return mode;
+}
+
 int pn_q4c_gather(pn_q4c *g, int s, int slot, fc_buffer *const *src, fc_buffer *const *dst, const int *width,
                   const int *off, int chunks, int row, int n) {
     if (g->n_rank == 1)
@@ -84,7 +101,20 @@ int pn_q4c_gather(pn_q4c *g, int s, int slot, fc_buffer *const *src, fc_buffer *
     const int width0 = width[0];
     const size_t wb = (size_t)width0 * sizeof(float), pitch = (size_t)(row / chunks) * sizeof(float);
     const size_t height = (size_t)n * (size_t)chunks;
-    for (int p = 0; p < 2; p++)
+    int post = height <= FC_XCHG_POST_MAX_ROWS && !pn_q4c_mk_on(g) ? xchg_post_mode() : 0;
+    for (int p = 0; post && p < 2; p++) {
+        pn_q4c_scratch *sc = &g->die[s][p].sc, *o = &g->die[s][1 - p].sc;
+        if (fc_xchg_post_2d_async(dst[p], dst[1 - p], (size_t)p * wb, (size_t)(1 - p) * wb, pitch,
+                                  src[p], src[1 - p], wb, wb, height, sc->sync, o->sync, slot,
+                                  post - 1, g->die[s][p].ctx) == 0)
+            continue;
+        if (p == 1) {   /* rank 0's half is queued: rank 1 must make the same call */
+            fprintf(stderr, "qwen4exp cuda: stage %d exchange %d refused on rank 1\n", s, slot);
+            return -1;
+        }
+        post = 0;   /* refused on rank 0 (the same shapes on both ranks): fc_xchg_2d for both */
+    }
+    for (int p = 0; !post && p < 2; p++)
         if (fc_xchg_2d_async(dst[p], (size_t)p * wb, (size_t)(1 - p) * wb, pitch, src[p], src[1 - p],
                              wb, wb, height, g->die[s][p].sc.sync, g->die[s][1 - p].sc.sync, slot,
                              g->die[s][p].ctx) != 0) {
