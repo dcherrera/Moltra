@@ -119,8 +119,9 @@ struct pn_ik_tt {
     pn_tt_ikres_buffer hist_a[PN_IK_MAX_SLOTS], hist_f[PN_IK_MAX_SLOTS];
     uint32_t ring_a[PN_IK_MAX_SLOTS], ring_f[PN_IK_MAX_SLOTS]; /* each ring's steps (its oldest row: steps % 3) */
     /* PN_IK_TT_CONV_STEP (default 1): a conv names its history rows by the ring's step count (the ikres counter form),
-     * so its parameter words are linear in the token (the dispatch replay's model); 0 the byte form; 2 RED: one step
-     * ahead (the rows rotate, the logits must differ). */
+     * so its parameter words are linear in the token (the dispatch replay's model); 0 the byte form; 2 RED: the ring
+     * moves two rows a step (the newest row read as an older one: the logits must differ; a constant offset would be
+     * the same ring relabelled). */
     int conv_step;
     pn_tt_activation in3s, msg4, msg_v[PN_IK_CTRL], head_x;
     /* PN_IK_TT_CTL=2 / 3 (build 19): a loop visit's FFN mix and its messages also to the pool (their pieces), the FFN
@@ -985,7 +986,7 @@ static const char *ik_tt_mix_pool(pn_ik_tt *t, const ik_tt_rows *rows, uint32_t 
 /* One conv ring step: the history rows oldest first ((steps + k) % 3), x over the oldest, then the ring moves on. */
 static int ik_tt_conv(pn_ik_tt *t, uint32_t cur, uint32_t out, int residual, const pn_tt_activation *x,
                       const pn_tt_ikres_buffer *taps, const pn_tt_ikres_buffer *hist, uint32_t *steps) {
-    const uint32_t at = *steps + (t->conv_step == 2 ? 1u : 0u);
+    const uint32_t at = t->conv_step == 2 ? 2u * *steps : *steps;
     uint32_t order[3];
 
     (*steps)++;
