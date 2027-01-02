@@ -304,3 +304,9 @@ tests/test_vocoder_ops_cuda
 tests/kokoro_cuda_check
 tests/kokoro_sessions_check
 tests/speech_sessions_bench
+tests/test_llama_rope_pairing
+tools/ppl/moltra-ppl
+tests/test_kld_math
+tests/test_kld_math.red
+tools/kld/moltra-kld
+tools/kld/kld_math.o

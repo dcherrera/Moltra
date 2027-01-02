@@ -419,7 +419,8 @@ int pn_llama_metal_upload(pn_model *model, char *err, size_t err_cap)
         snprintf(err, err_cap, "disabled by PN_METAL_DISABLE=1");
         return -1;
     }
-    if (!qw || !qw->is_quantized || model->metal || cfg->arch != PN_ARCH_QWEN3 || !cfg->qk_norm ||
+    if (!qw || !qw->is_quantized || model->metal || cfg->arch != PN_ARCH_QWEN3 ||
+        pn_arch_rope_type(cfg->arch) != PN_ROPE_NEOX || !cfg->qk_norm ||   /* the Metal RoPE is NEOX only */
         cfg->n_experts > 0 || !qw->gguf || !qw->gguf->mmap_base || model->forward != pn_llama_forward) {
         snprintf(err, err_cap, "the decoder is not a dense Qwen3 on the CPU path");
         return -1;

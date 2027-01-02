@@ -75,10 +75,11 @@ Implemented as a single SIMD kernel (`pn_vrms_norm_f32`). Default `eps = 1e-5`, 
 Applies learned rotation to Q and K vectors based on position:
 
 ```
-for each pair (i, i+1) in head:
+interleaved (Llama, Mistral, Mixtral):  pair (2i, 2i+1)
+NeoX (Qwen2, Qwen3):                     pair (i, i + head_dim/2)
     freq = 1.0 / (theta ^ (2i / head_dim))
     angle = pos * freq
-    q[i], q[i+1] = rotate(q[i], q[i+1], angle)
+    q[a], q[b] = rotate(q[a], q[b], angle)
 ```
 
 `rope_theta` defaults to 10000 (Llama). Qwen2.5 uses 1,000,000 for extended context.
@@ -162,7 +163,7 @@ The loader probes for merged format first, falls back to split.
 | GGUF key prefix | `llama.*` | `qwen2.*` | `llama.*` | `llama.*` |
 | GGUF arch string | `llama` | `qwen2` | `mistral` | `llama` (detected via `expert_count`) |
 | RoPE theta | 10000 | 1000000 | 10000 | 10000 |
-| RoPE style | Interleaved | Interleaved | Interleaved | Interleaved |
+| RoPE style | Interleaved | NeoX | Interleaved | Interleaved |
 | Q/K/V weights | Separate | Separate | Separate | Separate |
 | FFN weights | Separate | Separate | Separate | Per-expert (merged or split) |
 | Tied embeddings | model-dependent | model-dependent | No | No |
@@ -181,7 +182,9 @@ Note: Mistral GGUFs use `llama.*` metadata keys (not `mistral.*`), but `general.
 | Attention | MHA (n_head == n_kv_head = 32) |
 | Tied embeddings | No (separate output.weight) |
 
-Phi-3 uses its own forward pass because the fused weight layout requires different matvec + split logic, and NeoX RoPE pairs elements differently from the interleaved style used by Llama/Qwen2/Mistral.
+Phi-3 uses its own forward pass because the fused weight layout requires different matvec + split logic.
+
+The RoPE pairing per architecture is one table, `pn_arch_rope_type()` (`src/core/rope_type.c`), copied from llama.cpp's `llama_model_rope_type()`: interleaved for Llama, Mistral and Mixtral (llama.cpp's converter permutes their q/k rows), NeoX for Qwen2, Qwen3 and Phi (their GGUFs keep the HF order). Every forward path reads it.
 
 ## Weight Storage
 

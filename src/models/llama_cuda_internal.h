@@ -46,6 +46,7 @@ typedef struct {
     llama_gpu_weight w_gate, w_up, w_down;
     fc_buffer *q_norm;      /* [head_dim] (on-die arm) */
     fc_buffer *k_norm;      /* [head_dim] (on-die arm) */
+    fc_buffer *bq, *bk, *bv;/* Qwen2 attention biases [q_rows] / [k_rows] (pn_llama_prefill_logits_cuda only) */
     fc_buffer *k_cache;     /* [n_kv_head][kv_cap][head_dim] fp32 (on-die arm) */
     fc_buffer *v_cache;
 } llama_gpu_layer;
@@ -57,6 +58,8 @@ typedef struct {
     fc_buffer *wf32;        /* one projection widened to f32 for the GEMM (largest weight) */
     fc_buffer *head_x, *head_y;   /* pn_llama_prefill_argmax_cuda: HEAD_ROWS normed rows, their logits */
     float *h_head;          /* those logits on the host */
+    fc_buffer *eval_x, *eval_y;   /* pn_llama_prefill_logits_cuda: eval_rows normed rows, their logits */
+    int eval_rows;
 } llama_gpu_batch;
 
 #define LLAMA_CUDA_KV_SETS_MAX 16   /* pn_llama_kv_sets' limit */
@@ -141,6 +144,8 @@ int  llama_gpu_matvec_nx(fc_cuda_ctx *ctx, const llama_gpu_weight *w, fc_buffer 
 int  llama_gpu_weight_has_nx(const llama_gpu_weight *w);
 /* Whether w's device rows are its dense values as stored (F32, F16, BF16): a row read back is exact. */
 int  llama_gpu_weight_row_exact(const llama_gpu_weight *w);
+/* Host row r of a dense (F32, F16, BF16) weight as f32 into out (cols floats). 0, or -1. */
+int  llama_gpu_host_row_f32(const pn_qweight *w, int r, float *out);
 /* Device row r of such a weight as f32 into out (cols floats); raw: cols * 2 bytes of scratch. 0, or -1. */
 int  llama_gpu_weight_row_f32(const llama_gpu_weight *w, int r, unsigned char *raw, float *out);
 pn_llama_gpu_format llama_gpu_format_from_env(void);

@@ -290,6 +290,7 @@ CFLAGS += -DPN_HAVE_ASR_CUDA
 
 PN_SRC = \
 	src/core/engine.c \
+	src/core/rope_type.c \
 	$(QWEN3_ASR_SRC) \
 	$(QWEN3_ASR_CUDA_SRC) \
 	$(QWEN3_ASR_METAL_SRC) \
@@ -1220,6 +1221,7 @@ TEST_RUNS_test_spec_grammar_draw_short = ./tests/test_spec_grammar_draw_short &&
 TEST_RUNS_test_bs_prefill_rr = QWEN35_BS_TURN_SHORTEST=0 ./tests/test_bs_prefill_rr && QWEN35_BS_TURN_SHORTEST=0 QWEN35_BS_PREFILL_RR_MS=50 ./tests/test_bs_prefill_rr && ./tests/test_bs_prefill_rr && QWEN35_BS_PREFILL_RR_MS=50 ./tests/test_bs_prefill_rr
 TEST_RUNS_test_think_flip_backlog = ./tests/test_think_flip_backlog && ./tests/test_think_flip_backlog --red
 TEST_RUNS_test_tt_timeline_e2e = ./tests/test_tt_timeline_e2e off && ./tests/test_tt_timeline_e2e on && ./tests/test_tt_timeline_e2e red && ./tests/test_tt_timeline_e2e full
+TEST_RUNS_test_kld_math = ./tests/test_kld_math && ! ./tests/test_kld_math.red > /dev/null
 TEST_RUNS_test_graph_capture_retry = ./tests/test_graph_capture_retry && ./tests/test_graph_capture_retry --latch
 TEST_RUNS_test_attn_ring_retry = ./tests/test_attn_ring_retry && ./tests/test_attn_ring_retry --latch
 TEST_RUNS_test_mtp_ring_clear = ./tests/test_mtp_ring_clear && ./tests/test_mtp_ring_clear --no-clear
@@ -2114,6 +2116,14 @@ tests/test_llama_bf16_load: tests/test_llama_bf16_load.c $(FOUNDRY)/tt/convert/f
 	$(CC) $(CFLAGS) -o $@ tests/test_llama_bf16_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_OBJ) $(FOUNDRY_OBJ) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+# RoPE pairing per arch (pn_arch_rope_type): a qwen2 twin (NEOX) = its permuted llama twin on every llama path.
+# Red: make ROPE_RED=1 tests/test_llama_rope_pairing (qwen2 interleaved again) must fail.
+tests/test_llama_rope_pairing: tests/test_llama_rope_pairing.c src/core/rope_type.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(CFLAGS) $(if $(ROPE_RED),-DPN_ROPE_TYPE_RED) -o $@ tests/test_llama_rope_pairing.c \
+		$(if $(ROPE_RED),src/core/rope_type.c,) $(FOUNDRY)/tt/convert/ft_gguf_write.c \
+		$(if $(ROPE_RED),$(filter-out %/rope_type.c.o,$(PN_OBJ)),$(PN_OBJ)) $(FOUNDRY_OBJ) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # Q8_0 at load (llama_q8_load.c) on a synthetic Qwen3: every row the reference quantizer, qmv within the bound.
 tests/test_llama_q8_load: tests/test_llama_q8_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_llama_q8_load.c $(FOUNDRY)/tt/convert/ft_gguf_write.c $(PN_OBJ) $(FOUNDRY_OBJ) \
@@ -2961,6 +2971,25 @@ tools/oracle/qwen36_oracle_dump: tools/oracle/qwen36_oracle_dump.c $(PN_OBJ) $(F
 tools/oracle/qwen36_oracle_compare: tools/oracle/qwen36_oracle_compare.c
 	$(CC) $(CFLAGS) -o $@ tools/oracle/qwen36_oracle_compare.c -lm
 
+# llama-perplexity's PPL through the serving path (pn_infer token by token: the CPU forward, or the CUDA dense forward
+# on a die); the log-softmax without -ffast-math.
+tools/ppl/moltra-ppl: tools/ppl/moltra_ppl.c $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tools/ppl/moltra_ppl.c \
+		$(PN_OBJ) $(FOUNDRY_OBJ) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
+# llama-perplexity --kl-divergence on one CUDA die (tools/kld): the KL arithmetic with the oracle's strict FP flags
+# (llama.cpp's CPU rounding), linked without -ffast-math; a USE_CUDA=1 build (without CUDA it only says so).
+tools/kld/moltra-kld: tools/kld/moltra_kld.c tools/kld/kld_math.c tools/kld/kld_math.h $(PN_OBJ) $(FOUNDRY_OBJ) $(ALL_HDR)
+	$(CC) $(ORACLE_CFLAGS) -c -o tools/kld/kld_math.o tools/kld/kld_math.c
+	$(CC) $(ORACLE_LINK_CFLAGS) -fno-fast-math -ffp-contract=off -o $@ tools/kld/moltra_kld.c tools/kld/kld_math.o \
+		$(PN_OBJ) $(FOUNDRY_OBJ) -lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+	rm -f tools/kld/kld_math.o
+
+# The KL arithmetic against independent formulas; the red build (the KL term's sign flipped) must fail.
+tests/test_kld_math: tests/test_kld_math.c tools/kld/kld_math.c tools/kld/kld_math.h
+	$(CC) $(ORACLE_CFLAGS) -o $@ tests/test_kld_math.c tools/kld/kld_math.c -lm
+	$(CC) $(ORACLE_CFLAGS) -DKLD_RED=1 -o $@.red tests/test_kld_math.c tools/kld/kld_math.c -lm
+
 test-fttw-oracle: tests/test_fttw_oracle
 	mkdir -p build && ./tests/test_fttw_oracle
 	! PN_TILED_RED=1 ./tests/test_fttw_oracle --red
@@ -3732,6 +3761,10 @@ tests/test_qwen3_asr_ingot: tests/test_qwen3_asr_ingot.c $(QWEN3_ASR_TINY_SRC) $
 # Live speech recognition (pn_asr_stream_*): the reference re-feed, wake mode, limits (tiny model, CPU).
 tests/test_qwen3_asr_stream: tests/test_qwen3_asr_stream.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_stream.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+# A dictation in segments: passes read only the audio since the last pause; the finish stays the offline text (tiny model, CPU).
+tests/test_qwen3_asr_segments: tests/test_qwen3_asr_segments.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_qwen3_asr_segments.c $(QWEN3_ASR_TINY_SRC) $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 # Pass rounds: three dictations on threads, their decoder rows stacked on the die (forced one at a time elsewhere),
 # each = alone byte for byte (tiny model).
