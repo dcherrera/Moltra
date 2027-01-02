@@ -79,6 +79,29 @@ static int gdn_recurrence_row(pn_q4c *g, pn_q4c_die *dv, const pn_q4c_layer_stat
     return rc;
 }
 
+/* Each row's fused GDN chain (pn_q4c_gdn_fused_row) on its own sequence's state: 0, or -1 when
+ * row 0's launch is refused (nothing launched: the caller runs the separate kernels). */
+static int gdn_fused_rows(pn_q4c *g, pn_q4c_die *dv, const pn_q4c_gdn *d, int p, int il, int n) {
+    pn_q4c_scratch *s = &dv->sc;
+    const size_t conv = (size_t)g->loc[dv->rank].conv, nv = (size_t)g->loc[dv->rank].nv;
+    const size_t vh = nv * (size_t)g->m->hp.ssm_state;
+    for (int t = 0; t < n; t++) {
+        fc_buffer *v[6] = { row_view(s->qkv, t, conv), row_view(s->alpha, t, nv),
+                            row_view(s->beta, t, nv), row_view(s->z, t, vh), row_view(s->ys, t, vh),
+                            row_view(s->core_l, t, vh) };
+        int rc = 0;
+        for (int i = 0; i < 6; i++)
+            rc |= v[i] ? 0 : -1;
+        if (rc == 0)
+            rc = pn_q4c_gdn_fused_row(g, dv, d, &g->seq[g->row_seq[t]].st[p][il], v[0], v[1], v[2],
+                                      v[3], v[4], v[5]);
+        free_views(v, 6);
+        if (rc != 0)
+            return t == 0 ? -1 : -2;   /* -2: a later row refused after earlier rows ran */
+    }
+    return 0;
+}
+
 int pn_q4c_gdn_core_rows(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     const pn_q4c_gdn *d = &g->layers[p][il].gdn;
@@ -87,6 +110,11 @@ int pn_q4c_gdn_core_rows(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     const int S = hp->ssm_state, nk = g->loc[dv->rank].nk, nv = g->loc[dv->rank].nv;
     if (pn_q4c_gdn_proj(g, c, d, s, n) != 0)
         return -1;
+    if (!g->v_snap && pn_q4c_gdn_fused_on(g, dv)) {   /* a verify keeps each row's states: not then */
+        const int rc = gdn_fused_rows(g, dv, d, p, il, n);
+        if (rc != -1)
+            return rc ? -1 : 0;
+    }
     /* beta, alpha and each row's qkv feed one of these; rows are different sequences (a verify
      * snapshot reads a row's conv state back, so not then) */
     const int wide = !g->v_snap;
