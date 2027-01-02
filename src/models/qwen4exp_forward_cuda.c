@@ -65,6 +65,7 @@ static fc_buffer *zeros(fc_cuda_ctx *ctx, size_t bytes) {
 static size_t max_sz(size_t a, size_t b) { return a > b ? a : b; }
 
 #define Q4C_N_SCRATCH 46
+#define Q4C_PART_ROWS 4   /* attention split partials for this many decode rows (one QSA launch) */
 
 /* The plain scratch buffers of s in a fixed order (scratch_alloc sizes them in it). */
 static void scratch_list(pn_q4c_scratch *s, fc_buffer ***out) {
@@ -133,7 +134,8 @@ static int scratch_alloc(pn_q4c *g, pn_q4c_die *dv) {
         n * (size_t)L->conv * F, n * vh * F, n * vh * F, n * vh * F, n * vh * F, n * 2 * nq * F,
         n * nq * F, n * nq * F, n * nkv * F, n * nkv * F, n * (size_t)hp->idx_head_dim * F,
         n * (size_t)hp->idx_n_head * (size_t)hp->idx_head_dim * F, sr * ld * F,
-        sr * budget * sizeof(int), sizeof(int), sp * F, sp * F, sp * hd * F,
+        sr * budget * sizeof(int), sizeof(int), Q4C_PART_ROWS * sp * F, Q4C_PART_ROWS * sp * F,
+        Q4C_PART_ROWS * sp * hd * F,
         n * (size_t)hp->n_expert * F, n * ku * sizeof(int), n * ku * F,
         n * max_sz(ffl, (size_t)L->sff) * F, n * max_sz(ffl, (size_t)L->sff) * F,
         (size_t)L->out * F, n * e * F, sizeof(int),
