@@ -91,10 +91,10 @@ jobs:
     container: ubuntu:26.04
     timeout-minutes: 40
     steps:
-      - name: Tools (gcc 15, make, git, OpenBLAS headers)
+      - name: Tools (gcc 15, libc and OpenBLAS headers, make, git)
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends gcc-15 make git ca-certificates libopenblas-dev perl
+          apt-get install -y --no-install-recommends gcc-15 libc6-dev make git ca-certificates libopenblas-dev perl
 
       - uses: actions/checkout@v4
         with:

@@ -125,9 +125,10 @@ static int call_as(const char *principal, int admin, call_kind kind, mr_registry
     return status;
 }
 
-static int not_yours(int status, const char *resp)
+/* *resp is read here, after `status`'s call has set it: an argument `resp` could be read first. */
+static int not_yours(int status, char *const *resp)
 {
-    return status == 403 && resp && strstr(resp, "\"session_not_yours\"");
+    return status == 403 && *resp && strstr(*resp, "\"session_not_yours\"");
 }
 
 /* ── A. the table ─────────────────────────────────────────────────────────── */
@@ -285,23 +286,23 @@ static void test_handlers_arm(mr_registry *reg, const char *model)
     snprintf(body, sizeof(body), "{\"model\":\"%s\",\"session_id\":\"t-h\",\"max_tokens\":2,"
              "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}", model);
     st = call_as(BOB, 0, CALL_CHAT, reg, body, &resp);
-    CHECK(not_yours(st, resp), "chat by another person: 403 session_not_yours");
+    CHECK(not_yours(st, &resp), "chat by another person: 403 session_not_yours");
     free(resp);
     snprintf(body, sizeof(body), "{\"name\":\"%s\",\"session_id\":\"t-h\",\"blob\":\"AAAA\","
              "\"tokens\":[1,2]}", model);
     st = call_as(BOB, 0, CALL_RESTORE, reg, body, &resp);
-    CHECK(not_yours(st, resp), "restore by another person: 403");
+    CHECK(not_yours(st, &resp), "restore by another person: 403");
     free(resp);
     snprintf(body, sizeof(body), "{\"name\":\"%s\",\"session_id\":\"t-h\"}", model);
     st = call_as(BOB, 1, CALL_EXPORT, reg, body, &resp);
-    CHECK(not_yours(st, resp), "export by another person (an admin too): 403");
+    CHECK(not_yours(st, &resp), "export by another person (an admin too): 403");
     free(resp);
     st = call_as(DAVID, 1, CALL_EXPORT, reg, body, &resp);
     CHECK(st == 400 && strstr(resp, "session_export_unsupported"),
           "export by the owner passes the check (the fake arch then refuses)");
     free(resp);
     st = call_as(BOB, 0, CALL_RELEASE, reg, body, &resp);
-    CHECK(not_yours(st, resp), "release by another person: 403");
+    CHECK(not_yours(st, &resp), "release by another person: 403");
     free(resp);
     st = call_as(DAVID, 1, CALL_RELEASE, reg, body, NULL);
     e = mr_acquire(reg, model);
@@ -313,7 +314,7 @@ static void test_handlers_arm(mr_registry *reg, const char *model)
 
     snprintf(body, sizeof(body), "{\"name\":\"%s\",\"session_id\":\"t-old\"}", model);
     st = call_as(BOB, 0, CALL_EXPORT, reg, body, &resp);
-    CHECK(not_yours(st, resp), "an unbound session: export by a non-admin refused");
+    CHECK(not_yours(st, &resp), "an unbound session: export by a non-admin refused");
     free(resp);
     st = call_as(DAVID, 1, CALL_EXPORT, reg, body, &resp);
     CHECK(st == 400 && strstr(resp, "session_export_unsupported"), "an admin passes");
@@ -558,7 +559,7 @@ static void test_export_with_release(mr_registry *reg, mr_entry *e)
           chat_as(reg, DAVID, 1, "t-x2") == 200 && chat_as(reg, DAVID, 1, "t-x3") == 200 &&
           seats_of(e, DAVID) == 4, "david opens 4 sessions: every slot held");
     CHECK(chat_as(reg, DAVID, 1, "t-new") == 429, "a new session: 429 session capacity");
-    CHECK(not_yours(call_as(BOB, 0, CALL_EXPORT, reg, body, &resp), resp),
+    CHECK(not_yours(call_as(BOB, 0, CALL_EXPORT, reg, body, &resp), &resp),
           "bob's export with release: 403");
     free(resp);
     CHECK(sid_call(reg, DAVID, 1, CALL_EXPORT, "t-xr", NULL) == 200, "and t-xr is still live");
@@ -605,13 +606,13 @@ static void test_single_user_path(const char *model)
     CHECK(chat_as(&reg, DAVID, 1, "t-sd") == 200, "david's chat opens t-sd");
     CHECK(seats_of(e, DAVID) == 1, "david holds a seat on it");
     CHECK(chat_as(&reg, BOB, 0, "t-sd") == 403, "bob's chat on t-sd: 403");
-    CHECK(not_yours(sid_call(&reg, BOB, 0, CALL_EXPORT, "t-sd", &resp), resp), "bob's export: 403");
+    CHECK(not_yours(sid_call(&reg, BOB, 0, CALL_EXPORT, "t-sd", &resp), &resp), "bob's export: 403");
     free(resp);
     CHECK(sid_call(&reg, DAVID, 1, CALL_EXPORT, "t-sd", &resp) == 200 && strstr(resp, "blob_b64"),
           "david's export: 200 with the blob");
     rb = restore_body(resp, "t-sd");
     free(resp);
-    CHECK(rb && not_yours(call_as(BOB, 0, CALL_RESTORE, &reg, rb, &resp), resp),
+    CHECK(rb && not_yours(call_as(BOB, 0, CALL_RESTORE, &reg, rb, &resp), &resp),
           "bob's restore into t-sd: 403");
     free(resp);
     free(rb);
@@ -622,7 +623,7 @@ static void test_single_user_path(const char *model)
           "david restores it as t-sd2: 200 (binds t-sd2)");
     free(rb);
     CHECK(chat_as(&reg, BOB, 0, "t-sd2") == 403, "t-sd2 is david's");
-    CHECK(not_yours(sid_call(&reg, BOB, 0, CALL_RELEASE, "t-sd", &resp), resp),
+    CHECK(not_yours(sid_call(&reg, BOB, 0, CALL_RELEASE, "t-sd", &resp), &resp),
           "bob's release of t-sd: 403");
     free(resp);
     CHECK(sid_call(&reg, DAVID, 1, CALL_RELEASE, "t-sd", NULL) == 200 &&
@@ -633,7 +634,7 @@ static void test_single_user_path(const char *model)
     CHECK(chat_as(&reg, NULL, 0, "t-plain") == 200 &&
           sid_call(&reg, NULL, 0, CALL_EXPORT, "t-plain", NULL) == 200,
           "no principal (plain serve): chat and export as before");
-    CHECK(not_yours(sid_call(&reg, BOB, 0, CALL_EXPORT, "t-plain", &resp), resp),
+    CHECK(not_yours(sid_call(&reg, BOB, 0, CALL_EXPORT, "t-plain", &resp), &resp),
           "a session opened with no principal: a non-admin's export refused");
     free(resp);
     CHECK(sid_call(&reg, DAVID, 1, CALL_EXPORT, "t-plain", NULL) == 200, "an admin's export: 200");
