@@ -276,6 +276,7 @@ static int draft_sync(const int *draft, int nd, const uint32_t *out, int n, int 
 }
 
 #define VERIFY_MAX 256   /* draft rows per verify pass */
+#define DRAFT_POOR 4     /* two later verify passes in a row that keep fewer draft tokens end the draft (then steps) */
 
 /* qwen3_asr_pass.h. The prefix is the last pass's text re-encoded, so its ids may split the bytes otherwise. */
 int pn_asr_draft_after_prefix(pn_model *m, const int *draft, int nd, const uint32_t *pre, int np)
@@ -307,8 +308,9 @@ int pn_asr_draft_after_prefix(pn_model *m, const int *draft, int nd, const uint3
  * prompt's (qwen3_asr_cache.h): the state rewinds to them and only the rest is prefilled. With a draft (token ids
  * the text likely reads after the prompt, which ends on the live prefix's n_prefix token rows) the prefill's own
  * batched pass (the decoder's verify) checks the draft's rows appended to the prompt's, so the tokens the last pass
- * wrote cost no steps; later misses check the rest in batched passes. Every token kept is the argmax after the
- * tokens before it, so the text is the greedy decode's; a miss steps until the draft is found again. With
+ * wrote cost no steps; later misses check the rest in batched passes, until two in a row keep fewer than
+ * DRAFT_POOR. Every token kept is the argmax after the tokens before it, so the text is the greedy decode's; a
+ * miss steps until the draft is found again. With
  * check_prefix the same pass checks the prefix: *agreed = how many leading prefix tokens are the greedy one after
  * the rows before them (-1: not checked); all of them = the prompt's text is what the plain decode would write.
  * out (max_new ids, NULL = none) gets the tokens generated; *drafted = tokens taken from the draft. Returns tokens
@@ -395,7 +397,7 @@ static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok
     uint32_t *rows = with_draft ? malloc((VERIFY_MAX + 1) * sizeof(uint32_t)) : NULL;
     int *am = with_draft ? malloc((VERIFY_MAX + 1) * sizeof(int)) : NULL;
     with_draft = with_draft && rows && am;
-    int tok = !ok ? 0 : tok0 >= 0 ? tok0 : argmax(logits, dec.n_vocab), j = 0, known = 0;
+    int tok = !ok ? 0 : tok0 >= 0 ? tok0 : argmax(logits, dec.n_vocab), j = 0, known = 0, poor = 0;
     while (ok && n < max_new) {
         dump_step(steps, n, logits, dec.n_vocab);
         if (is_stop(hp, (uint32_t)tok) || emit(m, raw, fn, user, tok) != 0)
@@ -431,6 +433,11 @@ static int decode(pn_model *m, pn_state *st, const pn_asr_hparams *hp, const tok
                 *drafted += i;
                 tok = am[i];   /* the greedy token after the last kept row */
                 j += i;
+#if !(defined(PN_ASR_SEG_RED) && PN_ASR_SEG_RED == 3)   /* red: check a missing draft to the end */
+                poor = i < b && i < DRAFT_POOR ? poor + 1 : 0;
+                if (poor >= 2)
+                    with_draft = 0;   /* a draft that keeps missing costs a batched pass a token or two: step */
+#endif
                 if (stop)
                     break;
                 continue;
@@ -776,6 +783,56 @@ int pn_asr_finish(pn_model *model, pn_state *state, const float *pcm, size_t n, 
                   const pn_asr_opts *opts, pn_asr_cache *cache, const int *draft, int nd, pn_asr_result *out)
 {
     return transcribe_all(model, state, pcm, n, sample_rate, opts, NULL, NULL, cache, draft, nd, out);
+}
+
+int pn_asr_prime(pn_model *model, pn_state *state, const float *pcm16k, size_t n, const pn_asr_opts *opts,
+                 pn_asr_cache *cache, int windows)
+{
+    const pn_qwen3_asr_model *a = model ? model->asr : NULL;
+    if (!a || !state || !pcm16k || !cache || windows < 1)
+        return -1;
+    const pn_asr_hparams *hp = &a->hp;
+    int per = PN_ASR_CHUNK_TOKENS * (hp->window_frames / hp->chunk_frames), rows = windows * per;
+    const float *emb = NULL;
+    float *own = NULL, *logits = NULL;
+    int n_audio = 0, stable = 0, audio_at = 0, rc = -1;
+    tok_list t = { 0 };
+    pn_asr_decoder dec = { 0 };
+    if (features(a, pcm16k, n, cache, &emb, &own, &n_audio, &stable) != 0 || n_audio < rows ||
+        build_prompt(model, hp, rows, opts, &t, &audio_at) != 0)
+        goto out;
+    int end = audio_at + rows, keep = pn_asr_cache_keep(cache, state, t.v, audio_at, stable);
+    keep = keep < end ? keep : end;
+    state->asr_tag = 0;   /* tagged again once the rows are in */
+    if (keep == end) {
+        state->pos = end;
+    } else {
+        unsigned char *use = calloc((size_t)end, 1);
+        logits = malloc((size_t)model->config.n_vocab * sizeof(float));
+        if (!use || !logits || pn_asr_decoder_cpu(&dec, model, state) != 0) {
+            free(use);
+            goto out;
+        }
+        memset(use + audio_at, 1, (size_t)rows);
+        int skip = keep > audio_at ? keep - audio_at : 0;
+        if (keep > 0)
+            state->pos = keep;
+        int ok = (keep > 0 || dec.reset(dec.ctx) == 0) &&
+                 dec.prefill(dec.ctx, t.v + keep, emb + (size_t)skip * (size_t)dec.d_model, use + keep, end - keep,
+                             logits, NULL) == 0;
+        free(use);
+        pn_asr_decoder_close(&dec);
+        if (!ok)
+            goto out;
+    }
+    if (getenv("PN_ASR_TRACE"))
+        pn_logf("qwen3-asr prime: %d windows, %d rows kept, %d prefilled\n", windows, keep, end - keep);
+    rc = pn_asr_cache_decoded(cache, state, t.v, audio_at, rows);
+out:
+    free(logits);
+    free(own);
+    free(t.v);
+    return rc;
 }
 
 int pn_asr_last_verify_passes(void)

@@ -11,11 +11,12 @@
  * slot has started, so the partner has finished writing them. A source is next rewritten only
  * after the rank has passed a later exchange, which the partner reaches only after its pull.
  * Decode-sized exchanges (at most FC_XCHG_POST_MAX_ROWS rows) take fc_xchg_post_2d instead: the
- * partner posts into this die's sync word, so the wait is a local read; by default each rank
- * pushes its rows into the partner's dst. That is safe because a rank reads an exchange's dst
- * (core_f, y, hidf, mof) only between that exchange and its next one, and a rank pushes only
- * after the partner has started its previous exchange; the stage hand-off reads y on its own
- * die's stream.
+ * partner posts into this die's sync word, so the wait is a local read; by default the rank then
+ * pulls the partner's rows, as fc_xchg_2d does. The push form (each rank writes its rows into the
+ * partner's dst, `PN_QWEN4_XCHG_POST=2`) is not the default: it relies on the partner's peer
+ * writes landing before its posted flag, and 2 of 7 engine gates on it saw the same 4 of 16 batched
+ * rows a few ULP off. (Its dst reads are in order: a rank reads an exchange's dst only between
+ * that exchange and its next one, and pushes only after the partner started its previous one.)
  * A stage of more than two ranks (several boards) runs foundry's fc_xb_gather: peer writes inside
  * a board, mapped host memory between boards (one kernel per rank, counter-ordered as the pair's).
  * Otherwise (two contexts on one device, dies on two boards, uneven runs) the exchange goes
@@ -74,12 +75,12 @@ static int gather_xb(pn_q4c *g, int s, int slot, fc_buffer *const *src, fc_buffe
 }
 
 /* PN_QWEN4_XCHG_POST: 0 = fc_xchg_2d (the partner's flag polled over the link, its rows pulled),
- * 1 = fc_xchg_post_2d pull, 2 = fc_xchg_post_2d push (default). */
+ * 1 = fc_xchg_post_2d pull (default), 2 = fc_xchg_post_2d push. */
 static int xchg_post_mode(void) {
     static int mode = -1;
     if (mode < 0) {
         const char *e = getenv("PN_QWEN4_XCHG_POST");
-        mode = e && e[0] >= '0' && e[0] <= '2' ? e[0] - '0' : 2;
+        mode = e && e[0] >= '0' && e[0] <= '2' ? e[0] - '0' : 1;
     }
     return mode;
 }

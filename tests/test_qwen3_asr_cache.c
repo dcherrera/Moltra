@@ -244,6 +244,7 @@ static void test_stream(const float *x)
 int main(void)
 {
     char path[256];
+    setenv("PN_ASR_SEGMENTS", "0", 1);   /* the whole-audio re-feed (test_qwen3_asr_segments covers segments) */
     mkdir("build", 0755);
     mkdir(DIR, 0755);
     snprintf(path, sizeof path, "%s/tiny-qwen3asr.gguf", DIR);

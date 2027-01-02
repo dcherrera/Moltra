@@ -7,6 +7,7 @@
  *         are byte-identical to that dictation run alone. CUDA build (one die, the row-invariant prefill): their
  *         decoder rows really run stacked (the largest stacked call holds 2 or more sequences). CPU / Metal builds:
  *         the gang is forced (PN_ASR_GANG=1: the calls run one at a time on the runner), which checks the rounds.
+ *         A thread that comes while one member holds a young round for a whole dictation joins that round.
  * @status Done.
  * @issues None
  * @todo   None
@@ -14,7 +15,8 @@
  * Red proofs: CUDA -DPN_LLAMA_CUDA_RED=12 (a stacked call attends every segment on the first sequence's KV) and
  * =13 (every stacked step at the first sequence's position) fail it; -DPN_ASR_GANG_RED=1 (a step runs only its
  * first call and marks the rest done) fails it on every build; =2 (stacked encoders all on the first clip's mel)
- * fails it where encoders stack (the die, with PN_ASR_CUDA_GEMM=rows, which the test sets).
+ * fails it where encoders stack (the die, with PN_ASR_CUDA_GEMM=rows, which the test sets); =3 (no one joins a running
+ * round) fails the join.
  * Threads: three dictation threads (fixed) plus the gang's one runner; no child processes.
  */
 #include <math.h>
@@ -138,6 +140,90 @@ static void *dictate(void *arg)
     return NULL;
 }
 
+/* A thread that comes during a round joins it: A holds one round for a whole dictation (pass after pass); B enters
+ * once A is in and runs one pass. B's pass ends while A is still in its round. */
+static pthread_mutex_t g_join_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_join_cv = PTHREAD_COND_INITIALIZER;
+static int g_a_in, g_b_done, g_a_saw_b;
+
+typedef struct {
+    asr_gang *gang;
+    pn_state *st;
+    const float *x;
+    size_t n;
+    int err;
+} join_arg;
+
+static void *long_member(void *arg)
+{
+    join_arg *a = arg;
+    pn_asr_stream_opts so = { PN_ASR_STREAM_DICTATE, 1.0, 0 };
+    char err[128] = "";
+    asr_gang_enter(a->gang);
+    pn_asr_stream *s = pn_asr_stream_open(g_m, a->st, SR, &g_opts, &so, err, sizeof err);
+    pthread_mutex_lock(&g_join_mu);
+    g_a_in = 1;
+    pthread_cond_broadcast(&g_join_cv);
+    pthread_mutex_unlock(&g_join_mu);
+    a->err = !s;
+    for (size_t at = 0; s && at + STEP <= a->n; at += STEP) {
+        a->err |= pn_asr_stream_push(s, a->x + at, STEP) < 0;
+        pthread_mutex_lock(&g_join_mu);
+        int b = g_b_done;
+        pthread_mutex_unlock(&g_join_mu);
+        if (b) {
+            g_a_saw_b = 1;   /* B's pass ended inside A's round */
+            break;
+        }
+    }
+    pn_asr_stream_close(s);
+    asr_gang_leave(a->gang);
+    return NULL;
+}
+
+static void *joiner(void *arg)
+{
+    join_arg *a = arg;
+    pthread_mutex_lock(&g_join_mu);
+    while (!g_a_in)
+        pthread_cond_wait(&g_join_cv, &g_join_mu);
+    pthread_mutex_unlock(&g_join_mu);
+    pn_asr_stream_opts so = { PN_ASR_STREAM_DICTATE, 1.0, 0 };
+    char err[128] = "";
+    asr_gang_enter(a->gang);
+    pn_asr_stream *s = pn_asr_stream_open(g_m, a->st, SR, &g_opts, &so, err, sizeof err);
+    int u = s ? pn_asr_stream_push(s, a->x, SR) : -1;   /* 1 s: one pass */
+    pn_asr_stream_close(s);
+    asr_gang_leave(a->gang);
+    a->err = u != 1;
+    pthread_mutex_lock(&g_join_mu);
+    g_b_done = 1;
+    pthread_mutex_unlock(&g_join_mu);
+    return NULL;
+}
+
+static void test_join(asr_gang *g, pn_state *sa, pn_state *sb, const float *xa, size_t na, const float *xb)
+{
+    asr_gang_set_wait_us(g, 1000000);
+    join_arg a = { g, sa, xa, na, 0 }, b = { g, sb, xb, SR, 0 };
+    pthread_t ta, tb;
+    int ra = pthread_create(&ta, NULL, long_member, &a) == 0;
+    int rb = pthread_create(&tb, NULL, joiner, &b) == 0;
+    if (ra)
+        pthread_join(ta, NULL);
+    if (!ra) {   /* B waits for A: let it go */
+        pthread_mutex_lock(&g_join_mu);
+        g_a_in = 1;
+        pthread_cond_broadcast(&g_join_cv);
+        pthread_mutex_unlock(&g_join_mu);
+    }
+    if (rb)
+        pthread_join(tb, NULL);
+    printf("  join: B's pass %s inside A's round\n", g_a_saw_b ? "ended" : "did not end");
+    check(ra && rb && !a.err && !b.err && g_a_saw_b,
+          "a thread that comes during a young round joins it (one member's long chain does not hold it)");
+}
+
 int main(void)
 {
     char path[256];
@@ -216,6 +302,8 @@ int main(void)
         for (int i = 0; i < N_DICT; i++)
             transcript_free(&ganged[i].out);
     }
+    if (g)
+        test_join(g, st[0], st[1], x[0], n[0], x[1]);
     for (int i = 0; i < N_DICT; i++) {
         transcript_free(&alone[i].out);
         free(x[i]);
