@@ -118,6 +118,7 @@ int pn_qwen4exp_cuda_set_megak(pn_q4c *g, int on) {
     pn_q4c_gr_flush(g);
     struct pn_q4c_megak *M = g->megak;
     M->on = on && M->eligible && mk_available(g);
+    pn_q4c_q80_run_apply(g);   /* megakernel passes run the exact Q8_0 order */
     return M->on;
 }
 

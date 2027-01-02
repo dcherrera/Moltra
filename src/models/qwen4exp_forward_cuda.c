@@ -736,6 +736,7 @@ pn_qwen4exp_cuda *pn_qwen4exp_cuda_new(const pn_qwen4exp_model *m, const pn_qwen
     if (pn_q4c_tp_init(g) != 0 || pn_q4c_slog_open(g) != 0 || pn_q4c_gr_init(g) != 0 ||
         pn_q4c_dx_init(g) != 0)
         goto fail;
+    pn_q4c_q80_run_apply(g);
     g->n_seq = 1;
     g->sq = &g->seq[0];
     for (int s = 0; s < g->n_stage; s++)

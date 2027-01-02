@@ -643,6 +643,12 @@ int pn_q4c_matvec_n(fc_cuda_ctx *ctx, const pn_q4c_weight *w, fc_buffer *x, fc_b
 int pn_q4c_matvec_parts(const struct pn_qwen4exp_cuda *g, fc_cuda_ctx *ctx, int np,
                         const pn_q4c_weight *const *w, fc_buffer *x, fc_buffer *const *out, int n);
 
+/** The Q8_0 matvec order on every context of g (foundry fc_cuda_set_q80_run): the run order (the
+ * block scale once per lane's 4-weight run; not bit-exact with the exact order) when
+ * PN_QWEN4_Q80_RUN is on (PN_Q4C_Q80_RUN_DEFAULT when unset) and megakernels are off, else the
+ * exact order. Called at the forward's start and whenever megakernels switch. */
+void pn_q4c_q80_run_apply(struct pn_qwen4exp_cuda *g);
+
 /* Batched rows (qwen4exp_cuda_slots.c), shared by the batched step, the verify and the MTP. */
 /** The position of batched row t: g->row_pos[t], else its sequence's length. */
 int pn_q4c_row_pos(const struct pn_qwen4exp_cuda *g, int t);

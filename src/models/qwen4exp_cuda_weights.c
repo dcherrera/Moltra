@@ -262,6 +262,36 @@ int pn_q4c_matvec_n(fc_cuda_ctx *ctx, const pn_q4c_weight *w, fc_buffer *x, fc_b
     return -1;
 }
 
+/* PN_QWEN4_Q80_RUN (read once): 1 the run order, 0 the exact order. */
+#ifndef PN_Q4C_Q80_RUN_DEFAULT
+#define PN_Q4C_Q80_RUN_DEFAULT 0
+#endif
+void pn_q4c_q80_run_apply(pn_q4c *g) {
+    static int want = -1;
+    if (want < 0) {
+        const char *e = getenv("PN_QWEN4_Q80_RUN");
+        want = e && e[0] ? e[0] == '1' : PN_Q4C_Q80_RUN_DEFAULT;
+    }
+    const int on = want && !pn_q4c_mk_on(g);
+    int ok = 1;
+    for (int s = 0; s < g->n_stage; s++)
+        for (int p = 0; p < g->n_rank; p++)
+            ok &= fc_cuda_set_q80_run(g->die[s][p].ctx, on) == 0;
+    for (int i = 0; i < g->n_shard; i++)
+        if (g->shard[i].own_ctx)
+            ok &= fc_cuda_set_q80_run(g->shard[i].ctx, on) == 0;
+    if (!ok)   /* a PTX without the run kernels: every context keeps the exact order */
+        for (int s = 0; s < g->n_stage; s++)
+            for (int p = 0; p < g->n_rank; p++)
+                fc_cuda_set_q80_run(g->die[s][p].ctx, 0);
+    for (int i = 0; !ok && i < g->n_shard; i++)
+        if (g->shard[i].own_ctx)
+            fc_cuda_set_q80_run(g->shard[i].ctx, 0);
+    static int said = 0;
+    if (!said++)
+        fprintf(stderr, "qwen4exp cuda: Q8_0 matvecs in the %s order\n", on && ok ? "run" : "exact");
+}
+
 /* One launch for 2-4 Q8_0 weights of one x: one token (fc_matvec_q80_multi_ctx), or two token rows
  * (fc_matvec_q80_multi_nx_ctx: the batched step's 2-row groups at 3-4 seats; PN_QWEN4_MULTI2=0
  * launches those parts one by one). Each output has its own launch's bits.
