@@ -9,7 +9,7 @@
  * @issues None
  * @todo None
  *
- *   usage: moltra-ppl <model.gguf> --tokens FILE [--chunks N] [--cpu] [--hash]
+ *   usage: moltra-ppl <model.gguf> --tokens FILE [--chunks N] [--cpu] [--batched] [--hash]
  *
  * --tokens is a llama.cpp logits file or its head (the 8-byte magic, n_ctx, n_vocab, n_chunk, then n_ctx * n_chunk
  * int32 tokens): the text as llama-perplexity tokenized it. Per chunk: a fresh sequence, token 0 replaced by BOS
@@ -17,7 +17,8 @@
  * (log-softmax in double). Prints llama-perplexity's "Final estimate: PPL = X +/- E". --cpu loads cpu_only; a CUDA
  * build otherwise places the model on a die, with f32 weights unless PN_LLAMA_GPU_WEIGHTS says otherwise. --hash
  * also prints LOGITHASH, FNV-1a 64 over every position's logits bytes: two builds with the same hash gave the same
- * logits bit for bit.
+ * logits bit for bit. --batched (with --cpu): each chunk's rows in one batched prefill (pn_llama_verify, the pass
+ * pn_llama_prefill runs) instead of token by token.
  */
 #include <math.h>
 #include <stdint.h>
@@ -98,13 +99,14 @@ static double nll_of(const float *logits, int n, int target)
 int main(int argc, char **argv)
 {
     const char *model_path = NULL, *tokens_path = NULL;
-    int chunks = -1, cpu = 0, hash = 0;
+    int chunks = -1, cpu = 0, hash = 0, batched = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--tokens") && v) tokens_path = argv[++i];
         else if (!strcmp(a, "--chunks") && v) chunks = atoi(argv[++i]);
         else if (!strcmp(a, "--cpu")) cpu = 1;
         else if (!strcmp(a, "--hash")) hash = 1;
+        else if (!strcmp(a, "--batched")) batched = 1;
         else if (a[0] != '-' && !model_path) model_path = a;
         else {
             fprintf(stderr, "moltra-ppl: unknown argument %s\n", a);
@@ -112,7 +114,7 @@ int main(int argc, char **argv)
         }
     }
     if (!model_path || !tokens_path) {
-        fprintf(stderr, "usage: moltra-ppl <model.gguf> --tokens FILE [--chunks N] [--cpu] [--hash]\n");
+        fprintf(stderr, "usage: moltra-ppl <model.gguf> --tokens FILE [--chunks N] [--cpu] [--batched] [--hash]\n");
         return 2;
     }
     int n_ctx = 0, n_chunk = 0;
@@ -136,7 +138,11 @@ int main(int argc, char **argv)
         fprintf(stderr, "moltra-ppl: %s did not load\n", model_path);
         return 1;
     }
-    const char *where = "cpu";
+    if (batched && !cpu) {
+        fprintf(stderr, "moltra-ppl: --batched needs --cpu\n");
+        return 2;
+    }
+    const char *where = batched ? "cpu, batched prefill rows" : "cpu";
 #ifdef USE_CUDA
     if (pn_llama_model_gpu_loaded(model))
         where = pn_llama_cuda_attention_on_die(model) ? "cuda (attention on die)" : "cuda (host attention)";
@@ -147,20 +153,33 @@ int main(int argc, char **argv)
     uint64_t h = 0xcbf29ce484222325ull;
     double nll = 0, nll2 = 0, t1 = now_s();
     size_t count = 0;
+    const int n_vocab = model->config.n_vocab;
+    float *rows = batched ? malloc((size_t)(n_ctx - 1) * n_vocab * sizeof(float)) : NULL;
+    uint32_t *ids = malloc((size_t)n_ctx * sizeof(uint32_t));
+    if ((batched && !rows) || !ids) {
+        fprintf(stderr, "moltra-ppl: out of memory\n");
+        return 1;
+    }
     for (int c = 0; c < n_chunk; c++) {
         const int32_t *ct = tokens + (size_t)c * n_ctx;
         pn_state_reset(state);
+        for (int p = 0; p < n_ctx; p++)
+            ids[p] = p == 0 && add_bos ? bos : (uint32_t)ct[p];
+        if (batched && pn_llama_verify(model, ids, NULL, n_ctx - 1, state, rows) != 0) {
+            fprintf(stderr, "moltra-ppl: pn_llama_verify failed at chunk %d\n", c);
+            return 1;
+        }
         for (int p = 0; p < n_ctx - 1; p++) {
-            uint32_t tok = p == 0 && add_bos ? bos : (uint32_t)ct[p];
-            pn_output *o = pn_infer(model, state, tok);
-            if (!o || o->n != model->config.n_vocab) {
+            pn_output *o = batched ? NULL : pn_infer(model, state, ids[p]);
+            const float *lg = batched ? rows + (size_t)p * n_vocab : o ? o->data : NULL;
+            if (!lg || (o && o->n != n_vocab)) {
                 fprintf(stderr, "moltra-ppl: pn_infer failed at chunk %d position %d\n", c, p);
                 return 1;
             }
             if (hash)
-                h = fnv1a(h, o->data, (size_t)o->n * sizeof(float));
+                h = fnv1a(h, lg, (size_t)n_vocab * sizeof(float));
             if (p >= first) {
-                double v = nll_of(o->data, o->n, ct[p + 1]);
+                double v = nll_of(lg, n_vocab, ct[p + 1]);
                 nll += v;
                 nll2 += v * v;
                 count++;
@@ -179,6 +198,8 @@ int main(int argc, char **argv)
         printf("LOGITHASH %016llx (%d chunks)\n", (unsigned long long)h, n_chunk);
     pn_state_free(state);
     pn_model_free(model);
+    free(rows);
+    free(ids);
     free(tokens);
     return 0;
 }
