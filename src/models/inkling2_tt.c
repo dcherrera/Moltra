@@ -1797,6 +1797,12 @@ void pn_ik_tt_env_defaults(void) {
      * of every role's), in parallel, the same bytes as one descriptor. Bit-exact, 6.98 -> 7.27 tok/s (measured
      * 2027-01-02). */
     setenv("PN_IK_TT_MIX_CORES", "4", 0);
+    /* The attention descriptor's fixed costs (pn_tt_ikattn): only the blocks holding a live position tile run (the
+     * padded window's all-dead blocks skipped), the pre-ops' reads under one barrier, the Q / R / seed zeros and
+     * constants written once a residency. Bit-exact, 7.28 / 7.14 -> 7.57 / 7.56 tok/s (measured 2027-01-02). */
+    setenv("PN_IK_TT_ATTN_LIVE", "1", 0);
+    setenv("PN_IK_TT_ATTN_BATCH", "1", 0);
+    setenv("PN_IK_TT_ATTN_ONCE", "1", 0);
 }
 
 int pn_ik_tt_moe_bridge_on(int card_scale) {
