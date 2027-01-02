@@ -11,9 +11,9 @@
 #      pattern files (the ones this clone's guardrail pre-push hook uses, plus the clone's
 #      guardrails.extraPatterns); refuses to pass without them
 #   4. the build job: the `run: make ...` lines of .github/workflows/build.yml
-#   5. gcc 15 over everything 4 builds, with the Makefile's flags (GCC_WERROR=1 adds -Werror; its
-#      warnings are in build/gcc15/make.log the first time a file is compiled):
-#      scripts/gcc_shadow_cc.sh in a scratch checkout of HEAD, build/gcc15/tree
+#   5. gcc 15 over everything 4 builds, with the Makefile's flags (GCC_WERROR=1 adds -Werror, as the
+#      gcc15 CI job runs it; its warnings are in build/gcc15/make.log the first time a file is
+#      compiled): scripts/gcc15_check.sh in a scratch checkout of HEAD, build/gcc15/tree
 #
 #   scripts/pre_pr_check.sh [BASE]     # BASE default origin/main, fetched first
 #
@@ -76,32 +76,16 @@ if [ "${SKIP_TESTS:-}" != 1 ]; then
 fi
 
 step "5. gcc 15 over the build and the host tests"
-gcc=${SHADOW_GCC:-gcc-15}
-command -v "$gcc" >/dev/null || fail "no $gcc (macOS: brew install gcc)"
-foundry=${FOUNDRY:-$(if [ -f foundry/tensor/tensor.h ]; then echo "$ROOT/foundry"; else echo "$ROOT/../foundry"; fi)}
 tree="$ROOT/build/gcc15/tree"
 if [ -d "$tree" ]; then
 	git -C "$tree" checkout -q --detach "$(git rev-parse HEAD)"
 else
 	git worktree add -q --detach "$tree" HEAD
 fi
-log="$ROOT/build/gcc15/refusals.log"
-: >"$log"
-# The build job's first step: its make variables (PORTABLE=1 ...) and targets (the binary).
-first=$(printf '%s\n' "$cmds" | head -1 | tr ' ' '\n' | sed 1d)
-vars=$(printf '%s\n' "$first" | grep '^[A-Z_][A-Z0-9_]*=' | tr '\n' ' ')
-bins=$(printf '%s\n' "$first" | grep -v -e '^-' -e '=' | tr '\n' ' ')
-targets=$(printf 'pre-pr-targets:\n\t@echo $(HOST_TESTS)\n' |
-	make -s -C "$tree" -f Makefile -f - FOUNDRY="$foundry" pre-pr-targets)
-# shellcheck disable=SC2086 # one make variable or target per word
-(cd "$tree" && SHADOW_ONLY=1 SHADOW_LOG="$log" SHADOW_CACHE="$ROOT/build/gcc15/shadow" \
-	SHADOW_EXTRA="${GCC_WERROR:+-Werror}" \
-	make -B -k -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)" CC="$tree/scripts/gcc_shadow_cc.sh" \
-	FOUNDRY="$foundry" $vars $bins $targets) >"$ROOT/build/gcc15/make.log" 2>&1 || true
-if [ -s "$log" ]; then
-	cat "$log"
-	fail "gcc 15 refuses the files above (log: build/gcc15/make.log)"
-fi
-echo "pre-pr: gcc 15 ok ($($gcc --version | head -1))"
+# The scratch checkout has no submodules: this clone's Foundry and Ingot.
+FOUNDRY=${FOUNDRY:-$(if [ -f foundry/tensor/tensor.h ]; then echo "$ROOT/foundry"; else echo "$ROOT/../foundry"; fi)} \
+	INGOT_ROOT=${INGOT_ROOT:-$ROOT/third_party/ingot} LOG_DIR="$ROOT/build/gcc15" \
+	sh "$tree/scripts/gcc15_check.sh" "$tree" ||
+	fail "gcc 15 refuses the files above, or left targets unchecked (log: build/gcc15/make.log)"
 
 printf '\npre-pr: ok\n'

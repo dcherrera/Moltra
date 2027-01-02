@@ -40,7 +40,8 @@ void pn_ace_lm_meta_free(pn_ace_lm_meta *m)
 
 pn_ace_prompt_in pn_ace_lm_meta_prompt(const pn_ace_lm_meta *m)
 {
-    pn_ace_prompt_in p = { m->caption, m->lyrics, m->language, m->keyscale, m->timesig, m->bpm, m->duration_s, 0 };
+    pn_ace_prompt_in p = { .caption = m->caption, .lyrics = m->lyrics, .language = m->language, .key = m->keyscale,
+                           .time_sig = m->timesig, .bpm = m->bpm, .duration_s = m->duration_s };
     return p;
 }
 

@@ -24,7 +24,8 @@
 
 #ifdef USE_BLAS
 #if defined(__APPLE__)
-#include <Accelerate/Accelerate.h>
+#include <vecLib/cblas_new.h>   /* BLAS and vForce only: Accelerate.h's vector helpers do not build with gcc */
+#include <vecLib/vForce.h>
 #else
 #include <cblas.h>
 #endif

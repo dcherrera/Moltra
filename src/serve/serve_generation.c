@@ -1799,6 +1799,7 @@ static int sg_prefill_wide_ready(pn_model *model)
 #endif
 }
 
+#ifdef USE_CUDA   /* the wide pipeline only (sg_prefill_range_wide_rr) */
 /* Adapter: the model layer polls abort through a plain int(*)(void*), which is
  * what sg_should_abort_fn already is. It is called once per pipeline step,
  * before that step's chunk goes in, so it doubles as the round-robin pause
@@ -1834,6 +1835,7 @@ static int sg_wide_abort_poll(void *p)
     }
     return 0;
 }
+#endif
 
 /* Returns 1 if the wide pipeline ran the range (out_logits set to the last
  * position's logits, or NULL on abort), 0 if it refused and the caller must run

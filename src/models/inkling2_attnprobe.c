@@ -19,8 +19,10 @@
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC optimize("no-fast-math")
 #pragma GCC optimize("no-tree-vectorize")
-#endif
+#pragma GCC optimize("fp-contract=off")   /* gcc ignores the STDC pragma; -ffast-math would fuse */
+#else
 #pragma STDC FP_CONTRACT OFF
+#endif
 
 static float bf16_rne(float x) {
     uint32_t u;

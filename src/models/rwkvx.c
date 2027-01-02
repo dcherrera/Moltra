@@ -29,7 +29,10 @@
 
 #ifdef USE_BLAS
   #if defined(__APPLE__)
-    #include <Accelerate/Accelerate.h>
+    /* BLAS, vDSP and vForce only: Accelerate.h's vector helpers do not build with gcc */
+    #include <vecLib/cblas_new.h>
+    #include <vecLib/vDSP.h>
+    #include <vecLib/vForce.h>
   #else
     #include <cblas.h>
   #endif
@@ -1712,21 +1715,39 @@ static void rx_model_free_internal(rx_model_internal *m) {
 
     for (int i = 0; i < m->config.n_rwkv_layer; i++) {
         rx_rwkv_block *b = &m->rwkv_blocks[i];
-        if (b->ln1_w) tm_free(b->ln1_w); if (b->ln1_b) tm_free(b->ln1_b);
-        if (b->ln2_w) tm_free(b->ln2_w); if (b->ln2_b) tm_free(b->ln2_b);
-        if (b->x_r) tm_free(b->x_r); if (b->x_w) tm_free(b->x_w);
-        if (b->x_k) tm_free(b->x_k); if (b->x_v) tm_free(b->x_v);
-        if (b->x_a) tm_free(b->x_a); if (b->x_g) tm_free(b->x_g);
-        if (b->w0) tm_free(b->w0); if (b->w1) tm_free(b->w1); if (b->w2) tm_free(b->w2);
-        if (b->a0) tm_free(b->a0); if (b->a1) tm_free(b->a1); if (b->a2) tm_free(b->a2);
-        if (b->v0) tm_free(b->v0); if (b->v1) tm_free(b->v1); if (b->v2) tm_free(b->v2);
-        if (b->g1) tm_free(b->g1); if (b->g2) tm_free(b->g2);
-        if (b->k_k) tm_free(b->k_k); if (b->k_a) tm_free(b->k_a); if (b->r_k) tm_free(b->r_k);
-        if (b->receptance_w) tm_free(b->receptance_w); if (b->key_w) tm_free(b->key_w);
-        if (b->value_w) tm_free(b->value_w); if (b->output_w) tm_free(b->output_w);
-        if (b->ln_x_w) tm_free(b->ln_x_w); if (b->ln_x_b) tm_free(b->ln_x_b);
+        if (b->ln1_w) tm_free(b->ln1_w);
+        if (b->ln1_b) tm_free(b->ln1_b);
+        if (b->ln2_w) tm_free(b->ln2_w);
+        if (b->ln2_b) tm_free(b->ln2_b);
+        if (b->x_r) tm_free(b->x_r);
+        if (b->x_w) tm_free(b->x_w);
+        if (b->x_k) tm_free(b->x_k);
+        if (b->x_v) tm_free(b->x_v);
+        if (b->x_a) tm_free(b->x_a);
+        if (b->x_g) tm_free(b->x_g);
+        if (b->w0) tm_free(b->w0);
+        if (b->w1) tm_free(b->w1);
+        if (b->w2) tm_free(b->w2);
+        if (b->a0) tm_free(b->a0);
+        if (b->a1) tm_free(b->a1);
+        if (b->a2) tm_free(b->a2);
+        if (b->v0) tm_free(b->v0);
+        if (b->v1) tm_free(b->v1);
+        if (b->v2) tm_free(b->v2);
+        if (b->g1) tm_free(b->g1);
+        if (b->g2) tm_free(b->g2);
+        if (b->k_k) tm_free(b->k_k);
+        if (b->k_a) tm_free(b->k_a);
+        if (b->r_k) tm_free(b->r_k);
+        if (b->receptance_w) tm_free(b->receptance_w);
+        if (b->key_w) tm_free(b->key_w);
+        if (b->value_w) tm_free(b->value_w);
+        if (b->output_w) tm_free(b->output_w);
+        if (b->ln_x_w) tm_free(b->ln_x_w);
+        if (b->ln_x_b) tm_free(b->ln_x_b);
         if (b->ffn_x_k) tm_free(b->ffn_x_k);
-        if (b->ffn_key_w) tm_free(b->ffn_key_w); if (b->ffn_value_w) tm_free(b->ffn_value_w);
+        if (b->ffn_key_w) tm_free(b->ffn_key_w);
+        if (b->ffn_value_w) tm_free(b->ffn_value_w);
         rx_q8_free(b->receptance_q8); rx_q8_free(b->key_q8);
         rx_q8_free(b->value_q8); rx_q8_free(b->output_q8);
         rx_q8_free(b->ffn_key_q8); rx_q8_free(b->ffn_value_q8);
@@ -1735,12 +1756,17 @@ static void rx_model_free_internal(rx_model_internal *m) {
 
     for (int i = 0; i < m->config.n_attn_layer; i++) {
         rx_attn_block *b = &m->attn_blocks[i];
-        if (b->ln1_w) tm_free(b->ln1_w); if (b->ln1_b) tm_free(b->ln1_b);
-        if (b->ln2_w) tm_free(b->ln2_w); if (b->ln2_b) tm_free(b->ln2_b);
-        if (b->receptance_w) tm_free(b->receptance_w); if (b->key_w) tm_free(b->key_w);
-        if (b->value_w) tm_free(b->value_w); if (b->output_w) tm_free(b->output_w);
+        if (b->ln1_w) tm_free(b->ln1_w);
+        if (b->ln1_b) tm_free(b->ln1_b);
+        if (b->ln2_w) tm_free(b->ln2_w);
+        if (b->ln2_b) tm_free(b->ln2_b);
+        if (b->receptance_w) tm_free(b->receptance_w);
+        if (b->key_w) tm_free(b->key_w);
+        if (b->value_w) tm_free(b->value_w);
+        if (b->output_w) tm_free(b->output_w);
         if (b->ffn_x_k) tm_free(b->ffn_x_k);
-        if (b->ffn_key_w) tm_free(b->ffn_key_w); if (b->ffn_value_w) tm_free(b->ffn_value_w);
+        if (b->ffn_key_w) tm_free(b->ffn_key_w);
+        if (b->ffn_value_w) tm_free(b->ffn_value_w);
         rx_q8_free(b->receptance_q8); rx_q8_free(b->key_q8);
         rx_q8_free(b->value_q8); rx_q8_free(b->output_q8);
         rx_q8_free(b->ffn_key_q8); rx_q8_free(b->ffn_value_q8);

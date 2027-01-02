@@ -32,7 +32,10 @@ static char *slurp(const char *path)
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     char *buf = calloc(1, 1 << 16);
-    if (buf) fread(buf, 1, (1 << 16) - 1, f);
+    if (buf && fread(buf, 1, (1 << 16) - 1, f) == 0 && ferror(f)) {
+        free(buf);
+        buf = NULL;   /* a read error is no file, not an empty one */
+    }
     fclose(f);
     return buf;
 }

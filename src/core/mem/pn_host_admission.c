@@ -154,8 +154,9 @@ static void format_refusal(char *reason, size_t reason_len, const char *what,
     pn_host_admit_format_bytes(need, s_need, sizeof(s_need));
     pn_host_admit_format_bytes(eff_avail, s_avail, sizeof(s_avail));
     pn_host_admit_format_bytes(reserve, s_reserve, sizeof(s_reserve));
-    snprintf(reason, reason_len, "%s needs %s, %s available (reserve %s); %s",
-             what, s_need, s_avail, s_reserve, hint);
+    if (snprintf(reason, reason_len, "%s needs %s, %s available (reserve %s); %s",
+                 what, s_need, s_avail, s_reserve, hint) >= (int)reason_len && reason_len >= 4)
+        memcpy(reason + reason_len - 4, "...", 4);   /* cut to the caller's buffer: say so */
 }
 
 int pn_host_admit_hint(uint64_t bytes, const char *what, const char *hint,

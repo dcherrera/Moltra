@@ -24,7 +24,7 @@
 
 #ifdef USE_BLAS
   #if defined(__APPLE__)
-    #include <Accelerate/Accelerate.h>
+    #include <vecLib/cblas_new.h>   /* the BLAS header only: Accelerate.h's vector helpers do not build with gcc */
   #else
     #include <cblas.h>
   #endif
@@ -206,7 +206,7 @@ pn_llama_qweights* pn_llama_load_gguf_quantized(pn_gguf_file *gguf, pn_config *c
     pn_gguf_tensor_info *test_info = pn_gguf_find_tensor(gguf, "blk.0.attn_q.weight");
     if (!test_info || !is_supported_quant(test_info->type)) {
         pn_logf("llama: quant type %d not supported for quantized path\n",
-                test_info ? test_info->type : -1);
+                test_info ? (int)test_info->type : -1);
         return NULL;
     }
 
@@ -545,9 +545,8 @@ static char* read_file_text(const char *path) {
     fseek(f, 0, SEEK_END);
     long len = ftell(f);
     fseek(f, 0, SEEK_SET);
-    char *buf = malloc(len + 1);
-    if (!buf) { fclose(f); return NULL; }
-    fread(buf, 1, len, f);
+    char *buf = len >= 0 ? malloc((size_t)len + 1) : NULL;
+    if (!buf || fread(buf, 1, (size_t)len, f) != (size_t)len) { free(buf); fclose(f); return NULL; }
     buf[len] = '\0';
     fclose(f);
     return buf;

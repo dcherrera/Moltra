@@ -43,7 +43,7 @@
 
 #ifdef USE_BLAS
   #if defined(__APPLE__)
-    #include <Accelerate/Accelerate.h>
+    #include <vecLib/cblas_new.h>   /* the BLAS header only: Accelerate.h's vector helpers do not build with gcc */
   #else
     #include <cblas.h>
   #endif
@@ -134,7 +134,7 @@ static float dot_row_nvfp4(const uint8_t *row, const float *vec, int n) {
         return 0.0f;
     for (int i = 0; i < n / 64; i++)
         pn_dequantize_block_nvfp4(row + (size_t)i * 36, values + 64 * i);
-    sum = pn_dot_f32(values, vec, n / 64 * 64);
+    sum = n >= 64 ? pn_dot_f32(values, vec, n / 64 * 64) : 0.0f;   /* no block: nothing was written */
     if (values != stack)
         free(values);
     return sum;

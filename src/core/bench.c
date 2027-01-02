@@ -27,7 +27,7 @@ size_t pn_memory_usage(void) {
     FILE *f = fopen("/proc/self/statm", "r");
     if (!f) return 0;
     long pages = 0;
-    if (fscanf(f, "%*ld %ld", &pages) != 1) pages = 0;
+    if (fscanf(f, "%*s %ld", &pages) != 1) pages = 0;
     fclose(f);
     return (size_t)pages * (size_t)sysconf(_SC_PAGESIZE);
 #else

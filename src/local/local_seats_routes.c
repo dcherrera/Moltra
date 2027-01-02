@@ -49,7 +49,8 @@ static int collect_seats(mr_registry *reg, seat_row *rows, int max)
             for (int s = 0; s < k && n < max; s++, n++) {
                 snprintf(rows[n].model, sizeof(rows[n].model), "%s", copies[c]->name);
                 rows[n].instance = copies[c]->replica;
-                snprintf(rows[n].person, sizeof(rows[n].person), "%s", seats[s].principal);
+                snprintf(rows[n].person, sizeof(rows[n].person), "%.*s", MS_PRINCIPAL_MAX - 1,
+                         seats[s].principal);   /* the same MS_PRINCIPAL_MAX field: never cut */
                 rows[n].held = seats[s].held;
             }
             mr_release(reg, copies[c]);

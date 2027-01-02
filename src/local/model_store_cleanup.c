@@ -126,7 +126,9 @@ int pn_model_store_remove_id(const char *store_dir, const char *catalog_id, uint
             strcmp(id, catalog_id) != 0 || entry_stat(store_dir, de->d_name, &sb) != 0 ||
             S_ISDIR(sb.st_mode))
             continue;
-        snprintf(path, sizeof(path), "%s/%s", store_dir, de->d_name);
+        const int pn = snprintf(path, sizeof(path), "%s/%s", store_dir, de->d_name);
+        if (pn < 0 || (size_t)pn >= sizeof(path))
+            continue;   /* entry_stat refused it: never unlink a cut path */
         if (unlink(path) != 0) {
             if (rc == 0)
                 snprintf(err, errlen, "could not remove %s: %s", de->d_name, strerror(errno));

@@ -41,7 +41,7 @@
 
 #define SEEDS 24
 #define RECENT_MAX 320
-#define TEXT_BYTES 12
+#define TEXT_BYTES 16
 
 static uint64_t g_rng = 0x2B7E151628AED2A6ull;
 static uint32_t rnd(void) {
