@@ -8,12 +8,13 @@
  * @issues None
  * @todo   None
  *
- * A thread that would take the model's turn for a pass enters the model's gang instead: it waits for the next
- * round, then runs its pass on its own thread while the round's other members run theirs. Every device call of a
- * member goes to the round's runner (the thread's ASR device hook): the runner waits until each member has a call
- * waiting or has left, then runs the waiting decoder rows in one stacked call and the other device work one call at
- * a time, and wakes them. The runner holds the model's turn for the whole round (the caller's lock callbacks), so
- * nothing else runs on the model meanwhile; a thread that comes during a round waits for the next one.
+ * A thread that would take the model's turn for a pass enters the model's gang instead: it joins the running round
+ * between two of its steps while that round is young (2 s), else waits for the next one, then runs its pass on its
+ * own thread while the round's other members run theirs. Every device call of a member goes to the round's runner
+ * (the thread's ASR device hook): the runner waits until each member has a call waiting or has left, then runs the
+ * waiting decoder rows in one stacked call and the other device work one call at a time, and wakes them. The runner
+ * holds the model's turn for the whole round (the caller's lock callbacks), so nothing else runs on the model
+ * meanwhile.
  */
 #ifndef PN_ASR_GANG_H
 #define PN_ASR_GANG_H
@@ -35,7 +36,8 @@ typedef void (*asr_gang_lock_fn)(pthread_mutex_t *lock);
  */
 asr_gang *asr_gang_for(pn_model *model, pthread_mutex_t *lock, asr_gang_lock_fn take, asr_gang_lock_fn give);
 
-/** Join the next round (blocks until it starts); the thread's device calls go to its runner until asr_gang_leave. */
+/** Join the running round while it is young, else the next one (blocks until in); the thread's device calls go to
+ * its runner until asr_gang_leave. */
 void asr_gang_enter(asr_gang *g);
 
 /** Leave the round (the thread's device hook is cleared). */
