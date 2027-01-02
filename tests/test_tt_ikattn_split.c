@@ -8,9 +8,12 @@
  *   - every member has at least one head, its heads are consecutive, and no member spans two groups;
  *   - every member has its own history ring (distinct, < members);
  *   - members 0 .. kv_heads - 1 are the unsplit arm's groups 0 .. kv_heads - 1 (their cores stay 50-57);
- *   - split 0, split > heads a group and a member out of range are refused.
- * RED: PN_TT_RED=ikattn_split_heads (every part takes its group's first heads) and PN_TT_RED=ikattn_ring_shared (a
- * group's members share one ring) must each fail. Needs USE_TT=1, NOT a card.
+ *   - split 0, split > heads a group and a member out of range are refused;
+ *   - the roles (pn_tt_ikattn_member_role): at split 3 with roles each group has one K, one V and one Q member (parts
+ *     0, 2, 1), every other split or roles off ROLE_ALL.
+ * RED: PN_TT_RED=ikattn_split_heads (every part takes its group's first heads), PN_TT_RED=ikattn_ring_shared (a
+ * group's members share one ring) and PN_TT_RED=ikattn_roles_nov (part 2 a second Q member) must each fail. Needs
+ * USE_TT=1, NOT a card.
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -20,6 +23,7 @@
 #ifdef USE_TT
 
 #include "../src/accel/tt/pn_tt_ikattn.h"
+#include "tt/ft_tt_op_ikattn.h"
 
 #define MAX_HEADS 64u
 #define MAX_MEMBERS 32u
@@ -75,8 +79,32 @@ static void check_shape(uint32_t q_rows, uint32_t kv)
     }
 }
 
+static void check_roles(void)
+{
+    uint32_t seen[4] = {0u, 0u, 0u, 0u};
+
+    for (uint32_t part = 0; part < 3u; part++) {
+        const uint32_t role = pn_tt_ikattn_member_role(3u, part, 1);
+
+        if (role < 4u)
+            seen[role]++;
+    }
+    check(seen[FT_TT_OP_IKATTN_ROLE_K] == 1u && seen[FT_TT_OP_IKATTN_ROLE_V] == 1u &&
+              seen[FT_TT_OP_IKATTN_ROLE_Q] == 1u && seen[FT_TT_OP_IKATTN_ROLE_ALL] == 0u,
+          "roles at split 3: one K, one V, one Q member a group", 3u, 8u, 3u);
+    check(pn_tt_ikattn_member_role(3u, 0u, 1) == FT_TT_OP_IKATTN_ROLE_K, "part 0 (members 0-7, member 0 joins) is K",
+          3u, 8u, 3u);
+    check(pn_tt_ikattn_member_role(3u, 1u, 0) == FT_TT_OP_IKATTN_ROLE_ALL, "roles off: ROLE_ALL", 3u, 8u, 3u);
+    for (uint32_t split = 1; split <= 4u; split++)
+        if (split != 3u)
+            for (uint32_t part = 0; part < split; part++)
+                check(pn_tt_ikattn_member_role(split, part, 1) == FT_TT_OP_IKATTN_ROLE_ALL,
+                      "roles at a split other than 3: ROLE_ALL", 3u, 8u, split);
+}
+
 int main(void)
 {
+    check_roles();
     check_shape(3u, 8u); /* Inkling 2: 24 Q / 8 KV */
     check_shape(4u, 8u);
     check_shape(2u, 4u);

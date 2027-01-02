@@ -38,6 +38,7 @@
 #define IKATTN_LIVE_ENV "PN_IK_TT_ATTN_LIVE"
 #define IKATTN_BATCH_ENV "PN_IK_TT_ATTN_BATCH"
 #define IKATTN_ONCE_ENV "PN_IK_TT_ATTN_ONCE"
+#define IKATTN_ROLES_ENV "PN_IK_TT_ATTN_ROLES" /* 0 or 1, default 0: the group's pre-ops by role (pre, split 3) */
 #define IKATTN_MAX_GROUPS 32u /* members (kv_heads x split) */
 #define IKATTN_MAX_LAYERS 64u
 
@@ -57,6 +58,7 @@ struct pn_tt_ikattn {
     uint32_t q_heads, kv_heads, head_dim, q_rows, dim_tiles, block_tiles, slots, layers;
     uint32_t split, members;          /* members per KV group (PN_IK_TT_ATTN_SPLIT), kv_heads x split */
     uint32_t flags, reds;             /* every descriptor's FT_TT_OP_IKATTN_FLAG_LIVE / _BATCH / _ONCE, test reds */
+    int roles;                        /* PN_IK_TT_ATTN_ROLES on a pre arm at split 3: FT_TT_OP_IKATTN_FLAG_ROLES */
     int pre;
     ft_tt_kv_cache_layout layout;
     pn_tt_residency member[IKATTN_MAX_GROUPS];
@@ -155,8 +157,8 @@ static int ikattn_arm_member(pn_tt_ikattn *a, uint32_t g) {
         pn_tt_residency_release(m);
         return -1;
     }
-    if (a->pre) { /* ikattn_pre's two sync words zero before the boot: L1 outlives a process (foundry ft_tt_op_ikattn.h) */
-        const uint32_t zero[2] = {0u, 0u}, sync = ft_tt_op_ikattn_pre_sync_address(placed);
+    if (a->pre) { /* ikattn_pre's sync words zero before the boot: L1 outlives a process (foundry ft_tt_op_ikattn.h) */
+        const uint32_t zero[FT_TT_OP_IKATTN_PRE_SYNC_BYTES / 4u] = {0u}, sync = ft_tt_op_ikattn_pre_sync_address(placed);
 
         if (!sync || a->device->runtime.noc.write(a->device->runtime.noc.user, m->core_x, m->core_y, sync, zero,
                                                   sizeof(zero)) != FT_TT_OK) {
@@ -166,6 +168,17 @@ static int ikattn_arm_member(pn_tt_ikattn *a, uint32_t g) {
         }
     }
     return pn_tt_start_family(m) ? 0 : -1;
+}
+
+uint32_t pn_tt_ikattn_member_role(uint32_t split, uint32_t part, int roles) {
+    static const uint32_t by_part[3] = {FT_TT_OP_IKATTN_ROLE_K, FT_TT_OP_IKATTN_ROLE_Q, FT_TT_OP_IKATTN_ROLE_V};
+
+    if (!roles || split != 3u || part >= 3u)
+        return FT_TT_OP_IKATTN_ROLE_ALL;
+    /* RED PROOF `ikattn_roles_nov`: part 2 a second Q member (the group's V row never written) */
+    if (part == 2u && pn_tt_red("ikattn_roles_nov"))
+        return FT_TT_OP_IKATTN_ROLE_Q;
+    return by_part[part];
 }
 
 int pn_tt_ikattn_member_plan(uint32_t q_rows, uint32_t kv_heads, uint32_t split, uint32_t m, pn_tt_ikattn_member *out) {
@@ -184,6 +197,7 @@ int pn_tt_ikattn_member_plan(uint32_t q_rows, uint32_t kv_heads, uint32_t split,
     /* RED PROOF `ikattn_ring_shared`: a group's members share one history ring (a member's write of this position's
      * row can land before another member has read the row it replaces) */
     out->ring = pn_tt_red("ikattn_ring_shared") ? g : m;
+    out->role = FT_TT_OP_IKATTN_ROLE_ALL;
     return 0;
 }
 
@@ -244,8 +258,13 @@ pn_tt_ikattn *pn_tt_ikattn_arm(pn_tt_device *device, uint32_t q_heads, uint32_t 
                 a->q_rows, IKATTN_MAX_GROUPS);
         goto fail;
     }
-    for (uint32_t m = 0; m < a->members; m++)
+    a->roles = pre && pn_tt_env_u32(IKATTN_ROLES_ENV, 0u) && a->split == 3u;
+    if (pn_tt_env_u32(IKATTN_ROLES_ENV, 0u) && !a->roles)
+        fprintf(stderr, "pn_tt: ikattn: %s needs the pre arm at %s=3: off\n", IKATTN_ROLES_ENV, IKATTN_SPLIT_ENV);
+    for (uint32_t m = 0; m < a->members; m++) {
         (void)pn_tt_ikattn_member_plan(a->q_rows, kv_heads, a->split, m, &a->plan[m]);
+        a->plan[m].role = pn_tt_ikattn_member_role(a->split, m / kv_heads, a->roles);
+    }
     a->block_tiles = pn_tt_env_u32(IKATTN_BLOCK_ENV, 4u); /* the three-piece CBs fit 7 at Inkling's shape */
     ikattn_flags(a);
     a->slots = slots, a->layers = layer_count, a->pre = pre;
@@ -426,6 +445,27 @@ int pn_tt_ikattn_run(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t po
     return 0;
 }
 
+/* Member m's roles block (foundry §4c) in its second parameter extension, the roles flag (and its red) on its request:
+ * its role, this run's ticket (the runs so far + 1: nonzero, rising, the same for the group's three members) and the
+ * queue coordinates of its group's K (part 0), Q (part 1) and V (part 2) members. RED PROOF `ikattn_roles_krow`: the
+ * K member does not write its K row. */
+static int ikattn_roles(pn_tt_ikattn *a, uint32_t m, ft_tt_op_ikattn_request *r) {
+    const uint32_t g = a->plan[m].group, kv = a->kv_heads;
+    const ft_tt_queue *k = &a->member[g].queue, *q = &a->member[kv + g].queue, *v = &a->member[2u * kv + g].queue;
+    ft_tt_op_ikattn_roles roles;
+    uint32_t words[FT_TT_OP_IKATTN_WORDS];
+
+    memset(&roles, 0, sizeof(roles));
+    roles.role = a->plan[m].role;
+    roles.ticket = (uint32_t)(a->runs + 1u);
+    roles.k_x = k->x, roles.k_y = k->y, roles.v_x = v->x, roles.v_y = v->y, roles.q_x = q->x, roles.q_y = q->y;
+    r->flags |= FT_TT_OP_IKATTN_FLAG_ROLES;
+    r->reds |= pn_tt_red("ikattn_roles_krow") ? FT_TT_OP_IKATTN_RED_ROLES : 0u;
+    if (ft_tt_op_ikattn_roles_extension(&roles, words) != FT_TT_OK)
+        return -1;
+    return pn_tt_residency_write_param_extension(&a->member[m], 2u, words);
+}
+
 /* One PRE run's descriptors, a KV-head member each. `producer` NULL: the projections flushed first, every member
  * awaited. Otherwise each member's descriptor waits on the card for `producer` (the dense chain's proof), member 0
  * joins the others (a NOP gated on each), and nothing is awaited: a->pending until pn_tt_ikattn_settle. */
@@ -444,6 +484,11 @@ static int ikattn_pre_issue(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint
         return -1;
     if (!producer && pn_tt_matvec_flush(a->device) != 0)
         return -1;
+    /* the roles: every member ready (re-armed, its sync words zeroed) before any descriptor goes out, so no member's
+     * ticket lands in a member that is then re-armed */
+    for (uint32_t m = 0; a->roles && m < a->members; m++)
+        if (ikattn_member_ready(a, m) != 0)
+            return -1;
     L = &a->layer[layer];
     if (L->window && pos + 1u > L->window)
         first_tile = (pos + 1u - L->window) / PN_TT_TILE_DIM;
@@ -496,6 +541,10 @@ static int ikattn_pre_issue(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint
         p.tau = tau;
         p.position = pos;
         p.global = (uint32_t)(global != 0);
+        if (a->roles && ikattn_roles(a, m, &r) != 0) {
+            fprintf(stderr, "pn_tt: ikattn_pre: member %u's roles block did not write\n", m);
+            return -1;
+        }
         if (ikattn_member_ready(a, m) != 0 || (producer && pn_tt_residency_gate_queue(&a->member[m], producer) != 0) ||
             ft_tt_op_ikattn_pre_extension(&p, ext) != FT_TT_OK ||
             ikattn_gate(a, &a->member[m], gate, &r, ext, 0) != 0 ||
