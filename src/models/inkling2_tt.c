@@ -177,8 +177,11 @@ struct pn_ik_tt {
     uint64_t forwards;
     /* PN_IK_TT_SLOT_RING=1: inside a streamed token each visit's routing slot is kept on the card (pn_tt_slot_ring.h:
      * an AWAIT on the router, then the puller's ROWCOPY) instead of read by the host (a drain each visit); the indices
-     * come back in one read after the token, checked and traced in visit order. */
+     * come back in one read after the token, checked and traced in visit order. 2: each visit's slot is kept just
+     * before the next visit's router is issued (and the last before the stream ends), when that router is long done,
+     * so the puller's AWAIT on it does not hold back the visit's later issue. */
     int slot_ring_on;
+    int ring_pending; /* mode 2: the visit (slot) kept at the next router issue, or -1 */
     pn_tt_slot_ring slot_ring;
     int moe_deferred;                        /* this visit's slot was kept, not read */
     int ring_order[PN_TT_SLOT_RING_MAX_VISITS]; /* the token's kept visits (slots), in visit order */
@@ -289,6 +292,15 @@ static int ik_tt_hand_off_down(pn_ik_tt *t) {
     return proof ? pn_tt_ikres_gate_next(t->ikr, proof) : -1;
 }
 
+/* PN_IK_TT_SLOT_RING 2: keep the pending visit's slot now (the router it waits on was issued before anything since).
+ * 0, or -1 (the stream cannot: the token fails). */
+static int ik_tt_ring_settle(pn_ik_tt *t) {
+    const int v = t->ring_pending;
+
+    t->ring_pending = -1;
+    return t->slot_ring_on != 2 || v < 0 || pn_tt_slot_ring_save(t->device, &t->slot_ring, (uint32_t)v) == 1 ? 0 : -1;
+}
+
 static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int *sel) {
     pn_ik_tt *t = user;
     const pn_ik_hparams *hp = &t->m->hp;
@@ -300,6 +312,10 @@ static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int
     int bridged = 0;
 
     t->moe_deferred = 0;
+    if (t->slot_ring_on == 2 && t->ring_pending >= 0 && ik_tt_ring_settle(t) != 0) {
+        step = "slot ring";
+        goto fail;
+    }
     if ((step = "upload", t->normed_ready ? 0 : pn_tt_activation_upload(t->device, &t->normed, x, (uint32_t)E)) != 0 ||
         (t->mirror_check && t->normed.replica_count > 1u && (step = ik_tt_mirror_check(t, &t->normed)) != NULL) ||
         (step = "route", pn_tt_moe_route(t->device, &t->router[il], &t->normed)) != 0 ||
@@ -328,7 +344,8 @@ static int ik_tt_moe(void *user, int il, int slot, const float *x, float *y, int
             (step = "down", pn_tt_moe_down(t->device, &t->down[il], &t->scaled, &t->out)) != 0)
             goto fail;
         if (t->slot_ring_on && t->streaming && t->ring_n < (int)PN_TT_SLOT_RING_MAX_VISITS) {
-            const int kept = pn_tt_slot_ring_save(t->device, &t->slot_ring, (uint32_t)slot);
+            const int kept = t->slot_ring_on == 2 ? (t->ring_pending = slot, 1)
+                                                  : pn_tt_slot_ring_save(t->device, &t->slot_ring, (uint32_t)slot);
 
             if (kept == 1) {
                 t->ring_order[t->ring_n++] = slot;
@@ -478,6 +495,7 @@ static int ik_tt_ring_flush(pn_ik_tt *t, int ok) {
     const int n = t->ring_n;
 
     t->ring_n = 0;
+    t->ring_pending = -1;
     if (n == 0 || !ok)
         return 0;
     if (pn_tt_slot_ring_read(t->device, &t->slot_ring, t->slot_ring.visits, (uint32_t)k, index) != 0) {
@@ -512,7 +530,7 @@ static int ik_tt_head(void *user, const float *x, int n, int *ids, float *vals) 
     const double t0 = ik_now();
     int kept = 0;
 
-    if (n <= 0 || ask > PN_IK_HEAD_MAX_N ||
+    if (n <= 0 || ask > PN_IK_HEAD_MAX_N || (t->streaming && ik_tt_ring_settle(t) != 0) ||
         (!t->head_in_ready && pn_tt_activation_upload(t->device, &t->head_in, x, (uint32_t)t->m->hp.n_embd) != 0) ||
         pn_tt_matvec_resident(t->device, &t->head_w, &t->head_in, &t->logits) != 0 ||
         pn_tt_topk(t->device, &t->logits, ask, idx, v, &got) != 0 || got != ask) {
@@ -528,8 +546,10 @@ static int ik_tt_head(void *user, const float *x, int n, int *ids, float *vals) 
     if (t->replay_on == 1)
         pn_tt_dispatch_token_end(t->device, t->forwards);
     if (t->streaming) {
+        const int settled = ik_tt_ring_settle(t);
+
         t->streaming = 0;
-        if (!pn_tt_dispatch_stream_end()) {
+        if (!pn_tt_dispatch_stream_end() || settled != 0) {
             fprintf(stderr, "inkling2_tt: the token's stream failed on the card\n");
             (void)ik_tt_ring_flush(t, 0);
             return -1;
@@ -1290,8 +1310,10 @@ static int ik_tt_token(void *user, pn_ik_state_t *st, const float *x, float tau,
     if (!t->head_in_ready)
         t->stream_last = ik_now();
     if (t->streaming && !t->head_in_ready) { /* no top-N on the card follows: the token's stream ends here */
+        const int settled = ik_tt_ring_settle(t);
+
         t->streaming = 0;
-        if (!pn_tt_dispatch_stream_end()) {
+        if (!pn_tt_dispatch_stream_end() || settled != 0) {
             fprintf(stderr, "inkling2_tt: the token's stream failed on the card\n");
             (void)ik_tt_ring_flush(t, 0);
             return -1;
@@ -1526,7 +1548,8 @@ int pn_ik_tt_stream(pn_ik_tt *t, int mode) {
                 fprintf(stderr, "inkling2_tt: the slot ring did not place\n");
                 return -1;
             }
-            t->slot_ring_on = 1;
+            t->slot_ring_on = (int)strtol(ring, NULL, 10) == 2 ? 2 : 1;
+            t->ring_pending = -1;
             fprintf(stderr, "inkling2_tt: the slot ring armed (%d visits: each streamed visit's routing slot kept on the "
                             "card, read once after the token)\n", hp->n_slot);
         }
