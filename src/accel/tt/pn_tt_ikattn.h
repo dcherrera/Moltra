@@ -11,8 +11,8 @@
  * ring, and attends for its heads only. PN_IK_TT_ATTN_LIVE / _BATCH / _ONCE (0 or 1, default 0) set every descriptor's
  * fixed-cost flags (foundry ft_tt_op_ikattn.h: only the live blocks run; the pre-ops' reads under one barrier; the
  * zeros and seed constants once a residency), each exact. PN_IK_TT_ATTN_ROLES=1 (the pre arm at a split of 3) splits
- * a group's pre-ops by role (foundry §4c): its K row on part 0, its V row on part 2, each once a group, the members
- * synced on the card by a ticket a run. The cache holds the
+ * a group's pre-ops by role (foundry FT_TT_OP_IKATTN_FLAG_ROLES): its K row on part 0, its V row on part 2, each once
+ * a group, the members synced on the card by a ticket a run. The cache holds the
  * positions in order (no ring yet): a sliding-window visit reads from the window's first position tile, so its
  * cost stays at <= window + 31 positions however long the context.
  * Every input reaches the card as three bf16 pieces whose sum is the fp32 value (ft_tt_op_ikattn.h): the caches hold

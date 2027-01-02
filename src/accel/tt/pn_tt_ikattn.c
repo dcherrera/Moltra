@@ -158,7 +158,8 @@ static int ikattn_arm_member(pn_tt_ikattn *a, uint32_t g) {
         return -1;
     }
     if (a->pre) { /* ikattn_pre's sync words zero before the boot: L1 outlives a process (foundry ft_tt_op_ikattn.h) */
-        const uint32_t zero[FT_TT_OP_IKATTN_PRE_SYNC_BYTES / 4u] = {0u}, sync = ft_tt_op_ikattn_pre_sync_address(placed);
+        const uint32_t zero[FT_TT_OP_IKATTN_PRE_SYNC_BYTES / 4u] = {0u};
+        const uint32_t sync = ft_tt_op_ikattn_pre_sync_address(placed);
 
         if (!sync || a->device->runtime.noc.write(a->device->runtime.noc.user, m->core_x, m->core_y, sync, zero,
                                                   sizeof(zero)) != FT_TT_OK) {
@@ -445,10 +446,10 @@ int pn_tt_ikattn_run(pn_tt_ikattn *a, uint32_t slot, uint32_t layer, uint32_t po
     return 0;
 }
 
-/* Member m's roles block (foundry §4c) in its second parameter extension, the roles flag (and its red) on its request:
- * its role, this run's ticket (the runs so far + 1: nonzero, rising, the same for the group's three members) and the
- * queue coordinates of its group's K (part 0), Q (part 1) and V (part 2) members. RED PROOF `ikattn_roles_krow`: the
- * K member does not write its K row. */
+/* Member m's roles block (foundry ft_tt_op_ikattn_roles_extension) in its second parameter extension, the roles flag
+ * (and its red) on its request: its role, this run's ticket (the runs so far + 1: nonzero, rising, the same for the
+ * group's three members) and the queue coordinates of its group's K (part 0), Q (part 1) and V (part 2) members.
+ * RED PROOF `ikattn_roles_krow`: the K member does not write its K row. */
 static int ikattn_roles(pn_tt_ikattn *a, uint32_t m, ft_tt_op_ikattn_request *r) {
     const uint32_t g = a->plan[m].group, kv = a->kv_heads;
     const ft_tt_queue *k = &a->member[g].queue, *q = &a->member[kv + g].queue, *v = &a->member[2u * kv + g].queue;
